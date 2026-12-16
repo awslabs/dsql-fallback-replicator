@@ -1,0 +1,9 @@
+allow dsql-fallback-replicator prod.yaml status
+allow dsql-fallback-replicator configure --example
+# A wait's time, computed as it can be typed again (_wait_word: 5m, 90s); test_rollback_wait and
+# test_status_wait parse each form the code makes.
+allow dfr rollback --wait {}
+allow dfr status --wait --timeout {}
+# --step's value is argparse's choice already (admin_policy.STEPS): the refusal of --step with
+# another form hands it back (the review of batch D, D-UX-12); test_admin_policy runs it.
+allow dfr setup admin-policy --step {}

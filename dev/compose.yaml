@@ -1,0 +1,45 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Local databases for integration tests. Works with Finch or Docker.
+#
+# Ports are published on 127.0.0.1 only. No credential is stored in this file:
+# the password comes from DFR_TEST_DB_PASSWORD, kept in dev/.env (git-ignored).
+#
+#   printf 'DFR_TEST_DB_PASSWORD=%s\n' "$(openssl rand -hex 16)" > dev/.env    # once
+#   finch compose -f dev/compose.yaml --env-file dev/.env up -d                # or: docker compose ...
+#   (Finch ignores healthcheck; the test fixtures wait up to 90 s for each database.)
+#   set -a; . dev/.env; set +a
+#   export DFR_TEST_PG_DSN="postgresql://postgres:${DFR_TEST_DB_PASSWORD}@127.0.0.1:55432/postgres"
+#   export DFR_TEST_MYSQL_DSN="mysql://root:${DFR_TEST_DB_PASSWORD}@127.0.0.1:53306/"
+#   uv run pytest -m integration
+#
+# Integration tests create and drop databases and drop _dfr_meta. They refuse
+# non-loopback hosts unless DFR_TEST_ALLOW_REMOTE=1 (for a disposable Aurora dev cluster).
+
+name: dfr-dev
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_PASSWORD: ${DFR_TEST_DB_PASSWORD:?set DFR_TEST_DB_PASSWORD in dev/.env}
+    ports:
+      - "127.0.0.1:55432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  mysql:
+    image: mysql:8.0
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DFR_TEST_DB_PASSWORD:?set DFR_TEST_DB_PASSWORD in dev/.env}
+    ports:
+      - "127.0.0.1:53306:3306"
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      interval: 2s
+      timeout: 3s
+      retries: 60

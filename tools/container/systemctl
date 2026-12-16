@@ -1,0 +1,15 @@
+#!/bin/sh
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# A stand-in for systemctl in a container, where systemd is not PID 1 (tools/container/install-test.sh
+# puts it first on PATH). It logs every call to /tmp/systemctl.log, answers show with the unit
+# state in /tmp/systemctl-state (inactive when there is none), says the unit is not enabled, and
+# accepts daemon-reload. Anything else install.sh should not run: it fails.
+echo "systemctl $*" >> /tmp/systemctl.log
+case "${1:-}" in
+  show) cat /tmp/systemctl-state 2> /dev/null || echo inactive ;;
+  is-enabled) echo disabled; exit 1 ;;
+  daemon-reload) ;;
+  *) echo "systemctl stand-in: install.sh is not expected to run systemctl $*" >&2; exit 1 ;;
+esac

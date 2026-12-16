@@ -1,0 +1,93 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# systemd unit for dsql-fallback-replicator.
+#
+# Installed by deploy/install.sh into /etc/systemd/system/ (User, ExecStart and the config path
+# match its installation). install.sh replaces this file at every upgrade: change a setting with
+# a drop-in, which survives it, never here:
+#
+#     sudo systemctl edit dsql-fallback-replicator
+#
+# (it applies from the next start: dfr stop, then dfr start). Keep Restart= and
+# RestartPreventExitStatus= as they are: the exit codes below and the sentinel rely on them.
+# dfr start enables and starts it after its checks (on a running unit with a changed
+# configuration it restarts it), and dfr stop stops it (dfr stop --disable: at boot too).
+#
+# Exit codes:
+#   1  runtime or fatal error  -> restarted; the fatal exit that reaches
+#                                 policy.crash_loop_limit in a row writes a sentinel (that exit
+#                                 is still 1), and the next start exits 3
+#   2  configuration error     -> not restarted and not counted: it cannot fix itself. Also a
+#                                 stop every start would meet again until an operator acts (a
+#                                 replaced stream, a checkpoint past the retention, a trigger,
+#                                 dead letters over the threshold)
+#   3  sentinel present        -> not restarted; clear with dfr start (it shows why first)
+#   4  frozen by rollback      -> not restarted: the target belongs to the application
+[Unit]
+Description=DSQL fallback replicator (Aurora DSQL CDC to Aurora)
+Documentation=file:///opt/dsql-fallback-replicator/docs/runbook.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=dfr
+Group=dfr
+ExecStart=/opt/dsql-fallback-replicator/bin/dsql-fallback-replicator /etc/dsql-fallback-replicator/config.yaml run
+Restart=on-failure
+RestartSec=10
+RestartPreventExitStatus=2 3 4
+# Exit code 4 is the stop a rollback asks for: shown as inactive (dead), not as a failure.
+SuccessExitStatus=4
+# run's own watchdog thread pings systemd every 5 s while it is checking the workers, the
+# supervisor and the lease heartbeat; it exits run itself after concurrency.watchdog_seconds
+# without progress (default 300). systemd's watchdog catches the case where that thread stops.
+WatchdogSec=120
+# SIGTERM lets workers finish or roll back their batch (up to 30 s), then releases the lease.
+KillSignal=SIGTERM
+TimeoutStopSec=45
+# The sentinel and crash counter live here (STATE_DIRECTORY); no replication progress does.
+StateDirectory=dsql-fallback-replicator
+# The activity log (observability.activity_log, one line per command): writable here although
+# ProtectSystem=strict makes the rest of /var read-only. install.sh creates it for the commands
+# run through dfr before the first start.
+LogsDirectory=dsql-fallback-replicator
+LogsDirectoryMode=0750
+Environment=PYTHONUNBUFFERED=1
+# Optional (the leading -): variables for run, such as the password a target.credentials
+# password_env names, so it is in neither the configuration nor a command line. systemd reads the
+# file as root each time the service starts, before the sandbox below applies: after changing it,
+# dfr start restarts run with it. Owner root, group dfr and mode 0640 like config.yaml: the dfr
+# wrapper reads the same file (DFR_ENV_FILE) for the commands it runs as dfr. One NAME='value'
+# per line; dfr config set-password NAME writes one without the password reaching the shell
+# history.
+EnvironmentFile=-/etc/dsql-fallback-replicator/env
+# Hardening: run needs outbound TCP (Kinesis, DSQL, the target, AWS APIs), the notify socket and
+# pipes for the verification process (AF_UNIX), and nothing of the host beyond its state directory.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+UMask=0077
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

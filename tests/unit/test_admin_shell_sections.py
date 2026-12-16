@@ -1,0 +1,1452 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""The admin shell's screens in sections, with colored marks (R-B, R-C of the 2026-12-08 output
+review), run as the operator runs them: ``./dfr-run NAME`` and ``./dfr-fetch FORM`` with a stub
+aws, in a pipe and in a pseudo-terminal, and each form's script under the harness.
+
+- R-B: sections one blank line apart, never two: dfr-run and dfr-fetch start with a blank line
+  (the prompt line above stays apart); then where the script came from, its values, what it
+  creates, the question or the dry run; a script's first line, its steps, ``next:`` with its run
+  line, its verdict. A Ctrl-C and a failure print the same blank lines.
+- R-C: on a terminal without NO_COLOR, dfr-run shows its values' heading bold and each value
+  colored by whose it is (V1 of 2026-12-08): the script's cyan, one set by you yellow, one still
+  to fill (a ``<placeholder>``, an empty default without its note) red, ``NAME=`` and ``(set by
+  you)`` plain; the script its marks: ``✓`` green, ``✗`` red, ``!`` yellow, ``·`` and the live
+  line's ``◌`` dim. In a pipe, with NO_COLOR, and in NAME.log: no escape at all.
+- V2: each ``NAME=value`` line dfr-run shows, copied in front of a command, sets that value:
+  bare when plain, else in single quotes, or printf %q's form when it holds one.
+- Every line at most 76 columns once its colors are off; the scripts stay under their budgets
+  with the longest names; ShellCheck finds nothing in their largest renders."""
+
+from __future__ import annotations
+
+import functools
+import os
+import pty
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Optional, Sequence
+
+import pytest
+
+from dsql_fallback_replicator import runnable
+from dsql_fallback_replicator.cli import output, setup_cmd, setup_forms, setup_names
+from dsql_fallback_replicator.cli.surface import TOOLS_VERSION
+from dsql_fallback_replicator.runnable import SCRIPT_END, admin_shell_setup, admin_shell_tools, run_command
+
+from .runnable_checks import ANSI, printed_problems, rendered_problems
+from .setup_harness import (
+    CLUSTER_ARN,
+    DEFAULTS,
+    INSTANCE,
+    PREPARE,
+    SERVICE_CONFIG,
+    bash_or_skip,
+    clone_config,
+    run_script,
+)
+from .test_fetch_scripts import (
+    REGION,
+    SESSION_MANAGER,
+    SHELLS,
+    calls,
+    clone_from_host,
+    host_command,
+    WAIT_TIMEOUT,
+    _stub,
+    install,
+    logged,
+    logged_bytes,
+    paste,
+    ran_marker,
+    shell_line,
+    shell_or_skip,
+)
+from .test_script_stops import CREATING, EXPIRED, _home, _prepare
+from .test_setup_forms import (
+    ACCOUNT,
+    CREATED,
+    NAMES,
+    flat,
+    into,
+    listed,
+    record,
+    stream_script,
+    teardown_script,
+)
+from .test_setup_forms import run as run_form
+from .test_setup_scripts import (
+    LONG_PATH,
+    LONG_ROLE,
+    PLAIN_CAP,
+    PREPARE_GOLDEN,
+    WAITED,
+    WIRE_BUDGET,
+    _large,
+    _live,
+    _probe,
+    clone_script,
+    prepare,
+)
+from .test_shellcheck import _shellcheck
+
+GREEN, RED, YELLOW, DIM, CYAN, OFF = "\x1b[32m", "\x1b[31m", "\x1b[33m", "\x1b[2m", "\x1b[36m", "\x1b[m"
+BOLD = "\x1b[1m"
+BOLD_CYAN = "\x1b[1;36m"
+ESCAPE = "\x1b"
+
+
+def sections(text: str) -> list[list[str]]:
+    """The lines between blank lines (a blank line at the start or the end opens or closes none)."""
+    found: list[list[str]] = [[]]
+    for line in text.splitlines():
+        if line.strip():
+            found[-1].append(line)
+        elif found[-1]:
+            found.append([])
+    return [section for section in found if section]
+
+
+def blank_problems(text: str) -> list[str]:
+    """R-B: never two blank lines in a row, and no blank line of spaces."""
+    lines = ANSI.sub("", text).split("\n")
+    found = [f"line {n}: two blank lines" for n in range(1, len(lines)) if not lines[n].strip()
+             and not lines[n - 1].strip() and n < len(lines) - 1]
+    return found + [f"line {n}: a blank line of spaces" for n, line in enumerate(lines, 1) if line and not line.strip()]
+
+
+def shown(raw: str) -> str:
+    """What the terminal shows of ``raw``: the colors off, each line from its last carriage return
+    (the live line taken away with ``\\r\\033[K``); a cursor up (``\\033[A``) at the start of a
+    line takes back the newline before it (ask_word after the terminal's echo of an Enter), and
+    the ``^D`` the terminal echoes for an end of input (a Mac: with two backspaces) is not kept."""
+    text = ANSI.sub("", raw).replace("\r\n", "\n").replace("\n\x1b[A", "").replace("^D\b\b", "")
+    return "\n".join(re.sub(r"^.*\r(?:\x1b\[K)?", "", line) for line in text.split("\n"))
+
+
+CLEAR = "\r\x1b[K"
+
+
+def _terminal(directory: Path, env: dict[str, str], words: Sequence[str], *, answer: bytes = b"",
+              after: str = "", stop_at: Optional[str] = None,
+              asked: Optional[list[str]] = None) -> tuple[str, int]:
+    """``./dfr-run WORDS`` with a pseudo-terminal as its stdin, stdout, stderr and controlling
+    terminal, as a person's shell runs it: ``answer`` typed once the screen (its colors off) shows
+    ``after`` (typed before, the terminal would echo it above everything), Ctrl-C once it shows
+    ``stop_at``. The screen as written, with its escapes, and the exit status; ``asked`` gets the
+    screen as it was when the answer was typed."""
+    bash = bash_or_skip()
+    pid, fd = pty.fork()
+    if pid == 0:                                            # the child: never returns
+        try:
+            signal.signal(signal.SIGINT, signal.SIG_DFL)    # an interactive shell's foreground job
+            os.chdir(directory)
+            os.execve(bash, [bash, "./dfr-run", *words], env)
+        finally:
+            os._exit(127)
+    screen = b""
+    typed = not answer
+    seen = 0.0
+    sent = False
+    deadline = time.monotonic() + 60
+    try:
+        while time.monotonic() < deadline:
+            plain = ANSI.sub("", screen.decode(errors="replace"))
+            if not typed and after in plain:
+                if asked is not None:
+                    asked.append(screen.decode(errors="replace"))
+                os.write(fd, answer)
+                typed = True
+            if stop_at and not seen and stop_at in plain:
+                seen = time.monotonic()
+            if seen and not sent and time.monotonic() - seen > 0.5:     # once the line is read
+                os.write(fd, b"\x03")
+                sent = True
+            if select.select([fd], [], [], 0.1)[0]:
+                try:
+                    chunk = os.read(fd, 4096)
+                except OSError:                             # Linux: the terminal's last process left
+                    break
+                if not chunk:
+                    break
+                screen += chunk
+        else:
+            os.kill(pid, signal.SIGKILL)
+    finally:
+        _, status = os.waitpid(pid, 0)
+        os.close(fd)
+    assert typed and (stop_at is None or sent), screen.decode(errors="replace")
+    return screen.decode(errors="replace"), os.waitstatus_to_exitcode(status)
+
+
+def _expired_prepare(tmp_path: Path, env: Optional[dict[str, str]] = None,
+                     at: str = "*describe-stream-summary*") -> tuple[Path, str, int]:
+    """dfr-run prepare --yes --local in a terminal, AWS refusing the call ``at`` (the Kinesis check;
+    the CDC role's: after the Kinesis stream's ✓), then the ✗ with AWS's answer, next: and the
+    verdict."""
+    expired = f'{at}) echo "{EXPIRED}" >&2; exit 254;;'
+    directory, base = _home(tmp_path, "dfr-prepare.sh", _prepare(), [expired, *PREPARE, *DEFAULTS])
+    screen, status = _terminal(directory, {**base, **(env or {})}, ["prepare", "--yes", "--local"])
+    return directory, screen, status
+
+
+# --------------------------------------------------------------------------- dfr-run's screen
+
+
+def test_dfr_run_s_screen_is_in_sections_and_its_values_colored_on_a_terminal(tmp_path: Path) -> None:
+    """The question's answer typed as a person does: dfr-run's sections, then the script's own;
+    the heading bold, the script's values cyan, the one set by you yellow, NAME= and (set by you)
+    plain (V1); the log without an escape."""
+    directory, env = _home(tmp_path, "dfr-clone.sh", ran_marker(clone_from_host()), [])
+    screen, status = _terminal(directory, {**env, "REGION": "eu-west-1"}, ["clone", "--local"], answer=b"yes\n",
+                               after="Type yes to run dfr-clone.sh: ")
+    assert status == 0, screen
+    assert f"\n{BOLD}the values it runs with (NAME=value in front of ./dfr-run changes one):{OFF}\n" in \
+        screen.replace("\r\n", "\n")
+    assert f"  REGION={YELLOW}eu-west-1{OFF}   (set by you)\n" in screen.replace("\r\n", "\n")
+    assert f"  HOST_INSTANCE={CYAN}{INSTANCE}{OFF}\n" in screen.replace("\r\n", "\n")
+    text = shown(screen)
+    assert text.startswith("\ndfr-run: dfr-clone.sh, the copy fetched at "), text   # the prompt above stays apart
+    parts = sections(text)
+    assert parts[0][1:] == ["# dsql-fallback-replicator 0.1.0: the fallback target for",
+                            "# /etc/dsql-fallback-replicator/config.yaml, once the migration finished"]
+    assert parts[1][0] == "the values it runs with (NAME=value in front of ./dfr-run changes one):"
+    assert parts[1][1:] and all(line.startswith("  ") for line in parts[1][1:])
+    assert " ".join(parts[2]) == setup_cmd.RUN_SUMMARIES["clone"]
+    assert parts[3:] == [["Type yes to run dfr-clone.sh: yes",
+                          "dfr-run: running dfr-clone.sh (logged to ~/dfr-setup/clone.log)"],
+                         ["RAN REGION=eu-west-1 HOST_GROUPS=sg-0aaa1111bbbb2222c"]]
+    assert blank_problems(text) == [] and printed_problems(text) == []
+    assert logged(directory / "clone.log") == "RAN REGION=eu-west-1 HOST_GROUPS=sg-0aaa1111bbbb2222c\n"
+
+
+def test_no_typed_yes_ends_in_a_section_of_its_own(tmp_path: Path) -> None:
+    directory, env = _home(tmp_path, "dfr-clone.sh", ran_marker(clone_from_host()), [])
+    screen, status = _terminal(directory, env, ["clone", "--local"], answer=b"no\n",
+                               after="Type yes to run dfr-clone.sh: ")
+    assert status == 0, screen
+    text = shown(screen)
+    assert sections(text)[-2:] == [["Type yes to run dfr-clone.sh: no"],
+                                   ["nothing ran: yes was not typed",
+                                    "to run this copy later (it is ~/dfr-setup/dfr-clone.sh):",
+                                    "    cd ~/dfr-setup && ./dfr-run clone --local"]]
+    assert blank_problems(text) == [] and rendered_problems(text, here="admin shell") == []
+    assert not (directory / "clone.log").exists()
+
+
+@pytest.mark.parametrize("env", [{"NO_COLOR": "1"}, {"NO_COLOR": "1", "DFR_COLOR": "1"}])
+def test_no_color_takes_every_escape_off_the_terminal(tmp_path: Path, env: dict[str, str]) -> None:
+    """NO_COLOR (https://no-color.org): no color at all, even with DFR_COLOR in the environment
+    (dfr-run sets it for each run)."""
+    _, screen, status = _expired_prepare(tmp_path, env)
+    assert status == 1, screen
+    assert ANSI.search(screen) is None, screen
+    assert shown(screen).splitlines()[-1] == "preparation not done: stopped at the Kinesis stream"   # to its verdict
+
+
+def test_a_pipe_gets_no_escape_and_the_fetch_s_screen_is_in_sections(tmp_path: Path) -> None:
+    """dfr-run in a pipe (no terminal): the dry run, in sections, with no escape; through dfr-fetch
+    (DFR_RUN=1), whose one line opens the screen with a blank line."""
+    home = install(tmp_path)
+    (tmp_path / "host-out").write_text(ran_marker(clone_from_host()))
+    done = shell_line("bash", tmp_path, home, run_command("clone").text, env={"DFR_COLOR": "1"})
+    assert done.returncode == 2, done.stderr
+    assert ESCAPE not in done.stdout + done.stderr
+    assert done.stdout.startswith(f"\ndfr-run: got dfr-clone.sh from {INSTANCE} ({REGION})\n# dsql-")
+    parts = sections(done.stdout)
+    assert [part[0] for part in parts[:2]] == [f"dfr-run: got dfr-clone.sh from {INSTANCE} ({REGION})",
+                                               "the values it runs with (NAME=value in front of ./dfr-run changes one):"]
+    assert " ".join(parts[2]) == setup_cmd.RUN_SUMMARIES["clone"]
+    assert parts[3:] == [["dry run: nothing ran"],
+                         ["next: run dfr-clone.sh, confirmed:", "    cd ~/dfr-setup && ./dfr-run clone --yes"]]
+    assert blank_problems(done.stdout) == [] and rendered_problems(done.stdout, here="admin shell") == []
+
+
+def test_dfr_fetch_s_own_screen_is_in_sections(tmp_path: Path) -> None:
+    home = install(tmp_path)
+    (tmp_path / "host-out").write_text(clone_from_host())
+    done = shell_line("bash", tmp_path, home, "cd ~/dfr-setup && ./dfr-fetch clone")
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.startswith("\ndfr-fetch: ")
+    parts = sections(done.stdout)
+    assert parts[0] == [f"dfr-fetch: dfr setup clone on {INSTANCE} ({REGION}),", "saved as dfr-clone.sh (complete)"]
+    assert parts[1][0].startswith("REGION=")                 # the file's lines, as they are in it
+    # next: with less, then: right after it with the run line (R-D: no blank line before then:),
+    # each a block of its own (OPV-1 of the packed transport's review).
+    assert parts[2:] == [["next: read it:", "    less ~/dfr-setup/dfr-clone.sh", "then: run that copy:",
+                          "    cd ~/dfr-setup && ./dfr-run clone --local"]]
+    assert blank_problems(done.stdout) == [] and rendered_problems(done.stdout, here="admin shell") == []
+
+
+@pytest.mark.parametrize("through_dfr_run", [False, True])
+def test_a_refused_fetch_is_in_sections(tmp_path: Path, through_dfr_run: bool) -> None:
+    """AWS's answer and what it means, then next: with the run line (dfr-run's own, through it).
+    The AWS CLI writes its error between two newlines of its own (awscli.errorformat.write_error):
+    one blank line before it all the same (PASTE-2 of the review of 2026-12-08)."""
+    home = install(tmp_path)
+    refused = f'"ssm send-command"*) printf "\\n%s\\n" "{EXPIRED}" >&2; exit 254;;'
+    line = run_command("clone").text if through_dfr_run else "cd ~/dfr-setup && ./dfr-fetch clone"
+    done = shell_line("bash", tmp_path, home, line, [refused])
+    assert done.returncode == (1 if through_dfr_run else 3), done.stderr
+    assert done.stderr.startswith("\nAn error occurred (ExpiredTokenException)")
+    parts = sections(done.stderr)
+    assert parts[0][-1] == "could not reach the host through Session Manager: nothing was fetched"
+    again = "./dfr-run clone" if through_dfr_run else "./dfr-fetch clone"
+    assert parts[1:] == [["next: renew this shell's AWS credentials, then run it again:",
+                          f"    cd ~/dfr-setup && {again}"]]
+    assert blank_problems(done.stderr) == [] and rendered_problems(done.stderr, here="admin shell") == []
+
+
+@pytest.mark.parametrize("line, first", [
+    ("./dfr-run", "usage: ./dfr-run NAME [--yes] [--local], which runs dfr-NAME.sh: prepare,"),
+    ("./dfr-run clone stream", "usage: ./dfr-run NAME [--yes] [--local], which runs dfr-NAME.sh: prepare,"),
+    ("./dfr-fetch", "usage: ./dfr-fetch FORM, where FORM is one of: prepare clone access stream"),
+    ("./dfr-fetch clone", "dfr-fetch does not know the replicator host: give its instance id (I=i-...)"),
+])
+def test_the_tools_refusals_start_apart_from_the_typed_line(tmp_path: Path, line: str, first: str) -> None:
+    """F5, F6: a usage and a host dfr-fetch does not know start with a blank line, as the rest of
+    the tools' screens do; nothing is asked of AWS."""
+    home = install(tmp_path, instance=None)
+    done = shell_line("bash", tmp_path, home, f"cd ~/dfr-setup && {line}")
+    assert done.returncode == 2 and done.stdout == "", done.stderr
+    assert done.stderr.startswith(f"\n{first}\n"), done.stderr
+    assert blank_problems(done.stderr) == [] and not (tmp_path / "calls").exists()
+
+
+def _serving(tmp_path: Path, preparation: str) -> list[str]:
+    """A stub arm: the host answers the send-command that asks ``setup tools`` (the tools-only
+    block's) with ``preparation`` packed, or ``host-prepare.packed`` as it is when a test wrote one
+    (a cut transfer); any other (dfr-run's fetch of the form) with ``host-out`` packed."""
+    (tmp_path / "host-prepare").write_text(preparation)
+    stub = tmp_path / "bin"
+    pack = f"{sys.executable} -I {stub}/pack.py"
+    return [f"*StandardOutputContent*) if tail -n 1 {tmp_path}/asked | grep -q 'setup tools'; then\n"
+            f"      if [ -e {tmp_path}/host-prepare.packed ]; then cat {tmp_path}/host-prepare.packed\n"
+            f"      else {pack} < {tmp_path}/host-prepare; fi\n"
+            f"    elif [ -s {tmp_path}/host-out ]; then {pack} < {tmp_path}/host-out; fi; echo;;"]
+
+
+def _pasted_in_a_terminal(shell: str, tmp_path: Path, home: Path, lines: Sequence[str], typed: str,
+                          arms: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    """``lines`` (a block) run as one paste in ``shell`` with stdin a pseudo-terminal where the
+    operator types ``typed``; the stub aws answers Session Manager (``arms`` first)."""
+    stub = _stub(tmp_path, arms)
+    environment = {**os.environ, "HOME": str(home), "PATH": f"{stub}{os.pathsep}{os.environ['PATH']}"}
+    environment.pop("NO_COLOR", None)
+    main_fd, terminal = pty.openpty()
+    try:
+        os.write(main_fd, typed.encode())
+        return subprocess.run([shell, "-c", "\n".join(lines)], cwd=tmp_path, stdin=terminal, capture_output=True,
+                              text=True, timeout=120, env=environment)
+    finally:
+        os.close(terminal)
+        os.close(main_fd)
+
+
+@pytest.mark.parametrize("shell_name", SHELLS)
+def test_dfr_setup_clone_s_block_runs_on_an_empty_machine(tmp_path: Path, shell_name: str) -> None:
+    """The block dfr setup clone prints on the host's terminal, pasted in a new admin shell (an
+    empty HOME: another PC, CloudShell in another Region): before batch C it fetched the clone and
+    ran ./dfr-run clone --local, which was not there (exit 127). Now (benchmark rank 7 (b)) it
+    writes the tools from the preparation (DFR_TOOLS_ONLY=yes: nothing created), then ./dfr-run
+    clone fetches the clone's script, shows its values and asks; yes typed runs it. Two fetches,
+    the second the form's; nothing is left of an earlier dfr-clone.sh."""
+    shell = shell_or_skip(shell_name)
+    home = tmp_path / "home"
+    assert not home.exists()
+    (tmp_path / "host-out").write_text(ran_marker(clone_from_host()))
+    arms = _serving(tmp_path, setup_cmd.render_cli(clone_config(), SERVICE_CONFIG, role="dfr-host",
+                                                   instance_id=INSTANCE))
+    done = _pasted_in_a_terminal(shell, tmp_path, home, admin_shell_setup(INSTANCE, REGION, "clone"), "yes\n", arms)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "command not found" not in done.stderr and "no such file" not in done.stderr.lower(), done.stderr
+    out = done.stdout.splitlines()
+    assert out[:2] == ["", "dfr-fetch and dfr-run written in ~/dfr-setup"], done.stdout
+    assert out[2:4] == ["", f"dfr-run: got dfr-clone.sh from {INSTANCE} ({REGION})"], done.stdout
+    assert done.stderr == "Type yes to run dfr-clone.sh: "
+    assert out[-1] == f"RAN REGION={REGION} HOST_GROUPS=sg-0aaa1111bbbb2222c"
+    assert blank_problems(done.stdout) == [] and printed_problems(done.stdout) == []
+    sent = [line for line in calls(tmp_path) if line.startswith("ssm send-command")]
+    assert len(sent) == 2, calls(tmp_path)
+    assert host_command(home) == "/usr/local/bin/dfr setup clone --packed"
+    directory = home / "dfr-setup"
+    assert sorted(path.name for path in directory.iterdir() if not path.name.endswith((".err", ".json"))) == [
+        "clone.log", "dfr-clone.sh", "dfr-fetch", "dfr-prepare.sh", "dfr-run"]
+
+
+@pytest.mark.parametrize("shell_name", SHELLS)
+def test_a_cut_preparation_runs_nothing_on_an_empty_machine(tmp_path: Path, shell_name: str) -> None:
+    """The same block, the preparation cut on the way (it does not unpack): NOTHING_CAME, status 1,
+    no tools written, no second fetch, nothing asked."""
+    shell = shell_or_skip(shell_name)
+    home = tmp_path / "home"
+    prepared = setup_cmd.render_cli(clone_config(), SERVICE_CONFIG, role="dfr-host", instance_id=INSTANCE)
+    arms = _serving(tmp_path, prepared)
+    (tmp_path / "host-prepare.packed").write_text(setup_cmd.packed(prepared)[:3000] + "\n")
+    (tmp_path / "host-out").write_text(ran_marker(clone_from_host()))
+    done = _pasted_in_a_terminal(shell, tmp_path, home, admin_shell_setup(INSTANCE, REGION, "teardown"), "yes\n",
+                                 arms)
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert done.stdout.splitlines()[-1] == runnable.NOTHING_CAME and done.stderr == ""
+    assert [line for line in calls(tmp_path) if line.startswith("ssm send-command")] != []
+    assert len([line for line in calls(tmp_path) if line.startswith("ssm send-command")]) == 1
+    assert sorted(path.name for path in (home / "dfr-setup").iterdir()) == []
+
+
+@pytest.mark.parametrize("set_by_you, lines", [
+    ("app-fallback-2026dec", ["  FALLBACK_CLUSTER=app-fallback-2026dec   (set by you)"]),
+    ("ecommerce-production-orders-fallback-2026dec",
+     ["  FALLBACK_CLUSTER=ecommerce-production-orders-fallback-2026dec", "    (set by you)"]),
+])
+def test_a_value_set_by_you_keeps_its_line_within_76_columns(tmp_path: Path, set_by_you: str,
+                                                             lines: list[str]) -> None:
+    """L6: ``(set by you)`` goes on a line of its own at indent 4 when the value's line would pass
+    76 columns with it."""
+    home = install(tmp_path)
+    (tmp_path / "host-out").write_text(ran_marker(clone_from_host()))
+    done = shell_line("bash", tmp_path, home, f"cd ~/dfr-setup && FALLBACK_CLUSTER={set_by_you} ./dfr-run clone")
+    assert done.returncode == 2, done.stderr
+    out = done.stdout.splitlines()
+    start = out.index(lines[0])
+    assert out[start:start + len(lines)] == lines and max(len(line) for line in out) <= 76
+    assert f"FALLBACK_CLUSTER={set_by_you}" in done.stdout.split("\nnext: ", 1)[1]     # the run line keeps it
+
+
+def test_a_quoted_value_set_by_you_keeps_its_line_within_76_columns(tmp_path: Path) -> None:
+    """L6 on the value as shown (V2): its quotes count. 41 characters with a space: 43 shown, so
+    that FALLBACK_CLUSTER and it are 59, and (set by you) goes on a line of its own."""
+    value = "x" * 20 + " " + "y" * 20
+    home = install(tmp_path)
+    (tmp_path / "host-out").write_text(ran_marker(clone_from_host()))
+    done = shell_line("bash", tmp_path, home, f"cd ~/dfr-setup && FALLBACK_CLUSTER='{value}' ./dfr-run clone")
+    assert done.returncode == 2, done.stderr
+    out = done.stdout.splitlines()
+    start = out.index(f"  FALLBACK_CLUSTER='{value}'")
+    assert out[start + 1] == "    (set by you)" and max(len(line) for line in out) <= 76
+    assert "FALLBACK_CLUSTER=" + value.replace(" ", "\\ ") in done.stdout.split("\nnext: ", 1)[1]   # printf %q
+
+
+# --------------------------------------------------------------------------- dfr-run's values (V1, V2)
+
+
+def _stops_after_its_values(script: str) -> str:
+    """A script that says it ran and stops right after its values and the helpers' first line,
+    where dfr-run's view of them stops: any form's."""
+    assert script.count("\nexec 3>&2\n") == 1
+    return script.replace("\nexec 3>&2\n", "\nexec 3>&2\necho RAN; exit 0\n", 1)
+
+
+def _value_lines(screen: str) -> list[str]:
+    """dfr-run's NAME=value lines as shown, at indent 2 under their heading, without (set by you)
+    (after the value, or on the next line at indent 4 past 76 columns), their colors off."""
+    lines = shown(screen).splitlines()
+    start = lines.index("the values it runs with (NAME=value in front of ./dfr-run changes one):") + 1
+    found = []
+    for line in lines[start:]:
+        if not line.strip():
+            break
+        if re.match(r"^  [A-Z][A-Z0-9_]*=", line):
+            found.append(line[2:].removesuffix("   (set by you)"))
+    return found
+
+
+def _colored(screen: str) -> dict[str, str]:
+    """Each NAME= line's value as the terminal got it: NAME -> the escape before its value."""
+    return {found.group(1): found.group(2) for found in
+            re.finditer(r"^  ([A-Z][A-Z0-9_]*)=(\x1b\[\d+m)", screen.replace("\r\n", "\n"), re.MULTILINE)}
+
+
+# The clone's script printed off the host: its host's values are placeholders to fill in.
+OFF_HOST_CLONE = functools.partial(setup_cmd.render_clone, clone_config(), SERVICE_CONFIG)
+
+
+def test_dfr_run_colors_each_value_by_whose_it_is_on_a_terminal(tmp_path: Path) -> None:
+    """V1: on a terminal the heading is bold; a value of the script cyan, one set by you yellow
+    ((set by you) plain), one still to fill red: a <placeholder> (the clone's script printed off
+    the host). An empty value with its note (the teardown's CDC_STREAM) and an empty fixed line
+    (its ORIGINAL='' when there is no original) are the script's, cyan, since the packed
+    transport's extra 2 (they were red). NAME=, the notes and (set by you) plain; NAME.log without
+    an escape."""
+    directory, env = _home(tmp_path / "clone", "dfr-clone.sh", _stops_after_its_values(OFF_HOST_CLONE()), [])
+    screen, status = _terminal(directory, {**env, "FALLBACK_CLUSTER": "app fallback"}, ["clone", "--local"],
+                               answer=b"yes\n", after="Type yes to run dfr-clone.sh: ")
+    assert status == 0, screen
+    raw = screen.replace("\r\n", "\n")
+    assert f"\n{BOLD}the values it runs with (NAME=value in front of ./dfr-run changes one):{OFF}\n" in raw
+    assert f"\n  REGION={CYAN}ap-northeast-2{OFF}\n" in raw
+    assert f"\n  REPLICATOR_ROLE={RED}'<replicator-instance-role>'{OFF}\n" in raw
+    assert f"\n  FALLBACK_CLUSTER={YELLOW}'app fallback'{OFF}   (set by you)\n" in raw
+    assert _colored(screen) == {"REGION": CYAN, "REPLICATOR_ROLE": RED, "HOST_INSTANCE": RED, "HOST_GROUPS": RED,
+                                "SOURCE_CLUSTER": CYAN, "FALLBACK_CLUSTER": YELLOW}
+    assert logged(directory / "clone.log") == "RAN\n"
+    # The teardown of a configuration without an original, its CDC stream not recorded.
+    cfg = clone_config(clone_of=None)
+    script = setup_forms.render_teardown(cfg, SERVICE_CONFIG, record=record(original=None, cdc_stream_id=None))
+    directory, env = _home(tmp_path / "teardown", "dfr-teardown.sh", _stops_after_its_values(script), [])
+    screen, status = _terminal(directory, env, ["teardown", "--local"])
+    assert status == 0, screen
+    raw = screen.replace("\r\n", "\n")
+    assert ("\n  # empty: the host recorded none; it finds the CDC streams into KINESIS_ARN\n"
+            f"  CDC_STREAM={CYAN}''{OFF}\n") in raw
+    assert f"\n  ORIGINAL={CYAN}''{OFF}\n" in raw and f"\n  CLONE={CYAN}app-fallback{OFF}\n" in raw
+    assert _colored(screen)["KINESIS_ARN"] == CYAN and _colored(screen)["DELETE_CLONE"] == CYAN
+    assert logged(directory / "teardown.log") == "RAN\n"
+    assert all(ANSI.sub("", line) == line for line in raw.splitlines() if line.startswith("  #"))
+
+
+@pytest.mark.parametrize("env", [{"NO_COLOR": "1"}, {"TERM": "dumb", "NO_COLOR": "x"}])
+def test_dfr_run_s_values_have_no_color_with_no_color(tmp_path: Path, env: dict[str, str]) -> None:
+    directory, base = _home(tmp_path, "dfr-clone.sh", _stops_after_its_values(OFF_HOST_CLONE()), [])
+    screen, status = _terminal(directory, {**base, "FALLBACK_CLUSTER": "app fallback", **env}, ["clone", "--local"],
+                               answer=b"yes\n", after="Type yes to run dfr-clone.sh: ")
+    assert status == 0, screen
+    assert ESCAPE not in screen, screen
+    assert "  FALLBACK_CLUSTER='app fallback'   (set by you)" in shown(screen).splitlines()
+
+
+@pytest.mark.parametrize("env", [{}, {"NO_COLOR": "1"}])
+def test_an_e_or_z_of_the_environment_never_reaches_dfr_run_s_values(tmp_path: Path, env: dict[str, str]) -> None:
+    """COPY-2: dfr-run's escape start (esc, e before batch E's names, STYLE rule 45) and end (off,
+    z before) are local and empty first: an exported esc or off (or the old e or z) is not written
+    before the heading or a value, without a terminal or with NO_COLOR; nor its color's (color, k
+    before)."""
+    directory, base = _home(tmp_path, "dfr-clone.sh", _stops_after_its_values(_scripts()["clone"]), [])
+    done = subprocess.run([bash_or_skip(), "./dfr-run", "clone", "--local"], cwd=directory, capture_output=True,
+                          text=True, timeout=60, stdin=subprocess.DEVNULL,
+                          env={**base, **env, "e": "XX", "z": "YY", "k": "ZZ", "esc": "XX", "off": "YY",
+                               "color": "ZZ"})
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert "XX" not in done.stdout and "YY" not in done.stdout and "ZZ" not in done.stdout, done.stdout
+    assert "  HOST_GROUPS='sg-0123456789abcdef0 sg-0fedcba9876543210'" in done.stdout.splitlines()
+
+
+# What a person may set before ./dfr-run, each needing what bash reads in it quoted: a space, a
+# single quote, a command substitution, a backquote, a glob, a redirection, ; | & and the like.
+# And what zsh alone expands in an assignment, made of the safe characters: = first and := (its
+# EQUALS expansion, =ls reads /bin/ls; the review of V1-V7, COPY-3).
+SET_BY_YOU = {
+    "REGION": "it's here",
+    "FALLBACK_CLUSTER": "$(touch pwned) `touch pwned` ;|&<>*?[x] \"a\" \\n ~ #",
+    "SOURCE_CLUSTER": "a'b c$d",
+    "REPLICATOR_ROLE": "=ls",
+    "DSQL_CLUSTER": "a:=ls",
+}
+# Three and five security groups on the host (EC2 takes up to 5 on an interface): HOST_GROUPS's
+# line passes 76 columns, one shell word in its quotes (STYLE rule 8; the review of V1-V7, COPY-1).
+THREE_GROUPS = ["sg-0123456789abcdef0", "sg-0fedcba9876543210", "sg-0aaaaaaaaaaaaaaaa"]
+FIVE_GROUPS = [*THREE_GROUPS, "sg-0bbbbbbbbbbbbbbbb", "sg-0cccccccccccccccc"]
+
+
+def _scripts() -> dict[str, str]:
+    """Each form's script, its values as the operator gets them: the clone's with two host groups
+    (V2's case), three and five (a line past 76 columns), and off the host (placeholders), the
+    stream's (empty values), the teardown's (fixed lines, one empty)."""
+    return {
+        "prepare": setup_cmd.render_cli(clone_config(), SERVICE_CONFIG, role="dfr-host", instance_id=INSTANCE),
+        "clone": setup_cmd.render_clone(clone_config(), SERVICE_CONFIG, role="dfr-host", instance_id=INSTANCE,
+                                        host_groups=["sg-0123456789abcdef0", "sg-0fedcba9876543210"]),
+        "clone-3-groups": setup_cmd.render_clone(clone_config(), SERVICE_CONFIG, role="dfr-host", instance_id=INSTANCE,
+                                                 host_groups=THREE_GROUPS),
+        "clone-5-groups": setup_cmd.render_clone(clone_config(), SERVICE_CONFIG, role="dfr-host", instance_id=INSTANCE,
+                                                 host_groups=FIVE_GROUPS),
+        "clone-off-host": OFF_HOST_CLONE(),
+        "stream": stream_script(),
+        "teardown": setup_forms.render_teardown(clone_config(clone_of=None), SERVICE_CONFIG,
+                                                record=record(original=None, cdc_stream_id=None)),
+        "access": _access_script(),
+    }
+
+
+def _access_script() -> str:
+    """The access script (batch F) of the clone's configuration as a database that exists now."""
+    from dsql_fallback_replicator.cli import setup_access
+    from dsql_fallback_replicator.config.model import ReplicatorConfig
+
+    document = clone_config(clone_of=None).model_dump(mode="json", exclude_none=True)
+    document["target"]["existing"] = document["target"]["host"].split(".", 1)[0]
+    document["baseline"] = {"mode": "snapshot"}
+    return setup_access.render_access(ReplicatorConfig.model_validate(document), SERVICE_CONFIG, role="dfr-host",
+                                      instance_id=INSTANCE, host_groups=["sg-0123456789abcdef0", "sg-0fedcba9876543210"])
+
+
+def _resolved(script: str, name: str, env: dict[str, str]) -> str:
+    """NAME as the script itself resolves it (its own line at the top, with ``env`` around it)."""
+    [line] = [line for line in script.splitlines() if line.startswith(f"{name}=")]
+    done = subprocess.run([bash_or_skip(), "-c", f'set -u; {line}; printf %s "${name}"'], capture_output=True,
+                          text=True, timeout=30, env={"PATH": os.environ["PATH"], **env}, check=True)
+    return done.stdout
+
+
+@pytest.mark.parametrize("set_by_you", [False, True])
+@pytest.mark.parametrize("form", ["prepare", "clone", "clone-3-groups", "clone-5-groups", "clone-off-host", "stream",
+                                  "teardown", "access"])
+def test_each_value_line_pasted_in_front_of_a_command_sets_exactly_that_value(tmp_path: Path, form: str,
+                                                                             set_by_you: bool) -> None:
+    """V2: every NAME=value line dfr-run shows, copied in front of a command in bash (and zsh, a
+    Mac's shell), sets exactly the value the run uses, and runs nothing it holds: HOST_GROUPS's two
+    group ids, which bash ran as a command, three and five of them (a line past 76 columns, one
+    shell word), a placeholder, an empty value, the values set by you (= first and := in zsh)."""
+    script = _scripts()[form]
+    name = "clone" if form.startswith("clone") else form
+    directory, base = _home(tmp_path, f"dfr-{name}.sh", _stops_after_its_values(script), [])
+    given = {key: value for key, value in SET_BY_YOU.items() if set_by_you and f"\n{key}=" in script}
+    assert given or not set_by_you
+    done = subprocess.run([bash_or_skip(), "./dfr-run", name, "--local"], cwd=directory, capture_output=True,
+                          text=True, timeout=60, stdin=subprocess.DEVNULL, env={**base, **given})
+    # The teardown's script asks its own word: dfr-run runs it, which stops after its values.
+    assert done.returncode == (0 if form == "teardown" else 2), done.stdout + done.stderr
+    lines = _value_lines(done.stdout)
+    assert lines and blank_problems(done.stdout) == [], done.stdout
+    # The values' lines within 76 columns (L6; the confirmed command is printf %q's, as before),
+    # but a quoted value's, one shell word: three or more group ids (COPY-1).
+    [view] = [part for part in sections(done.stdout) if part[0].startswith("the values it runs with")]
+    wide = [line for line in view if len(line) > 76]
+    assert all(re.fullmatch(r"  [A-Z_]+='[^']*'", line) and printed_problems(line) == [] for line in wide), view
+    assert bool(wide) == (form in ("clone-3-groups", "clone-5-groups")), view
+    if form == "clone":
+        assert "HOST_GROUPS='sg-0123456789abcdef0 sg-0fedcba9876543210'" in lines
+    if form == "clone-3-groups":
+        assert f"HOST_GROUPS='{' '.join(THREE_GROUPS)}'" in lines
+    if form == "clone-5-groups":
+        assert f"HOST_GROUPS='{' '.join(FIVE_GROUPS)}'" in lines
+    if set_by_you and "REPLICATOR_ROLE" in given:
+        assert "REPLICATOR_ROLE='=ls'" in lines
+    if form == "clone-off-host":
+        assert "HOST_GROUPS='<replicator-security-group-ids>'" in lines
+    if form == "stream":
+        assert "CDC_ROLE=''" in lines
+    for shell in ("bash", "zsh"):
+        found = shutil.which(shell)
+        if found is None:
+            continue
+        for line in lines:
+            key = line.split("=", 1)[0]
+            pasted = subprocess.run([found, "-c", f"{line} printenv {key}"], cwd=tmp_path, capture_output=True,
+                                    text=True, timeout=30, env={"PATH": os.environ["PATH"]})
+            assert pasted.returncode == 0 and pasted.stderr == "", (shell, line, pasted.stderr)
+            assert pasted.stdout == _resolved(script, key, given) + "\n", (shell, line)
+    assert not (tmp_path / "pwned").exists()
+
+
+def test_a_value_line_pasted_before_dfr_run_is_shown_again_as_set_by_you(tmp_path: Path) -> None:
+    """V2's case: HOST_GROUPS with two group ids, copied from the screen in front of ./dfr-run,
+    is the run's value, shown as it was copied with (set by you) after it."""
+    home = install(tmp_path)
+    (tmp_path / "host-out").write_text(_stops_after_its_values(_scripts()["clone"]))
+    first = shell_line("bash", tmp_path, home, run_command("clone").text)
+    assert first.returncode == 2, first.stderr
+    line = "HOST_GROUPS='sg-0123456789abcdef0 sg-0fedcba9876543210'"
+    assert line in _value_lines(first.stdout)
+    for shell in SHELLS:
+        if shutil.which(shell) is None:
+            continue
+        again = shell_line(shell, tmp_path, home, f"cd ~/dfr-setup && {line} ./dfr-run clone --local")
+        assert again.returncode == 2 and "command not found" not in again.stderr, again.stderr
+        assert f"  {line}   (set by you)" in again.stdout.splitlines()
+        assert "HOST_GROUPS=sg-0123456789abcdef0\\ sg-0fedcba9876543210 ./dfr-run" in again.stdout   # printf %q
+
+
+def test_three_group_ids_set_by_you_keep_their_line_whole_with_the_note_below(tmp_path: Path) -> None:
+    """COPY-1: HOST_GROUPS with three group ids set by you: its line passes 76 columns, one shell
+    word in its quotes (no break keeps it whole when pasted), and ``(set by you)`` goes on a line
+    of its own at indent 4 (L6). Pasted in front of a command, it sets that value."""
+    directory, base = _home(tmp_path, "dfr-clone.sh", _stops_after_its_values(_scripts()["clone"]), [])
+    value = " ".join(THREE_GROUPS)
+    done = subprocess.run([bash_or_skip(), "./dfr-run", "clone", "--local"], cwd=directory, capture_output=True,
+                          text=True, timeout=60, stdin=subprocess.DEVNULL, env={**base, "HOST_GROUPS": value})
+    assert done.returncode == 2, done.stdout + done.stderr
+    shown_lines = done.stdout.splitlines()
+    at = shown_lines.index(f"  HOST_GROUPS='{value}'")
+    assert len(shown_lines[at]) == 78 and shown_lines[at + 1] == "    (set by you)"
+    [view] = [part for part in sections(done.stdout) if part[0].startswith("the values it runs with")]
+    assert [line for line in view if len(line) > 76] == [shown_lines[at]] and printed_problems(shown_lines[at]) == []
+    pasted = subprocess.run([bash_or_skip(), "-c", f"{shown_lines[at].strip()} printenv HOST_GROUPS"],
+                            capture_output=True, text=True, timeout=30, env={"PATH": os.environ["PATH"]})
+    assert pasted.stdout == value + "\n", pasted.stderr
+
+
+def test_paste_word_quotes_what_zsh_would_expand() -> None:
+    """COPY-3: the script's fixed lines (setup_forms._fixed) quote a value as dfr-run's view does:
+    shlex.quote's form, and single quotes around = first or a := (zsh's EQUALS expansion)."""
+    assert [setup_cmd.paste_word(value) for value in ("app-fallback", "=ls", "a:=ls", "a=b", "a:b", "", "it's")] == [
+        "app-fallback", "'=ls'", "'a:=ls'", "a=b", "a:b", "''", "'it'\"'\"'s'"]
+
+
+def test_ctrl_d_at_dfr_run_s_question_ends_its_line(tmp_path: Path) -> None:
+    """L4: an end of input (Ctrl-D) at the question ends its line, so the refusal is a section of
+    its own, as after an answer."""
+    directory, env = _home(tmp_path, "dfr-clone.sh", ran_marker(clone_from_host()), [])
+    screen, status = _terminal(directory, env, ["clone", "--local"], answer=b"\x04",
+                               after="Type yes to run dfr-clone.sh: ")
+    assert status == 0, screen
+    text = shown(screen)
+    assert sections(text)[-2:] == [["Type yes to run dfr-clone.sh: "],
+                                   ["nothing ran: yes was not typed",
+                                    "to run this copy later (it is ~/dfr-setup/dfr-clone.sh):",
+                                    "    cd ~/dfr-setup && ./dfr-run clone --local"]], text
+    assert blank_problems(text) == []
+
+
+def _hang_up_script(tmp_path: Path) -> str:
+    """A stand-in script: its first line, a blank line, two steps, then a wait a hang up ends."""
+    return ("main() {\n  echo 'dfr-stream.sh: a stand-in'; echo; echo '  ✓ one'; echo '  ✓ two'\n"
+            f"  touch {tmp_path}/waiting; sleep 30\n}}\n{SCRIPT_END}\n")
+
+
+def test_a_hang_up_keeps_in_the_log_what_was_printed(tmp_path: Path) -> None:
+    """PASTE-1: the terminal, the CloudShell tab or the Session Manager session closed during a
+    wait (SIGHUP to the whole job): NAME.log has every line printed before, as tee's had (sed -u)."""
+    bash = bash_or_skip()
+    directory, env = _home(tmp_path, "dfr-stream.sh", _hang_up_script(tmp_path), [])
+    screen = tmp_path / "screen"
+    with screen.open("w") as out:
+        job = subprocess.Popen([bash, "./dfr-run", "stream", "--yes", "--local"], cwd=directory, env=env,
+                               stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                               start_new_session=True)
+        try:
+            for _ in range(200):
+                if (tmp_path / "waiting").exists():
+                    break
+                time.sleep(0.05)
+            time.sleep(0.3)
+            os.killpg(job.pid, signal.SIGHUP)
+            job.wait(timeout=30)
+        finally:
+            if job.poll() is None:
+                os.killpg(job.pid, signal.SIGKILL)
+                job.wait()
+    printed = "dfr-stream.sh: a stand-in\n\n  ✓ one\n  ✓ two\n"
+    assert screen.read_text().endswith(printed)
+    assert logged(directory / "stream.log") == printed
+
+
+def test_a_screen_that_is_a_socket_still_gets_the_output(tmp_path: Path) -> None:
+    """PASTE-4: the screen's copy is tee's own stdout, inherited, never a path opened again: Linux
+    refuses to open /dev/fd/N of a socket (ENXIO) or of another user's terminal (EACCES). A tee on
+    PATH that refuses a socket's path, as Linux would, changes nothing."""
+    bash = bash_or_skip()
+    directory, env = _home(tmp_path, "dfr-stream.sh", f"main() {{\n  echo 'it ran'\n}}\n{SCRIPT_END}\n", [])
+    real = subprocess.run(["sh", "-c", "command -v tee"], capture_output=True, text=True, check=True).stdout.strip()
+    tee = tmp_path / "bin" / "tee"
+    tee.write_text(f'#!/bin/sh\nfor f; do [ ! -S "$f" ] || {{ echo "tee: $f: No such device or address" >&2; '
+                   f'exit 1; }}; done\nexec {real} "$@"\n')
+    tee.chmod(0o755)
+    mine, its = __import__("socket").socketpair()
+    with mine, its:
+        job = subprocess.Popen([bash, "./dfr-run", "stream", "--yes", "--local"], cwd=directory, env=env,
+                               stdin=subprocess.DEVNULL, stdout=its.fileno(), stderr=its.fileno())
+        its.close()
+        got = b""
+        while chunk := mine.recv(4096):
+            got += chunk
+        assert job.wait(timeout=30) == 0, got.decode()
+    assert got.decode().endswith("\n\nit ran\n") and "No such device" not in got.decode()
+    assert logged(directory / "stream.log") == "it ran\n"
+
+
+# --------------------------------------------------------------------------- a script's run
+
+
+def test_a_failed_run_colors_its_marks_on_the_terminal_and_logs_it_plain(tmp_path: Path) -> None:
+    """The ✓ green and the ✗ red on the terminal, each with its line's text plain, and next: bold
+    cyan (V2-18), the rest of its line plain; the log has the same lines without an escape, in
+    sections: the first line, the steps, next:, the verdict. The note "(it continues from
+    there):" goes down whole (V2-03), and so does "(this step changed nothing):" (the review of
+    re-test batch 2, UX-8: "nothing):" was left alone on a line), and the verdict names where it
+    stopped and no more: the ✓ legend is gone (V2-12). The first step is the Kinesis stream's: a
+    whole run says nothing of the tools, the copy that runs it (re-test Q-29)."""
+    directory, screen, status = _expired_prepare(tmp_path, at='"iam get-role "*')
+    assert status == 1, screen
+    # No wait, so no live line, and no clearing of one: say's live "" writes only while one shows,
+    # since its \r\e[K goes to the terminal at once and could cut into a line still in tee (the
+    # flake of 2026-12-11).
+    raw = screen.replace("\r\n", "\n")
+    assert CLEAR not in raw
+    assert f"\n  {GREEN}✓{OFF} the Kinesis stream dfr-cdc: created; records up to 10 MiB, kept 168h,\n" in raw
+    assert (f"\n  {RED}✗{OFF} could not ask AWS about {setup_names.names(clone_config()).cdc_role}\n"
+            "    (this step changed nothing):\n") in raw
+    assert "dfr-fetch and dfr-run written" not in raw
+    assert f"\n{BOLD_CYAN}next:{OFF} renew this shell's AWS credentials, then run it again\n" in raw
+    assert raw.count(BOLD_CYAN) == 1
+    log = logged(directory / "prepare.log")
+    assert ESCAPE not in log
+    text = shown(screen)
+    running = "dfr-run: running dfr-prepare.sh (logged to ~/dfr-setup/prepare.log)\n\n"
+    assert text.split(running, 1)[1] == log                 # the terminal's lines, as the log has them
+    parts = sections(log)
+    assert parts[0][0].startswith("dfr-prepare.sh: AWS preparation of DSQL cluster ")
+    assert parts[1][:2] == ["  ✓ the Kinesis stream dfr-cdc: created; records up to 10 MiB, kept 168h,",
+                            "    encrypted"]
+    assert parts[1][-1] == "    request is expired"
+    assert parts[2:] == [["next: renew this shell's AWS credentials, then run it again",
+                          "(it continues from there):", "    cd ~/dfr-setup && ./dfr-run prepare"],
+                         ["preparation not done: stopped at the CDC role"]]
+    for each in (text, log):
+        assert blank_problems(each) == [] and printed_problems(each) == []
+
+
+HEAD = ["dfr-prepare.sh: AWS preparation of DSQL cluster exampleclusterid0123456789",
+        f"in {REGION}, for {SERVICE_CONFIG}"]
+
+
+def test_a_whole_preparation_says_nothing_of_the_tools_and_a_guard_stop_one_blank_line(tmp_path: Path) -> None:
+    """Re-test Q-29: the bootstrap block's tools-only run says ``dfr-fetch and dfr-run written in
+    ~/dfr-setup`` (DFR_TOOLS_ONLY=yes; its one line pinned above and in test_fetch_scripts); the
+    whole run after it said it again as its first ✓, a line with nothing to do. Now its first
+    step is the Kinesis stream's, on the screen and in the log. With a placeholder left in
+    (REPLICATOR_ROLE), the guard stops it before any AWS call: the first line, one blank line,
+    next: and the verdict (the guard is before the steps' blank line, end's own is the one)."""
+    directory, env = _home(tmp_path / "whole", "dfr-prepare.sh", _prepare(), [*PREPARE, *DEFAULTS])
+    screen, status = _terminal(directory, env, ["prepare", "--yes", "--local"])
+    assert status == 0, screen
+    log = logged(directory / "prepare.log")
+    assert sections(log)[:2] == [HEAD, PREPARE_GOLDEN.split("\n\n")[1].splitlines()]
+    for each in (shown(screen), log):
+        assert "dfr-fetch and dfr-run written" not in each and blank_problems(each) == []
+    placeholder = setup_cmd.render_cli(clone_config(), SERVICE_CONFIG, instance_id=INSTANCE)
+    directory, env = _home(tmp_path / "guard", "dfr-prepare.sh", placeholder, [*PREPARE, *DEFAULTS])
+    screen, status = _terminal(directory, env, ["prepare", "--yes", "--local"])
+    assert status == 1, screen
+    log = logged(directory / "prepare.log")
+    assert sections(log) == [HEAD, ["next: fill in REPLICATOR_ROLE on the run line, then run it again",
+                                    "(it continues from there):",
+                                    "  -- copy from here: 2 lines " + "-" * 47,
+                                    "    cd ~/dfr-setup && REPLICATOR_ROLE='<replicator-instance-role>' \\",
+                                    "      ./dfr-run prepare",
+                                    "  -- to here " + "-" * 63],
+                             ["preparation not done: stopped before anything was created"]]
+    assert blank_problems(log) == [] and shown(screen).endswith(log)
+    assert not (tmp_path / "guard" / "calls").exists()                  # no AWS call
+
+
+def test_ctrl_c_prints_the_same_sections_as_a_failure(tmp_path: Path) -> None:
+    """The trap takes the live line (and the ^C on it) away; the verdict's own blank lines follow,
+    once each, on the terminal and in the log."""
+    directory, env = _home(tmp_path, "dfr-prepare.sh", _prepare(), [CREATING, *PREPARE, *DEFAULTS])
+    screen, status = _terminal(directory, env, ["prepare", "--yes", "--local"],
+                               stop_at="◌ the Kinesis stream dfr-cdc: CREATING")
+    assert status == 130, screen
+    assert f"{DIM}◌{OFF} the Kinesis stream dfr-cdc: CREATING" in screen
+    # "was" glued to the state (V2-03): never the state alone on the last line (the review of the
+    # visual style v2, F6).
+    verdict = [["next: run it again (it continues from there):", "    cd ~/dfr-setup && ./dfr-run prepare"],
+               ["preparation not done: stopped (Ctrl-C) while the Kinesis stream dfr-cdc",
+                "was CREATING"]]
+    log = logged(directory / "prepare.log")
+    assert ESCAPE not in log and sections(log)[-2:] == verdict and blank_problems(log) == []
+    text = shown(screen)
+    assert sections(text)[-2:] == verdict and blank_problems(text) == [], text
+    assert printed_problems(text) == []
+
+
+# A wait that only Ctrl-C ends: the stub aws sleeps where the line says.
+def _sleeps(pattern: str) -> str:
+    return f"{pattern}) exec sleep 30;;"
+
+
+@pytest.mark.parametrize("form, words, arms, stop_at", [
+    # The clone's header, its blank line, then the Session Manager check.
+    ("clone", ["clone", "--yes", "--local"], [_sleeps("*describe-instance-information*")], "dfr-clone.sh: clone "),
+    # The teardown's plan, what stays, its blank line, then the first delete.
+    ("teardown", ["teardown", "--yes", "--local"], [_sleeps('*"dsql delete-stream"*'), *ACCOUNT, *DEFAULTS],
+     "stays (not touched): "),
+])
+def test_ctrl_c_right_after_a_section_s_blank_line_prints_no_second_one(tmp_path: Path, form: str,
+                                                                        words: list[str], arms: list[str],
+                                                                        stop_at: str) -> None:
+    """L1: the section's blank line is the one above next: (end prints none of its own after it),
+    on the screen and in the log."""
+    script = (clone_from_host() if form == "clone"
+              else setup_forms.render_teardown(clone_config(), SERVICE_CONFIG, record=record()))
+    directory, env = _home(tmp_path, f"dfr-{form}.sh", script, arms)
+    screen, status = _terminal(directory, env, words, stop_at=stop_at)
+    assert status == 130, screen
+    text = shown(screen)
+    log = logged(directory / f"{form}.log")
+    for each in (text, log):
+        assert blank_problems(each) == [], each
+        assert sections(each)[-2][0].startswith("next: "), each
+    # Above next:, the section the blank line closed: the clone's first line, the teardown's plan.
+    assert sections(log)[-3][0].startswith("dfr-clone.sh: clone " if form == "clone" else "would delete:"), log
+
+
+def _teardown_at_its_question(tmp_path: Path, answer: bytes = b"") -> tuple[str, int, str]:
+    """dfr-run teardown --local in a terminal, to its question: ``answer`` typed there, or Ctrl-C."""
+    script = setup_forms.render_teardown(clone_config(), SERVICE_CONFIG, record=record())
+    directory, env = _home(tmp_path, "dfr-teardown.sh", script, [*ACCOUNT, *DEFAULTS])
+    question = "Type teardown to delete them: "
+    screen, status = _terminal(directory, env, ["teardown", "--local"], answer=answer, after=question,
+                               stop_at=None if answer else question)
+    return shown(screen), status, logged(directory / "teardown.log")
+
+
+def test_ctrl_c_at_the_teardown_s_question_keeps_it(tmp_path: Path) -> None:
+    """L2, PASTE-3: the question and its ^C stay on the screen (the trap ends the line, it does not
+    clear it), then one blank line and next:, on the screen as in the log."""
+    text, status, log = _teardown_at_its_question(tmp_path)
+    assert status == 130, text
+    assert sections(text)[-3] == ["Type teardown to delete them: ^C"], text
+    assert sections(log)[-3] == ["Type teardown to delete them: "], log
+    for each in (text, log):
+        assert blank_problems(each) == [] and sections(each)[-2][0].startswith("next: "), each
+
+
+@pytest.mark.parametrize("answer, said", [(b"teardown\n", "teardown"), (b"no\n", "no"), (b"\x04", "")])
+def test_an_answer_at_the_teardown_s_question_is_followed_by_what_it_does(tmp_path: Path, answer: bytes,
+                                                                         said: str) -> None:
+    """ask_word ends the question's line and what the answer does follows it directly, as the
+    host's questions (STYLE rule 16; re-test Q-04): it takes back the terminal's echo of Enter (a
+    cursor up), so the screen has no blank line the log has not; an end of input (Ctrl-D, L4)
+    the same."""
+    text, status, log = _teardown_at_its_question(tmp_path, answer)
+    assert status == 0, text
+    result = "  ✓ " if said == "teardown" else "nothing changed: teardown was not typed"
+    for each, typed in ((text.split("would delete:", 1)[1], said), (log, "")):
+        question = "Type teardown to delete them: " + typed
+        [section] = [part for part in sections(each) if part[0] == question]
+        assert section[1].startswith(result), each
+        assert blank_problems(each) == [], each
+
+
+def test_ctrl_c_at_the_first_delete_after_the_answer_gives_one_blank_line(tmp_path: Path) -> None:
+    """Ctrl-C at the first delete, right after teardown was typed: the question with its answer,
+    one blank line (end's, since the answer gives none now: re-test Q-04), next:, the verdict; on
+    the screen as in the log."""
+    script = setup_forms.render_teardown(clone_config(), SERVICE_CONFIG, record=record())
+    directory, env = _home(tmp_path, "dfr-teardown.sh", script, [_sleeps('*"dsql delete-stream"*'), *ACCOUNT,
+                                                                 *DEFAULTS])
+    question = "Type teardown to delete them: "
+    screen, status = _terminal(directory, env, ["teardown", "--local"], answer=b"teardown\n", after=question,
+                               stop_at=question + "teardown")
+    assert status == 130, screen
+    text = shown(screen)
+    log = logged(directory / "teardown.log")
+    for each, typed in ((text, "teardown"), (log, "")):
+        assert blank_problems(each) == [], each
+        assert sections(each)[-3] == [question + typed], each
+        assert sections(each)[-2][0].startswith("next: ") and sections(each)[-1][0].startswith(
+            "teardown not done: stopped (Ctrl-C)"), each
+
+
+# --------------------------------------------------------------------------- the visual style v2, P4
+
+
+def test_the_teardown_s_question_shows_through_dfr_run_s_pipeline_before_any_input(tmp_path: Path) -> None:
+    """V2-13, V2-18: the teardown's question ends in no newline, and the terminal shows it while
+    the script waits for the answer, before anything is typed: dfr-run's tee and cat pass on what
+    comes as it comes (a sed painter on the screen's copy would show it only after Enter). Its
+    word to type is bold, painted where the line is printed, the rest plain; the log has it plain
+    once the answer ends its line."""
+    script = setup_forms.render_teardown(clone_config(), SERVICE_CONFIG, record=record())
+    directory, env = _home(tmp_path, "dfr-teardown.sh", script, [*ACCOUNT, *DEFAULTS])
+    asked: list[str] = []
+    screen, status = _terminal(directory, env, ["teardown", "--local"], answer=b"no\n",
+                               after="Type teardown to delete them: ", asked=asked)
+    assert status == 0, screen
+    # The last thing on the screen before the answer: nothing came after it while it waited.
+    [before] = asked
+    before = before.replace("\r\n", "\n")
+    assert before.endswith(f"\n\nType {BOLD}teardown{OFF} to delete them: "), before[-200:]
+    text = shown(screen)
+    # What the answer does follows it directly (re-test Q-04).
+    assert sections(text.split("would delete:", 1)[1])[-1:] == [["Type teardown to delete them: no",
+                                                                "nothing changed: teardown was not typed"]], text
+    log = logged(directory / "teardown.log")
+    assert ESCAPE not in log and ["Type teardown to delete them: ", "nothing changed: teardown was not typed"] \
+        in sections(log), log
+
+
+def _utf8_locale() -> Optional[str]:
+    """A UTF-8 locale this machine has (a Mac's en_US.UTF-8, Linux's C.UTF-8), if any."""
+    found = subprocess.run(["locale", "-a"], capture_output=True, text=True, timeout=30).stdout.split()
+    return next((name for name in ("en_US.UTF-8", "C.UTF-8", "en_US.utf8", "C.utf8") if name in found), None)
+
+
+def test_a_byte_that_is_not_utf8_keeps_the_run_and_the_log_whole(tmp_path: Path) -> None:
+    """V2-18: in a UTF-8 locale a Mac's sed stopped at a byte that is not UTF-8 ("RE error: illegal
+    byte sequence"); tee, writing to it, died of SIGPIPE, and the script with it: the screen and
+    the log lost every line after it, and dfr-run the script's exit status. dfr-run's sed reads
+    bytes (LC_ALL=C): the screen and the log get every line as it came, and the status is the
+    script's. A wait after the byte gives a sed that stopped the time to be gone."""
+    locale = _utf8_locale()
+    if locale is None:
+        pytest.skip("no UTF-8 locale here")
+    script = ("main() {\n  echo one; printf '\\xff not UTF-8\\n'; sleep 0.5; echo after; exit 3\n}\n"
+              f"{SCRIPT_END}\n")
+    directory, env = _home(tmp_path, "dfr-stream.sh", script, [])
+    done = subprocess.run([bash_or_skip(), "./dfr-run", "stream", "--yes", "--local"], cwd=directory,
+                          capture_output=True, timeout=60, stdin=subprocess.DEVNULL,
+                          env={**env, "LC_ALL": locale, "LANG": locale})
+    printed = b"one\n\xff not UTF-8\nafter\n"
+    assert done.returncode == 3, done.stdout + done.stderr
+    assert done.stdout.endswith(b"(logged to ~/dfr-setup/stream.log)\n\n" + printed), done.stdout
+    assert b"illegal byte" not in done.stdout + done.stderr
+    assert logged_bytes(directory / "stream.log") == printed
+
+
+SAID = ('say "" "" "next: a note long enough to wrap at the edge of the terminal, then its citation'
+        ' (getting started, Create the clone):"\n'
+        'say "" "" "a line that says next: inside it"\nsay "" "" "next:"\n')
+
+
+def test_say_paints_a_leading_next_bold_cyan_after_the_wrap(tmp_path: Path) -> None:
+    """V2-10, V2-18: say paints a leading next: bold cyan (1;36) once the text is wrapped, so the
+    wrap is the plain text's and only the label is painted; next: inside a line stays plain, and
+    without DFR_COLOR there is no escape."""
+    body = setup_cmd._glue_citations(SAID.split("\n")[0]) + "\n" + "\n".join(SAID.split("\n")[1:])
+    plain = run_script(_probe(body), tmp_path / "plain", defaults=(), name="probe.sh")
+    colored = run_script(_probe(body), tmp_path / "colored", defaults=(), name="probe.sh", env={"DFR_COLOR": "1"})
+    assert plain.code == colored.code == 0, plain.err + colored.err
+    assert ESCAPE not in plain.out
+    assert colored.out.splitlines() == [
+        f"{BOLD_CYAN}next:{OFF} a note long enough to wrap at the edge of the terminal, then its",
+        "citation (getting started, Create the clone):",
+        "a line that says next: inside it",
+        f"{BOLD_CYAN}next:{OFF}"]
+    assert ANSI.sub("", colored.out) == plain.out and printed_problems(plain.out) == []
+
+
+def test_every_next_a_script_says_is_bold_cyan_and_the_rest_unchanged(tmp_path: Path) -> None:
+    """V2-18: the preparation's, the clone's and the CDC stream's next: (the preparation's goes
+    through say since its P4), the [host] tag after it bold blue (the packed transport's extra 7);
+    the screen is the same with its colors off. The verdict alone: next: says when (V2-12)."""
+    color = {"DFR_COLOR": "1"}
+    runs = {
+        "prepare": (prepare(tmp_path / "prepare", env=color), prepare(tmp_path / "prepare-plain")),
+        "stream": tuple(run_form(stream_script(), tmp_path / f"stream{n}", [listed(), *CREATED], name="dfr-stream.sh",
+                                 env=env) for n, env in ((1, color), (2, None))),
+    }
+    for form, (colored, plain) in runs.items():
+        assert colored.code == plain.code == 0, colored.err
+        nexts = [line for line in colored.out.splitlines() if ANSI.sub("", line).startswith("next:")]
+        assert nexts and all(line.startswith(f"{BOLD_CYAN}next:{OFF} ") for line in nexts), (form, nexts)
+        assert ANSI.sub("", colored.out) == plain.out and ESCAPE not in plain.out, form
+    assert "[host]" not in runs["prepare"][0].out
+    assert f"{BOLD_CYAN}next:{OFF} \x1b[1;34m[host]{OFF} " in runs["stream"][0].out
+    assert runs["prepare"][1].out.endswith("\n\nnext: on the cut over day, once the migration's replication has "
+                                           "stopped,\ncreate the clone here (getting started, Create the clone):\n"
+                                           "    cd ~/dfr-setup && ./dfr-run clone\n\npreparation done\n")
+
+
+@pytest.mark.parametrize("by, lines", [
+    ("ssm-user", ["dfr-teardown.sh: the fallback of exampleclusterid0123456789 into",
+                  "app-fallback (ap-northeast-2); host part done",
+                  "2026-12-04 09:12 UTC by ssm-user"]),
+    # A name of 64 characters (the record's longest): the date with its time only, never apart.
+    ("a" * 64, ["dfr-teardown.sh: the fallback of exampleclusterid0123456789 into",
+                "app-fallback (ap-northeast-2); host part done 2026-12-04 09:12 UTC by",
+                "a" * 64]),
+])
+def test_the_teardown_s_first_line_keeps_its_time_with_who(tmp_path: Path, by: str, lines: list[str]) -> None:
+    """V2-03: the record's time and who took the host part down are one word to the wrap ("by"
+    no longer ends a line with the name alone below it), when they fit on a line; never a date
+    apart from its time. 0 bytes: the glue is one byte for each space."""
+    ran = run_form(teardown_script(by=by), tmp_path, ACCOUNT)
+    assert ran.code == 2, ran.err
+    assert sections(ran.out)[0] == lines and printed_problems(ran.out) == []
+
+
+def test_the_teardown_s_stays_continues_at_indent_2_as_not_there(tmp_path: Path) -> None:
+    """V2-05: the plan's headings with their list on their line continue at indent 2: not there:,
+    kept: and now stays (not touched):, so that no continuation reads as a heading of its own."""
+    ran = run_form(teardown_script(), tmp_path, ACCOUNT)
+    assert ran.code == 2, ran.err
+    plan = sections(ran.out)[1]
+    stays = next(n for n, line in enumerate(plan) if line.startswith("stays (not touched): "))
+    assert plan[stays:] == ["stays (not touched): the clone app-fallback, the original app, the DSQL",
+                            f"  cluster, the host {INSTANCE}, ~/dfr-setup"]
+    assert all(line.startswith("  ") for line in plan[1:stays] if not line.startswith(("not there:", "kept:")))
+
+
+@pytest.mark.parametrize("length", [20, 40, 64, 65, 128])
+def test_deleted_never_stands_alone_after_a_name_that_leaves_it_room(tmp_path: Path, length: int) -> None:
+    """Re-test Q-08: remove glues deleted to the name before it (V2-03), so it never ends up alone
+    on a line, for a name of up to 64 characters (IAM's longest: the word stays within 76 at
+    indent 4). A longer name (a Kinesis stream's or a policy's, up to 128) keeps its space: glued,
+    the word would pass 76 where the line does not. A policy's line says whose it is first (the
+    review of re-test batch 2, S-1 and UX-3: "of <role>" last glued deleted to the role), the
+    longest of them the shared role's."""
+    name = "dfr-" + "x" * (length - 4)
+    body = "\n".join([*setup_forms._teardown_helpers(),
+                      f'remove "the shared role\'s policy {name}" iam delete-role-policy --role-name r --policy-name {name}',
+                      f'remove "the Kinesis stream {name}" kinesis delete-stream --stream-name {name}'])
+    ran = run_script(_probe(body), tmp_path, defaults=(), name="probe.sh")
+    assert ran.code == 0, ran.err
+    lines = ran.out.splitlines()
+    named = [line for line in lines if name in line]
+    assert len(named) == 2, lines
+    if length <= 64:
+        assert all(line.endswith(f"{name} deleted") for line in named), lines
+        assert "    deleted" not in lines and all(len(line) <= 76 for line in lines), lines
+    else:
+        assert lines.count("    deleted") == 2, lines
+    assert printed_problems(ran.out) == [], ran.out
+
+
+@pytest.mark.parametrize("role", ["dfr-example-host", "ecommerce-host-role", "r" * 64])
+def test_each_policy_s_step_says_whose_it_is_and_deleted_stays_with_its_name(tmp_path: Path, role: str) -> None:
+    """The review of re-test batch 2 (S-1, UX-3): the steps were "the policy <p> of <role>", and
+    with the hands-on role the wrap left "<role> deleted" on a line of its own, as if the host's
+    role were deleted. Each policy's step says whose it is first, and is one line whatever the
+    role (the plan's row names it); the verdict of one that fails names the role it stopped on."""
+    ran = run_form(teardown_script(role=role), tmp_path, ACCOUNT, env={"TEARDOWN": "yes"})
+    assert ran.code == 0, ran.err
+    steps = sections(ran.out)[2]
+    assert [line for line in steps if "policy" in line] == [
+        f"  ✓ the CDC role's policy {NAMES.cdc_policy} deleted",
+        f"  ✓ the host's policy {NAMES.host_policy} deleted",
+        f"  ✓ the host's policy {NAMES.target_policy} deleted"], steps
+    assert not [line for line in steps if role in line], steps
+    denied = [f"*\"delete-role-policy --role-name {role} --policy-name {NAMES.target_policy}\"*) "
+              "echo 'An error occurred (AccessDenied) when calling the DeleteRolePolicy operation: no' >&2; exit 254;;",
+              *ACCOUNT]
+    ran = run_form(teardown_script(role=role), tmp_path / "denied", denied, env={"TEARDOWN": "yes"})
+    assert ran.code == 1, ran.err
+    assert flat(ran.err).endswith(f"teardown not done: stopped at the host's policy {NAMES.target_policy}")
+    assert printed_problems(ran.out + ran.err) == [], ran.out + ran.err
+
+
+@pytest.mark.parametrize("role", ["dfr-example-host", "ecommerce-host-role"])
+def test_the_host_policies_row_keeps_the_role_on_its_first_line(tmp_path: Path, role: str) -> None:
+    """Re-test Q-09: the plan's rows say "of", as the delete steps do, and the host policies row
+    names the role first: with two policies its first line holds the role and one policy (76
+    columns at most), the other below at the row's indent (19), never the role alone."""
+    ran = run_form(teardown_script(role=role), tmp_path, ACCOUNT)
+    assert ran.code == 2, ran.err
+    plan = sections(ran.out)[1]
+    at = next(n for n, line in enumerate(plan) if line.startswith("  host policies "))
+    assert plan[at:at + 2] == [f"  host policies    of {role}: dsql-fallback-replicator-c3611d53",
+                               "                   dsql-fallback-replicator-target-c3611d53"], plan
+    assert printed_problems(ran.out) == [], ran.out
+
+
+# --------------------------------------------------------------------------- the helpers
+
+
+MARKS = ('step ✓ "done"; step ✗ "failed"; step ! "needs a look"; step · "a note"\n'
+         'step ✓ "a step whose text is long enough to wrap at the edge of the terminal, each ✓ in it plain"\n')
+
+
+def test_step_colors_its_mark_only_and_wraps_as_without_color(tmp_path: Path) -> None:
+    plain = run_script(_probe(MARKS), tmp_path / "plain", defaults=(), name="probe.sh")
+    colored = run_script(_probe(MARKS), tmp_path / "colored", defaults=(), name="probe.sh", env={"DFR_COLOR": "1"})
+    assert plain.code == colored.code == 0, plain.err + colored.err
+    assert ESCAPE not in plain.out
+    assert colored.out.splitlines() == [
+        f"  {GREEN}✓{OFF} done", f"  {RED}✗{OFF} failed", f"  {YELLOW}!{OFF} needs a look",
+        f"  {DIM}·{OFF} a note",
+        f"  {GREEN}✓{OFF} a step whose text is long enough to wrap at the edge of the terminal,",
+        "    each ✓ in it plain"]
+    assert ANSI.sub("", colored.out) == plain.out and printed_problems(plain.out) == []
+
+
+def test_the_live_line_s_mark_is_dim_and_the_line_76_columns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DFR_COLOR", "1")
+    done, terminal = _live(tmp_path, WAITED + f'live "{"x" * 100}"; live ""\n')
+    assert done.returncode == 0, done.stdout
+    assert f"\r\x1b[K  {DIM}◌{OFF} the CDC stream: CREATING" in terminal
+    assert f"  {GREEN}✓{OFF} the CDC stream is ACTIVE (1m " in done.stdout       # dfr-run's sed takes it off
+    lines = [ANSI.sub("", part) for part in terminal.split("\r\x1b[K") if part]
+    assert lines and max(len(line) for line in lines) == 76 and f"  ◌ {'x' * 72}" in lines
+
+
+@pytest.mark.parametrize("typed", [None, "teardown\n"])
+def test_the_teardown_is_in_sections(tmp_path: Path, typed: Optional[str]) -> None:
+    """The first line, the plan with what stays, the question with what its answer does (ask_word
+    ends its line), the verdict; without a terminal the plan's last section says how to delete
+    them."""
+    ran = run_form(teardown_script(), tmp_path, ACCOUNT, typed=typed)
+    assert ran.code == (2 if typed is None else 0), ran.err
+    parts = sections(ran.out)
+    assert parts[0][0].startswith("dfr-teardown.sh: the fallback of ") and len(parts[0]) == 3
+    assert parts[1][0] == "would delete:" and parts[1][-2].startswith("stays (not touched): ")
+    if typed is None:
+        assert parts[2:] == [["nothing was deleted: without a terminal it asks nothing; to delete them:",
+                              "    cd ~/dfr-setup && TEARDOWN=yes ./dfr-run teardown"]]
+    else:
+        assert ran.err == "Type teardown to delete them: \n"
+        # A step's command of 2 lines or more between copy markers (the packed transport's extra 5).
+        assert len(parts) == 4 and all(line.startswith(("  ✓ ", "  · ", "    ")) or output.is_copy_marker(line)
+                                       for line in parts[2])
+        assert parts[3][0].startswith("teardown done: 8 deleted, 1 not there; stays (not touched): ")
+    assert blank_problems(ran.out) == [] and printed_problems(ran.out) == []
+
+
+def test_a_teardown_with_the_canary_left_is_in_sections(tmp_path: Path) -> None:
+    ran = run_form(teardown_script(canary="unchecked"), tmp_path, ACCOUNT, env={"TEARDOWN": "yes"})
+    assert ran.code == 1, ran.err
+    parts = sections(ran.out)
+    assert parts[2][0].startswith("first, [host]: the host part did not drop the DSQL canary")
+    assert parts[2][-1] == "    dfr teardown"
+    assert parts[3][0] == "  ✓ the CDC stream wxyz2345abcd6789efgh0ijklm deleted"
+    assert parts[4][0] == "teardown stopped short; 1 item needs you:" and len(parts) == 5
+    assert blank_problems(ran.out) == [] and printed_problems(ran.out) == []
+
+
+@pytest.mark.parametrize("canary", ["unchecked", "failed"])
+def test_the_aws_teardown_with_the_canary_left_exits_1_through_dfr_run(tmp_path: Path, canary: str) -> None:
+    """D7 of the batch's plan (left-3 of the benchmark review of 2026-12-09): the AWS part with
+    the canary the host part did not drop (DSQL did not answer, or a statement failed) ends in a
+    need list, as the clone's ``clone created; N items need you`` does, and exits 1: everything
+    else was done, and a script reading 0 would take it for done. Through dfr-run --yes, the
+    operator's way: its exit status is the script's 1; no ``teardown done`` line; the item names
+    the statements for the DSQL admin role; on the screen as in the log."""
+    script = teardown_script(canary=canary)
+    directory, env = _home(tmp_path, "dfr-teardown.sh", script, [*ACCOUNT, *DEFAULTS])
+    screen, status = _terminal(directory, env, ["teardown", "--yes", "--local"])
+    text = shown(screen)
+    assert status == 1, text
+    assert "teardown done" not in text and "teardown stopped short; 1 item needs you:" in text
+    assert text.rstrip("\n").endswith("    DROP SCHEMA dfr;"), text
+    for statement in ("SELECT written_at FROM dfr._dfr_canary;", "DROP TABLE dfr._dfr_canary;"):
+        assert f"\n    {statement}\n" in text
+    log = logged(directory / "teardown.log")
+    assert sections(log)[-1][0] == "teardown stopped short; 1 item needs you:" and "teardown done" not in log
+    assert blank_problems(text) == []
+
+
+@pytest.mark.parametrize("env, mark", [({}, f"  {DIM}◌{OFF} "), ({"NO_COLOR": "1"}, "  ◌ "), ({"TERM": "dumb"}, None)])
+@pytest.mark.parametrize("host", ["answers", "pending", "refuses"])
+def test_the_wait_for_the_host_is_one_live_line_taken_away_once_it_answered(
+        tmp_path: Path, env: dict[str, str], mark: Optional[str], host: str) -> None:
+    """The benchmark review of 2026-12-09, rank 12 (1): dfr-fetch's wait for Session Manager (up to
+    1m 40s) was silent. On a terminal its stderr shows one live line while it waits (STYLE rule 7,
+    as the scripts' live): whom it asks, for what, and for how long at most, its mark dim but with
+    NO_COLOR; taken away before anything else is printed, so the screen is the one it was: the
+    host's answer, its state when it gave none, or AWS's refusal. A dumb terminal (no cursor) gets
+    none. Without a terminal nothing new is printed (every other test of dfr-fetch's screens)."""
+    home = install(tmp_path)
+    arms = {"answers": [], "pending": ['*"--query Status"*) echo Pending;;', WAIT_TIMEOUT],
+            "refuses": [f'"ssm send-command"*) printf "\\n%s\\n" "{EXPIRED}" >&2; exit 254;;']}[host]
+    (tmp_path / "host-out").write_text(ran_marker(clone_from_host()) if host == "answers" else "")
+    stub = _stub(tmp_path, arms)
+    base = {key: value for key, value in os.environ.items() if key != "NO_COLOR"}
+    environment = {**base, "HOME": str(home), "PATH": f"{stub}{os.pathsep}{os.environ['PATH']}",
+                   "TERM": "xterm-256color", **env}
+    if host == "answers":
+        screen, status = _terminal(home / "dfr-setup", environment, ["clone"], answer=b"no\n",
+                                   after="Type yes to run dfr-clone.sh: ")
+    else:
+        screen, status = _terminal(home / "dfr-setup", environment, ["clone"])
+    assert status == (0 if host == "answers" else 1), screen
+    asking = f"asking {INSTANCE} for dfr-clone.sh, up to {setup_cmd.SSM_WAITER}"
+    if mark is None:
+        assert asking not in screen and CLEAR not in screen, screen
+    else:
+        # Shown while it waits, then taken away, before the host's answer or anything else.
+        assert f"{CLEAR}{mark}{asking}{CLEAR}" in screen, screen
+        assert screen.count(asking) == 1 and screen.index(asking) < screen.index("\n", screen.index(asking))
+    text = shown(screen)
+    assert asking not in text and blank_problems(text) == [], text
+    first = {"answers": f"dfr-run: got dfr-clone.sh from {INSTANCE} ({REGION})",
+             "pending": f"no answer from {INSTANCE} in {setup_cmd.SSM_WAITER}: its SSM agent is not online,",
+             "refuses": "An error occurred (ExpiredTokenException) when calling the"}[host]
+    assert text.startswith(f"\n{first}"), text
+    if host == "pending":
+        assert sections(text)[1:] == [["nothing ran"], ["next: run it again once the host answers:",
+                                                        "    cd ~/dfr-setup && ./dfr-run clone"]]
+
+
+def test_a_ctrl_c_while_it_waits_for_the_host_takes_the_live_line_away(tmp_path: Path) -> None:
+    """UX-6 of batch A's review: a Ctrl-C during the wait for Session Manager left the live line
+    (``asking ... up to 1m 40s``) on the screen above dfr-run's ``stopped (Ctrl-C): nothing ran``,
+    read as if it still asked. Now the line goes, the ^C the terminal echoed stays where it was
+    typed, and dfr-run says it stopped and that nothing ran, exit 130."""
+    home = install(tmp_path)
+    (tmp_path / "host-out").write_text("")
+    stub = _stub(tmp_path, ['"ssm wait command-executed"*) sleep 10;;'])
+    base = {key: value for key, value in os.environ.items() if key != "NO_COLOR"}
+    environment = {**base, "HOME": str(home), "PATH": f"{stub}{os.pathsep}{os.environ['PATH']}",
+                   "TERM": "xterm-256color", "NO_COLOR": "1"}
+    asking = f"asking {INSTANCE} for dfr-clone.sh, up to {setup_cmd.SSM_WAITER}"
+    screen, status = _terminal(home / "dfr-setup", environment, ["clone"], stop_at=asking)
+    assert status == 130, screen
+    assert f"{CLEAR}  ◌ {asking}" in screen, screen                  # it showed while it waited
+    text = shown(screen)
+    assert asking not in text, text
+    assert text.endswith("^C\n\nstopped (Ctrl-C): nothing ran\n"), text
+    assert "RAN" not in text and not (home / "dfr-setup" / "dfr-clone.sh").exists()
+
+
+def test_the_stream_the_clone_and_the_preparation_are_in_sections(tmp_path: Path) -> None:
+    stream = run_form(stream_script(), tmp_path / "stream", [listed(("old1", "FAILED", "2026-11-01T00:00:00+00:00")),
+                                                             into("old1"), *CREATED], name="dfr-stream.sh")
+    clone = run_script(clone_script(clone_config("aurora-postgresql", database="app")), tmp_path / "clone",
+                       [f"*DBClusterArn*) printf 'aurora-postgresql\\t17.4\\tTrue\\t{CLUSTER_ARN}\\n';;"])
+    prepared = prepare(tmp_path / "prepare")
+    for ran, first, verdict in ((stream, "dfr-stream.sh: ", "CDC stream ready: newstream1"),
+                                (clone, "dfr-clone.sh: ", "clone ready: "),
+                                (prepared, "dfr-prepare.sh: ", "preparation done")):
+        assert ran.code == 0 and ran.err == "", ran.err
+        parts = sections(ran.out)
+        assert len(parts) == 4, ran.out
+        assert parts[0][0].startswith(first) and parts[1][0].startswith("  ")
+        assert parts[2][0].startswith("next: ") and (parts[2][-1].startswith("    ")
+                                                      or parts[2][-1] == output.copy_marker(None, indent=2))
+        assert parts[3][0].startswith(verdict)
+        assert blank_problems(ran.out) == [] and printed_problems(ran.out) == []
+
+
+# --------------------------------------------------------------------------- the tools (V3)
+
+
+def test_the_tools_say_their_version_and_the_tools_only_block_writes_them_over_older_ones(tmp_path: Path) -> None:
+    """V3: the tools say this host's version on their second line (4 since dfr-run's values changed,
+    V1 and V2; test_surface pins the number). An admin shell whose tools are the previous version
+    (3, the 2026-12-07 hands-on test's) gets this host's from the tools-only block that dfr alone
+    prints first: Session Manager's four calls, nothing else run or created. The versions are
+    named from the constant (STYLE rule 9; the review of V1-V7, C5)."""
+    current, previous = f"# dfr-tools {TOOLS_VERSION}", f"# dfr-tools {TOOLS_VERSION - 1}"
+    for text in (setup_cmd.run_script(), setup_cmd.fetch_script(INSTANCE, REGION),
+                 setup_cmd.fetch_script(INSTANCE, REGION, LONG_PATH)):
+        assert text.splitlines()[1] == current
+    home = tmp_path / "home"
+    directory = home / "dfr-setup"
+    directory.mkdir(parents=True)
+    older = {"dfr-fetch": setup_cmd.fetch_script(INSTANCE, REGION, SERVICE_CONFIG), "dfr-run": setup_cmd.run_script()}
+    for name, text in older.items():
+        (directory / name).write_text(text.replace(current, previous, 1))
+        (directory / name).chmod(0o755)
+    (tmp_path / "host-out").write_text(setup_cmd.render_cli(clone_config(), SERVICE_CONFIG, role="dfr-host",
+                                                            instance_id=INSTANCE))
+    done = paste("bash", tmp_path, home, admin_shell_tools(INSTANCE, REGION))
+    assert done.stdout.endswith("dfr-fetch and dfr-run written in ~/dfr-setup\nstatus 0\n"), done.stdout + done.stderr
+    assert {name: (directory / name).read_text() for name in older} == older
+    made = calls(tmp_path)
+    assert len(made) == len(SESSION_MANAGER) and all(map(str.startswith, made, SESSION_MANAGER)), made
+    assert sorted(path.name for path in directory.iterdir()) == ["dfr-aws.err", "dfr-fetch", "dfr-prepare.sh",
+                                                                  "dfr-run"]
+
+
+@pytest.mark.parametrize("form", ["prepare", "clone", "stream", "teardown", "access"])
+def test_the_tools_get_show_and_run_each_form_this_host_prints(tmp_path: Path, form: str) -> None:
+    """V3: the tools the preparation writes (TOOLS_VERSION) take every form of this host: dfr-fetch
+    asks it packed and gets it whole, dfr-run shows its values (each line copy-safe) and runs it
+    with --yes."""
+    home = install(tmp_path)
+    (tmp_path / "host-out").write_text(_stops_after_its_values(_scripts()[form]))
+    done = shell_line("bash", tmp_path, home, f"cd ~/dfr-setup && ./dfr-run {form} --yes")
+    assert done.returncode == 0 and done.stdout.endswith("\n\nRAN\n"), done.stdout + done.stderr
+    assert [call for call in calls(tmp_path) if call.startswith("ssm send-command")] != []
+    assert host_command(home) == f"/usr/local/bin/dfr setup{'' if form == 'prepare' else ' ' + form} --packed"
+    assert _value_lines(done.stdout)[0] == f"REGION={REGION}"
+    assert logged(home / "dfr-setup" / f"{form}.log") == "RAN\n"
+
+
+# --------------------------------------------------------------------------- the teardown (V6)
+
+
+def test_the_teardown_s_plan_names_dfr_setup_among_what_stays(tmp_path: Path) -> None:
+    """V6a: the plan's "stays (not touched):" names ~/dfr-setup, as the last line does."""
+    shown_plan = run_form(teardown_script(), tmp_path / "plan", ACCOUNT)
+    assert shown_plan.code == 2, shown_plan.err
+    plan = " ".join(" ".join(sections(shown_plan.out)[1]).split())
+    assert plan.endswith("stays (not touched): the clone app-fallback, the original app, the DSQL cluster,"
+                         " the host i-0123456789abcdef0, ~/dfr-setup"), plan
+    ran = run_form(teardown_script(), tmp_path / "ran", ACCOUNT, env={"TEARDOWN": "yes"})
+    assert ran.code == 0, ran.err
+    last = " ".join(sections(ran.out)[-1])
+    assert last.count("~/dfr-setup") == 1 and last.endswith(
+        "the host i-0123456789abcdef0, ~/dfr-setup (getting started, Taking the fallback down)"), last
+
+
+def test_a_teardown_before_the_clone_says_what_it_takes_down(tmp_path: Path) -> None:
+    """V6b: a record of a teardown before the clone (no final reports, no canary's state: the host
+    part writes them only after a clone) names no clone in the script's first line."""
+    before = run_form(teardown_script(final_reports={}, canary=None), tmp_path / "before", ACCOUNT)
+    assert before.code == 2, before.err
+    assert " ".join(sections(before.out)[0]) == (
+        "dfr-teardown.sh: the preparation for exampleclusterid0123456789 in ap-northeast-2 (no clone was"
+        " made); host part done 2026-12-04 09:12 UTC by ssm-user")
+    assert printed_problems(before.out) == []
+    after = run_form(teardown_script(), tmp_path / "after", ACCOUNT)
+    assert " ".join(sections(after.out)[0]).startswith(
+        "dfr-teardown.sh: the fallback of exampleclusterid0123456789 into app-fallback (ap-northeast-2);")
+    for canary in ("dropped", "unchecked"):        # a clone's record, whatever its reports
+        assert "(no clone was made)" not in teardown_script(final_reports={}, canary=canary)
+
+
+def test_a_long_canary_schema_s_statements_stay_within_76_columns(tmp_path: Path) -> None:
+    """V6c: a source.canary_schema of 63 characters (PostgreSQL's longest name) made the DROP TABLE
+    line 91 columns: past 76 a statement's name goes on a line of its own at indent 6 (one word),
+    in the AWS part's item and in the host part's drop."""
+    from dsql_fallback_replicator.cli.admin_meta import Dropped, sql_lines, statement_lines
+
+    schema = "s" * 63
+    cfg = clone_config()
+    cfg = cfg.model_copy(update={"source": cfg.source.model_copy(update={"canary_schema": schema})})
+    ran = run_form(setup_forms.render_teardown(cfg, SERVICE_CONFIG, record=record(canary="unchecked")), tmp_path,
+                   ACCOUNT, env={"TEARDOWN": "yes"})
+    assert ran.code == 1, ran.err
+    assert ran.out.endswith(f"    SELECT written_at FROM\n      {schema}._dfr_canary;\n"
+                            f"    DROP TABLE\n      {schema}._dfr_canary;\n"
+                            f"    DROP SCHEMA\n      {schema};\n"), ran.out
+    assert printed_problems(ran.out) == []
+    assert rendered_problems(ran.out, strict_width=True, tolerate=(), script=True) == [], ran.out
+    done = Dropped(meta=True, canary="left", statements=(f"DROP TABLE {schema}._dfr_canary", f"DROP SCHEMA {schema}"))
+    assert statement_lines(done)[1:] == ["    DROP TABLE", f"      {schema}._dfr_canary;",
+                                         "    DROP SCHEMA", f"      {schema};"]
+    assert sql_lines("DROP TABLE dfr._dfr_canary") == ["    DROP TABLE dfr._dfr_canary;"]       # as it was
+    longest = "    DROP TABLE " + "s" * 48 + "._dfr_canary;"
+    assert len(longest) == 76 and sql_lines(longest.strip().removesuffix(";")) == [longest]
+
+
+# --------------------------------------------------------------------------- budgets, ShellCheck
+
+
+@functools.cache
+def _largest() -> dict[str, tuple[int, str]]:
+    """Each form's largest render with the longest names (test_setup_scripts' budgets): its size in
+    UTF-8 bytes, as Session Manager counts it (V2-18), the script."""
+    largest: dict[str, tuple[int, str]] = {}
+    for engine in ("aurora-mysql", "aurora-postgresql"):
+        for platform in ("aurora", "rds"):
+            for variant in ("secret", "two-secrets", "iam"):
+                cfg = _large(engine, platform, variant)
+                for label in (SERVICE_CONFIG, LONG_PATH):
+                    renders = {
+                        "prepare": setup_cmd.render_cli(cfg, label, role=LONG_ROLE, instance_id=INSTANCE),
+                        "clone": setup_cmd.render_clone(cfg, label, role=LONG_ROLE, instance_id=INSTANCE,
+                                                        host_groups=["sg-0aaa1111bbbb2222c", "sg-0ddd3333eeee4444f"]),
+                        "stream": setup_forms.render_stream(cfg, label, role=LONG_ROLE, instance_id=INSTANCE),
+                        **{f"teardown-{canary}": setup_forms.render_teardown(
+                            cfg, label, record=record(role=LONG_ROLE, kinesis_stream_arn=cfg.source.kinesis_stream_arn,
+                                                      clone="ecommerce-production-fallback",
+                                                      original="ecommerce-production", canary=canary))
+                           for canary in (None, "unchecked", "failed")}}
+                    for name, text in renders.items():
+                        form = name.split("-")[0]
+                        if len(text.encode()) > largest.get(form, (0, ""))[0]:
+                            largest[form] = (len(text.encode()), text)
+    return largest
+
+
+def test_the_sections_and_colors_fit_the_budgets() -> None:
+    """The plain cap on the plain text, and the wire budget on what crosses Session Manager, packed
+    (test_setup_scripts measures the wire with values that do not compress)."""
+    sizes = {name: size for name, (size, _) in _largest().items()}
+    assert set(sizes) == {"prepare", "clone", "stream", "teardown"}
+    assert all(size <= PLAIN_CAP for size in sizes.values()), sizes
+    wire = {name: len(setup_cmd.packed(text)) for name, (_, text) in _largest().items()}
+    assert all(size <= WIRE_BUDGET for size in wire.values()), wire
+
+
+def test_shellcheck_finds_nothing_in_the_largest_scripts_and_the_tools(tmp_path: Path) -> None:
+    shellcheck = _shellcheck()
+    if shellcheck is None:
+        pytest.skip("shellcheck is not installed")
+    files = {name: text for name, (_, text) in _largest().items()}
+    files["dfr-run"] = setup_cmd.run_script()
+    files["dfr-fetch"] = setup_cmd.fetch_script(INSTANCE, REGION, LONG_PATH)
+    for name, text in files.items():
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    done = subprocess.run([shellcheck, "--shell=bash", *(str(tmp_path / name) for name in files)],
+                          capture_output=True, text=True, timeout=300, check=False)
+    assert done.returncode == 0, done.stdout + done.stderr

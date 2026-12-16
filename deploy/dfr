@@ -1,0 +1,306 @@
+#!/bin/sh
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# dfr: the dsql-fallback-replicator command for operators on the replicator host.
+#
+# It runs the command with the service's configuration file, state directory and environment
+# file, so `dfr`, `dfr status` and `dfr check` see what the systemd service sees. Most commands
+# run as the service user (dfr). The ones that write root's files or drive systemd run as root:
+# dfr start and dfr stop (they check as dfr first, then drive systemctl), dfr configure (it
+# installs the configuration; --example only prints, as dfr), dfr config set and set-password,
+# dfr teardown, and dfr admin resync (in a terminal it starts a background unit; the resync itself
+# runs as dfr). dfr config shows and checks the configuration as dfr, as run reads it. Being a
+# file, it works in any shell (sh, bash, zsh) and cannot break the way a pasted alias line can.
+#
+# It routes on the command's first two words: --debug, --no-color and --set KEY=VALUE (or
+# --set=KEY=VALUE) may come before them and between them, so dfr --debug start runs as root as
+# dfr start does, and the value of a --set is never read as a command (dfr --set start ...).
+#
+# dfr logs reads the journal of the service and of a background resync (journalctl -e), as root,
+# with a pager that cannot write or run anything; it passes only its own options to journalctl
+# (dfr logs --help) and refuses any other. --debug changes nothing there; --no-color prints the
+# lines without color. --errors: the errors only. --service: the service's lines only; --resync: a
+# background resync's only (one of them; a resync's lines read resync · after the level). A
+# person reads each of run's
+# JSON records as one line (time, level, message, fields): journalctl -o json, read as root, goes
+# through the program's dfr logs --render, as dfr, and the exit is journalctl's; --output (-o cat,
+# -o json) and --catalog give journalctl's own lines. dfr logs --activity lists the commands run on
+# this host (as dfr).
+#
+# --config NAME, the first word only: a rehearsal's configuration next to the service's,
+# /etc/dsql-fallback-replicator/NAME.yaml (a file, not a link), which dfr configure --rehearsal
+# NAME writes (NAME: letters, digits, _ and -, 64 at most, not config). Every command then runs
+# with that file as it runs with the service's, except start, stop, restart, disable, service and
+# teardown: they drive the service, so with --config they run as dfr, which refuses them and names
+# the rehearsal's own way (its foreground run, its teardown as root); and admin resync runs as dfr,
+# in the foreground (in the background it would take the service's resync unit). The program
+# prints its commands as dfr --config NAME ... (DFR_CONTEXT=NAME). Nothing is kept: each command
+# names it.
+#
+# The old names keep working for a while and print the new one: dfr restart is dfr start (it
+# restarts a running run), dfr disable is dfr stop --disable, dfr activity is dfr logs --activity.
+# dfr --help lists the commands of a normal day, dfr admin --help the others.
+#
+# Help and the version run as the person who typed them, without sudo: -h or
+# --help anywhere (dfr logs's too), dfr help, and dfr --version or dfr version without --verbose
+# or -v (with it, the parts a bug report needs are read as dfr). They run with a clean
+# environment (env -i: PATH, HOME, TERM, LANG, LC_ALL, COLUMNS and NO_COLOR only), and write no
+# activity line. Every other command first asks sudo whether it may run (sudo -n -l); when
+# sudo wants a password and there is a terminal it asks once (sudo -v), dfr logs before its pipe.
+# When sudo will not, the program says so as the caller (sudo_refused: runbook, Access and sudo),
+# with no activity line, instead of sudo's own error, which read as the service's.
+#
+# Install:  sudo install -m 0755 deploy/dfr /usr/local/bin/dfr   (install.sh does)
+# Check:    dfr --version
+#
+# Installed elsewhere? Change the paths to match the systemd unit's ExecStart.
+#
+# sudo drops the operator's environment (env_reset): a NO_COLOR that is set (https://no-color.org)
+# is passed on by name, so that NO_COLOR=1 dfr ... prints no color, as --no-color does, and so is
+# a DFR_DEBUG, so that DFR_DEBUG=1 dfr ... prints a line per AWS and database call, as --debug does
+# (runbook, Debug lines). A
+# DFR_CONFIG or DFR__* the shell sets is dropped too: one line on stderr says so, which tests only
+# whether a name is set and prints no value.
+UNIT=dsql-fallback-replicator
+BIN=/opt/dsql-fallback-replicator/bin/dsql-fallback-replicator
+CONFIG=/etc/dsql-fallback-replicator/config.yaml
+ETC=/etc/dsql-fallback-replicator
+CONTEXT=
+# The person's own run: help, the version, and sudo's refusal (REFUSED: dfr or root, whom sudo
+# would not run the program as; the program says so, sudo_refused).
+REFUSED=
+as_caller() { exec env -i PATH=/usr/bin:/bin ${HOME:+"HOME=$HOME"} ${TERM:+"TERM=$TERM"} ${LANG:+"LANG=$LANG"} ${LC_ALL:+"LC_ALL=$LC_ALL"} ${COLUMNS:+"COLUMNS=$COLUMNS"} ${NO_COLOR:+"NO_COLOR=$NO_COLOR"} DFR_WRAPPER=1 DFR_ACTIVITY=off ${CONTEXT:+"DFR_CONTEXT=$CONTEXT"} ${REFUSED:+"DFR_SUDO_REFUSED=$REFUSED"} "$BIN" "$CONFIG" "$@"; }
+# Would sudo run it ([-u USER] COMMAND)? sudo -n -l, judged on its exit alone. When it says no
+# and standard error is a terminal (sudo asks on the terminal itself, whatever standard input is:
+# config --file's is the file), sudo -v asks for the password once, and once it is taken sudo
+# itself judges the command: a second -n -l failed under timestamp_timeout=0 or listpw=always,
+# which sudo would run. Without a terminal, sudo -n -v: a rule that needs no password (NOPASSWD)
+# under listpw=always.
+can_sudo() { sudo -n -l "$@" > /dev/null 2>&1 && return 0
+  if [ -t 2 ]; then sudo -v; else sudo -n -v > /dev/null 2>&1; fi; }
+refused() { REFUSED=$1; shift; as_caller "$@"; }
+as_dfr() { can_sudo -u dfr "$BIN" || refused dfr "$@"; exec sudo -u dfr DFR_WRAPPER=1 DFR_STATE_DIR=/var/lib/dsql-fallback-replicator DFR_ENV_FILE=/etc/dsql-fallback-replicator/env ${NO_COLOR:+"NO_COLOR=$NO_COLOR"} ${DFR_DEBUG:+"DFR_DEBUG=$DFR_DEBUG"} ${CONTEXT:+"DFR_CONTEXT=$CONTEXT"} "$BIN" "$CONFIG" "$@"; }
+as_root() { can_sudo "$BIN" || refused root "$@"; exec sudo DFR_WRAPPER=1 DFR_STATE_DIR=/var/lib/dsql-fallback-replicator DFR_ENV_FILE=/etc/dsql-fallback-replicator/env ${NO_COLOR:+"NO_COLOR=$NO_COLOR"} ${DFR_DEBUG:+"DFR_DEBUG=$DFR_DEBUG"} ${CONTEXT:+"DFR_CONTEXT=$CONTEXT"} "$BIN" "$CONFIG" "$@"; }
+# dfr logs's lines for a person, from journalctl -o json on standard input; no activity line.
+render_journal() { sudo -u dfr DFR_WRAPPER=1 DFR_ACTIVITY=off DFR_STATE_DIR=/var/lib/dsql-fallback-replicator DFR_ENV_FILE=/etc/dsql-fallback-replicator/env ${NO_COLOR:+"NO_COLOR=$NO_COLOR"} ${CONTEXT:+"DFR_CONTEXT=$CONTEXT"} "$BIN" "$CONFIG" logs --render ${PLAIN:+--no-color}; }
+# The journal's entries for it, every field whole (--all: without it journalctl writes null for
+# a field of 4 KiB or more, a fatal error's traceback among them), then journalctl's exit status
+# on fd 3. Ctrl-C (-f ends so) leaves that status to journalctl, which -f ends cleanly on it.
+# journalctl runs with TZ=UTC here and for its own lines: --since and --until read a time as UTC,
+# and its lines show UTC, as every time dfr prints, whatever zone the host is set to.
+# U1 and U2: the units read, both by default (dfr logs --service: the service's only, --resync: a
+# background resync's only).
+U1=$UNIT; U2=$UNIT-resync
+journal_entries() { trap : INT; sudo TZ=UTC journalctl -u "$U1" ${U2:+-u "$U2"} -o json --all --no-pager "$@"; echo $? >&3; }
+if [ ! -x "$BIN" ]; then
+  echo "dfr: $BIN is missing" >&2
+  echo "  next: install the replicator from the clone of its repository:" >&2
+  echo "    sudo sh ~/dfr/deploy/install.sh" >&2
+  exit 2
+fi
+# --config NAME (or --config=NAME), the first word: that file in place of the service's. A name
+# with a character a shell or a path reads (../x, -h, a space) is refused, and so is a link: a
+# name names its own file there, never another one.
+case "${1-}" in
+  --config|--config=*)
+    if [ "$1" = --config ]; then
+      [ "$#" -ge 2 ] || { echo "dfr: --config needs a name, such as rehearsal" >&2; exit 2; }
+      CONTEXT=$2; shift 2
+    else
+      CONTEXT=${1#--config=}; shift
+    fi
+    case "$CONTEXT" in
+      ''|config|[!A-Za-z0-9]*|*[!A-Za-z0-9_-]*)
+        echo "dfr: --config takes a name of letters, digits, _ and -, such as rehearsal" >&2
+        echo "  (the file $ETC/NAME.yaml, not config.yaml)" >&2; exit 2 ;;
+    esac
+    if [ "${#CONTEXT}" -gt 64 ]; then echo "dfr: --config takes a name of 64 characters at most" >&2; exit 2; fi
+    CONFIG=$ETC/$CONTEXT.yaml
+    if [ -L "$CONFIG" ] || { [ -e "$CONFIG" ] && [ ! -f "$CONFIG" ]; }; then
+      echo "dfr: $CONFIG is a link or a directory" >&2
+      echo "  --config NAME takes a file of its own there, never a link" >&2; exit 2
+    fi
+    if [ ! -e "$CONFIG" ]; then
+      echo "dfr: $CONFIG is not there" >&2
+      echo "  next: write it from the service's configuration (it shows it, then asks):" >&2
+      echo "    dfr configure --rehearsal $CONTEXT" >&2; exit 2
+    fi ;;
+esac
+# sudo drops the shell's DFR_CONFIG and DFR__* variables: said once, on stderr; no value is read
+# out (env's lines go to grep -q only).
+D=
+[ -z "${DFR_CONFIG+x}" ] || [ "$DFR_CONFIG" = /etc/dsql-fallback-replicator/config.yaml ] || D=C
+if env | grep -q '^DFR__'; then D=${D}V; fi
+case "$D" in
+  C) echo "dfr: this shell's DFR_CONFIG is not used: sudo drops it" >&2 ;;
+  V) echo "dfr: this shell's DFR__* variables are not used: sudo drops them" >&2 ;;
+  CV) echo "dfr: this shell's DFR_CONFIG and DFR__* are not used: sudo drops them" >&2 ;;
+esac
+[ -z "$D" ] || echo "  for another file: dfr --config NAME; for a value: dfr config set KEY=VALUE" >&2
+# --config NAME after another word: refused, with the command it was (its words as typed, --config
+# NAME first; the review of batch D, D-UX-5). The program says the same of one after the command.
+config_first() {
+  if [ -n "$CONTEXT" ]; then echo "dfr: --config NAME goes first, and once" >&2; exit 2; fi
+  N=NAME; R=; T=no
+  for A in "$@"; do
+    if [ "$T" = yes ]; then N=$A; T=no; continue; fi
+    case "$A" in
+      --config) T=yes ;;
+      --config=*) N=${A#--config=} ;;
+      *) R="$R $A" ;;
+    esac
+  done
+  echo "dfr: --config NAME goes first, before any other word" >&2
+  echo "  next: put it first:" >&2
+  echo "    dfr --config $N$R" >&2; exit 2
+}
+# The command's words (W1 W2, and W3 for dfr config check FILE) and where W1 and W3 are among the
+# arguments (I1, I3): the common options and a --set's value are passed over.
+W1=; W2=; W3=; I=0; I1=0; I3=0; K=0; SKIP=no
+for A in "$@"; do
+  I=$((I + 1))
+  if [ "$SKIP" = yes ]; then SKIP=no; continue; fi
+  case "$A" in
+    --debug|--no-color|--set=*) continue ;;
+    --set) SKIP=yes; continue ;;
+    --config|--config=*)
+      if [ "$K" = 0 ]; then config_first "$@"; fi ;;
+  esac
+  case "$K" in
+    0) W1=$A; I1=$I ;;
+    1) W2=$A ;;
+    *) W3=$A; I3=$I; break ;;
+  esac
+  K=$((K + 1))
+done
+# A command's own help needs neither root nor dfr: -h after any of its words (dfr config set -h)
+# runs as the person, as dfr help and the version do; dfr logs gives its own. --version
+# --verbose (or -v) reads the installed parts, as dfr.
+if [ "$W1" != logs ]; then for A in "$@"; do case "$A" in -h|--help) as_caller "$@" ;; esac; done; fi
+case "$W1:$W2" in
+  help:*|--version:|version:) as_caller "$@" ;;
+esac
+# With --config, the commands that drive the service run as dfr: the program refuses them there;
+# a resync too, which as dfr runs in the foreground, never in the service's resync unit.
+if [ -n "$CONTEXT" ]; then
+  case "$W1" in start|stop|restart|disable|service|teardown) as_dfr "$@" ;; esac
+  if [ "$W1" = admin ] && [ "$W2" = resync ]; then as_dfr "$@"; fi
+fi
+case "$W1" in
+  start|stop|restart|disable|service|teardown|password) as_root "$@" ;;
+  configure)
+    case " $* " in *" --example "*) as_dfr "$@" ;; esac
+    as_root "$@" ;;
+  config)
+    case "$W2" in set|set-password|add|remove|unset) as_root "$@" ;; esac
+    # A candidate FILE is opened here, by the operator's shell, and the program reads it as dfr
+    # from standard input, named by its absolute path: dfr config --file FILE, and the old
+    # dfr config check FILE.
+    if [ "$W2" = check ] && [ -n "$W3" ] && [ "${W3#-}" = "$W3" ]; then
+      if [ -d "$W3" ] || [ ! -r "$W3" ]; then echo "dfr: cannot read $W3" >&2; exit 2; fi
+      FILE=$W3
+      REAL=$(realpath "$W3") || exit 2
+      I=0; N=$#
+      while [ "$I" -lt "$N" ]; do
+        I=$((I + 1)); A=$1; shift
+        if [ "$I" = "$I3" ]; then set -- "$@" - --label "$REAL"; else set -- "$@" "$A"; fi
+      done
+      as_dfr "$@" < "$FILE"
+    fi
+    FILE=; N=$#
+    while [ "$N" -gt 0 ]; do
+      A=$1; shift; N=$((N - 1))
+      case "$A" in
+        --file=?*) V=${A#--file=} ;;
+        --file)
+          if [ "$N" -eq 0 ]; then set -- "$@" --file; continue; fi
+          V=$1; shift; N=$((N - 1)) ;;
+        *) set -- "$@" "$A"; continue ;;
+      esac
+      if [ -n "$FILE" ] || [ "$V" = - ]; then set -- "$@" --file "$V"; continue; fi
+      if [ -d "$V" ] || [ ! -r "$V" ]; then echo "dfr: cannot read $V" >&2; exit 2; fi
+      FILE=$V
+      REAL=$(realpath "$V") || exit 2
+      set -- "$@" --file - --label "$REAL"
+    done
+    if [ -n "$FILE" ]; then as_dfr "$@" < "$FILE"; fi
+    as_dfr "$@" ;;
+  admin)
+    case "$W2" in
+      resync) as_root "$@" ;;          # starts its background unit; the resync itself runs as dfr
+    esac ;;
+  logs)
+    # Its options, wherever they were typed: the word logs taken out.
+    I=0; N=$#
+    while [ "$I" -lt "$N" ]; do
+      I=$((I + 1)); A=$1; shift
+      [ "$I" = "$I1" ] || set -- "$@" "$A"
+    done
+    # The activity log is the program's, as dfr; so is the refusal of a --set.
+    for A in "$@"; do case "$A" in --activity|--set|--set=*) as_dfr logs "$@" ;; esac; done
+    # Only these options reach journalctl, which runs as root: no --vacuum-*, --rotate, --flush,
+    # --cursor-file, -D or --root, which write or read elsewhere.
+    ERRORS=no; RAW=no; PAGE=yes; END=; PLAIN=${NO_COLOR:+yes}; ONLY=; N=$#
+    while [ "$N" -gt 0 ]; do
+      A=$1; shift; N=$((N - 1))
+      case "$A" in
+        --errors) ERRORS=yes ;;
+        --service|--resync)
+          if [ -n "$ONLY" ] && [ "$ONLY" != "$A" ]; then
+            echo "dfr logs: --resync and --service: one of them" >&2; exit 2
+          fi
+          ONLY=$A
+          if [ "$A" = --resync ]; then U1=$UNIT-resync; fi
+          U2= ;;
+        --debug) ;;                                      # the journal has no stack trace to show
+        --no-color) PLAIN=yes ;;
+        -h|--help) as_caller logs --help ;;
+        -f|--follow|--no-pager) PAGE=no; set -- "$@" "$A" ;;
+        -e|--pager-end) END=+G; set -- "$@" "$A" ;;
+        -r|--reverse) set -- "$@" "$A" ;;
+        -x|--catalog) RAW=yes; set -- "$@" "$A" ;;       # its explanations are in its own lines only
+        --output=?*) RAW=yes; set -- "$@" "$A" ;;
+        --since=?*|--until=?*|--lines=?*|--grep=?*|--priority=?*|-n[0-9]*|-p[0-7]*) set -- "$@" "$A" ;;
+        -n|--lines)
+          # journalctl's -n takes its value only when it is a count: any other next word would be
+          # read as an option of its own (-n --rotate), so the count is checked here.
+          [ "$N" -gt 0 ] || { echo "dfr logs: $A needs a value" >&2; exit 2; }
+          case "${1#+}" in
+            ''|*[!0-9]*) [ "$1" = all ] || { echo "dfr logs: $A takes a number of lines" >&2; exit 2; } ;;
+          esac
+          set -- "$@" "$A" "$1"; shift; N=$((N - 1)) ;;
+        -S|-U|--since|--until|-o|--output|-g|--grep|-p|--priority)
+          [ "$N" -gt 0 ] || { echo "dfr logs: $A needs a value" >&2; exit 2; }
+          case "$A" in -o|--output) RAW=yes ;; esac
+          set -- "$@" "$A" "$1"; shift; N=$((N - 1)) ;;
+        *) echo "dfr logs: $A is not an option of dfr logs (dfr logs --help)" >&2; exit 2 ;;
+      esac
+    done
+    if [ "$ERRORS" = yes ]; then set -- -p err "$@"; fi
+    if [ "$#" = 0 ] || { [ "$ERRORS" = yes ] && [ "$#" = 2 ]; }; then set -- "$@" -e; END=+G; fi
+    # sudo asked first, and its password at most once, before the pipe: journalctl as root,
+    # then the program as dfr for the view; a refusal is the program's, as the person.
+    can_sudo journalctl || refused root logs ${PLAIN:+--no-color}
+    if [ "$RAW" = yes ]; then
+      # journalctl's own lines (--output, --catalog): the pager cannot run a command, open or save a
+      # file, or keep a history.
+      exec sudo ${PLAIN:+SYSTEMD_COLORS=0} TZ=UTC SYSTEMD_PAGERSECURE=1 LESSSECURE=1 LESSHISTFILE=- SYSTEMD_LESS=FRXMK journalctl -u "$U1" ${U2:+-u "$U2"} "$@"
+    fi
+    # A person's view: each entry one line, made by the program as dfr, which reads nothing else;
+    # it flushes each line, so -f follows. Paged as journalctl pages: the same secure less, quit
+    # with q or Ctrl-C, at the end with -e. The exit is journalctl's, as with --output (sh has no
+    # pipefail): fd 3 carries its status out of the pipe, fd 4 is the screen; this shell outlives
+    # a Ctrl-C to give it.
+    can_sudo -u dfr "$BIN" || refused dfr logs ${PLAIN:+--no-color}
+    trap : INT
+    exec 4>&1
+    if [ "$PAGE" = no ] || [ ! -t 1 ] || ! command -v less > /dev/null 2>&1; then
+      STATUS=$({ journal_entries "$@" | render_journal >&4 3>&-; } 3>&1)
+    else
+      STATUS=$({ journal_entries "$@" | render_journal 3>&- |
+        LESSSECURE=1 LESSHISTFILE=- less -FRXMK ${END:+"$END"} >&4 3>&-; } 3>&1)
+    fi
+    exit "${STATUS:-1}" ;;
+esac
+as_dfr "$@"

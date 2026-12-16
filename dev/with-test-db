@@ -1,0 +1,109 @@
+#!/bin/sh
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Run pytest against the local test databases of dev/compose.yaml, one run at a time.
+#
+#   dev/with-test-db tests/integration -q
+#   DFR_TEST_ENV=/path/to/main/checkout/dev/.env dev/with-test-db tests/fault -q
+#
+# Integration and fault tests share one MySQL (_dfr_meta is server-wide), so parallel
+# runs from several worktrees would drop each other's tables. This script takes the
+# lock directory /tmp/dfr-test-db.lock (the holder's PID inside), waits up to 60
+# minutes for it, takes over a lock whose holder is gone, reads the env file
+# (DFR_TEST_ENV, default dev/.env next to this script), sets DFR_TEST_PG_DSN and
+# DFR_TEST_MYSQL_DSN as dev/compose.yaml documents, runs uv run pytest "$@", and
+# removes the lock on exit. It never prints the env file or the password.
+
+LOCK=/tmp/dfr-test-db.lock
+WAIT_SECONDS=3600
+POLL_SECONDS=5
+
+# shellcheck disable=SC1007  # CDPATH= empties CDPATH for this cd only
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 2
+env_file=${DFR_TEST_ENV:-$here/.env}
+case $env_file in
+    */*) ;;
+    *) env_file=./$env_file ;;  # . would search PATH for a bare name
+esac
+
+if [ ! -f "$env_file" ]; then
+    echo "with-test-db: no env file at $env_file" >&2
+    echo "  write one as dev/compose.yaml says, or set DFR_TEST_ENV to its path" >&2
+    exit 2
+fi
+
+held=0
+release() {
+    if [ "$held" = 1 ] && [ "$(cat "$LOCK/pid" 2>/dev/null)" = "$$" ]; then
+        rm -rf "$LOCK"
+    fi
+    held=0
+}
+trap 'release' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+# Takes over the lock when its holder is gone: renames it away (only one waiter wins
+# the rename), and puts it back if a live holder took it in between.
+take_over() {
+    stale=$1
+    aside="$LOCK.stale.$$"
+    mv "$LOCK" "$aside" 2>/dev/null || return 0
+    if [ "$(cat "$aside/pid" 2>/dev/null)" = "$stale" ]; then
+        echo "with-test-db: took over the lock of PID ${stale:-unknown}, which is gone" >&2
+        rm -rf "$aside"
+    else
+        mv "$aside" "$LOCK" 2>/dev/null || rm -rf "$aside"
+    fi
+}
+
+waited=0
+said=0
+while :; do
+    if mkdir "$LOCK" 2>/dev/null; then
+        held=1
+        echo "$$" > "$LOCK/pid"
+        break
+    fi
+    holder=$(cat "$LOCK/pid" 2>/dev/null)
+    if [ -n "$holder" ]; then
+        if ! kill -0 "$holder" 2>/dev/null; then
+            take_over "$holder"
+            continue
+        fi
+    elif [ -n "$(find "$LOCK" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
+        # No PID for over a minute: its holder died between mkdir and writing it.
+        take_over ""
+        continue
+    fi
+    if [ "$waited" -ge "$WAIT_SECONDS" ]; then
+        echo "with-test-db: gave up after 60 minutes; the lock $LOCK is held by PID ${holder:-unknown}" >&2
+        exit 75
+    fi
+    if [ "$said" = 0 ] || [ $((waited % 300)) = 0 ]; then
+        echo "with-test-db: waiting for the test databases (held by PID ${holder:-unknown}," \
+            "$((waited / 60)) of 60 minutes waited)" >&2
+        said=1
+    fi
+    sleep "$POLL_SECONDS"
+    waited=$((waited + POLL_SECONDS))
+done
+
+set -a
+# shellcheck disable=SC1090
+. "$env_file" || exit 2
+set +a
+if [ -z "$DFR_TEST_DB_PASSWORD" ]; then
+    echo "with-test-db: $env_file sets no DFR_TEST_DB_PASSWORD" >&2
+    exit 2
+fi
+DFR_TEST_PG_DSN="postgresql://postgres:${DFR_TEST_DB_PASSWORD}@127.0.0.1:55432/postgres"
+DFR_TEST_MYSQL_DSN="mysql://root:${DFR_TEST_DB_PASSWORD}@127.0.0.1:53306/"
+export DFR_TEST_PG_DSN DFR_TEST_MYSQL_DSN
+
+uv run pytest "$@"
+status=$?
+release
+exit "$status"

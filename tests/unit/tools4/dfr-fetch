@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# dfr-tools 4
+# dfr-fetch FORM: dfr setup FORM on the replicator host, saved as dfr-FORM$STEM.sh.
+# Written by the preparation script (0.1.0). I=... or R=... override the host or its Region.
+set -euo pipefail
+say() { printf '%s\n' "$*" | fold -s -w 76 | sed 's/ *$//'; }
+cmd() { local w l=; for w; do if [[ $l ]] && ((${#l} + ${#w} > 73)); then
+  printf '%s \\\n' "$l"; l="      $w"; else l="${l:-   } $w"; fi; done; printf '%s\n' "$l"; }
+I="${I:-i-0123456789abcdef0}"; STEM=""
+R="${R:-ap-northeast-2}"
+case $#:${1-} in
+  1:prepare|1:clone|1:stream|1:teardown|1:setup) FORM=$1;;
+  *) say $'\n'"usage: ./dfr-fetch$STEM FORM, where FORM is one of: prepare clone stream teardown" >&2; exit 2;;
+esac
+cd "$(dirname "$0")"
+WORDS="setup $FORM"; case $FORM in prepare|setup) WORDS=setup;; esac
+NAME=dfr-$FORM$STEM.sh
+printf '{"commands":["%s"]}\n' "/usr/local/bin/dfr $WORDS" >dfr-fetch.json
+refused() {
+  local n="fix the error above"; ! grep -qE 'xpiredToken|has expired|ClientTokenId|nrecognizedClient|locate cred' dfr-fetch.err || n="renew this shell's AWS credentials"
+  { echo; say "$(grep . dfr-fetch.err)"; say "could not reach the host through Session Manager: nothing was fetched"
+    say $'\n'"next: $n, then run it again:"
+    [[ ${DFR_RUN-} ]] || cmd cd \~/dfr-setup "&&" "./dfr-fetch$STEM" "$FORM"; } >&2
+  exit 3
+}
+C=$(aws ssm send-command --region "$R" --instance-ids "$I" --document-name AWS-RunShellScript \
+  --comment "dsql-fallback-replicator: dfr $WORDS" --parameters file://dfr-fetch.json \
+  --query Command.CommandId --output text 2>dfr-fetch.err) || refused
+aws ssm wait command-executed --region "$R" --command-id "$C" --instance-id "$I" 2>/dev/null || true
+got() { aws ssm get-command-invocation --region "$R" --command-id "$C" --instance-id "$I" --query "$1" \
+  --output text 2>dfr-fetch.err || refused; }
+OUT=$(got StandardOutputContent)
+ERR=$(got StandardErrorContent)
+[[ -z $ERR || $ERR == None ]] || printf '\n%s\n' "$ERR" >&2
+[[ $OUT == *'# dfr-end' ]] || {
+  say $'\n'"$NAME came incomplete: nothing saved; the host's error is above" >&2; exit 1; }
+printf '%s\n' "$OUT" >"$NAME"
+[[ -z ${DFR_RUN-} ]] || { say $'\n'"dfr-run: got $NAME from $I ($R)"; exit 0; }
+echo $'\n'"dfr-fetch: dfr $WORDS on $I ($R),"
+say "saved as $NAME (complete)"; echo
+awk '/^(if|exec) /{exit} f || /^REGION=/{f=1;print}' "$NAME"
+RUN=${NAME#dfr-}
+say $'\n'"next: read it, then run that copy:"
+cmd less \~/dfr-setup/"$NAME"
+cmd cd \~/dfr-setup "&&" ./dfr-run "${RUN%.sh}" --local

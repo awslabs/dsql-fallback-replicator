@@ -1,0 +1,314 @@
+# dsql-fallback-replicator configuration
+# Generated from the configuration model by dfr configure --example.
+# Fill in every value marked REQUIRED. Everything else has a conservative default;
+# change a default only for the reason given in its comment.
+# Once it is installed, the tool never rewrites this file: dfr config set section.key=value
+# writes config.d/90-local.yaml, which comes after it (dfr config section.key says
+# which file sets a value). DFR__SECTION__KEY=value and --set section.key=value override both.
+
+# Aurora DSQL source.
+source:  # REQUIRED
+  # Aurora DSQL cluster identifier.
+  cluster_id:  # REQUIRED
+  # DSQL CDC stream identifier. Leave it out: init finds the CDC stream of cluster_id that
+  # delivers to kinesis_stream_arn (dsql:ListStreams) and records it; run uses the one
+  # recorded.
+  cdc_stream_id: null
+  # ARN of the Kinesis data stream the CDC stream delivers to. The stream must be dedicated
+  # to this replicator.
+  kinesis_stream_arn:  # REQUIRED
+  # AWS Region of the DSQL cluster, CDC stream and Kinesis stream. Leave empty to use the
+  # Region in kinesis_stream_arn.
+  region: null
+  # DSQL endpoint host. Leave empty to use <cluster_id>.dsql.<region>.on.aws.
+  endpoint: null
+  # DSQL database role run and init connect as (IAM authentication). The dedicated role
+  # needs SELECT on the replicated tables, which decides what is replicated, and USAGE and
+  # CREATE on canary_schema. admin also works: it sees every schema (leave the rest out with
+  # mapping.exclude_tables) and the instance role needs dsql:DbConnectAdmin.
+  database_role: dfr_replicator
+  # DSQL schema of the canary table _dfr_canary. An admin creates it and grants USAGE and
+  # CREATE to database_role; DSQL lets non-admin roles create objects only in such schemas.
+  # Replicators on one DSQL cluster share the canary table: give them all the same one (each
+  # takes every canary change on the cluster as its own).
+  canary_schema: dfr
+  # Kinesis retention below this triggers an init warning (an error with --strict).
+  # Retention is the longest target outage the replicator survives without data loss; keep
+  # 168.
+  min_retention_hours: 168
+  # CA bundle the DSQL endpoint's certificate is verified against (always verify-full).
+  # Leave empty for the Amazon Trust Services roots shipped with the replicator.
+  tls_ca_file: null
+
+# Aurora target.
+target:  # REQUIRED
+  # Target engine family: aurora-postgresql for PostgreSQL, aurora-mysql for MySQL, on
+  # Aurora and on RDS alike (see platform).
+  # one of: aurora-postgresql | aurora-mysql
+  engine:  # REQUIRED
+  # aurora: an Aurora cluster (normally a copy-on-write clone of the original). rds: RDS for
+  # PostgreSQL / MySQL, a single or Multi-AZ instance or a Multi-AZ DB cluster.
+  # one of: aurora | rds
+  platform: aurora
+  # Writer endpoint: the cluster endpoint (<name>.cluster-<id>.<region>.rds.amazonaws.com)
+  # for Aurora and Multi-AZ DB clusters, the instance endpoint for RDS instances.
+  host:  # REQUIRED
+  # The identifier of the original cluster (or RDS instance) the target is cloned from on
+  # the cut over day, such as app: not its endpoint or ARN. setup's cut-over-day commands
+  # clone it, with its subnet group, security groups and instance class. A host whose first
+  # name part is this one is refused, and so is an Aurora instance endpoint with the
+  # console's default name (app-instance-1): the replicator writes only to the clone. Other
+  # Aurora instance endpoints of the original are not caught: host must be the clone's
+  # cluster endpoint.
+  clone_of: null
+  # A database that exists now, which the replicator writes into as it is (no clone): its
+  # RDS cluster or instance identifier. The access script grants the host's access to it;
+  # teardown never deletes or changes it.
+  existing: null
+  # Leave empty for the engine default (5432 or 3306).
+  port: null
+  # aurora-postgresql only: the one database that holds every mapped table and _dfr_meta (a
+  # transaction cannot span databases). Ignored for aurora-mysql.
+  database: postgres
+  # TLS for target connections. verify-full checks the server certificate and host name;
+  # require only encrypts, so a host on the network path could pose as the target and read
+  # the password (init warns). disable is accepted only for a loopback host (local tests).
+  # one of: verify-full | require | disable
+  tls: verify-full
+  # CA bundle for verify-full. Leave empty for the Amazon RDS global bundle shipped with the
+  # replicator (Aurora and RDS in commercial Regions); set it for other partitions or a
+  # newer bundle.
+  tls_ca_file: null
+  # Run account used by every command. Set exactly one of secret_arn, iam_auth,
+  # password_env.
+  credentials:  # REQUIRED
+    # Secrets Manager secret holding username and password. Recommended: nothing is stored
+    # on the host, and a rotated password is read again without a restart.
+    secret_arn: null
+    # Use IAM database authentication. Requires username. Not yet verified for aurora-mysql;
+    # prefer secret_arn there.
+    iam_auth: false
+    # Database user for iam_auth or password_env (the variable holds only the password).
+    # With secret_arn the user comes from the secret.
+    username: null
+    # For when Secrets Manager is not available: the name of an environment variable holding
+    # the password, in capitals, digits and _ (e.g. DFR_TARGET_PASSWORD), never the password
+    # itself. Set it in /etc/dsql-fallback-replicator/env (owner root, group dfr, mode
+    # 0640): the systemd unit and the dfr wrapper read that file, so the password stays out
+    # of this file and off command lines. run reads it when it starts: after a password
+    # change, dfr start restarts it.
+    password_env: null
+  # Optional higher-privilege account for init DDL and rollback --apply. Leave empty to use
+  # credentials for everything. Same rule as credentials.
+  admin_credentials: null
+  # The access script's record (config.d/50-access.yaml, written by ./dfr-run access): not a
+  # setting.
+  access: null
+
+# Table mapping overrides.
+mapping:
+  # DSQL "schema.table" -> target table when names differ, e.g. {"public.orders":
+  # "sales.orders"}.
+  table_overrides: {}
+  # Per target table, {target column: DSQL column} when column names differ.
+  column_overrides: {}
+  # Per target table, {target column: SQL expression} applied to the value before it is
+  # written. Write {value} where the value goes, e.g. {"app.events": {"took":
+  # "SEC_TO_TIME({value} / 1000000)"}}. Use only for type pairs the replicator cannot
+  # convert by itself. It is SQL the service runs on the target: one expression, without
+  # comments, ';' or {value} in quotes.
+  column_expressions: {}
+  # DSQL schemas to replicate, e.g. [ecommerce]. Tables of other schemas are excluded, as if
+  # exclude_tables named them. Empty (the default): every schema.
+  include_schemas: []
+  # DSQL "schema.table" names that are intentionally not replicated, one exact name each (no
+  # patterns). init warns about a name DSQL does not have.
+  exclude_tables: []
+  # Per DSQL "schema.table", DSQL columns that are intentionally not replicated (the target
+  # has no such column; their values are lost on rollback). Any other DSQL column without a
+  # target column keeps status DEGRADED (columns_not_replicated) and blocks rollback.
+  exclude_columns: {}
+  # What to do when a table becomes impossible to replicate while running. Keep fail unless
+  # losing that table on rollback is acceptable.
+  # one of: fail | exclude-table
+  on_infeasible: fail
+  # What to do with a column that exists in DSQL but not in the target.
+  # one of: ignore | fail | dlq
+  on_unknown_column: ignore
+
+# Starting point.
+# Commented out on purpose: on the cut over day the script of dfr setup clone writes
+# cutover_at and start: at-timestamp into config.d/50-clone.yaml, which comes after this
+# file. A declared baseline without them fails init. Write it yourself only for a clone made
+# by hand (cutover_at and start: at-timestamp) or a snapshot baseline (mode: snapshot).
+# baseline:
+#   # declared: the target matched DSQL at cut over and the CDC stream was ACTIVE before it (a
+#   # clone; init compares row counts). snapshot: the target is loaded from DSQL with dfr
+#   # admin resync while run applies the changes (a recovery, or a target that is not a clone,
+#   # such as a continuous replica).
+#   # one of: declared | snapshot
+#   mode: declared
+#   # Where a shard with no checkpoint starts reading. at-timestamp uses cutover_at. With mode
+#   # declared the first init requires at-timestamp: from the trim horizon run would apply
+#   # again every record from before the cut over.
+#   # one of: trim-horizon | at-timestamp
+#   start: trim-horizon
+#   # Cut over time with a timezone, e.g. 2026-12-03T04:59:00Z. Required for start: at-
+#   # timestamp. The clone's script (./dfr-run clone) writes it, with start: at-timestamp,
+#   # into config.d/50-clone.yaml, which comes after this file.
+#   cutover_at: null
+
+# Decisions the catalogs cannot make.
+policy:
+  # aurora-mysql: a value the target type cannot hold exactly (NaN, ±infinity, a date or
+  # number outside its range, more decimal places than the column keeps). fail sends the
+  # record to the dead-letter queue, null writes NULL into a nullable column, clamp writes
+  # the nearest value the column holds (NaN still fails). For extra fractional seconds null
+  # does not apply (they fail) and clamp rounds them; see fractional_seconds.
+  # one of: fail | null | clamp
+  lossy: fail
+  # A DSQL timestamp or time with more fractional digits than the target column (DSQL keeps
+  # 6; a MySQL DATETIME, TIMESTAMP or TIME keeps 0 unless declared with (n), and DSQL now()
+  # fills all 6). round stores it rounded to the target's precision, as the database itself
+  # would, and verify compares the rounded value. fail sends the record to the dead-letter
+  # queue, also with lossy: null; on aurora-mysql, lossy: clamp stores it rounded too.
+  # Primary key columns always fail: declare them with 6 digits.
+  # one of: fail | round
+  fractional_seconds: fail
+  # aurora-mysql: NULL from DSQL for a NOT NULL DATE/DATETIME column (a zero date that
+  # became NULL during migration).
+  # one of: fail | zero-date | default
+  zero_date: fail
+  # aurora-mysql: triggers on mapped tables are saved and dropped by init and created again
+  # by rollback --apply (the target is the replicator's alone until then). The only choice:
+  # DSQL has no triggers, so their effects already arrive as CDC records, and a trigger
+  # firing for them would apply them twice. aurora-postgresql skips triggers per session
+  # instead.
+  # one of: drop-and-restore
+  triggers: drop-and-restore
+  # When dead-letter volume stops run.
+  dlq_threshold:
+    # Pending dead-letter records that stop run.
+    count: 10
+    # Share of the last hour's records sent to the dead-letter queue that stops run.
+    ratio_1h: 0.001
+  # How long a record blocked by a non-PK UNIQUE conflict waits before the dead-letter
+  # queue.
+  hold_timeout_seconds: 3600
+  # Consecutive fatal exits of run before run refuses to start (exit code 3) until dfr
+  # start, which shows why and clears the stop. Stops a systemd restart loop from hiding a
+  # persistent fault.
+  crash_loop_limit: 5
+  # A chunked record still missing fragments this long after it arrived is logged as a
+  # warning. Measured in stream time: only once every shard has been read that far.
+  fragment_warn_seconds: 600
+  # A chunked record still missing fragments this long (stream time) goes to the dead-letter
+  # queue. Fragments whose main record never arrives are dropped after the same time.
+  fragment_timeout_seconds: 86400
+
+# Workers and batches.
+concurrency:
+  # Maximum shard worker threads: run starts one per shard, up to this, and starts more when
+  # the stream splits.
+  workers: 4
+  # Records per target transaction.
+  batch_rows: 500
+  # Bytes per target transaction (16 MiB).
+  batch_bytes: 16777216
+  # Longest a partial batch waits for more records.
+  batch_wait_seconds: 1.0
+  # Process memory budget (1 GiB). Reading slows at 70% and pauses at 90%.
+  memory_limit_bytes: 1073741824
+  # run exits (code 1, systemd restarts it) when a worker or the supervisor has been inside
+  # one Kinesis read, batch or job this long without a retry wait or backpressure pause.
+  watchdog_seconds: 300
+  # While any shard is this far behind the stream tip, cleanup jobs (watermark, ledger and
+  # GC) are skipped so the apply path gets the target's capacity. Continuous verification
+  # also waits: rounds do not start, and a running round pauses between tables.
+  background_pause_lag_seconds: 300
+
+# Transient error backoff.
+retry:
+  # First backoff delay.
+  base_seconds: 0.5
+  # Longest backoff delay.
+  cap_seconds: 60
+  # Retries before a non-connection transient error is treated as permanent.
+  max_retries: 10
+
+# Single-instance lease.
+lease:
+  # A lease not renewed for this long can be taken over by another instance.
+  ttl_seconds: 60
+
+# Logs, metrics and notifications.
+observability:
+  # Log level.
+  # one of: DEBUG | INFO | WARNING | ERROR
+  log_level: INFO
+  # Publish metrics to CloudWatch.
+  cloudwatch_enabled: true
+  # CloudWatch metric namespace.
+  cloudwatch_namespace: DsqlFallbackReplicator
+  # SNS topic for verdict changes, data a rollback would lose (rows that differ, tables or
+  # columns not replicated), a failed CDC stream and run stopping. Leave empty to send none:
+  # then nobody is told, and only dfr status shows the verdict.
+  sns_topic_arn: null
+  # One line per command run on this host: the time (UTC), who ran it, the command (secrets
+  # masked), its exit code and how long it took. dfr logs --activity shows the latest. null:
+  # no log. A directory that does not exist is skipped (a workstation); past 10 MiB the file
+  # moves to .1.
+  activity_log: /var/log/dsql-fallback-replicator/activity.log
+  # The screen output under each command's line. null (the default): the commands that make
+  # the day's record (start, stop, init, rollback, teardown and the admin commands that
+  # change something); true: every command that changes something (also configure, config
+  # set and verify); false: none. Never run's (the journal has it), status --watch's, a
+  # shell's or a read-only command's.
+  activity_log_verbose: null
+
+# Continuous verification.
+verify:
+  # Re-verify every replicated table while run runs.
+  enabled: true
+  # How often each table is re-verified.
+  interval_seconds: 3600
+  # Rows compared per chunk.
+  chunk_rows: 10000
+  # Maximum verification queries per second against DSQL.
+  source_rps: 5
+  # process: verify in a child process of run with an interpreter of its own, so comparing
+  # rows does not take CPU (the GIL) from applying changes. thread: inside run's process.
+  # one of: process | thread
+  isolation: process
+
+# Transaction ledger and canary.
+evidence:
+  # A transaction still missing records this long after its first record arrived becomes
+  # incomplete. Measured in stream time: only once every shard has been read that far.
+  ledger_open_timeout_seconds: 600
+  # How long complete transactions stay in tx_ledger. Empty: the Kinesis retention period,
+  # so a duplicate re-read from Kinesis still finds its transaction.
+  ledger_retention_hours: null
+  # Write the DSQL canary row every canary_interval_seconds and measure how long it takes to
+  # reach the target. Turning it off removes the replication lag (RPO) measurement.
+  canary: true
+  # Canary write interval.
+  canary_interval_seconds: 10
+  # canary_stalled is raised when a canary written this long ago has not reached the target.
+  canary_stall_seconds: 300
+
+# The rollback (dfr rollback).
+rollback:
+  # rollback --apply refuses (without --force) while canary lag is above this.
+  lag_threshold_seconds: 5
+  # Added to max(id) when advancing sequences and AUTO_INCREMENT. Must be at least the DSQL
+  # identity cache size.
+  sequence_margin: 1000
+  # status adds the note dry_run_overdue when the last rollback --dry-run is older than
+  # this.
+  dry_run_reminder_days: 30
+  # aurora-mysql: rollback --apply re-creates the triggers init saved and dropped, as the
+  # rollback account; their bodies then run with its privileges (Aurora has no SUPER to keep
+  # the DEFINER). false: rollback --apply prints them for a DBA to create as their definer
+  # instead.
+  restore_triggers: true

@@ -1,0 +1,58 @@
+[project]
+name = "dsql-fallback-replicator"
+dynamic = ["version"]
+description = "Replicates Aurora DSQL CDC changes back to Aurora MySQL or Aurora PostgreSQL so a DSQL cut over can be rolled back."
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "Amazon Web Services" }]
+# Ranges for development; installs use requirements.lock.txt (exact versions, hash-checked).
+dependencies = [
+    "aurora-dsql-python-connector>=0.2.7",
+    "boto3>=1.43.123",
+    "google-crc32c>=1.9.0",
+    "mysql-connector-python>=26.10.0",  # GPL-2.0 with Universal FOSS Exception: see README, Third-party licenses, and NOTICE
+    "psycopg[binary,pool]>=3.3.6",  # LGPL-3.0: see README, Third-party licenses, and NOTICE
+    "pydantic>=2.14.2",
+    "pyyaml>=6.0.3",
+]
+
+[project.scripts]
+dsql-fallback-replicator = "dsql_fallback_replicator.cli.main:main"
+
+[dependency-groups]
+dev = [
+    "hypothesis>=6.170.14",
+    "pytest>=9.2.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "src/dsql_fallback_replicator/__init__.py"
+
+# hatch_build.py: _build.py, the commit the wheel or sdist was built from (version.build()).
+[tool.hatch.build.hooks.custom]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/dsql_fallback_replicator"]
+
+[tool.hatch.build.targets.sdist]
+exclude = ["/.kiro", "/tools/release", "/.gitattributes"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = [
+    "integration: needs a database; set DFR_TEST_PG_DSN and/or DFR_TEST_MYSQL_DSN",
+    "container: installs in an Amazon Linux 2023 container; set DFR_TEST_CONTAINER=finch or docker",
+]
+
+# The lint rules this tree is checked with: ruff's long-standing defaults, pycodestyle errors
+# (E4, E7, E9) and Pyflakes (F). Without a selection, newer ruff releases (0.17) enable a much
+# broader set that flags the code's own conventions (Optional[...], datetime.timezone.utc,
+# implicit concatenation in lists). Widen it on purpose, together with the fixes it asks for.
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]

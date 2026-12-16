@@ -1,0 +1,18 @@
+mkdir -p ~/dfr-setup && cd ~/dfr-setup && rm -f dfr-prepare.sh
+I=i-0123456789abcdef0 R=ap-northeast-2
+if C=$(aws ssm send-command --region $R --instance-ids $I \
+  --document-name AWS-RunShellScript \
+  --parameters 'commands=["/usr/local/bin/dfr setup --tools-only"]' \
+  --query Command.CommandId --output text); then
+  aws ssm wait command-executed --region $R --command-id $C \
+    --instance-id $I 2> /dev/null
+  aws ssm get-command-invocation --region $R --command-id $C \
+    --instance-id $I --query StandardOutputContent \
+    --output text > dfr-prepare.sh &&
+  aws ssm get-command-invocation --region $R --command-id $C \
+    --instance-id $I --query StandardErrorContent \
+    --output text --no-cli-pager
+fi
+if grep -qs 'dfr-end$' dfr-prepare.sh; then
+  DFR_TOOLS_ONLY=yes bash dfr-prepare.sh
+else echo "nothing ran: no whole script came from the host"; false; fi

@@ -1,0 +1,3 @@
+# The --wait a declined force offers, computed from the writes' pass (_wait_for: 5m to 30m, or
+# 10m); test_rollback_wait parses each form it makes.
+allow dfr rollback --wait {}

@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# dfr-tools 5
+# dfr-fetch FORM: dfr setup FORM on the replicator host, saved as dfr-FORM$STEM.sh.
+# Written by the preparation script (0.1.0). I=... or R=... override the host or its Region.
+set -euo pipefail
+paint() { [[ -t 1 && -z ${NO_COLOR-} && ${TERM-} != dumb ]]; }
+say() { local t l; t=$(printf '%s\n' "$*" | fold -s -w 76 | sed 's/ *$//'); l=${t%%[!$'\n']*}
+  case ${t#"$l"} in next:*|then:*) ! paint || t=$l$'\e[1;36m'${t:${#l}:5}$'\e[m'${t:${#l}+5};; esac
+  printf '%s\n' "$t"; }
+mark() { local t="-- to here "; [[ -z ${1-} ]] || t="-- copy from here: $1 lines "
+  while ((${#t} < 74)); do t+=-; done; ! paint || t=$'\e[2m'$t$'\e[m'; printf '  %s\n' "$t"; }
+add() { local w l=; for w; do if [[ $l ]] && ((${#l} + ${#w} > 73)); then L+=("$l \\"); l="      $w"
+  else l="${l:-   } $w"; fi; done; L+=("$l"); }
+show() { local n=${#L[@]} l; ((n < 2)) || mark "$n"; for l in "${L[@]}"; do
+  ! paint || l=${l%%[! ]*}$'\e[1m'${l#"${l%%[! ]*}"}$'\e[m'; printf '%s\n' "$l"; done; ((n < 2)) || mark; L=(); }
+cmd() { L=(); add "$@"; show; }
+I="${I:-i-0123456789abcdef0}"; STEM=""
+R="${R:-ap-northeast-2}"
+FORM='' NEW=''; case $#:${1-} in
+  1:prepare|1:clone|1:stream|1:teardown|1:setup) FORM=$1;;
+  1:*[!abcdefghijklmnopqrstuvwxyz]*|1:cloudformation|1:sql|1:ddl|1:aws|1:tools) ;;
+  1:?*) ((${#1} > 32)) || FORM=$1 NEW=1;;
+esac
+[[ $FORM ]] || { say $'\n'"usage: ./dfr-fetch$STEM FORM, where FORM is one of: prepare clone stream teardown" >&2; exit 2; }
+cd "$(dirname "$0")"
+WORDS="setup $FORM"; case $FORM in prepare|setup) WORDS=setup;; esac
+NAME=dfr-$FORM$STEM.sh
+live() { [[ -t 2 && ${TERM-} != dumb ]] || return 0; local m=◌; [[ ${NO_COLOR-} ]] || m=$'\e[2m◌\e[m'
+  LIVE=${1:+1}; printf '\r\e[K%s' "${1:+  $m ${1:0:72}}" >&2; }
+refused() {
+  live
+  local n="fix the error above" h="could not reach the host through Session Manager"
+  ! grep -qE 'xpiredToken|has expired|ClientTokenId|nrecognizedClient|locate cred' dfr-fetch.err || n="renew this shell's AWS credentials"
+  ! grep -qE 'ignature (expired|not yet)' dfr-fetch.err || n="set this shell's clock right (it reads $(date -u +%H:%M) UTC)" h="AWS refused the call (this shell's clock is off)"
+  { echo; say "$(grep . dfr-fetch.err)"; say "$h: nothing was fetched"
+    say $'\n'"next: $n, then run it again:"
+    [[ ${DFR_RUN-} ]] || cmd cd \~/dfr-setup "&&" "./dfr-fetch$STEM" "$FORM"; } >&2
+  exit 3
+}
+if ! printf '' | base64 --decode >/dev/null 2>&1 || ! command -v gunzip >/dev/null; then
+  say $'\n'"dfr-fetch needs base64 --decode and gunzip, which this shell lacks: nothing was fetched" >&2; [[ -z ${DFR_RUN-} ]] || exit 5; exit 1
+fi
+ask() {
+  printf '{"commands":["%s"]}\n' "/usr/local/bin/dfr $1" >dfr-fetch.json
+  C=$(aws ssm send-command --region "$R" --instance-ids "$I" --document-name AWS-RunShellScript \
+    --comment "dsql-fallback-replicator: dfr $1" --parameters file://dfr-fetch.json \
+    --query Command.CommandId --output text 2>dfr-fetch.err) || refused
+  aws ssm wait command-executed --region "$R" --command-id "$C" --instance-id "$I" 2>/dev/null || true
+  OUT=$(got StandardOutputContent); ERR=$(got StandardErrorContent)
+}
+got() { aws ssm get-command-invocation --region "$R" --command-id "$C" --instance-id "$I" --query "$1" \
+  --output text 2>dfr-fetch.err || refused; }
+trap '[[ -z ${LIVE-} ]] || { live; printf ^C >&2; }; trap - INT; kill -INT $$' INT
+live "asking $I for $NAME, up to 1m 40s"
+ask "$WORDS --packed"
+if [[ $OUT == None || -z $OUT ]] && [[ $ERR == *'unrecognized arguments:'*--packed* ]]; then ask "$WORDS"
+elif ! OUT=$(printf '%s\n' "$OUT" | { base64 --decode 2>/dev/null || :; } | gunzip -c 2>/dev/null); then OUT=; fi
+live
+[[ -z $ERR || $ERR == None ]] || printf '\n%s\n' "$ERR" >&2
+[[ $OUT == *'# dfr-end' ]] || {
+  W=; [[ -z $NEW || $ERR != *"invalid choice: '$FORM'"* ]] || W="the host has no form $FORM"
+  [[ -z $NEW || $W || -z $OUT ]] || W="the host's form $FORM is not a script for the admin shell"
+  [[ -z $W ]] || { say $'\n'"$W: nothing saved"; [[ -z ${DFR_RUN-} ]] || exit 4
+    say $'\n'"next: fetch one of its forms, prepare, clone, stream or teardown:"
+    cmd cd \~/dfr-setup "&&" "./dfr-fetch$STEM" clone; exit 2; } >&2
+  ST=$(got Status); W="$NAME came incomplete: nothing saved" X=1 A=; case $ST in
+    Pending|Delayed|Undeliverable) W="no answer from $I in 1m 40s: its SSM agent is not online,"$'\n'"or the host is stopped (Session Manager: $ST): nothing saved" X=6 A=" once the host answers";;
+    InProgress) W="$I did not finish $NAME in 1m 40s"$'\n'"(Session Manager: InProgress): nothing saved" X=7 A=" once it finishes";;
+    *) [[ -z $ERR || $ERR == None ]] || W+="; the host's error is above" X=5;;
+  esac; say $'\n'"$W" >&2; [[ -z ${DFR_RUN-} ]] || exit $X
+  [[ -z $A ]] || { say $'\n'"next: run it again$A:"
+    cmd cd \~/dfr-setup "&&" "./dfr-fetch$STEM" "$FORM"; } >&2
+  exit 1; }
+printf '%s\n' "$OUT" >"$NAME"
+[[ -z ${DFR_RUN-} ]] || { say $'\n'"dfr-run: got $NAME from $I ($R)"; exit 0; }
+echo $'\n'"dfr-fetch: dfr $WORDS on $I ($R),"
+say "saved as $NAME (complete)"; echo
+awk '/^(if|exec) /{exit} f || /^REGION=/{f=1;print}' "$NAME"
+RUN=${NAME#dfr-}
+say $'\n'"next: read it:"
+cmd less \~/dfr-setup/"$NAME"
+say "then: run that copy:"
+cmd cd \~/dfr-setup "&&" ./dfr-run "${RUN%.sh}" --local

@@ -1,0 +1,421 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""``dfr help TOPIC``: a section of the guides and the runbook installed on the host.
+
+Other35 and rank13-M of the 2026-12-09 CLI benchmark (batch D, D9; STYLE rule 40). The screens cite
+sections by their titles (``(getting started, Create the clone)``, ``(runbook, CDC stream
+FAILED)``), the runbook's procedures by their letters (``runbook (m)``) and the checks by their
+``[code]``; install.sh puts the guides next to the runbook (``DOCS``). ``surface.rewrite`` makes
+``dfr help WORDS`` the hidden ``--topic WORDS`` when the first word names no command (``dfr help
+status`` stays status's ``--help``), and ``main._Topic`` shows it here. It reads the installed
+files only: no configuration, no AWS, no network, and it writes nothing.
+
+What a topic names, tried in this order:
+
+1. A title, as the screens cite it, without regard to case: a heading without its ``Step N. ``,
+   ``Part X. `` or ``(x) `` lead and its trailing tags (``[admin shell]``, ``(runbook (m))``,
+   ``(`code`)``). The citation as printed works too (``runbook, CDC stream FAILED``, its
+   parentheses, a part after a comma: ``runbook, Infrastructure, step 3``); the document it
+   names is read first. A Korean title (``클론 만들기``, the Korean guide's heading before its
+   English title in brackets) is the Korean guide's section (``korean``).
+2. A runbook letter: ``m``, ``(m)``, ``runbook (m)``.
+3. A code of the runbook's tables (``codes``: the first column of "Status reasons", "Why run
+   does not start" and the configuration files' codes): its rows.
+4. A key of the mapping that has no heading of its own (``include_schemas``, ``exclude_tables``,
+   ``exclude_columns``, bare or with ``mapping.``): the runbook's section that sets it
+   (``ALIASES``, re-test P-24).
+5. The beginning of exactly one title.
+
+A title or a letter shows its section, from its heading down to the next heading of its level
+or a higher one: through ``less`` in a terminal (``PAGER_ENV``: no shell escape, no editor, no
+log file, no history; ``-FRXMK``: one screen prints and returns), else printed. Its first line
+names the document, the heading and the file. A code's rows are printed in either case, with the
+table's heading and header row, and a ``More:`` line with the section's topic. The lines are the
+documents' own, not dfr's: they are not wrapped at 76 columns (STYLE rule 40).
+
+None found: ``error: no section is named "…"`` with the closest titles in ``why:`` (at most 3,
+difflib) and the first as the ``next:`` command, or a command's help when the word is close to a
+command (``dfr help stauts``); exit 2. The directory missing: the install's command, exit 2.
+"""
+
+from __future__ import annotations
+
+import difflib
+import os
+import re
+import shutil
+import subprocess
+import sys
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional, TextIO
+
+from ..errors import ConfigError
+from ..runnable import BINARY, Command, dfr, quote
+
+# The guides and the runbook on the host (install.sh): main.DOCS, dfr --help's last line.
+DOCS = f"{os.path.dirname(os.path.dirname(BINARY))}/docs"
+GUIDE = "getting-started.md"
+KOREAN_GUIDE = "getting-started.ko.md"
+RUNBOOK = "runbook.md"
+# In the order a title found in two documents is shown: the guide's first, as the screens cite it.
+FILES = (GUIDE, RUNBOOK, KOREAN_GUIDE)
+LABELS = {GUIDE: "getting started", RUNBOOK: "runbook", KOREAN_GUIDE: "getting started"}
+# The pager of dfr logs (deploy/dfr): it cannot run a command, open or save a file, or keep a history.
+PAGER = ("less", "-FRXMK")
+PAGER_ENV = {"LESSSECURE": "1", "LESSHISTFILE": "-"}
+# The runbook's tables whose first column is a code (their header's first cell).
+CODE_HEADERS = frozenset({"Code", "Reason code"})
+# The mapping's keys a screen names (`add them to mapping.exclude_tables`), which have no heading of
+# their own: the section that says how to set them (re-test P-24).
+ALIASES = {key: "Adding and excluding tables" for key in ("include_schemas", "exclude_tables", "exclude_columns")}
+CLOSEST = 3
+CUTOFF = 0.6                            # difflib's own default: a title this close is named in why:
+INSTALL = Command("sudo sh ~/dfr/deploy/install.sh")
+
+_HEADING = re.compile(r"(#{1,6}) (.+)")
+# ``Step 3b. `` (``3b단계. ``): a step only some configurations take (batch F's access).
+_LEAD = re.compile(r"^(?:Step \d+[a-z]?\. |Part [A-Z]\. |\((?P<letter>[a-z])\) |\d+[a-z]?단계\. |파트 [A-Z]\. )")
+_TAG = re.compile(r"\s*(?:\[(?:host|admin shell)\]|\(recommended\)|\(runbook \([a-z]\)\)|\(`[^`]+`\))\s*$")
+# A Korean heading that keeps the English title the tool cites, in brackets after it (NS18).
+_ENGLISH = re.compile(r"^(?P<ko>.*\S)\s+\((?P<en>[A-Za-z][\x20-\x27\x2a-\x7e]*)\)$")
+_LETTER = re.compile(r"^(?:runbook,? )?\(?([a-z])\)?$")
+_CITED = re.compile(r"^(?P<doc>getting started|runbook), (?P<title>.+)$")
+_CODE = re.compile(r"^[a-z][a-z0-9_]*$")
+_CELL_CODE = re.compile(r"`([a-z][a-z0-9_]*)`")
+
+
+@dataclass(frozen=True)
+class Section:
+    """A heading of a document and the lines it holds (``start`` is the heading's line, ``end``
+    the next heading's of its level or higher; the lines are ``lines[start:end]``)."""
+
+    file: str
+    level: int
+    heading: str                        # as written: "Step 5. Create the clone [admin shell]"
+    title: str                          # as the screens cite it: "Create the clone"
+    letter: Optional[str]               # the runbook's "(m)"
+    start: int
+    end: int
+    english: Optional[str] = None       # a Korean heading's English title in brackets
+
+
+@dataclass(frozen=True)
+class Document:
+    file: str
+    path: Path
+    lines: list[str]
+    sections: list[Section]
+
+
+def title_of(heading: str, *, korean: bool = False) -> tuple[str, Optional[str], Optional[str]]:
+    """A heading as the screens cite it, its runbook letter, and a Korean heading's English title:
+    ``("Create the clone", None, None)`` for ``Step 5. Create the clone [admin shell]``,
+    ``("Taking the fallback down", "m", None)`` for ``(m) Taking the fallback down``, ``("클론
+    만들기", None, "Create the clone")`` for ``5단계. 클론 만들기 (Create the clone) [admin shell]``."""
+    lead = _LEAD.match(heading)
+    title = heading[lead.end():] if lead else heading
+    while _TAG.search(title):
+        title = _TAG.sub("", title)
+    english = None
+    if korean:
+        found = _ENGLISH.match(title)
+        if found:
+            title, english = found.group("ko"), found.group("en")
+    return title.strip(), (lead.group("letter") if lead else None), english
+
+
+def sections(lines: Sequence[str], file: str) -> list[Section]:
+    """The headings of a document, outside its code blocks, each with the lines it holds."""
+    found: list[tuple[int, int, str]] = []
+    block = False
+    for number, line in enumerate(lines):
+        if line.strip().startswith("```"):
+            block = not block
+            continue
+        heading = None if block else _HEADING.fullmatch(line.rstrip())
+        if heading:
+            found.append((number, len(heading.group(1)), heading.group(2).strip()))
+    result: list[Section] = []
+    for i, (start, level, heading) in enumerate(found):
+        end = next((other for other, deeper, _ in found[i + 1:] if deeper <= level), len(lines))
+        title, letter, english = title_of(heading, korean=file == KOREAN_GUIDE)
+        result.append(Section(file, level, heading, title, letter, start, end, english))
+    return result
+
+
+def korean(document: Document) -> dict[str, str]:
+    """The Korean guide's titles that keep the English one: {Korean title: English title}."""
+    return {section.title: section.english for section in document.sections if section.english}
+
+
+def tables(document: Document) -> list[tuple[Section, list[str]]]:
+    """The tables whose first column is a code (``CODE_HEADERS``): each with its section, and its
+    lines (the header row, the separator, the rows)."""
+    found: list[tuple[Section, list[str]]] = []
+    lines = document.lines
+    i = 0
+    while i < len(lines):
+        if not lines[i].startswith("|"):
+            i += 1
+            continue
+        start = i
+        while i < len(lines) and lines[i].startswith("|"):
+            i += 1
+        rows = lines[start:i]
+        first = rows[0].strip().strip("|").split("|")[0].strip()
+        if first in CODE_HEADERS and len(rows) > 2:
+            owner = [section for section in document.sections if section.start < start]
+            if owner:
+                found.append((owner[-1], rows))
+    return found
+
+
+def _row_codes(row: str) -> list[str]:
+    first = row.strip().strip("|").split("|")[0]
+    return _CELL_CODE.findall(first)
+
+
+def codes(document: Document) -> frozenset[str]:
+    """Every code in the first column of the runbook's code tables (``tables``)."""
+    return frozenset(code for _, rows in tables(document) for row in rows[2:] for code in _row_codes(row))
+
+
+def read(directory: Optional[str] = None) -> dict[str, Document]:
+    """The installed documents (``FILES``) that are there; ConfigError when the directory is not."""
+    where = Path(directory or DOCS)
+    if not where.is_dir():
+        raise ConfigError(f"the guides are not installed here ({where} is missing)",
+                          action="install the replicator again from the clone of its repository",
+                          commands=(INSTALL,))
+    found: dict[str, Document] = {}
+    for file in FILES:
+        path = where / file
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        found[file] = Document(file, path, lines, sections(lines, file))
+    if not found:
+        raise ConfigError(f"the guides are not installed here ({where} holds neither the guide nor the runbook)",
+                          action="install the replicator again from the clone of its repository",
+                          commands=(INSTALL,))
+    return found
+
+
+@dataclass(frozen=True)
+class Found:
+    """What a topic named: sections (the first shown, the others named), or a code's tables."""
+
+    sections: tuple[tuple[Document, Section], ...] = ()
+    code: Optional[str] = None
+    rows: tuple[tuple[Document, Section, tuple[str, ...]], ...] = ()
+
+
+def _normal(text: str) -> str:
+    return " ".join(text.split()).casefold()
+
+
+def _query(topic: str) -> tuple[Optional[str], str]:
+    """The document a citation names, if any, and the title: ``(runbook, CDC stream FAILED)``. The
+    title as the headings' are matched (``title_of``): without a heading's lead (``Step 5. ``,
+    ``Part F. ``, ``(m) ``, ``5단계. ``) or its tags (``[admin shell]``), so that a citation copied
+    with them finds its section (the review of batch D, D-UX-3); a letter's lead names the runbook,
+    whose procedures have them."""
+    text = " ".join(topic.split())
+    if text.startswith("(") and text.endswith(")"):
+        text = text[1:-1].strip()
+    cited = _CITED.match(text)
+    doc, title = (cited.group("doc"), cited.group("title")) if cited else (None, text)
+    bare, letter, _ = title_of(title)
+    return (doc or ("runbook" if letter else None)), bare or title
+
+
+def _ordered(documents: dict[str, Document], doc: Optional[str]) -> list[Document]:
+    chosen = [documents[file] for file in FILES if file in documents]
+    if doc is not None:
+        chosen.sort(key=lambda document: LABELS[document.file] != doc)
+    return chosen
+
+
+def _titled(documents: list[Document], title: str) -> list[tuple[Document, Section]]:
+    want = _normal(title)
+    found = []
+    for document in documents:
+        for section in document.sections:
+            names = {_normal(section.title)}
+            if section.english:
+                names.add(_normal(f"{section.title} ({section.english})"))
+            if want in names:
+                found.append((document, section))
+    return _distinct(found)
+
+
+def _distinct(found: list[tuple[Document, Section]]) -> list[tuple[Document, Section]]:
+    """One section of each document: the first of a title a document has twice."""
+    seen: set[str] = set()
+    kept = []
+    for document, section in found:
+        if document.file not in seen:
+            seen.add(document.file)
+            kept.append((document, section))
+    return kept
+
+
+def resolve(topic: str, documents: dict[str, Document]) -> Optional[Found]:
+    """What ``topic`` names (the module docstring's order), or None."""
+    doc, title = _query(topic)
+    ordered = _ordered(documents, doc)
+    for candidate in dict.fromkeys([title, title.split(", ", 1)[0]]):
+        found = _titled(ordered, candidate)
+        if found:
+            return Found(sections=tuple(found))
+    letter = _LETTER.match(" ".join(topic.split()).strip())
+    if letter and RUNBOOK in documents:
+        found = [(documents[RUNBOOK], s) for s in documents[RUNBOOK].sections if s.letter == letter.group(1)]
+        if found:
+            return Found(sections=(found[0],))
+    if _CODE.fullmatch(title) and RUNBOOK in documents:
+        runbook = documents[RUNBOOK]
+        rows = tuple((runbook, section, (table[0], *(row for row in table[2:] if title in _row_codes(row))))
+                     for section, table in tables(runbook) if any(title in _row_codes(row) for row in table[2:]))
+        if rows:
+            return Found(code=title, rows=rows)
+    alias = ALIASES.get(_normal(title).removeprefix("mapping."))
+    if alias and RUNBOOK in documents:
+        found = _titled([documents[RUNBOOK]], alias)
+        if found:
+            return Found(sections=tuple(found))
+    want = _normal(title)
+    begun = [(document, section) for document in ordered for section in document.sections
+             if _normal(section.title).startswith(want) and len(want) >= 3]
+    names = {_normal(section.title) for _, section in begun}
+    if len(names) == 1:
+        return Found(sections=tuple(_distinct(begun)))
+    return None
+
+
+def _cite(document: Document, section: Section) -> str:
+    return f"{section.title} ({LABELS[document.file]})"
+
+
+def _topic_command(document: Document, section: Section, *, named: bool = False) -> Command:
+    """``dfr help TITLE``, with its document when another has the same title (``named``)."""
+    title = f"{LABELS[document.file]}, {section.title}" if named else section.title
+    return dfr("help", title)
+
+
+def refusal(topic: str, documents: dict[str, Document]) -> ConfigError:
+    """Nothing found: the closest titles in why:, the first under next:; or a command's help when
+    the topic is one word close to a command (``dfr help stauts``)."""
+    from . import surface
+
+    _, title = _query(topic)
+    what = f"no section is named {quote(' '.join(topic.split()))}"
+    # The Korean guide's titles only for a topic typed in Korean: the screens cite the English ones.
+    hangul = not title.isascii()
+    every = [(document, section) for document in _ordered(documents, None) for section in document.sections
+             if hangul or document.file != KOREAN_GUIDE]
+    by_name: dict[str, tuple[Document, Section]] = {}
+    for document, section in every:
+        by_name.setdefault(_normal(section.title), (document, section))
+    close = difflib.get_close_matches(_normal(title), list(by_name), n=CLOSEST, cutoff=CUTOFF)
+    match = surface.closest(title, surface.OFFERS) if " " not in title.strip() else None
+    if match is not None and not any(offer.intent for offer in match.offers):
+        offer = match.offers[0]
+        sections = ("\nthe closest sections are " + ", ".join(_cite(*by_name[name]) for name in close)) if close else ""
+        if len(match.offers) > 1:
+            # An action of several admin groups (reset, replay): each named, as the typo handler
+            # does (main._offer_lines), and the admin commands' help (the review of batch D, D-UX-9).
+            from .main import _fragment
+            from .output import count
+
+            lines = [f"{match.word} is an action of {count(len(match.offers), 'admin group')}:",
+                     *(f"{' '.join(each.words)}: {_fragment(each.help)}" for each in match.offers)]
+            return ConfigError(what, why="\n".join(lines) + sections, action="see the admin commands' help",
+                               commands=(dfr("admin", "--help"),))
+        why = f"{offer.label} is a command: its help says how to run it" + sections
+        return ConfigError(what, why=why, action="see the command's help", commands=(dfr("help", *offer.words),))
+    if not close:
+        return ConfigError(what, why="dfr help takes a title of the guides or the runbook, a runbook letter or a "
+                           "code of its tables", action="see the runbook's contents",
+                           commands=(dfr("help", "Contents"),))
+    named = [by_name[name] for name in close]
+    return ConfigError(what, why="the closest are " + ", ".join(_cite(*found) for found in named),
+                       action="did you mean", commands=(_topic_command(*named[0]),))
+
+
+def section_text(document: Document, section: Section) -> str:
+    """The document and the heading (wrapped at 76 columns, a Korean heading that keeps its English
+    title can be longer), the file on a line of its own (STYLE rule 40; the review of batch D,
+    D-UX-8), then the section as written."""
+    from .output import WIDTH, prose_lines
+
+    lines = [*prose_lines(f"{LABELS[document.file]}, {section.heading}", indent=0, hang=2, width=WIDTH),
+             f"({document.path})", *document.lines[section.start:section.end]]
+    while len(lines) > 1 and not lines[-1].strip():
+        lines.pop()
+    return "\n".join(lines) + "\n"
+
+
+def code_text(found: Found) -> str:
+    """Each table's heading, its file on the next line (as ``section_text``), its header row and
+    the code's rows as the runbook has them (a row is as wide as it is written: STYLE rule 40), then
+    where the whole table is."""
+    parts = []
+    for document, section, rows in found.rows:
+        parts.append("\n".join([f"{LABELS[document.file]}, {section.title}", f"({document.path})", *rows]))
+    more = " or ".join(dict.fromkeys(dfr("help", section.title).text for _, section, _ in found.rows))
+    return "\n\n".join(parts) + f"\nMore: {more}\n"
+
+
+def _terminal(stream: TextIO) -> bool:
+    try:
+        return stream.isatty()
+    except (AttributeError, ValueError):
+        return False
+
+
+def pager_environ() -> dict[str, str]:
+    """The pager's environment: this one without less's own variables (``LESSOPEN`` would run an
+    input filter, ``LESS`` add options), then ``PAGER_ENV``."""
+    return {**{key: value for key, value in os.environ.items() if not key.startswith("LESS")}, **PAGER_ENV}
+
+
+def page(text: str, out: TextIO) -> None:
+    """``text`` through ``PAGER`` (``pager_environ``) when ``out`` is a terminal and less is here,
+    else written to ``out``."""
+    pager = shutil.which(PAGER[0]) if _terminal(out) else None
+    if pager is None:
+        out.write(text)
+        out.flush()
+        return
+    out.flush()
+    try:
+        subprocess.run([pager, *PAGER[1:]], input=text, text=True, env=pager_environ(), check=False)
+    except OSError:
+        out.write(text)
+
+
+def show(topic: str, *, out: Optional[TextIO] = None, directory: Optional[str] = None) -> None:
+    """Show what ``topic`` names (``resolve``), or raise its refusal (ConfigError, exit 2)."""
+    out = out or sys.stdout
+    documents = read(directory)
+    found = resolve(topic, documents)
+    if found is None:
+        raise refusal(topic, documents)
+    if found.code is not None:
+        out.write(code_text(found))
+        return
+    (document, section), *others = found.sections
+    text = section_text(document, section)
+    if others:
+        text += "More: " + " or ".join(_topic_command(d, s, named=True).text for d, s in others) + "\n"
+    page(text, out)
+
+
+__all__ = ["CODE_HEADERS", "DOCS", "FILES", "GUIDE", "KOREAN_GUIDE", "PAGER", "PAGER_ENV", "RUNBOOK", "Document",
+           "Found", "Section", "codes", "korean", "page", "pager_environ", "read", "refusal", "resolve", "section_text", "sections",
+           "show", "tables", "title_of"]

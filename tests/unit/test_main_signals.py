@@ -1,0 +1,405 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""SIGHUP and SIGTERM end a person's command as Ctrl-C does (qw15 of the 2026-12-09 CLI
+benchmark, D8 of its plan): a Session Manager tab closed or a ``kill`` left no activity line and
+no word in the journal before. Now the command's own Ctrl-C path runs (``main.Hangup`` is a
+KeyboardInterrupt), the activity line says ``hung up (SIGHUP)`` or ``terminated (SIGTERM)``, one
+journal record goes to syslog (``journalctl -t dfr``), and the exit is 128 + the signal's number
+(129, 143), as a shell reports it. ``run`` keeps its own handler, and a command without a
+terminal (the resync's unit, a script) keeps the default."""
+
+from __future__ import annotations
+
+import io
+import os
+import pty
+import re
+import select
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+import pytest
+
+from dsql_fallback_replicator import activity
+from dsql_fallback_replicator.cli import commands, prompt
+from dsql_fallback_replicator.cli import main as main_module
+from dsql_fallback_replicator.cli.main import Hangup, Hangups, interrupted_text, main, parse_args
+
+ROOT = Path(__file__).resolve().parents[2]
+CONFIG = "/etc/dsql-fallback-replicator/config.yaml"
+LINE = re.compile(r"  → exit (\d+) · [0-9.]+s · error: (.+)$")
+
+# The child: a command whose handler says "waiting" and waits, so that a signal reaches it there,
+# with the activity log in the test's directory. Handlers are module attributes the parser reads
+# when it is built (as the in-process tests patch them).
+CHILD = """\
+import os, sys, time
+from dsql_fallback_replicator import activity
+from dsql_fallback_replicator.cli import commands, main
+
+activity.current.path = sys.argv[1]
+SLEEP = float(os.environ.get("CHILD_SLEEP", "30"))
+
+
+def wait(args):
+    print("waiting", flush=True)
+    time.sleep(SLEEP)
+    return 0
+
+
+# Stays in its Ctrl-C path (CHILD_STUBBORN): a target that never answers.
+def stubborn(args):
+    print("waiting", flush=True)
+    try:
+        time.sleep(SLEEP)
+    except KeyboardInterrupt:
+        print("cleaning", flush=True)
+        time.sleep(SLEEP)
+    return 0
+
+
+setattr(commands, sys.argv[2], stubborn if os.environ.get("CHILD_STUBBORN") else wait)
+sys.exit(main.main(sys.argv[3:]))
+"""
+
+
+class _Terminal(io.StringIO):
+    """A standard input that is a terminal, for the in-process tests."""
+
+    def isatty(self) -> bool:
+        return True
+
+
+@pytest.fixture
+def in_a_terminal(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """stdin a terminal; the descriptors pytest captures are never pointed elsewhere (they are
+    the test run's own, a terminal with -s); the activity log in tmp_path."""
+    monkeypatch.setattr(sys, "stdin", _Terminal())
+    monkeypatch.setattr(main_module, "_terminal_fd", lambda fd: False)
+    log = tmp_path / "activity.log"
+    monkeypatch.setattr(activity, "current", activity.Settings(path=str(log)))
+    return log
+
+
+@pytest.fixture
+def journal(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Any, ...]]:
+    """What reached syslog: (ident, facility), then (priority, text) per record."""
+    import syslog
+
+    records: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(syslog, "openlog", lambda ident, option, facility: records.append((ident, facility)))
+    monkeypatch.setattr(syslog, "syslog", lambda priority, text: records.append((priority, text)))
+    monkeypatch.setattr(syslog, "closelog", lambda: None)
+    return records
+
+
+def _activity(log: Path) -> list[tuple[int, str]]:
+    found = [LINE.search(line) for line in (log.read_text().splitlines() if log.exists() else [])]
+    return [(int(match[1]), match[2]) for match in found if match]
+
+
+@pytest.mark.parametrize(("sig", "code", "what"), [(signal.SIGHUP, 129, "hung up (SIGHUP)"),
+                                                   (signal.SIGTERM, 143, "terminated (SIGTERM)")])
+def test_a_signal_ends_a_person_s_command_with_its_line_and_a_journal_record(
+        sig: int, code: int, what: str, in_a_terminal: Path, journal: list[tuple[Any, ...]],
+        monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    import syslog
+
+    before = signal.getsignal(sig)
+
+    def signalled(args: Any) -> int:
+        os.kill(os.getpid(), sig)
+        time.sleep(5)                   # the handler raises at once: never reached
+        return 0
+
+    monkeypatch.setattr(commands, "cmd_transactions_show", signalled)
+    started = time.monotonic()
+    assert main([CONFIG, "admin", "transactions"]) == code
+    assert time.monotonic() - started < 4
+    assert _activity(in_a_terminal) == [(code, what)]
+    assert journal[0] == ("dfr", syslog.LOG_USER)
+    assert journal[1][0] == syslog.LOG_WARNING
+    assert re.fullmatch(rf"dfr admin transactions: {re.escape(what)} after [0-9.]+s", journal[1][1]), journal
+    # Read-only: the same words as Ctrl-C's, with what ended it.
+    assert capsys.readouterr().err.endswith(f"{what}: nothing changed (it only reads)\n")
+    assert signal.getsignal(sig) is before          # the previous handler is back
+
+
+def test_a_signal_the_command_took_as_its_ctrl_c_still_exits_128_plus_its_number(
+        in_a_terminal: Path, journal: list[tuple[Any, ...]], monkeypatch: pytest.MonkeyPatch) -> None:
+    """status --watch ends on a KeyboardInterrupt in its sleep and returns its verdict's code:
+    the hangup is still the command's end."""
+    def watch(args: Any) -> int:
+        try:
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(5)
+        except KeyboardInterrupt:
+            return 0
+        return 0
+
+    monkeypatch.setattr(commands, "cmd_transactions_show", watch)
+    assert main([CONFIG, "admin", "transactions"]) == 143
+    assert _activity(in_a_terminal) == [(143, "terminated (SIGTERM)")]
+    assert len(journal) == 2
+
+
+def test_ctrl_c_stays_130_with_no_journal_record(in_a_terminal: Path, journal: list[tuple[Any, ...]],
+                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    def stop(args: Any) -> int:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(commands, "cmd_transactions_show", stop)
+    assert main([CONFIG, "admin", "transactions"]) == 130
+    assert journal == []
+
+
+def test_only_the_first_signal_counts() -> None:
+    hangups = Hangups()
+    with pytest.raises(Hangup):
+        hangups._handler(signal.SIGTERM, None)
+    hangups._handler(signal.SIGHUP, None)            # a second one while the first is handled: ignored
+    caught = hangups.caught()
+    assert caught is not None and caught.signum == signal.SIGTERM and caught.what == "terminated (SIGTERM)"
+
+
+@pytest.mark.parametrize("first", [signal.SIGHUP, signal.SIGTERM])
+def test_after_the_first_signal_a_sigterm_ends_it_at_once_but_while_the_line_is_written(
+        first: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A-S5 of batch A's review: every later SIGTERM was swallowed, so a second ``kill`` no longer
+    ended a command stuck in its Ctrl-C path (verify's report on a target that does not answer).
+    After the first signal SIGTERM's default is back; a second SIGHUP is still swallowed (a hangup
+    comes twice, the shell's and the kernel's); ``hold``, main's finally, swallows a SIGTERM while
+    it writes the line, and ``restore`` puts the handlers back."""
+    before = {sig: signal.getsignal(sig) for sig in main_module.HANGUPS}
+    monkeypatch.setattr(main_module, "_isatty", lambda stream: True)
+    monkeypatch.delenv(activity.OFF_ENV, raising=False)
+    monkeypatch.delenv(prompt.NO_PROMPT_ENV, raising=False)
+    hangups = Hangups()
+    hangups.catch(parse_args([CONFIG, "admin", "transactions"]))
+    try:
+        with pytest.raises(Hangup):
+            hangups._handler(first, None)
+        assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
+        assert signal.getsignal(signal.SIGHUP) == hangups._handler
+        assert hangups._handler(signal.SIGHUP, None) is None
+        hangups.hold()
+        assert signal.getsignal(signal.SIGTERM) is signal.SIG_IGN
+    finally:
+        hangups.restore()
+    assert {sig: signal.getsignal(sig) for sig in main_module.HANGUPS} == before
+
+
+def test_a_signal_ignored_when_it_started_stays_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A-S3 of batch A's review: ``trap '' HUP; dfr verify ...`` (or a wrapper that shields a long
+    command from hangups and keeps the terminal) ended at the hangup with 129. An ignored signal
+    is left ignored, as CPython leaves an ignored SIGINT; the other one is caught."""
+    monkeypatch.setattr(main_module, "_isatty", lambda stream: True)
+    monkeypatch.delenv(activity.OFF_ENV, raising=False)
+    monkeypatch.delenv(prompt.NO_PROMPT_ENV, raising=False)
+    before = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    hangups = Hangups()
+    try:
+        hangups.catch(parse_args([CONFIG, "admin", "transactions"]))
+        assert signal.getsignal(signal.SIGHUP) is signal.SIG_IGN
+        assert signal.getsignal(signal.SIGTERM) == hangups._handler
+    finally:
+        hangups.restore()
+        signal.signal(signal.SIGHUP, before)
+
+
+@pytest.mark.parametrize(("name", "value"), [(activity.OFF_ENV, "off"), (prompt.NO_PROMPT_ENV, "1")])
+def test_dfr_s_own_children_keep_the_default(name: str, value: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A-S7 of batch A's review: dfr start's check child, the admin verbs' runuser children (their
+    stdin the terminal) and the wrapper's ``logs --render`` wrote a journal record and exited 129
+    each, beside the person's own process. They run with DFR_ACTIVITY=off or DFR_NO_PROMPT=1, and
+    keep the default: the person's process writes the one line and the one record."""
+    before = {sig: signal.getsignal(sig) for sig in main_module.HANGUPS}
+    monkeypatch.setattr(main_module, "_isatty", lambda stream: True)
+    monkeypatch.delenv(activity.OFF_ENV, raising=False)
+    monkeypatch.delenv(prompt.NO_PROMPT_ENV, raising=False)
+    monkeypatch.setenv(name, value)
+    hangups = Hangups()
+    hangups.catch(parse_args([CONFIG, "logs"]))
+    assert {sig: signal.getsignal(sig) for sig in main_module.HANGUPS} == before
+
+
+def test_no_handler_without_a_terminal_nor_for_run_itself(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The resync's unit and a script keep the default (the process ends at once, as before); run
+    replicating keeps its own graceful stop (run_cmd.stop_on_signals); its dry run and check are a
+    person's commands."""
+    before = {sig: signal.getsignal(sig) for sig in main_module.HANGUPS}
+    monkeypatch.setattr(sys, "stdin", io.StringIO())
+    monkeypatch.setattr(main_module, "_isatty", lambda stream: False)
+    hangups = Hangups()
+    hangups.catch(parse_args([CONFIG, "admin", "transactions"]))
+    assert {sig: signal.getsignal(sig) for sig in main_module.HANGUPS} == before
+    monkeypatch.setattr(main_module, "_isatty", lambda stream: True)
+    hangups.catch(parse_args([CONFIG, "run"]))
+    assert {sig: signal.getsignal(sig) for sig in main_module.HANGUPS} == before
+    for words in (["run", "--dry-run"], ["run", "--check"], ["status", "--watch"]):
+        hangups.catch(parse_args([CONFIG, *words]))
+        assert all(signal.getsignal(sig) == hangups._handler for sig in main_module.HANGUPS), words
+        hangups.restore()
+        assert {sig: signal.getsignal(sig) for sig in main_module.HANGUPS} == before
+
+
+def test_the_screen_says_what_ended_it_in_ctrl_c_s_words(monkeypatch: pytest.MonkeyPatch) -> None:
+    prompt.reset()
+    stop = "terminated (SIGTERM)"
+    assert interrupted_text(parse_args([CONFIG, "configure"]), "write", terminal=True, stop=stop) == \
+        "\nterminated (SIGTERM) at the questions: nothing was written"
+    monkeypatch.setattr(prompt, "asked", True)
+    assert interrupted_text(parse_args([CONFIG, "admin", "state", "unfreeze"]), "write", terminal=False,
+                            stop=stop) == "terminated (SIGTERM) at the question: nothing changed"
+    monkeypatch.setattr(prompt, "asked", False)
+    text = interrupted_text(parse_args([CONFIG, "start"]), "write", terminal=False, stop=stop)
+    assert text.startswith("terminated (SIGTERM) while dfr start ran: it may have changed something\n")
+
+
+
+def test_ctrl_c_at_the_rollback_s_checks_says_nothing_changed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """D21 of batch B: rollback alone, rollback --wait, its dry run, and --apply in a terminal before
+    its word freeze nothing before the word; once it is typed, or --apply asks nothing (--yes, no
+    terminal), a Ctrl-C may have changed something."""
+    prompt.reset()
+    monkeypatch.setattr(prompt, "interactive", lambda *a, **k: True)
+    checks = "\nstopped (Ctrl-C) at the checks: nothing changed"
+    for words in (["rollback"], ["rollback", "--wait", "5m"], ["rollback", "--dry-run"],
+                  ["rollback", "--apply", "--reason", "DSQL incident"]):
+        assert interrupted_text(parse_args([CONFIG, *words]), "write", terminal=True) == checks, words
+    assert interrupted_text(parse_args([CONFIG, "rollback"]), "write", terminal=False,
+                            stop="terminated (SIGTERM)") == "terminated (SIGTERM) at the checks: nothing changed"
+    changed = "\nstopped (Ctrl-C) while dfr rollback ran: it may have changed something"
+    yes = parse_args([CONFIG, "rollback", "--apply", "--reason", "DSQL incident", "--yes"])
+    assert interrupted_text(yes, "write", terminal=True).startswith(changed)
+    monkeypatch.setattr(prompt, "went_on", True)            # the word typed: the freeze may have begun
+    assert interrupted_text(parse_args([CONFIG, "rollback"]), "write", terminal=True).startswith(changed)
+    monkeypatch.setattr(prompt, "went_on", False)
+    monkeypatch.setattr(prompt, "interactive", lambda *a, **k: False)
+    script = parse_args([CONFIG, "rollback", "--apply", "--reason", "DSQL incident"])
+    assert interrupted_text(script, "write", terminal=False).startswith(changed[1:])
+    # A question asked and not answered (the verify offer, force): at the question, as before.
+    monkeypatch.setattr(prompt, "asked", True)
+    assert interrupted_text(parse_args([CONFIG, "rollback"]), "write", terminal=True) == (
+        "\nstopped (Ctrl-C) at the question: nothing changed")
+    prompt.reset()
+
+
+# --------------------------------------------------------------------------- a real process
+
+
+def _child(tmp_path: Path, handler: str, words: list[str], sig: int, *, terminal: bool,
+           extra: Optional[dict[str, str]] = None, ignored: Optional[int] = None,
+           then: Optional[int] = None) -> tuple[int, str, Path]:
+    """The child run with a pseudo-terminal as its stdin, stdout, stderr and controlling terminal
+    (or with pipes), ``sig`` sent once it waits: its exit as a shell reports it (-N: the signal
+    ended it), what it printed after "waiting", and its activity log. ``extra``: more of its
+    environment; ``ignored``: a signal it starts with ignored (``trap '' HUP``); ``then``: a
+    second signal, sent once it says "cleaning" (its Ctrl-C path)."""
+    script = tmp_path / "child.py"
+    script.write_text(CHILD)
+    log = tmp_path / "activity.log"
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "PYTHONPATH": str(ROOT / "src"), "HOME": str(tmp_path),
+           "NO_COLOR": "1", "TERM": "xterm", **(extra or {})}
+    argv = [sys.executable, str(script), str(log), handler, CONFIG, *words]
+    if not terminal:
+        child = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 env=env)
+        assert child.stdout is not None
+        assert child.stdout.readline() == b"waiting\n"
+        child.send_signal(sig)
+        _, err = child.communicate(timeout=20)
+        return child.returncode, err.decode(), log
+    pid, fd = pty.fork()
+    if pid == 0:                                            # the child: never returns
+        try:
+            if ignored is not None:
+                signal.signal(ignored, signal.SIG_IGN)      # kept across exec, as a shell's trap ''
+            os.execve(sys.executable, argv, env)
+        finally:
+            os._exit(127)
+    screen = b""
+    sent = again = False
+    deadline = time.monotonic() + 30
+    try:
+        while time.monotonic() < deadline:
+            if not sent and b"waiting" in screen:
+                time.sleep(0.2)                             # in its sleep
+                os.kill(pid, sig)
+                sent = True
+            if then is not None and not again and b"cleaning" in screen:
+                time.sleep(0.2)
+                os.kill(pid, then)
+                again = True
+            if select.select([fd], [], [], 0.1)[0]:
+                try:
+                    chunk = os.read(fd, 4096)
+                except OSError:                             # Linux: the terminal's last process left
+                    break
+                if not chunk:
+                    break
+                screen += chunk
+        else:
+            os.kill(pid, signal.SIGKILL)
+    finally:
+        _, status = os.waitpid(pid, 0)
+        os.close(fd)
+    text = screen.decode(errors="replace").replace("\r\n", "\n")
+    assert sent, text
+    return os.waitstatus_to_exitcode(status), text.split("waiting\n", 1)[1], log
+
+
+def test_sighup_in_a_terminal_exits_129_with_its_activity_line_and_nothing_on_the_gone_terminal(
+        tmp_path: Path) -> None:
+    code, after, log = _child(tmp_path, "cmd_transactions_show", ["admin", "transactions"], signal.SIGHUP,
+                              terminal=True)
+    assert code == 129, after
+    assert after.strip() == ""                  # the terminal is gone: nothing written to it, no traceback
+    assert _activity(log) == [(129, "hung up (SIGHUP)")]
+
+
+def test_sigterm_in_a_terminal_exits_143_and_says_so(tmp_path: Path) -> None:
+    code, after, log = _child(tmp_path, "cmd_transactions_show", ["admin", "transactions"], signal.SIGTERM,
+                              terminal=True)
+    assert code == 143, after
+    assert after.strip() == "terminated (SIGTERM): nothing changed (it only reads)"
+    assert _activity(log) == [(143, "terminated (SIGTERM)")]
+
+
+def test_without_a_terminal_a_signal_ends_it_as_before(tmp_path: Path) -> None:
+    code, err, log = _child(tmp_path, "cmd_transactions_show", ["admin", "transactions"], signal.SIGTERM,
+                            terminal=False)
+    assert code == -signal.SIGTERM and err == ""
+    assert _activity(log) == []
+
+
+def test_a_sighup_ignored_before_it_started_lets_it_finish(tmp_path: Path) -> None:
+    """A-S3 of batch A's review: a command shielded from hangups (``trap '' HUP``) ran to its end
+    before the batch, and does again: exit 0, its activity line that of a command that ended."""
+    code, after, log = _child(tmp_path, "cmd_transactions_show", ["admin", "transactions"], signal.SIGHUP,
+                              terminal=True, ignored=signal.SIGHUP, extra={"CHILD_SLEEP": "2"})
+    assert code == 0, after
+    assert after.strip() == "" and _activity(log) == []
+
+
+def test_a_second_sigterm_ends_a_command_stuck_in_its_ctrl_c_path(tmp_path: Path) -> None:
+    """A-S5 of batch A's review: the first SIGTERM is the command's Ctrl-C (it cleans up, here for
+    as long as a target that never answers); a second one ends the process at once."""
+    started = time.monotonic()
+    code, after, _ = _child(tmp_path, "cmd_transactions_show", ["admin", "transactions"], signal.SIGTERM,
+                            terminal=True, extra={"CHILD_STUBBORN": "1"}, then=signal.SIGTERM)
+    assert code == -signal.SIGTERM, after
+    assert "cleaning" in after and time.monotonic() - started < 20
+
+
+def test_run_keeps_the_default_for_sighup_and_its_own_stop_for_sigterm(tmp_path: Path) -> None:
+    """main installs nothing for run replicating: its own handler (stop_on_signals) takes SIGTERM
+    and SIGINT for a graceful stop, which this stub of it does not install."""
+    code, _, log = _child(tmp_path, "cmd_run", ["run"], signal.SIGHUP, terminal=True)
+    assert code == -signal.SIGHUP
+    assert _activity(log) == []

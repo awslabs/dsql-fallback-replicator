@@ -1,1 +1,29 @@
+DSQL Fallback Replicator
 Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+
+This product includes software developed by Amazon.com, Inc. and is licensed
+under the Apache License, Version 2.0 (see the LICENSE file).
+
+------------------------------------------------------------------------------
+Bundled data files
+------------------------------------------------------------------------------
+
+src/dsql_fallback_replicator/certs/ contains public CA certificate bundles,
+included so that database server certificates are verified by default:
+
+- rds-global-bundle.pem: the Amazon RDS global certificate bundle, published by
+  Amazon Web Services at https://truststore.pki.rds.amazonaws.com/
+- amazon-trust-roots.pem: Amazon Root CA 1 to 4 and Starfield Services Root CA
+  G2, published by Amazon Trust Services at https://www.amazontrust.com/repository/
+
+------------------------------------------------------------------------------
+Runtime dependencies
+------------------------------------------------------------------------------
+
+No third-party source code is included in this repository. The runtime
+dependencies listed in pyproject.toml (pinned in requirements.lock.txt) are
+installed from PyPI at install time, each under its own license. Among them,
+mysql-connector-python is licensed under the GNU General Public License,
+version 2, with the Universal FOSS Exception, version 1.0, and psycopg under
+the GNU Lesser General Public License, version 3. They are used unmodified and
+are not redistributed by this project.

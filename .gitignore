@@ -1,0 +1,22 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.hypothesis/
+dist/
+build/
+*.egg-info/
+# Written by the build hook (hatch_build.py) into the wheel and the sdist only, never into the tree
+/src/dsql_fallback_replicator/_build.py
+dev/.env
+
+# Local replicator configuration (account-specific)
+/config.yaml
+
+# End-to-end validation kit: account settings and the state of runs
+/bench/e2e/e2e.env
+/bench/e2e/.state/
+
+# Local logs (no project file writes here; tools sometimes do)
+logs/
+*.log

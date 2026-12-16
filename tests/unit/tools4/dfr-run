@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# dfr-tools 4
+# ./dfr-run NAME [--yes] [--local]: get dfr-NAME.sh, show it, ask, run it.
+set -euo pipefail
+say() { printf '%s\n' "$*" | fold -s -w 76 | sed 's/ *$//'; }
+cmd() { local w l=; for w; do if [[ $l ]] && ((${#l} + ${#w} > 73)); then
+  printf '%s \\\n' "$l"; l="      $w"; else l="${l:-   } $w"; fi; done; printf '%s\n' "$l"; }
+run() {
+  local name='' yes='' here='' a n=0 t='' own=() status=0 c='' e z=
+  for a; do
+    case $a in --yes) yes=1;; --local) here=1;; *) name=$a; ((++n));; esac
+  done
+  local form=${name%%-*} s=dfr-$name.sh f=./dfr-fetch
+  case $form in
+    prepare|setup) t="it creates what is not there: the Kinesis stream, the CDC role and stream, the host's base policy, (MySQL) the clone's parameter group";;
+    clone) t="it creates: the clone and its instance (they cost from now on), its own admin user secret, the host's target policy, a security group if the host cannot reach the clone; it pins cutover_at and writes the host's config.d/50-clone.yaml";;
+    stream) t="it creates: a new CDC stream; FAILED ones are listed, DELETE_FAILED=yes deletes them";;
+    teardown) t="it lists what it would delete, then asks you to type teardown";;
+  esac
+  [[ $n == 1 && $t && $name != */* ]] || { say $'\n'"usage: ./dfr-run NAME [--yes] [--local], which runs dfr-NAME.sh: prepare, clone, stream or teardown" >&2; exit 2; }
+  [[ $form != setup ]] || say $'\n'"note: ./dfr-run $name is now ./dfr-run ${name/setup/prepare}" >&2
+  cd "$(dirname "$0")"
+  unset DFR_TOOLS_ONLY
+  [[ $name != *-* ]] || f=./dfr-fetch-${name#*-}
+  again() { cmd cd \~/dfr-setup "&&" ${own[@]+"${own[@]}"} ./dfr-run "$name" "$@"; }
+  fetched() { local d; d=$(date -u -r "$s" +'%F %H:%M UTC'); echo "${d#"$(date -u +%F) "}"; }
+  whole() { [[ -e $s && "$(awk 'NF{l=$0}END{print l}' "$s")" == *'# dfr-end' ]]; }
+  trap 'echo; echo; say "stopped (Ctrl-C): nothing ran"; exit 130' INT
+  [[ $here ]] || DFR_RUN=1 "$f" "$form" || status=$?
+  if [[ $status == 3 ]]; then again >&2; exit 1
+  elif [[ $status != 0 ]]; then
+    { echo $'\nnothing ran'; ! whole || { say "to run the copy fetched at $(fetched) instead:"; again --local; }; } >&2
+    exit 1
+  fi
+  if ! whole; then
+    a="is not here"; [[ ! -e $s ]] || a="is incomplete"
+    say $'\n'"$s $a: nothing ran; to get it and run it:" >&2; again >&2; exit 1
+  fi
+  [[ -z $here ]] || { echo; say "dfr-run: $s, the copy fetched at $(fetched)"; }
+  sed -n '2s/^# //p' "$s" | fold -s -w 74 | sed 's/ *$//; s/^/# /'
+  [[ ! -t 1 || ${NO_COLOR-} ]] || e=$'\e[' z=$'\e[m'
+  echo $'\n'"${e:+${e}1m}the values it runs with (NAME=value before ./dfr-run changes one):$z"
+  local re='^([A-Z0-9_]+)="\$\{[A-Z0-9_]+:-(.*)\}"$' note=
+  while IFS= read -r a; do
+    n=${a%%=*} v=${a#*=} k=36 b=
+    if [[ $a =~ $re ]]; then
+      v=${BASH_REMATCH[2]}
+      if [[ ${!n-} ]]; then v=${!n} k=33 b=1; own+=("$n=$(printf %q "$v")")
+      elif [[ -z $v && $note ]]; then echo "  $note"; fi
+      if [[ $v == *\'* ]]; then v=$(printf %q "$v")
+      elif [[ -z $v || $v == *[!A-Za-z0-9_./:@%+,=-]* || :$v == *:=* ]]; then v="'$v'"; fi
+    fi
+    [[ $v != "''" && $v != \'\<*\>\' ]] || k=31
+    [[ $a == "#"* ]] || { c=$n$v; c=${c:58:1}
+      echo "  $n=${e:+$e${k}m}$v$z${b:+${c:+$'\n' }   (set by you)}"; }
+    note=; [[ $a != "# "* ]] || note=$a
+  done < <(awk '/^(if|exec) /{exit} f || /^REGION=/{f=1;print}' "$s" | sed 's/\\\(.\)/\1/g')
+  say $'\n'"$t"; echo
+  if [[ $form == teardown ]]; then
+    [[ -z $yes ]] || export TEARDOWN=yes
+  elif [[ -z $yes ]]; then
+    if [ ! -t 0 ]; then
+      echo "dry run: nothing ran"
+      say $'\n'"next: run $s, confirmed:"
+      again --yes ${here:+--local}
+      exit 2
+    fi
+    printf 'Type yes to run %s: ' "$s" >&2
+    read -r a || { a=; echo >&2; }
+    if [[ $a != yes ]]; then
+      echo $'\nnothing ran: yes was not typed'; say "to run this copy later (it is ~/dfr-setup/$s):"
+      again --local; exit 0
+    fi
+  fi
+  say "dfr-run: running $s (logged to ~/dfr-setup/$name.log)"; echo
+  trap - INT
+  DFR_COLOR=${z:+1} AWS_DEFAULT_OUTPUT=json bash "$s" 4>&2 2>&1 |
+    (trap '' INT; tee >(LC_ALL=C sed -u $'s/\e[^m]*m//g' 2>&1 >"$name.log") | cat) || status=$?
+  exit "$status"
+}
+run "$@"
