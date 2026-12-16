@@ -1105,7 +1105,7 @@ Before you start:
    script without running it, to read it first. A value of the script can be given on the run line
    (`cd ~/dfr-setup && CUTOVER_AT=2026-12-03T04:59:00Z ./dfr-run clone`), and `I=…` or `R=…` before it name another
    host or Region. A host outside Session Manager prints the script itself (`dfr setup > dfr-prepare.sh`), copied to
-   the admin shell. What each failure says, and what to do: the guide's
+   the admin shell. What the block or `./dfr-run` can print in place of a script, and what to do: the guide's
    [step 3](getting-started.md#step-3-create-the-aws-resources-admin-shell).
 
    The admin shell runs, with its admin permissions, scripts that the replicator host generates:

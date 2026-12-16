@@ -240,6 +240,12 @@ def test_the_titles_drop_their_lead_and_tags() -> None:
                                                                                 None)
     assert topics.title_of("5단계. 클론 만들기 (Create the clone) [admin shell]", korean=True) == (
         "클론 만들기", None, "Create the clone")
+    # A step only some configurations take names them after its title.
+    assert topics.title_of("Step 3b. Grant access to an existing database (only with `target.existing`)"
+                           " [admin shell]") == ("Grant access to an existing database", None, None)
+    assert topics.title_of("3b단계. 기존 데이터베이스에 접근 권한 주기 (Grant access to an existing database)"
+                           " (`target.existing`일 때만) [admin shell]", korean=True) == (
+        "기존 데이터베이스에 접근 권한 주기", None, "Grant access to an existing database")
     # A heading in a code block is no section.
     assert [s.title for s in topics.sections(["# A", "```", "# not one", "```", "## B"], topics.RUNBOOK)] == ["A", "B"]
 

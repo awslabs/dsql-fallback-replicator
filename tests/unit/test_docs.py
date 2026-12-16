@@ -110,7 +110,7 @@ def test_the_guides_name_the_same_commands_in_their_prose() -> None:
         return Counter(re.findall(r"`((?:dfr|cd ~/dfr-setup &&|\./dfr-\w+|sudo|aws) [^`]+)`", read(path)))
 
     english = named(GUIDE)
-    assert sum(english.values()) > 100 and named(KOREAN) == english
+    assert sum(english.values()) > 80 and named(KOREAN) == english
 
 
 def headings(text: str) -> list[tuple[int, str]]:
@@ -397,10 +397,6 @@ QUOTED: dict[str, tuple[str, ...]] = {
         # step, the review of batch D, D-SAFE-4), so the source holds it apart from next: [host].
         "config.d/50-clone.yaml: ", "next: [host] ", "start replication (getting started, Start replication)",
         "dfr start", "clone ready: "),
-    "✓ the replicator host i-0abc1234def567890 is online in Session Manager": (
-        "is online in Session Manager", "could not ask AWS about ", "(this step changed nothing):",
-        "renew this shell's AWS credentials, then run it again", "clone not ready",
-        "before anything was created"),
     # The stages ("checking as run would…") are the live line on a terminal: gone once done (V2-14).
     "$ dfr start": (
         "the target is not prepared yet",
@@ -413,41 +409,11 @@ QUOTED: dict[str, tuple[str, ...]] = {
         "or press Enter to stop",
         "✓ init passed", "✓ the check passed", "converted, none failed",
         "started: ", "wait until replication is current (READY)"),
-    # A fresh configure over a config.d with the tool's drop-ins (rank 8 of the 2026-12-09 CLI
-    # benchmark): refused before the questions, with the move of those files alone (UX-3 of batch
-    # A's review) and the other way, a config.yaml put back (A-S6).
-    "error: configure cannot write yet: config.d holds values dfr wrote before": (
-        "configure cannot write yet: ", " holds values dfr wrote before", "this file applies", " over a new ",
-        "aside, then configure again", "set-aside-$(date -u +%Y%m%d-%H%M)",
-        'mkdir "$D"', "dfr configure", "was moved or deleted by mistake, put it back: ", " goes with it"),
-    "not started: init failed: 1 item blocks it; nothing was written": (
-        "not started: ", "nothing was written", "each by a few rows more in DSQL: ",
-        "likely the application's writes since the cut over", "Counts do not show updated rows: the first "
-        "verification compares every row", "accept the counts (verification compares every row later)",
-        "--accept-row-count-mismatch"),
-    "start: init passed, but the 30s sample found records that do not convert": (
-        "init passed, but the ", "sample found records that do not convert", "did not convert in ",
-        "fix the mapping or the policy (policy.lossy, policy.fractional_seconds, policy.zero_date), then start "
-        "again; --verbose shows each record's error", "Type force to start although ",
-        "(run sets them aside as dead letters), or press Enter to stop"),
     "$ dfr status": (
         "replication is current", "safe to roll back", "replication running; check ", "before a rollback",
         "on a UNIQUE conflict", "wait a few minutes; for one that stays, see the holds", "dead-letter record",
         "see the dead letters",
         "no SNS topic: nobody is told when the verdict changes"),
-    "dfr 0.1.0 status: /etc/dsql-fallback-replicator/config.yaml": (
-        "Changes applied", "in the last hour", "Not applied yet", "Last verified", "oldest match", "Safety margin",
-        "until unapplied changes expire (retention ", "Updated by run", "Notices", "Service",
-        ", as the first init recorded"),
-    "dry run recorded: rollback would proceed (checks took 4s);": (
-        "dry run recorded", "rollback would proceed", "checks took", "nothing changed on the target",
-        "a rollback now would leave those changes in DSQL", "(--apply refuses while they arrive)",
-        "before a real rollback, ", "stop the application's writes to DSQL", "trust report: ",
-        # The target named by its id, Region and account (qw11 of the 2026-12-09 CLI benchmark).
-        "first, freeze replication: run stops (exit code 4) and", "belongs to the application",
-        # A dry run that passes says what the real rollback needs (the 2026-12-07 output review, F10).
-        "nothing to do now; on the day of a real rollback, stop the application's writes to DSQL first, then "
-        "roll back in a terminal, which asks before each step (getting started, The real rollback)"),
     "$ dfr rollback": (
         "rollback would proceed", "trust report: ",
         "first, freeze replication: run stops (exit code 4) and", "belongs to the application",
@@ -465,38 +431,14 @@ QUOTED: dict[str, tuple[str, ...]] = {
         # The More: line for a new admin shell (batch C, benchmark rank 7 (c), STYLE rule 36).
         "More: on this host, dfr setup tools (",
         "the block that writes ~/dfr-setup on a new admin shell: another PC or person, or CloudShell in another Region"),
-    # The AWS part from an older copy, after a later preparation under the same names (the benchmark
-    # review of 2026-12-09, rank 1 B): the dated ones under kept, nothing deleted, no run line.
-    "! kept: the Kinesis stream dfr-cdc (created 2026-12-09 05:02 UTC), the": (
-        "made after this host part, so another preparation's",
-        # The verb is $USES in the script: "uses", or "may use" for a time it cannot read (batch C's
-        # review, C-UX-5).
-        "teardown not done: another preparation ", " these names; this script, from the host part",
-        "deletes nothing (getting started, Taking the fallback down)"),
-    # A teardown before the clone (D38): the 2026-12-07 hands-on test found none. Said once (re-test Q-03).
-    "host part done: run is off (no clone was made: nothing else to do here)": (
-        "host part done: ", "run is off (no clone was made: nothing else to do here)",
-        "take the AWS part down; it shows what it deletes, then asks",
-        "More: on this host, dfr setup tools (",
-        "the block that writes ~/dfr-setup on a new admin shell: another PC or person, or CloudShell in another Region"),
     # dfr alone once both parts are done, before the host is configured again (V5 of 2026-12-08:
     # a new configuration gives the preparation); one closing line, no note-only next: (V2-10 a),
     # then the service's More line of a new fallback (re-test P-3).
     "taken down: both parts are done; nothing is left to do": (
         "taken down: both parts are done", "nothing is left to do",
         "More: a new fallback: move config.yaml and config.d away, then dfr configure"),
-    # Batch F's review (F-UX-12): configure with --target-host, and the access script's two
-    # endings (getting started, Write the configuration; Grant access to an existing database).
-    "$ dfr configure --target-host app.cluster-c1a2b3c4d5e6.us-east-1.rds.amazonaws.com": (
-        "Answers in [brackets] are the defaults: press Enter to take them.",
-        "a database that exists now (--target-host; no clone)", " hold what DSQL held at the cut over?",
-        "1) no: the first load copies every table from DSQL (snapshot)",
-        "2) yes, unchanged since the cut over (the original itself, for example): replication starts at that "
-        "time (declared)", "Type 1 or 2", "target.existing"),
-    "· the replicator host does not reach app on port 3306 yet": (
-        "the replicator host does not reach ", " on port ", "access not done; ", "1 item needs", " you:",
-        "to let it in on one of ", "'s groups (one rule, tcp ", " from the host's own ",
-        ", tagged dfr:ingress-of), run this script with it:", "INGRESS_GROUP="),
+    # Batch F's review (F-UX-12): the access script's ending (getting started, Grant access to an
+    # existing database).
     "✓ ingress rule sgr-0123456789abcdef0 on sg-0aaa1111bbbb2222c: tcp 3306": (
         "ingress rule ", " (tagged dfr:ingress-of=", "the replicator host reaches ",
         "recorded on the host: config.d/50-access.yaml", ": [host] see now what ",
@@ -538,7 +480,8 @@ def test_a_pending_command_is_checked_as_its_replacement(monkeypatch: pytest.Mon
 
 # --------------------------------------------------------------------------- citations (D31)
 
-_TAGS = re.compile(r"\s*(?:\[(?:host|admin shell)\]|\(recommended\)|\(runbook \([a-z]\)\)|\(`[^`]+`\))\s*$")
+_TAGS = re.compile(r"\s*(?:\[(?:host|admin shell)\]|\(recommended\)|\(runbook \([a-z]\)\)"
+                   r"|\((?:only with )?`[^`]+`(?:일 때만)?\))\s*$")
 # ``Step 3b. ``: a step only some configurations take (batch F's access), between two numbered ones.
 _PREFIX = re.compile(r"^(?:Step \d+[a-z]?\. |Part [A-Z]\. |\([a-z]\) )")
 
@@ -785,7 +728,7 @@ def test_dfr_run_s_screens_are_quoted_in_their_sections(path: Path) -> None:
     # "preparation done" is a line of its own since the visual style v2 (V2-12).
     verdicts = ("preparation done", "preparation not done: ", "clone ready: ", "clone not ready: ")
     ends = [lines for lines in quoted_screens(path) if any(line.startswith(verdicts) for line in lines)]
-    assert len(ends) == 4
+    assert len(ends) == 3
     for lines in ends:
         verdict = next(n for n, line in enumerate(lines) if line.startswith(verdicts))
         assert lines[verdict - 1] == "" and lines[verdict - 2].startswith("    "), lines

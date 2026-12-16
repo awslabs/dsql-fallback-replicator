@@ -76,9 +76,11 @@ CUTOFF = 0.6                            # difflib's own default: a title this cl
 INSTALL = Command("sudo sh ~/dfr/deploy/install.sh")
 
 _HEADING = re.compile(r"(#{1,6}) (.+)")
-# ``Step 3b. `` (``3b단계. ``): a step only some configurations take (batch F's access).
+# ``Step 3b. `` (``3b단계. ``): a step only some configurations take (batch F's access); its heading
+# names them, ``(only with `target.existing`)`` (``(`target.existing`일 때만)``), which is no part of its title.
 _LEAD = re.compile(r"^(?:Step \d+[a-z]?\. |Part [A-Z]\. |\((?P<letter>[a-z])\) |\d+[a-z]?단계\. |파트 [A-Z]\. )")
-_TAG = re.compile(r"\s*(?:\[(?:host|admin shell)\]|\(recommended\)|\(runbook \([a-z]\)\)|\(`[^`]+`\))\s*$")
+_TAG = re.compile(r"\s*(?:\[(?:host|admin shell)\]|\(recommended\)|\(runbook \([a-z]\)\)"
+                  r"|\((?:only with )?`[^`]+`(?:일 때만)?\))\s*$")
 # A Korean heading that keeps the English title the tool cites, in brackets after it (NS18).
 _ENGLISH = re.compile(r"^(?P<ko>.*\S)\s+\((?P<en>[A-Za-z][\x20-\x27\x2a-\x7e]*)\)$")
 _LETTER = re.compile(r"^(?:runbook,? )?\(?([a-z])\)?$")

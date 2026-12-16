@@ -105,8 +105,7 @@ It ends with the next step, `dfr configure`. From there, follow
 **[docs/getting-started.md](docs/getting-started.md#step-2-write-the-configuration-host)**
 ([한국어](docs/getting-started.ko.md)): the configuration from a few questions, the AWS
 resources (the admin shell gets each script from the host and runs it), the cut over day,
-day-to-day checks, the rollback and taking it down; each step says where to run it, what to run,
-what you should see and what to do if it fails. The [runbook](docs/runbook.md) is the reference:
+day-to-day checks, the rollback and taking it down. The [runbook](docs/runbook.md) is the reference:
 every `status` reason, recovery, upgrades, the continuous replica, IAM and database accounts, and
 the known limitations. [deploy/](deploy/) holds the install script, the `dfr` command and the
 systemd unit, and [examples/config.yaml](examples/config.yaml) explains every setting
