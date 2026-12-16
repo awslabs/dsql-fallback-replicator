@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-# The e2e kit: in the repository, not in the public release.
+# The e2e kit is not in the public repository; the tests that read it run only where it is.
 E2E = ROOT / "bench" / "e2e" / "provision.py"
 
 

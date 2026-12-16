@@ -11,7 +11,6 @@ from __future__ import annotations
 import copy
 import io
 import os
-import subprocess
 from pathlib import Path
 from typing import Any, Optional
 
@@ -29,7 +28,7 @@ from .conftest import _MINIMAL
 from .runnable_checks import DATA, problems
 
 ROOT = Path(__file__).resolve().parents[2]
-# The e2e kit: in the repository, not in the public release.
+# The e2e kit is not in the public repository; the tests that read it run only where it is.
 E2E = ROOT / "bench" / "e2e" / "provision.py"
 NEW, OLD = "dry_run_reminder_days", "drill_reminder_days"
 
@@ -241,8 +240,11 @@ def test_the_example_configuration_names_the_new_key() -> None:
 
 @pytest.mark.skipif(not E2E.is_file(), reason="the e2e kit is not part of the public release")
 def test_the_e2e_kit_names_no_drill_and_confirms_its_host_commands() -> None:
-    found = subprocess.run(["git", "grep", "-n", "drill", "--", "bench"], cwd=ROOT, capture_output=True, text=True)
-    assert found.returncode == 1 and found.stdout == "", found.stdout
+    # Read from disk, not with git grep: the kit is not tracked in the public repository.
+    found = [str(path.relative_to(ROOT)) for path in (ROOT / "bench").rglob("*")
+             if path.is_file() and not {"__pycache__", ".state"} & set(path.parts) and path.name != "e2e.env"
+             and "drill" in path.read_text(errors="ignore")]
+    assert found == [], found
     provision = E2E.read_text()
     assert "dfr init --confirm-migration-complete --yes " in provision and "dfr start --yes " in provision
     assert "systemctl enable --now" not in provision          # dfr start enables and starts the unit

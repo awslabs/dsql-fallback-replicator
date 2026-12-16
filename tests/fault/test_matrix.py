@@ -22,7 +22,6 @@ import pytest
 ROOT = Path(__file__).parents[2]
 FAULT_TESTS = Path(__file__).parent
 MATRIX = FAULT_TESTS / "fault_matrix.md"
-# The design notes: in the repository, not in the public release (.gitattributes export-ignore).
 REQUIREMENTS = ROOT / ".kiro" / "specs" / "dsql-fallback-replicator" / "requirements.md"
 ROW_LINE = re.compile(r"^\| A\d+ \|")
 ID_LINE = re.compile(r"^(A\d+): \S")

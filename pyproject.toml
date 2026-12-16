@@ -40,7 +40,7 @@ path = "src/dsql_fallback_replicator/__init__.py"
 packages = ["src/dsql_fallback_replicator"]
 
 [tool.hatch.build.targets.sdist]
-exclude = ["/.kiro", "/tools/release", "/.gitattributes"]
+exclude = ["/.kiro", "/tools/release", "/.gitattributes", "/bench/e2e", "/tests/unit/test_export_release.py", ".claude"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
