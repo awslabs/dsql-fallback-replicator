@@ -88,8 +88,22 @@ the changes flow ([runbook](docs/runbook.md#using-it-as-a-continuous-replica)).
 
 ## Getting started
 
-Follow **[docs/getting-started.md](docs/getting-started.md)** ([한국어](docs/getting-started.ko.md)):
-the installation on the host, the configuration from a few questions (`dfr configure`), the AWS
+On the host, clone the repository:
+
+```bash
+sudo dnf install -y git
+git clone https://github.com/awslabs/dsql-fallback-replicator.git ~/dfr
+```
+
+Then install (for an Aurora MySQL target, add `--with-mysql-client` for the MariaDB client):
+
+```bash
+sudo sh ~/dfr/deploy/install.sh
+```
+
+It ends with the next step, `dfr configure`. From there, follow
+**[docs/getting-started.md](docs/getting-started.md#step-2-write-the-configuration-host)**
+([한국어](docs/getting-started.ko.md)): the configuration from a few questions, the AWS
 resources (the admin shell gets each script from the host and runs it), the cut over day,
 day-to-day checks, the rollback and taking it down; each step says where to run it, what to run,
 what you should see and what to do if it fails. The [runbook](docs/runbook.md) is the reference:
