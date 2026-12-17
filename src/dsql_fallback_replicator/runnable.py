@@ -1134,8 +1134,8 @@ def new_shell_more(config: Optional[str] = None) -> str:
     shell would type it; batch C's review, C-UX-6) and what its block is for
     (``NEW_SHELL``). ``config``: another configuration than the service's (a rehearsal's), said as
     ``setup tools of <file>``, as the plain refusal's More line names the program with its file:
-    that command is longer than a line (the runbook's rehearsal gives it with its alias,
-    ``dfr-rehearsal setup tools``); under the rehearsal's context ``dfr --config NAME setup tools``
+    that command is longer than a line (the runbook's rehearsal starts each command with
+    ``dfr --config rehearsal``); under the rehearsal's context ``dfr --config NAME setup tools``
     (``shown``). Printed dim, wrapped at a hang of 6 (``output.prose_lines``)."""
     if in_context(config):
         return f"More: on this host, {shown('dfr setup tools')} ({NEW_SHELL})"

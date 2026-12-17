@@ -829,6 +829,20 @@ def test_error_code_takes_the_runbooks_codes_only() -> None:
     assert RUNBOOK_CODES == topics.codes(topics.read(str(RUNBOOK.parent))[topics.RUNBOOK])
 
 
+def test_a_code_table_row_is_one_short_line_for_one_code() -> None:
+    """The runbook rewrite (STYLE rule 40): ``dfr help <code>`` prints a code's row as one line,
+    as wide as it is written, so a row of a code table, and of Exit codes, has at most 280
+    characters. A code table's row names one code, so that ``dfr help`` prints the row it was
+    asked for and no other code's."""
+    from dsql_fallback_replicator.cli import topics
+
+    found = topics.tables(topics.read(str(RUNBOOK.parent))[topics.RUNBOOK])
+    assert {"Status reasons", "Why run does not start", "Exit codes"} <= {section.title for section, _ in found}
+    assert [row for _, rows in found for row in rows[2:] if len(row) > 280] == []
+    assert [row for section, rows in found if section.title != "Exit codes" for row in rows[2:]
+            if len(topics._row_codes(row)) != 1] == []
+
+
 def _takes_json(path: tuple[str, ...]) -> bool:
     """Whether ``dfr <path>`` takes ``--json``: a bare noun as its listing (``surface.rewrite``)."""
     from dsql_fallback_replicator.cli import surface

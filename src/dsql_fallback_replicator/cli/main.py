@@ -107,7 +107,7 @@ _YAML_WORD = re.compile(r"\S\.ya?ml\b", re.IGNORECASE)
 # dfr --help (S26): the read-only commands, then the changes of a normal day.
 READ_ONLY_HELP = ("status", "check", "logs", "config")
 # Its own group (the review of batch D, D-UX-6): a SQL shell reads by default, and does not enforce
-# it, as the runbook's class of it says (Access and sudo).
+# it, as the runbook's class of it says (Read-only and write commands; SQL shells).
 SHELL_HELP = ("shell",)
 CHANGE_HELP = ("start", "stop", "rollback")
 # dfr admin --help: the setup and maintenance commands as typed, with their registry leaf.
