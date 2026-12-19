@@ -18,7 +18,7 @@ import pytest
 import yaml
 
 from dsql_fallback_replicator.cli import admin_checkpoint, admin_dlq, admin_mapping
-from dsql_fallback_replicator.cli.output import is_copy_marker
+from dsql_fallback_replicator.cli.output import NO_TERMINAL, is_copy_marker
 from dsql_fallback_replicator.cli.prompt import Gate
 from dsql_fallback_replicator.config import ReplicatorConfig
 from dsql_fallback_replicator.errors import ConfigError, ReplicatorError
@@ -152,7 +152,8 @@ def test_checkpoint_show_and_reset(target: DbTarget) -> None:
                                           to_timestamp=None, yes=False, acknowledge_stream_replaced=False,
                                           verbose=True) == ExitCode.CONFIG_ERROR  # a write that only previewed exits 2 (the benchmark review, rank 10)
         text = preview.getvalue()
-        assert f"dry run: nothing changed; checkpoint reset would move {len(kinesis.shard_ids)} shards" in text
+        # Line 1 the dry run and why, the preview's verdict under it (the 2026-12-18 skeleton).
+        assert f"{NO_TERMINAL}\ncheckpoint reset would move {len(kinesis.shard_ids)} shards" in text
         assert "moves back to the oldest record Kinesis holds" in " ".join(text.split()), text
         assert "    dfr admin checkpoint reset --all --to oldest --yes" in text.splitlines()
         assert all(r.sequence_number for r in checkpoints(target).values())            # nothing moved
@@ -172,7 +173,8 @@ def test_checkpoint_show_and_reset(target: DbTarget) -> None:
 
         first = kinesis.shard_ids[0]
         text = reset(shards=[first], to="trim-horizon")
-        assert text.startswith("reset 1 shard: it starts at the oldest record Kinesis holds") and "admin resync" in text
+        assert text.startswith("done: 1 shard reset; it starts at the oldest record Kinesis holds\n")
+        assert "admin resync" in text
         # Noted with the reset, as replication had started: init keeps its pass over it (P0 still-open #21).
         note = reset_note(target)
         assert note is not None and note.started_before
@@ -190,7 +192,7 @@ def test_checkpoint_show_and_reset(target: DbTarget) -> None:
 
         recent = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
         text = reset(all_shards=True, to_timestamp=recent)
-        assert text.startswith("reset 2 shards: they start at ")
+        assert text.startswith("done: 2 shards reset; they start at ")
         assert {r.reset_position for r in checkpoints(target).values()} == {"at-timestamp"}
     finally:
         drop(target, schema)
@@ -211,8 +213,10 @@ def test_reset_acknowledges_a_replaced_stream(target: DbTarget) -> None:
             admin_checkpoint.run_reset(cfg, svc, out=io.StringIO(), acknowledge_stream_replaced=True,
                                        **{**options, "all_shards": False, "shards": [kinesis.shard_ids[0]]})
         out = io.StringIO()
-        admin_checkpoint.run_reset(cfg, svc, out=out, acknowledge_stream_replaced=True, **options)
-        assert "the current streams are recorded" in " ".join(out.getvalue().splitlines())
+        # With --verbose (the full rendering, which the record keeps): the streams recorded, and
+        # the reload after the start (the default screen's next: is its first step only).
+        admin_checkpoint.run_reset(cfg, svc, out=out, acknowledge_stream_replaced=True, verbose=True, **options)
+        assert "recorded the current streams" in " ".join(out.getvalue().split())
         # Both commands ask, so each is the last line of its block: one line each, the second under
         # then: (a command that asks is the last line of its copy block), and no markers.
         lines = out.getvalue().splitlines()
@@ -261,14 +265,14 @@ def test_replay_restores_lost_changes_and_never_overwrites_newer_ones(target: Db
                                            gate=Gate("preview"))
         assert code == 2, out.getvalue()
         assert " ".join(out.getvalue().split()).startswith(
-            "dry run: nothing changed; checkpoint replay would apply 3 records again"), out.getvalue()
+            f"{NO_TERMINAL} checkpoint replay would apply 3 records again"), out.getvalue()
         assert target_state(target, schema) == {1: 11, 3: 30}                  # id 2 still missing
         # In a terminal, declined: nothing applied either.
         out = io.StringIO()
         code = admin_checkpoint.run_replay(cfg, svc, shard=shard, from_seq=first.sequence_number,
                                            to_seq=last.sequence_number, table=None, pk=[], since=None, out=out,
                                            gate=Gate("ask", io.StringIO("no\n"), out))
-        assert code == ExitCode.OK and out.getvalue().endswith("nothing changed: yes was not typed\n")
+        assert code == ExitCode.OK and 'cancelled: nothing changed (got "no", not yes)\n' in out.getvalue()
         assert target_state(target, schema) == {1: 11, 3: 30}
         out = io.StringIO()
         code = admin_checkpoint.run_replay(cfg, svc, shard=shard, from_seq=first.sequence_number,
@@ -364,14 +368,14 @@ def test_dlq_list_replay_and_purge(target: DbTarget) -> None:
         out = io.StringIO()
         assert admin_dlq.run_replay(cfg, svc, ids=[], replay_all=True, out=out,
                                     stdin=io.StringIO()) == ExitCode.CONFIG_ERROR  # a write that only previewed exits 2 (the benchmark review, rank 10)
-        assert out.getvalue().startswith("dry run: nothing changed; dlq replay would apply 2 pending dead letters")
+        assert out.getvalue().startswith(f"{NO_TERMINAL}\ndlq replay would apply 2 pending dead letters")
         assert out.getvalue().endswith("    dfr admin dlq replay --all --yes\n")
         assert scalar(target, f"SELECT count(*) FROM {meta(target, 'dlq')} WHERE status = 'replayed'") == 0
         out = io.StringIO()
         assert admin_dlq.run_replay(cfg, svc, ids=[], replay_all=True, out=out, yes=True) == ExitCode.OK
         text = out.getvalue()
         joined = " ".join(text.split())                                    # wrapped at 76 (S27)
-        assert joined.startswith("dlq replay done: 1 applied · 1 skipped (a newer change is applied)")
+        assert joined.startswith("done: 1 applied · 1 skipped (a newer change is applied)")
         assert f"  ✓ #{ids[0]}  {schema}.orders  applied" in text
         assert f"✓ #{ids[1]} {schema}.orders skipped: a newer change of this key is already applied" in joined
         assert target_state(target, schema) == {1: 5000, 2: 8, 3: 3}
@@ -381,12 +385,12 @@ def test_dlq_list_replay_and_purge(target: DbTarget) -> None:
         assert admin_dlq.run_purge(cfg, svc, ids=[], purge_all=False, replayed=True, yes=False, out=preview,
                                    stdin=io.StringIO()) == ExitCode.CONFIG_ERROR  # previewed: exit 2 (rank 10)
         assert " ".join(preview.getvalue().split()) == (
-            f"dry run: nothing changed; dlq purge would delete 2 replayed dead letters (ids {ids[0]}, {ids[1]}) "
-            "next: delete them, confirmed: dfr admin dlq purge --replayed --yes")
+            f"{NO_TERMINAL} dlq purge would delete 2 replayed dead letters (ids {ids[0]}, {ids[1]}) "
+            "next: [host] delete them: dfr admin dlq purge --replayed --yes")       # the offer alone: a dry run (G06)
         assert scalar(target, f"SELECT count(*) FROM {meta(target, 'dlq')}") == 2       # nothing deleted
         out = io.StringIO()
         admin_dlq.run_purge(cfg, svc, ids=[], purge_all=False, replayed=True, yes=True, out=out)
-        assert out.getvalue() == "deleted 2 dead letters: 2 replayed, none pending\n"
+        assert out.getvalue() == "done: 2 dead letters deleted (2 replayed, none pending)\n"
     finally:
         drop(target, schema)
 
@@ -411,8 +415,10 @@ def test_mapping_show_refresh_and_export(target: DbTarget) -> None:
         assert "row key" in out.getvalue() and f"{schema}.orders →" not in out.getvalue()
         out = io.StringIO()
         admin_mapping.run_show(cfg, svc, table=None, out=out)             # nothing needs a look: no table listed
-        assert f"{schema}.orders" not in out.getvalue() and out.getvalue().splitlines()[-1].startswith(
-            "More: dfr status --tables --verbose (")
+        # The way to every table is the screen's one next: (no More: line, the 2026-12-18 redesign).
+        assert f"{schema}.orders" not in out.getvalue() and out.getvalue().splitlines()[-3:] == [
+            "", "next: [host] see every table:", "    dfr status --tables --verbose"]
+        assert "More:" not in out.getvalue()
 
         # A new DSQL table without a target table, then a column on both sides.
         standin = dsql_of(schema)()
@@ -438,7 +444,7 @@ def test_mapping_show_refresh_and_export(target: DbTarget) -> None:
         out = io.StringIO()
         assert admin_mapping.run_refresh(cfg, svc, out=out, gate=Gate("preview")) == 2
         assert " ".join(out.getvalue().split()).startswith(
-            "dry run: nothing changed; mapping refresh would cache the catalogs: 1 table changed"), out.getvalue()
+            f"{NO_TERMINAL} mapping refresh would cache the catalogs: 1 table changed"), out.getvalue()
         assert "    dfr admin mapping refresh --yes" in out.getvalue().splitlines()
         cached_after, request_after = stored()
         assert cached_after is not None and cached_before is not None
@@ -447,7 +453,9 @@ def test_mapping_show_refresh_and_export(target: DbTarget) -> None:
         # In a terminal, declined: the same.
         out = io.StringIO()
         assert admin_mapping.run_refresh(cfg, svc, out=out, gate=Gate("ask", io.StringIO("\n"), out)) == 0
-        assert out.getvalue().endswith("nothing changed: yes was not typed\n") and stored()[0].taken_at == \
+        assert out.getvalue().endswith("cancelled: nothing changed (got an empty line, not yes)\n\n"
+                                       "next: [host] to go ahead after all, run it again:\n"
+                                       "    dfr admin mapping refresh\n") and stored()[0].taken_at == \
             cached_before.taken_at
         out = io.StringIO()
         admin_mapping.run_refresh(cfg, svc, out=out, verbose=True)
@@ -455,7 +463,7 @@ def test_mapping_show_refresh_and_export(target: DbTarget) -> None:
         assert f"dsql {schema}.orders: column extra added (int4)" in text and f"dsql {schema}.events: table added" in text
         joined = " ".join(line.strip() for line in text.splitlines())
         assert "new → unmapped-new: a new DSQL table the target does not have; a rollback loses its rows" in joined
-        assert text.startswith("mapping refresh: 1 table changed; run reads it when it starts"), text
+        assert text.startswith("done: 1 table changed; run reads it when it starts"), text
         # It asks run to take the new mapping (D42): run's status job answers the request.
         db = open_db(target)
         try:
@@ -466,7 +474,10 @@ def test_mapping_show_refresh_and_export(target: DbTarget) -> None:
         sql(target, f"CREATE TABLE {q(target, schema, 'events')} (id BIGINT PRIMARY KEY, body TEXT)")
         out = io.StringIO()
         admin_mapping.run_refresh(cfg, svc, out=out)
-        assert "unmapped-new → ok" in out.getvalue()               # ok, or ok-with-warnings
+        # One row per table and next: its copy (the 2026-12-18 skeleton); the class change
+        # (unmapped-new → ok, or ok-with-warnings) is the full rendering's.
+        assert (f"! {schema}.events: its rows written before now are not on the target"
+                in " ".join(out.getvalue().split())), out.getvalue()
         assert f"    dfr admin resync --tables {schema}.events" in out.getvalue().splitlines()     # it asks (S4)
         db = open_db(target)
         try:

@@ -114,8 +114,9 @@ class Sentinel:
         raise SentinelError(
             "run is suppressed after repeated fatal errors",
             why=f"{detail} (sentinel {self.sentinel_path})",
-            action="the log has the error" + ("" if since else " (from the time above on)")
-                   + "; fix it, then let systemd start run again",
+            # One line under its tag (the 2026-12-18 skeleton): the log is the first step; the start
+            # after the fix is the next one (then:, in the full rendering and the notice).
+            action="see the error in the log, then fix it",
             commands=(logs_command(since=since), *start_commands()),
         )
 

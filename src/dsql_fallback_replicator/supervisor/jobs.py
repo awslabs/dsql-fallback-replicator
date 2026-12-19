@@ -56,7 +56,7 @@ from ..meta import (
     snapshot_progress,
     trust,
 )
-from ..cli.output import command_lines, when
+from ..cli.output import command_lines, unglued, when
 from ..runnable import rebuild_after_stream_replaced, run_command
 from ..sentinel import STATE_DIR_ENV, SYSTEMD_STATE_ENV, instance_name
 from ..source import retention as retention_mod
@@ -689,9 +689,11 @@ def notice_lines(assessment: Assessment, doc: dict[str, Any], *, existing: Optio
     lines: list[str] = []
     for reason in assessment.reasons:
         lines.append(f"- {reason.message} [{reason.code}]")
-        lines += command_lines(action_for(reason.code, doc, existing=existing),
-                               commands_for(reason.code, doc, existing=existing), here="host",
-                               label="next:", label_indent=2, width=None, then_label="then:", markers=False)
+        # Unwrapped (width None), a label's inner-colon glue is no space yet: made one here.
+        lines += [unglued(line) for line in command_lines(action_for(reason.code, doc, existing=existing),
+                                                          commands_for(reason.code, doc, existing=existing),
+                                                          here="host", label="next:", label_indent=2, width=None,
+                                                          then_label="then:", markers=False)]
     return lines
 
 

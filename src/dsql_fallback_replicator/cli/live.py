@@ -94,11 +94,16 @@ class Live:
 
     # ------------------------------------------------------------------ the line
 
-    def show(self, what: str) -> None:
-        """The step now running: ``checking DSQL…`` shows as ``  ◌ checking DSQL, 4s``."""
+    def show(self, what: str, *, keep_clock: bool = False) -> None:
+        """The step now running: ``checking DSQL…`` shows as ``  ◌ checking DSQL, 4s``.
+        ``keep_clock``: the same stage goes on under this label (dfr start's two children, one
+        ``checking the clone and DSQL`` stage: G06), its clock not started again; the first show
+        of a step starts it anyway."""
         with self._lock:
+            kept = keep_clock and self.what is not None
             self.what = what.strip().removesuffix("…").rstrip()
-            self.since = self.clock()
+            if not kept:
+                self.since = self.clock()
             self._draw()
         if self._thread is None:
             self._stop.clear()

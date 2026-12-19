@@ -84,7 +84,7 @@ def test_a_resync_waits_for_run_to_take_a_new_column_and_later_changes_keep_it(
         snap_code, text = result["snapshot"]
         assert snap_code == ExitCode.OK, text
         assert text.startswith(f"waiting for run to take the new mapping of {table} (asked at "), text
-        assert "resync done: 1 table equals DSQL as of its read" in text
+        assert "done: 1 table equals DSQL as of its read" in text
         assert extra_state(target, schema) == {1: "e1", 3: "e3", 4: "late"}
         assert '"msg": "mapping refresh request answered"' in logs
     finally:

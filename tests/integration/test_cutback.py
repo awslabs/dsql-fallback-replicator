@@ -16,6 +16,7 @@ from typing import Any, Optional
 
 import pytest
 
+from dsql_fallback_replicator import activity
 from dsql_fallback_replicator.cli.admin_meta import named_target, run_drop, run_reset, run_unfreeze
 from dsql_fallback_replicator.cli.cutback_cmd import CutbackOptions, run_cutback
 from dsql_fallback_replicator.cli.init_cmd import InitOptions, run_init
@@ -198,15 +199,17 @@ def test_dry_run_reports_and_changes_nothing(cut: Cut) -> None:
     if cut.target.engine == "aurora-postgresql":
         assert cut.scalar("SELECT last_value FROM {s}.orders_id_seq") == 1
     code, text = cut.text()
-    # The plan names the target (qw11 of the 2026-12-09 CLI benchmark): a local address alone.
-    assert "plan:\n" in text and (f"· first, freeze replication: run stops (exit code 4) and "
-                                  f"{named_target(cut.cfg())} belongs to the application") in " ".join(text.split())
-    # t.yaml is not the service's configuration: the screen names it first (a rehearsal's, R1).
-    assert text.startswith("dfr 0.1.0 rollback: t.yaml\n"
-                           "dry run recorded: rollback would refuse: 2 checks fail")
-    assert "    dfr start\n" in text and "    dfr verify --tables " in text      # the lag's and verified's
+    # G10-01: line 1 counts the failing checks (the lag's and verified's), one ✗ row each, and
+    # one next: (the first row's step); no title line.
+    assert text.startswith("dry run: a rollback now would be refused (2 checks fail)\n  ✗ ")
+    assert "plan:" not in text and "    dfr start\n" in text
+    assert any(c.startswith("dfr verify --tables ") for check in doc["checks"] for c in check["commands"])
     code, text = cut.text(verbose=True)
     assert "trust report:\n" in text and f"  {cut.s}.customers " in text
+    # The plan names the target (qw11 of the 2026-12-09 CLI benchmark): a local address alone; in
+    # the full rendering (the log, --verbose).
+    assert "plan:\n" in text and (f"· first, freeze replication: run stops (exit code 4) and "
+                                  f"{named_target(cut.cfg())} belongs to the application") in " ".join(text.split())
 
 
 def test_apply_refuses_then_force_freezes_and_advances_generators(cut: Cut) -> None:
@@ -252,8 +255,9 @@ def test_apply_refuses_then_force_freezes_and_advances_generators(cut: Cut) -> N
     assert cut.lease_state().frozen_at == state.frozen_at and cut.log_kinds() == [("apply", True)]
     code, text = cut.text()
     assert code == ExitCode.OK
-    assert text.splitlines()[1].startswith("rollback completed at ")
-    assert "(reason: incident week 44); replication is frozen" in " ".join(text.split())
+    assert text.splitlines()[0].startswith("nothing to do: the rollback finished at ")
+    _, text = cut.text(verbose=True)
+    assert "  reason  incident week 44" in text.splitlines()
     # Nothing is left to rehearse on a frozen target: the dry run says so and records nothing.
     code, doc = cut.cutback("dry-run")
     assert code == ExitCode.OK and doc["recorded"] is False and cut.log_kinds() == [("apply", True)]
@@ -356,14 +360,15 @@ def test_a_dry_run_writes_its_row_and_nothing_else(cut: Cut, monkeypatch: pytest
         code = run_cutback(cut.cfg(), cut.services(), config_label="t.yaml", out=out, stdin=stdin,
                            options=CutbackOptions(mode=mode))  # type: ignore[arg-type]
         assert code == ExitCode.RUNTIME_ERROR and "Type " not in out.getvalue(), out.getvalue()
-        assert out.getvalue().startswith("dfr 0.1.0 rollback: t.yaml\ndry run recorded: ")
+        assert out.getvalue().startswith("dry run: a rollback now would be refused (")
     assert cut.log_kinds() == [("dry_run", True), ("dry_run", True)]
     assert _state(cut) == before and cut.lease_state().frozen_at is None
     # The rollback itself in a terminal, declined at force (run is not running): no row.
     out = _Terminal()
-    code = run_cutback(cut.cfg(), cut.services(), config_label="t.yaml", out=out, stdin=_Terminal("\n"),
+    code = run_cutback(cut.cfg(), cut.services(), config_label="t.yaml", out=out, stdin=_Terminal("test\n\n"),
                        options=CutbackOptions())
-    assert code == ExitCode.RUNTIME_ERROR and "nothing changed: force was not typed" in out.getvalue()
+    assert code == ExitCode.RUNTIME_ERROR
+    assert "cancelled: nothing changed (got an empty line, not force)" in out.getvalue()
     assert cut.log_kinds() == [("dry_run", True), ("dry_run", True)] and _state(cut) == before
 
 
@@ -664,7 +669,8 @@ def test_unfreeze_needs_yes_and_records_it(cut: Cut) -> None:
     assert run_unfreeze(cut.cfg(), cut.services(), yes=False, out=out,
                         stdin=io.StringIO()) == ExitCode.CONFIG_ERROR  # a write that only previewed exits 2 (the benchmark review, rank 10)
     assert "do not resume replication" in out.getvalue() and "load every table from DSQL again" in out.getvalue()
-    assert "dry run: nothing changed; admin state unfreeze would lift the freeze" in out.getvalue()
+    assert "dry run: nothing changed (no terminal to ask in)\nadmin state unfreeze would lift the freeze" \
+        in out.getvalue()
     assert cut.lease_state().frozen_at is not None
     # Dropping _dfr_meta takes the freeze record with it: --yes (and --force, which is about
     # trigger definitions) is not enough on a frozen target (D95).
@@ -675,7 +681,7 @@ def test_unfreeze_needs_yes_and_records_it(cut: Cut) -> None:
     assert cut.lease_state().frozen_at is not None
     out = io.StringIO()
     assert run_unfreeze(cut.cfg(), cut.services(), yes=True, out=out, reason="DSQL is back") == ExitCode.OK
-    assert "unfrozen: replication may resume only after a resync from DSQL" in out.getvalue()
+    assert "done: unfrozen; replication may resume only after a resync from DSQL\n" in out.getvalue()
     assert cut.lease_state().frozen_at is None
     assert cut.log_kinds() == [("apply", True), ("unfreeze", True)]
     db = open_db(cut.target)
@@ -689,7 +695,7 @@ def test_unfreeze_needs_yes_and_records_it(cut: Cut) -> None:
     assert f"      baseline.cutover_at={at}\n" in out.getvalue()
     out = io.StringIO()
     assert run_unfreeze(cut.cfg(), cut.services(), yes=True, out=out, reason="again") == ExitCode.OK
-    assert "not frozen; nothing changed" in out.getvalue()
+    assert out.getvalue() == "nothing to do: replication is not frozen\n"
 
 
 def _check(cut: Cut, cfg: Any) -> dict[str, Any]:
@@ -751,14 +757,15 @@ def test_reset_keeps_saved_objects_and_the_cutback_log(cut: Cut) -> None:
     assert run_reset(cut.cfg(), cut.services(), yes=False, out=out,
                      stdin=io.StringIO()) == ExitCode.CONFIG_ERROR  # a write that only previewed exits 2 (the benchmark review, rank 10)
     preview = " ".join(out.getvalue().split())
-    assert preview.startswith("dry run: nothing changed; admin state reset would empty the replication state")
+    assert preview.startswith("dry run: nothing changed (no terminal to ask in) admin state reset would empty the "
+                              "replication state")
     assert "the next init is a first init" in preview and "kept: saved trigger definitions" in preview
-    assert preview.endswith("next: empty it, confirmed: dfr admin state reset --yes")
+    assert preview.endswith("next: [host] empty it: dfr admin state reset --yes")   # the offer alone: a dry run (G06)
     assert ("no pending dead letters, held records or incomplete transactions to lose" in preview
             or "deleted for good:" in preview)
     out = io.StringIO()
     assert run_reset(cut.cfg(), cut.services(), yes=True, out=out) == ExitCode.OK
-    assert out.getvalue().startswith("reset: the replication state is empty")
+    assert out.getvalue().startswith("done: the replication state is empty\n")
     db = open_db(cut.target)
     try:
         def count(table: str) -> int:
@@ -777,8 +784,19 @@ def test_drop_on_a_frozen_target_needs_drop_freeze_and_is_one_step(cut: Cut) -> 
     unfrozen with its checkpoints and a passed init (D95)."""
     assert cut.cutback("apply", force=True)[0] == ExitCode.OK
     out = io.StringIO()
+    activity.kept_text()                                    # what an earlier test kept
     assert run_drop(cut.cfg(), cut.services(), yes=True, force=False, drop_freeze=True, out=out) == ExitCode.OK
-    assert out.getvalue().endswith("_dfr_meta dropped (with the freeze record)\n")
+    # Line 1 says what went (the 2026-12-18 skeleton); the record keeps each thing, one line each.
+    # The DSQL canary's schema, left to the DSQL admin role (source.database_role is not admin), is
+    # the one next:.
+    assert out.getvalue().endswith("\ndone: _dfr_meta dropped (with the freeze record)\n\n"
+                                   "next: [admin shell] as admin in DSQL, run each statement on its own:\n"
+                                   "    DROP SCHEMA dfr;\n")
+    kept = activity.kept_text()                             # the full rendering (decision 1)
+    assert kept.startswith("done: _dfr_meta dropped (with the freeze record)\n"
+                           "the DSQL canary is left to the DSQL admin role (source.database_role is\n")
+    assert kept.endswith("\n_dfr_meta dropped (with the freeze record)\n\nnext: [admin shell] as admin in DSQL, "
+                         "run each statement on its own:\n    DROP SCHEMA dfr;\n")
     db = open_db(cut.target)
     try:
         assert schema.schema_version(db) == 0
@@ -809,12 +827,16 @@ def test_drop_refuses_unrestored_triggers_and_while_run_holds_the_lease(cut: Cut
         db.close()
     with pytest.raises(ReplicatorError, match="was never restored"):
         run_drop(cut.cfg(), cut.services(), yes=True, force=False, out=out)
+    activity.kept_text()                                    # what the refusals kept
     assert run_drop(cut.cfg(), cut.services(), yes=True, force=True, out=out) == ExitCode.OK
+    kept = activity.kept_text()
     db = open_db(cut.target)
     try:
         assert schema.schema_version(db) == 0
         db.rollback()
     finally:
         db.close()
-    assert "_dfr_meta dropped (with 1 unrestored trigger definition)" in out.getvalue()
+    # The record has each thing the drop did; line 1 says it whole when it fits on one line.
+    assert "\n_dfr_meta dropped (with 1 unrestored trigger definition)\n" in kept
+    assert "done: _dfr_meta " in out.getvalue()
     assert run_drop(cut.cfg(), cut.services(), yes=True, force=False, out=io.StringIO()) == ExitCode.OK

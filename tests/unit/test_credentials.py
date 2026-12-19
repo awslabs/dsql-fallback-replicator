@@ -75,3 +75,25 @@ def test_a_standby_refused_the_lease_and_config_errors_are_not_crashes() -> None
     assert not _counts_as_crash(LeaseHeldError("another replicator holds the lease"))
     assert not _counts_as_crash(ConfigError("init has not passed on this target"))
     assert _counts_as_crash(ReplicatorError("something else"))
+
+
+def test_the_wrappers_file_is_next_s_one_line_and_the_rest_is_the_why() -> None:
+    """A variable the wrapper's file does not set (the installed file): next:'s label names the
+    file on one line with ``next: [host] `` (the 2026-12-18 skeleton); how set-password writes it
+    and who reads it is the why's last line, which --verbose and the record show."""
+    from dsql_fallback_replicator.cli.output import format_error
+    from dsql_fallback_replicator.envfile import DEFAULT_ENV_FILE, ENV_FILE_ENV
+    from dsql_fallback_replicator.target.credentials import WRAPPER_READS
+
+    creds = CredentialsConfig(username="dfr_run", password_env="DFR_RUN_PASSWORD")
+    with pytest.raises(ConfigError) as caught:
+        CredentialResolver(environ={ENV_FILE_ENV: DEFAULT_ENV_FILE}).resolve(creds, host="h", port=5432,
+                                                                              region="ap-northeast-2")
+    err = caught.value
+    assert err.action == f"put it in {DEFAULT_ENV_FILE}"
+    assert format_error(err).splitlines() == [
+        "error: environment variable DFR_RUN_PASSWORD is not set", "",
+        f"next: [host] put it in {DEFAULT_ENV_FILE}:",
+        "    dfr config set-password DFR_RUN_PASSWORD"]
+    full = format_error(err, verbose=True)
+    assert WRAPPER_READS in " ".join(full.split()) and max(map(len, full.splitlines())) <= 76

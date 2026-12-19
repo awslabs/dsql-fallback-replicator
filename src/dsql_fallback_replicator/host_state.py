@@ -85,16 +85,23 @@ the other commands use:
 - ``alone(config_path)``: ``dfr`` alone, or the program with a rehearsal's file.
 - ``preparation_missing``, ``with_tools`` and ``see_next_step`` build ``before_clone``'s errors
   from dfr's answer (``next_cmd`` calls them; another command uses ``before_clone``).
-- The words: ``NOT_YET``; before the clone ``NO_CLONE``, ``NO_TARGET``, ``NO_CLONE_STATE``,
-  ``NO_CLONE_ITEM``, ``NO_CLONE_WHY``, ``NO_CLONE_ACTION``; before the AWS preparation
-  ``AWS_NOT_DONE``, ``AWS_NOT_DONE_WHY``, ``CDC_NOT_ACTIVE_WHY``, ``AWS_BLOCK_NOTE``,
-  ``AWS_RUN_NOTE``, ``NEXT_STEP_NOTE``; a teardown's record ``TEARDOWN_STATE``,
+- The words (line 1 of the 2026-12-18 redesign: ``not yet: <what is missing>``; next:'s labels
+  without citations or reassurance): ``NOT_YET``; before the clone ``NO_CLONE``, ``NO_TARGET``,
+  ``NO_CLONE_STATE``, ``NO_CLONE_ITEM``, ``NO_CLONE_WHY``, ``NO_CLONE_ACTION``; before the AWS
+  preparation ``AWS_NOT_DONE``, ``AWS_NOT_COMPLETE`` (after one ran, with its fact as a ✗ row:
+  ``NotYet.rows``), ``AWS_NOT_DONE_WHY``, ``CDC_NOT_ACTIVE_WHY``, ``AWS_BLOCK_NOTE``,
+  ``AWS_RUN_NOTE``, ``AWS_AGAIN_NOTE``, ``NEXT_STEP_NOTE``; the admin shell's old tools
+  ``TOOLS_FACT``; a teardown's record ``TEARDOWN_STATE``,
   ``TEARDOWN_REASON``, ``TEARDOWN_WHY``, ``TEARDOWN_NOTE``; after the clone ``NOT_STARTED``,
   ``NOT_STARTED_TARGET``, ``NOT_STARTED_REASON``, ``START_ACTION``, ``OLDER_VERSION``,
   ``OLDER_ACTION``, ``REHEARSAL_ACTION``, ``REHEARSAL_OLDER_ACTION``, ``RECORDED_STATE``,
   ``RECORDED_NOTE``; before the access ``NO_ACCESS``, ``NO_ACCESS_STATE``, ``NO_ACCESS_ITEM``,
-  ``NO_ACCESS_WHY``, ``NO_ACCESS_ACTION``, ``NO_ACCESS_ALONE``. ``cannot_run_yet`` and
+  ``NO_ACCESS_WHY``, ``NO_ACCESS_ACTION``, ``NO_ACCESS_ALONE``; a taken-down host's new fallback
+  ``NEW_FALLBACK_NOTE`` with ``move_away_commands`` (canonical 1). ``cannot_run_yet`` and
   ``would_not_yet`` make the verdicts of a reason.
+- ``start_deadline`` and ``start_label``: the first start's Kinesis deadline and next:'s label
+  (``start replication before 2026-12-25 02:47 UTC``), one helper for dfr, check, status, verify
+  and the clone's end (G06, G07, G08).
 """
 
 from __future__ import annotations
@@ -107,7 +114,7 @@ import pwd
 import stat
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional, Union
 
@@ -411,70 +418,136 @@ def _locked(what: str) -> ReplicatorError:
 # --------------------------------------------------------------------------- not yet (STYLE rule 1)
 
 NOT_YET = "not yet"
-# The error's first words; a command may add a tail of its own (``no clone yet: nothing to drop``).
+# The AWS part's next: label between a teardown's two parts: bare dfr's (next_cmd, G11-04) and the
+# host part's end (teardown_cmd, G11-03) read this one constant, so the two screens say it alike.
+AWS_PART_NOTE = "delete the AWS resources"
+# The verdicts' reason (``run would not start yet: no clone yet``); a command may give its error
+# words of its own (``no clone yet: nothing to drop``).
 NO_CLONE = "no clone yet"
-NO_TARGET = f"{NO_CLONE}: no target to connect to"
-# status's words after UNAVAILABLE (exit 3 stays: the verdict words and their codes do).
-NO_CLONE_STATE = f"{NOT_YET}: no clone (it is made on the cut over day)"
-# The item's text, under the label ``prepared`` (S15) with ``[no_clone]``.
+# Line 1 of every screen before the clone (the 2026-12-18 redesign, G02/G05: one wording per
+# state), and status's words after UNAVAILABLE (exit 3 stays: the verdict words and their codes do).
+# The day is said once, here; the condition once, on next: (NO_CLONE_ACTION).
+NO_CLONE_STATE = f"{NOT_YET}: no clone until the cut over day"
+# The error of a command that needs the target before the clone: the same line 1 (G08-verify-no-clone,
+# G12-15-target-before-clone); a rehearsal's is REHEARSAL_NO_CLONE_STATE.
+NO_TARGET = NO_CLONE_STATE
+# The item's text, under the label ``prepared`` (S15) with ``[no_clone]`` (--verbose, the record).
 NO_CLONE_ITEM = ("not made yet: the clone's script makes it on the cut over day; the target's checks "
                  "wait for it")
-# The why's first line: what makes the clone (status's second line, the error's why).
+# The why's first line: what makes the clone (--verbose, the record, the error's why).
 NO_CLONE_WHY = "the clone's script makes it and tells this host its endpoint"
-# The remedy everywhere: a verb first, the guide's section whole (output.glued keeps it on one line).
-# No "on the cut over day": the state's words above it say when (V2-01, V2-10 c: a note of 2 lines).
-NO_CLONE_ACTION = "create the clone once the migration's replication has stopped (getting started, Create the clone)"
+# next:'s label everywhere before the clone: the precondition opens it, no citation (conventions
+# §3); the command's place gives the [admin shell] tag.
+NO_CLONE_ACTION = "once the migration's replication has stopped"
 # A rehearsal's (a configuration other than the service's): its clone comes before the cut over,
 # once the CDC stream is ACTIVE, while the forward CDC still runs (the review of batch D, D-UX-1).
-REHEARSAL_NO_CLONE_STATE = f"{NOT_YET}: no rehearsal clone (it is made once the CDC stream is ACTIVE)"
-REHEARSAL_NO_CLONE_ACTION = ("create the rehearsal clone, once the CDC stream is ACTIVE (runbook, Rehearsal before "
-                             "the cut over)")
-# Before the access (batch F, target.existing, NC-31): the access script (getting started, Grant
-# access to an existing database) has not granted the host's access, or the host did not reach the
-# database when it ended. The verdicts' reason, status's words, the item (its database), the why,
-# the remedy (its command is the admin shell's: ``[admin shell]`` is the command's tag) and dfr's.
+REHEARSAL_NO_CLONE_STATE = f"{NOT_YET}: no rehearsal clone until the CDC stream is ACTIVE"
+REHEARSAL_NO_CLONE_ACTION = "once the CDC stream is ACTIVE"
+# Before the access (batch F, target.existing, NC-31): the access script has not granted the
+# host's access, or the host did not reach the database when it ended. The verdicts' reason,
+# status's and dfr's line 1, the item (its database), the why, and next:'s label (its command is
+# the admin shell's: ``[admin shell]`` is the command's tag).
 NO_ACCESS = "no access to the target yet"
 NO_ACCESS_STATE = f"{NOT_YET}: the host's access to the target is not done"
 NO_ACCESS_ITEM = "not done yet: the access script grants the host's access to {database}; the target's checks wait for it"
 NO_ACCESS_WHY = "the access script writes the host's target policy and records the access on this host"
-NO_ACCESS_ACTION = "grant it (getting started, Grant access to an existing database)"
-NO_ACCESS_ALONE = f"{NO_ACCESS_STATE} (the access script grants it)"
-# Before the AWS preparation (NS1): the verdicts' reason, the why, and dfr's two notes (the block
-# when no preparation was printed on this host, the script again when one was). Each why one line:
-# the headline and next: give the order (re-test batch 3).
-AWS_NOT_DONE = "the AWS preparation is not done"
+NO_ACCESS_ACTION = "grant the host access to the database"
+# Kept for the callers of before: dfr's line 1 is NO_ACCESS_STATE alone since the 2026-12-18 redesign.
+NO_ACCESS_ALONE = NO_ACCESS_STATE
+# Before the AWS preparation (NS1): line 1 when no preparation ran on this host (the bootstrap
+# block), and when one did (``AWS_NOT_COMPLETE``: the stream may be there with only the host's read
+# denied, or only the CDC stream missing; the fact is a ✗ row, ``NotYet.rows``); the why (the
+# record, --verbose), and next:'s labels (G02-aws-missing-bootstrap, -rerun).
+AWS_NOT_DONE = "the AWS resources are not created"
+AWS_NOT_COMPLETE = "the AWS preparation is not complete"
 AWS_NOT_DONE_WHY = "the preparation has not run, or stopped before its end"
 # A CDC stream FAILED or deleted (dfr's row 8), also after a preparation that finished.
 CDC_NOT_ACTIVE_WHY = "no change reaches Kinesis until a CDC stream delivers to it"
-# The bootstrap block's note, configure's too (one wording, CRIT-10): where it goes and that it needs
-# admin credentials (the 2026-12-07 output review, finding CONF-1), in 2 lines (V2-10 c): the copy
-# markers say "paste this block", and the script itself shows what it creates before it asks.
-AWS_BLOCK_NOTE = ("create the AWS resources, with admin AWS credentials, on your PC or in CloudShell (getting "
-                  "started, Create the AWS resources)")
-AWS_RUN_NOTE = "create the AWS resources (getting started, Create the AWS resources)"
+# The bootstrap block's label, configure's too (one wording, CRIT-10, canonical 2): the [admin
+# shell] tag says where; the script itself shows what it creates before it asks.
+AWS_BLOCK_NOTE = "create the AWS resources"
+# The JSON note of the bootstrap case (a document has no block).
+AWS_RUN_NOTE = AWS_BLOCK_NOTE
+# After a preparation ran: its script again.
+AWS_AGAIN_NOTE = "run the preparation again"
 # The AWS read's limit (dfr's own, S31), and the next step when it did not answer in time.
 AWS_READ_SECONDS = 5.0
-NEXT_STEP_NOTE = "see the next step (it checks the AWS preparation first)"
+NEXT_STEP_NOTE = "see what to do next"
+# The admin shell's tools are older than this host's (S35): the ✗ row above the one block that
+# writes them and then runs the step (G02-no-clone-old-tools).
+TOOLS_FACT = "the tools in ~/dfr-setup are older than this host's"
 # Before the clone, a teardown's record stands (dfr's rows 4-6): no plan, so no "yet" and no cut over day.
 TEARDOWN_REASON = "a teardown is recorded on this host"
 TEARDOWN_STATE = f"no clone: {TEARDOWN_REASON}"
 TEARDOWN_WHY = "its record is in the state directory; dfr reads it"
 TEARDOWN_NOTE = "see what is left of the teardown"
-# After the clone, before dfr start (CRIT-03): _dfr_meta missing, or at an older schema version.
-NOT_STARTED = f"{NOT_YET}: the clone is configured; replication has not started"
-NOT_STARTED_TARGET = f"{NOT_YET}: the target is configured; replication has not started"
+# After the clone, before dfr start (CRIT-03, G07): _dfr_meta missing; one text with the clone or
+# without it (a target of your own).
 NOT_STARTED_REASON = "replication has not started"
-START_ACTION = "prepare it and start replication; it asks first (getting started, Start replication)"
-OLDER_VERSION = "the target was prepared by an older version"
-# The step migrates _dfr_meta, which the older version cannot read after: the actions say so before
-# the question does (rank 14 (1) of the 2026-12-09 CLI benchmark, batch C).
-OLDER_ACTION = "migrate _dfr_meta and start replication, one way: an older version cannot read it after; it asks first"
-REHEARSAL_ACTION = "prepare it; it shows what init changes, then asks"
-REHEARSAL_OLDER_ACTION = ("migrate _dfr_meta with its init, one way: an older version cannot read it after; it shows "
-                          "what init changes, then asks")
+NOT_STARTED = f"{NOT_YET}: {NOT_STARTED_REASON}"
+NOT_STARTED_TARGET = NOT_STARTED
+# next:'s label of the first start; with the Kinesis deadline ``start_label`` closes it.
+START_ACTION = "start replication"
+# _dfr_meta at an older schema version: the step migrates it, one way, which start's preview says
+# where the decision is made (conventions §7); the screens before say the step.
+OLDER_VERSION = f"{NOT_YET}: _dfr_meta is not migrated to this version"
+OLDER_ACTION = START_ACTION
+REHEARSAL_ACTION = "prepare the target"
+REHEARSAL_OLDER_ACTION = REHEARSAL_ACTION
 # _dfr_meta missing with a drop marker or a teardown's record that stands: dfr says what follows.
 RECORDED_STATE = "no replication state: a state drop or a teardown is recorded"
-RECORDED_NOTE = "see the next step (it reads the record)"
+RECORDED_NOTE = NEXT_STEP_NOTE
+# A new fallback on a taken-down host (canonical 1, G01/G02/G03/G11): the label and the move-away
+# block (``move_away_commands``) that bare dfr and configure's refusal print word for word.
+NEW_FALLBACK_NOTE = "for a new fallback, move its files away and configure again"
+
+
+def start_deadline(cutover_at: Optional[datetime], created_at: Optional[datetime],
+                   retention_hours: Optional[int]) -> Optional[datetime]:
+    """When the records the first start reads can begin to expire from Kinesis: the stream's floor
+    (its creation, or ``cutover_at`` when later) plus its retention, less the clock margin. None
+    when it cannot be told (no creation time or retention). dfr alone, check, status, verify and
+    the clone's end say it the same way (``start_label``)."""
+    from .source.retention import CLOCK_MARGIN, Retention, stream_floor
+
+    if created_at is None or retention_hours is None:
+        return None
+    try:
+        floor = stream_floor(created_at, cutover_at)
+        return Retention(timedelta(hours=retention_hours)).expires_at(floor) - CLOCK_MARGIN
+    except (TypeError, ValueError):
+        return None
+
+
+def start_label(deadline: Optional[datetime]) -> str:
+    """next:'s label of the first start (conventions §3: a deadline closes it): ``start
+    replication before 2026-12-25 02:47 UTC``, or ``start replication``."""
+    if deadline is None:
+        return START_ACTION
+    return f"{START_ACTION} before {deadline.astimezone(timezone.utc):%Y-%m-%d %H:%M} UTC"
+
+
+def move_away_commands(config_path: Union[Path, str]) -> tuple[Command, ...]:
+    """The block of a new fallback on a taken-down host (canonical 1), under ``NEW_FALLBACK_NOTE``:
+    the configuration's files moved into a dated directory beside them (never deleted), then dfr
+    configure. Its lines are separate (no ``&&``), so dfr configure still runs on a retry; the
+    drop-in directory is in the mv only when it is there, so the mv cannot fail before it. Each
+    line within 76 cells with its indent and paste-safe (no here-doc, no continuation)."""
+    import shlex
+
+    path = Path(os.path.abspath(str(config_path)))
+    folder = drop_in_dir(path)
+    moved = [f"$E/{shlex.quote(path.name)}", *([f"$E/{shlex.quote(folder.name)}"] if folder.is_dir() else [])]
+    return (Command(f"E={shlex.quote(str(path.parent))}"),
+            Command("D=$E/taken-down-$(date -u +%Y%m%d-%H%M)"),
+            Command('sudo mkdir "$D"'),
+            Command(f"sudo mv {' '.join(moved)} \"$D\"/"),
+            dfr("configure"))
+
+
+def move_away_block(config_path: Union[Path, str]) -> list[str]:
+    """``move_away_commands``' lines as they are printed (configure's refusal, G03)."""
+    return [command.text for command in move_away_commands(config_path)]
 
 
 def cannot_run_yet(subject: str, reason: str) -> str:
@@ -498,6 +571,10 @@ class NotYet(ReplicatorError):
     state = NOT_YET
     item = NOT_YET
     yet = True
+    # The ✗ rows under line 1 (conventions §2): what blocks, as a fact (after a preparation, what
+    # is missing; the admin shell's tools older than this host's). ``output.format_error`` prints
+    # them too (``err.rows``).
+    rows: tuple[str, ...] = ()
     block: tuple[str, ...] = ()
     block_note: Optional[str] = None
     then_note: Optional[str] = None
@@ -591,7 +668,9 @@ def no_clone(cfg: "ReplicatorConfig", config_path: Union[Path, str, None] = None
     """The error of a command that needs the target before the clone (S15), or None: the clone is
     there, ``target.clone_of`` is not set, or it cannot be told (``_clone_made``). The one test of
     every command (check, init, status, start's children, verify, the admin verbs, the shells,
-    teardown, and dfr alone); ``what``: the command's own words, ``no clone yet`` first.
+    teardown, and dfr alone); ``what``: the command's own words, by default line 1 of every
+    screen before the clone (``NO_TARGET``; a rehearsal's ``REHEARSAL_NO_CLONE_STATE``). Its why is
+    --verbose's and the record's (G08-verify-no-clone).
 
     Its why holds for a secret, a password variable and IAM alike: the clone's script writes the
     clone's endpoint into the drop-in. Its next is the clone's script of this
@@ -604,6 +683,8 @@ def no_clone(cfg: "ReplicatorConfig", config_path: Union[Path, str, None] = None
         return None
     main = state[1]
     script = None if os.path.abspath(main) == HOST_CONFIG else str(main)
+    if what == NO_TARGET and in_context(main):
+        what = REHEARSAL_NO_CLONE_STATE
     missing = NoClone(what, why=f"{NO_CLONE_WHY}\ntarget.clone_of is {original} and "
                                 f"{drop_in_dir(main).name}/{CLONE_DROP_IN} is not there",
                       action=REHEARSAL_NO_CLONE_ACTION if in_context(main) else NO_CLONE_ACTION,
@@ -730,31 +811,44 @@ def before_access(cfg: "ReplicatorConfig", error: BaseException, config_path: Un
 
 def preparation_missing(base: NotYet, *, code: str, missing: str, item: str, why: str,
                         note: Optional[str], commands: tuple[Command, ...] = (), block: tuple[str, ...] = (),
-                        then_note: Optional[str] = None, then: tuple[Command, ...] = ()) -> NotYet:
-    """Before the AWS preparation (NS1): ``not yet: the AWS preparation is not done (<missing>)``,
-    with dfr's next step: ``note`` with ``commands``, or the admin shell's ``block`` under ``note``
-    and then ``then``. ``code``: dfr's state, ``aws_missing`` or ``cdc_not_active``; ``why``: its
-    own (``AWS_NOT_DONE_WHY``, ``CDC_NOT_ACTIVE_WHY``). A document has no block: its note is the
-    step after the block (``then_note``), or ``AWS_RUN_NOTE`` for the bootstrap block."""
-    state = f"{NOT_YET}: {AWS_NOT_DONE} ({missing})"
+                        then_note: Optional[str] = None, then: tuple[Command, ...] = (),
+                        state: Optional[str] = None, rows: tuple[str, ...] = (),
+                        runs: tuple[Command, ...] = ()) -> NotYet:
+    """Before the AWS preparation (NS1), as dfr says it (the 2026-12-18 redesign, G02): line 1
+    ``state`` (default ``not yet: the AWS resources are not created``; ``not yet: the AWS
+    preparation is not complete`` after a preparation, its fact a ✗ row in ``rows``), then dfr's one
+    next step: ``note`` with ``commands``, or the admin shell's ``block`` under ``note`` (the
+    bootstrap block, or the block that writes the tools and then runs the step: ``runs``).
+    ``code``: dfr's state, ``aws_missing`` or ``cdc_not_active``; ``missing``: the short fact (the
+    record, --verbose); ``why``: its own (``AWS_NOT_DONE_WHY``, ``CDC_NOT_ACTIVE_WHY``). A document
+    has no block: its note and commands are the step the block runs (``runs``), or
+    ``AWS_RUN_NOTE`` for the bootstrap block. ``then_note``/``then``: an older caller's step under
+    ``then:``, kept for it only."""
+    state = state or f"{NOT_YET}: {AWS_NOT_DONE}"
     if block:
-        action, steps = (then_note, then) if then else (AWS_RUN_NOTE, ())
+        action, steps = (note, tuple(runs)) if runs else ((then_note, tuple(then)) if then else (AWS_RUN_NOTE, ()))
     else:
         action, steps = note, commands
     err = type(base)(state, why=why, action=action, commands=steps)       # NoClone or NoAccess
-    err.code, err.reason, err.state, err.item = code, AWS_NOT_DONE, state, item
+    # The verdicts of check, init and run --check say the state in line 1's words (V2-01).
+    lead = f"{NOT_YET}: "
+    reason = state[len(lead):] if state.startswith(lead) else AWS_NOT_DONE
+    err.code, err.reason, err.state, err.item = code, reason, state, item
+    err.rows = tuple(rows)
     err.block, err.block_note = tuple(block), (note if block else None)
-    err.then_note, err.then = (then_note, tuple(then)) if block else (None, ())
+    err.then_note, err.then = (then_note, tuple(then)) if block and then and not runs else (None, ())
     err.config_path = base.config_path
     return err
 
 
-def with_tools(base: NotYet, *, note: str, block: tuple[str, ...]) -> NotYet:
-    """``base`` (the clone's script) after the tools-only block, as ``dfr`` says it when the admin
-    shell's tools are older than this host's (S35): the block under ``note``, the clone's script
-    under ``then:``. The error form and the documents keep the clone's script."""
+def with_tools(base: NotYet, *, note: str, block: tuple[str, ...], rows: tuple[str, ...] = (TOOLS_FACT,)) -> NotYet:
+    """``base`` (the clone's or the access's script) as ``dfr`` says it when the admin shell's tools
+    are older than this host's (S35; G02-no-clone-old-tools): one block that writes the tools and
+    then runs the step (its last ``if``), under the step's own label ``note``, and the ✗ row
+    ``TOOLS_FACT``. No ``then:``. The error form and the documents keep the step's script."""
     base.block, base.block_note = tuple(block), note
-    base.then_note, base.then = base.action, tuple(base.commands)
+    base.rows = tuple(rows)
+    base.then_note, base.then = None, ()
     return base
 
 
@@ -1018,7 +1112,10 @@ __all__ = ["ACCESS_DROP_IN", "EXISTING_INIT", "LOCKED_KEYS", "LOCK_NOTE", "acces
            "NO_ACCESS", "NO_ACCESS_ACTION", "NO_ACCESS_ALONE", "NO_ACCESS_ITEM", "NO_ACCESS_STATE", "NO_ACCESS_WHY",
            "NoAccess", "access_step", "before_access",
            "config_file", "config_stem", "existing_init_path", "read_existing_init", "remove_existing_init", "target_lock", "write_existing_init",
-           "AWS_BLOCK_NOTE", "AWS_NOT_DONE", "AWS_NOT_DONE_WHY", "AWS_READ_SECONDS", "AWS_RUN_NOTE",
+           "AWS_AGAIN_NOTE", "AWS_BLOCK_NOTE", "AWS_NOT_COMPLETE", "AWS_NOT_DONE", "AWS_NOT_DONE_WHY", "AWS_READ_SECONDS",
+           "AWS_PART_NOTE",
+           "AWS_RUN_NOTE", "NEW_FALLBACK_NOTE", "TOOLS_FACT", "move_away_block", "move_away_commands", "start_deadline",
+           "start_label",
            "CDC_NOT_ACTIVE_WHY", "DROP_MARKER", "DropMarker", "NEXT_STEP_NOTE", "NOT_STARTED", "NOT_STARTED_REASON",
            "NOT_STARTED_TARGET", "NOT_YET", "NO_CLONE", "NO_CLONE_ACTION", "NO_CLONE_ITEM", "NO_CLONE_STATE",
            "REHEARSAL_NO_CLONE_ACTION", "REHEARSAL_NO_CLONE_STATE",

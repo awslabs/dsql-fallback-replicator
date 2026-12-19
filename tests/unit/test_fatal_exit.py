@@ -233,7 +233,8 @@ def test_fatal_exits_are_notified_with_their_count_and_the_last_as_suppressed(
     last = sns.messages[-1][1]
     assert "INSERT command denied" in last and "--since" in last
     # The commands of the notice each on a line of their own (D1), after next:.
-    assert "\nnext: the log has the error; fix it, then let systemd start run again:\n    dfr logs --since '" in last
+    # next: always says where (the 2026-12-18 redesign): [host].
+    assert "\nnext: [host] the log has the error; fix it, then let systemd start run again:\n    dfr logs --since '" in last
     # dfr logs pages, so dfr start is a block of its own under then: (the asking-last rule).
     assert "'\nthen: start replication:\n    dfr start\n" in last and "--reset-crash-limit" not in last
     run(cfg, services(tmp_path, sns))                      # refused with exit 3: nothing more to say
@@ -296,16 +297,22 @@ def test_clearing_the_sentinel_says_what_comes_next(monkeypatch: pytest.MonkeyPa
         sentinel.record_fatal("ReplicatorError: boom")
     # Without a terminal it previews (S5): nothing is cleared, exit 2.
     assert main([str(path), "run", "--reset-crash-limit"]) == ExitCode.CONFIG_ERROR
-    assert capsys.readouterr().out.startswith("dry run: nothing changed; run --reset-crash-limit: restarts are")
+    # The 2026-12-18 redesign: line 1 says why nothing changed; what it would remove follows it.
+    out = capsys.readouterr().out
+    assert out.startswith("dry run: nothing changed (no terminal to ask in)\n  remove"), out
+    assert "run --reset-crash-limit: restarts are" not in out, out
     assert sentinel.sentinel_path.exists()
     assert main([str(path), "run", "--reset-crash-limit", "--yes"]) == ExitCode.OK
+    # Line 1 says what it did (the sentinel's path is the record's), then the start: clearing does
+    # not start run.
     assert capsys.readouterr().out.splitlines() == [
-        f"sentinel removed: {sentinel.sentinel_path}",
+        "done: the restart stop is cleared",
         "",                                             # one blank line before next: (R-D)
-        "next: start replication again:",
+        "next: [host] start replication again:",
         "    dfr start"]
+    assert not sentinel.sentinel_path.exists()
     assert main([str(path), "run", "--reset-crash-limit", "--yes"]) == ExitCode.OK
-    assert capsys.readouterr().out.splitlines() == [f"no sentinel: {sentinel.sentinel_path}"]
+    assert capsys.readouterr().out.splitlines() == ["nothing to do: no restart stop is set"]
 
 
 def test_a_sentinel_of_another_user_is_not_an_internal_error(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -439,7 +446,9 @@ def test_a_start_check_systemd_does_not_restart_is_notified_and_logged_as_an_err
     assert subject == "dfr str-abc123: run stopped (not restarted)"
     assert "exit code 2, which systemd does not restart" in body
     # One way (batch C's review, C-2): the notice an upgraded build's restart sends says so too.
-    assert ("next: init migrates the state store, one way: an older version cannot read it after; then start run "
+    # No GLUE (a control character) in a mailed notice; next: says where it runs.
+    assert "\x1f" not in body
+    assert ("next: [host] init migrates the state store, one way: an older version cannot read it after; then start run "
             "(systemd does not restart run after this):\n    dfr init\nthen: start replication:\n    dfr start") in body
     [stopped] = [e for e in logs if e["msg"] == "run stopped; not counted as a crash"]
     assert stopped["level"] == "ERROR" and stopped["exit_code"] == 2

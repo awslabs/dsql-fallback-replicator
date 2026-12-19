@@ -138,8 +138,10 @@ def foreground_question(cfg: ReplicatorConfig, plan: StartupPlan, gate: Gate) ->
     report = Report(command="run", config="", checks=[item_check(item) for item in plan.items],
                     verdict=f"run would start: it reads from {reads} and writes to {cfg.target.host}",
                     verbose_option=False, json_option=False)
-    ask = prompt.Ask("yes", "Type yes to start replication in the foreground (Ctrl-C stops it)",
-                     (Command("dfr run --yes"),))
+    from ..runnable import dfr
+
+    ask = prompt.Ask("yes", prompt.confirm_question("yes", "start replication in the foreground"),
+                     (Command("dfr run --yes"),), again=(dfr("run"),))
     try:
         with _interruptible():
             outcome = prompt.through(gate, report, ask)
@@ -178,35 +180,49 @@ def check_note(*, as_json: bool, err: Optional[TextIO] = None) -> None:
 
 def reset_crash_limit(cfg: ReplicatorConfig, services: Services, *, gate: Gate, out: Optional[TextIO] = None) -> int:
     """``dfr run --reset-crash-limit``: clear the crash-loop stop only, after showing it and asking
-    (S5, S30: ``dfr start`` clears it itself now). No sentinel: nothing to change (0). Without a
-    terminal and without ``--yes``: the preview, and ``dfr start`` (which clears the stop and starts
-    replication, after asking) rather than the old form with its flag; exit 2. Declined: 0."""
-    from .output import command_lines, prose_lines
-    from .report import Report, render_text
+    (S5, S30: ``dfr start`` clears it itself now), in the skeleton's words (the 2026-12-18
+    redesign; no spec screen, so the conventions'):
+
+    - no sentinel: ``nothing to do: no restart stop is set`` (0);
+    - a terminal: ``would clear the restart stop:``, its row, and ``Type yes to clear the restart
+      stop (Enter cancels)``; declined, the cancel line alone (0);
+    - cleared: ``done: the restart stop is cleared``, then ``next:`` the start (clearing does not
+      start run, 8-11); the sentinel's path goes to the record;
+    - without a terminal and without ``--yes``: the no-terminal state, the same row, and ``dfr
+      start`` (which clears the stop and starts replication, after asking) rather than the old form
+      with its flag; exit 2.
+
+    The stop's own line (its fatal exits, the last one's error) is the record's and --verbose's."""
+    from .output import next_block, preview_header, prose_lines, state_line
+    from .report import Fact, Report, print_report
 
     out = gate.output if out is None else out
     sentinel = services.sentinel(cfg)
     detail = sentinel.detail()
     if detail is None and not _exists(sentinel.sentinel_path):
-        out.write(f"no sentinel: {sentinel.sentinel_path}\n")
+        _nothing_to_do(out, sentinel.sentinel_path, color=gate.color)
         return int(ExitCode.OK)
     detail = detail or "repeated fatal errors"
+    rows = prose_lines(f"remove {sentinel.sentinel_path}: systemd may start run again; dfr start starts it",
+                       indent=2, hang=4, width=76)
     report = Report(command="run --reset-crash-limit", config="", checks=[],
                     verdict=f"run --reset-crash-limit: restarts are stopped ({detail})",
-                    sections=[("would change:", prose_lines(
-                        f"remove {sentinel.sentinel_path}: systemd may start run again (it does not start it: "
-                        "dfr start does)", indent=2, hang=2, width=76))],
-                    verbose_option=False, json_option=False)
+                    state=preview_header("clear the restart stop"), sections=[("", rows)],
+                    facts=[Fact("stopped by", detail)], verbose_option=False, json_option=False)
     if gate.mode == "preview":
         # Its next is a person's command already (it asks); a pipe on a terminal's output is said.
-        why = f": {prompt.PIPED}" if prompt.piped(gate.input, out) else ""
+        piped = prompt.piped(gate.input, out)
+        why = f": {prompt.PIPED}" if piped else ""
+        # The 2026-12-18 redesign: line 1 says why nothing changed; the rows follow it.
         preview = replaced(report, verdict=f"{prompt.DRY_RUN}{why}; {report.verdict}",
-                           next_note="a start clears the stop itself, then starts replication (it shows why, then "
-                                     "asks)", next=start_commands())
-        out.write(render_text(preview, more=False, color=gate.color) + "\n")
+                           state=prompt.PIPED_STATE if piped else prompt.NO_TERMINAL,
+                           next_note="a start clears the stop itself, then starts replication", next=start_commands())
+        print_report(preview, out, color=gate.color)        # the screen; the record, its full rendering
         activity.note("previewed (no terminal)")
         return int(ExitCode.CONFIG_ERROR)
-    ask = prompt.Ask("yes", "Type yes to clear the restart stop", ())
+    # No command to run again after a cancel: dfr run --reset-crash-limit is an old name now (S30,
+    # surface.ALIASES: dfr start clears the stop itself), and a printed command is never one (§3.9).
+    ask = prompt.Ask("yes", prompt.confirm_question("yes", "clear the restart stop"), ())
     try:
         outcome = prompt.through(gate, report, ask)
     except (OSError, ValueError):
@@ -215,13 +231,23 @@ def reset_crash_limit(cfg: ReplicatorConfig, services: Services, *, gate: Gate, 
     if outcome != "go":
         activity.note("declined at the prompt")
         return int(ExitCode.OK)
-    removed = sentinel.clear()
-    out.write(("sentinel removed: " if removed else "no sentinel: ") + str(sentinel.sentinel_path) + "\n")
-    if removed:     # clearing does not start run (8-11): systemd does, once the service is started
-        # A blank line before next:, its label and commands painted (the review of 2026-12-08).
-        out.write("\n" + "\n".join(command_lines("start replication again", start_commands(), here="host",
-                                                 label="next:", label_indent=0, color=gate.color)) + "\n")
+    if not sentinel.clear():
+        _nothing_to_do(out, sentinel.sentinel_path, color=gate.color)
+        return int(ExitCode.OK)
+    # Clearing does not start run (8-11): systemd does, once the service is started.
+    line = state_line("done", "the restart stop is cleared", color=gate.color)
+    activity.keep(f"removed {sentinel.sentinel_path}")
+    out.write("\n".join([line, "", *next_block("start replication again", start_commands(), color=gate.color)])
+              + "\n")
     return int(ExitCode.OK)
+
+
+def _nothing_to_do(out: TextIO, path: Any, *, color: bool) -> None:
+    """No restart stop to clear: line 1 alone; the sentinel's path is the record's."""
+    from .output import state_line
+
+    out.write(state_line("nothing to do", "no restart stop is set", color=color) + "\n")
+    activity.keep(f"no sentinel: {path}")
 
 
 def _exists(path: Any) -> bool:
@@ -243,10 +269,12 @@ def _command_lines(note: Optional[str], commands: Sequence[Command]) -> list[str
     76 columns (D1, R5), without copy markers: a notice is read in a mail client and pasted from
     there. A command that asks is the last of its block, the rest under ``then:`` (``output.steps``:
     pasted together, the question would read the next line)."""
-    from .output import command_lines
+    from .output import command_lines, unglued
 
-    return command_lines(note, commands, here="host", label="next:", label_indent=0, width=None,
-                         then_label="then:", markers=False)
+    # Unwrapped (width None) lines keep the GLUE of a next: label's inner colons: a notice is mail,
+    # so no control character may reach it.
+    return [unglued(line) for line in command_lines(note, commands, here="host", label="next:", label_indent=0,
+                                                    width=None, then_label="then:", markers=False)]
 
 
 def _remedy(exc: BaseException) -> list[str]:

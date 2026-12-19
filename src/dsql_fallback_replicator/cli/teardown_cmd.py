@@ -9,31 +9,39 @@ It runs as root through the wrapper (systemctl needs it), and every step that re
 1. The facts, read first, while ``_dfr_meta`` is there: the recorded CDC stream, the freeze
    record (a rollback was made), a running resync; the effective ``target.host`` and
    ``target.clone_of``; the host's instance id and role.
-2. A preview of both parts, and the word ``teardown`` (D35). Without a rollback, and with
-   ``target.clone_of`` (the original the AWS part checks the clone's tag against, F2), the clone
-   is only the replicator's copy: the word ``delete`` first deletes it too, in the AWS part, with a
-   final snapshot. ``--yes`` asks nothing, ``--delete-clone`` answers the first question. The
-   record it would write is checked first, as ``read_record`` checks it: a configuration the
-   record cannot hold is refused before anything changes.
+2. Without a rollback, and with ``target.clone_of`` (the original the AWS part checks the
+   clone's tag against, F2), the clone is only the replicator's copy: in a terminal the clone's
+   choice comes first (G11-01: ``Type delete to delete it too (Enter keeps it)``; the word
+   ``delete`` deletes it too, in the AWS part, with a final snapshot). Then the host part's
+   preview, ``would take the fallback down (cannot be undone):`` with one row a change and what
+   stays (G11-02), and the word ``teardown`` (D35). The full plan of both parts (the facts that
+   decided it, what the AWS part deletes after) and the saved trigger definitions that go with
+   ``_dfr_meta`` are the activity record's. ``--yes`` asks nothing, ``--delete-clone`` answers
+   the choice. The record it would write is checked first, as ``read_record`` checks it: a
+   configuration the record cannot hold is refused before anything changes.
 3. The final status and trust report, saved while run is up (their exit codes are recorded, never
-   a stop, and never shown on a ✓ line), ``systemctl disable --now``, and the confirmed drop of
-   ``admin state drop`` (``--drop-freeze`` on a frozen target) as dfr, with this state directory:
-   the drop writes its marker there (S12). The drop child (this module, ``drop CONFIG``) reports
-   what it did as JSON, and each step and the verdict say that: the canary dropped, left to the
-   DSQL admin role (its statements printed), kept for another replicator, gone with a deleted
-   DSQL cluster, or not checked (DSQL did not answer), in which case the host part finishes and
-   says to drop it before the AWS part (the 2026-12-07 output review, findings F1, F2, F9 and
-   X13). Saved trigger definitions never restored stop it there when the clone stays, with a
-   person's command; a teardown that deletes the clone drops them with ``_dfr_meta``, as it says
-   first, and only as many as it said (re-test P-27). In a terminal each child shows a live line while it runs (STYLE
-   rule 7, F7).
+   a stop), ``systemctl disable --now``, and the confirmed drop of ``admin state drop``
+   (``--drop-freeze`` on a frozen target) as dfr, with this state directory: the drop writes its
+   marker there (S12). The drop child (this module, ``drop CONFIG``) reports what it did as JSON.
+   Each step is a live line while it runs and a ✓ line in the activity record; the screen says
+   the end (G11-03: ``done: the host part is taken down``, then the AWS part in the admin shell)
+   and a ``!`` row for a DSQL canary someone still has to see to: left to the DSQL admin role
+   (its statements in the record) or kept for another replicator. Not checked (DSQL did not
+   answer) or not dropped, line 1 says so and next: is the host part again, which drops it
+   before the AWS part (the 2026-12-07 output review, findings F1, F2, F9 and X13). Saved
+   trigger definitions never restored go with ``_dfr_meta`` without a rollback, whether the
+   clone goes or stays, as the preview's drop row says before the word, and only as many as it
+   said (re-test P-27, G11-02b); after a rollback they stop it there, with a person's command.
+   A stop is the section 6 form: ``stopped at <step>: <cause>``, done / to do, one next:, then
+   ``details:`` (STYLE rule 7, F7: the live lines stay).
 4. Last, this module's record, ``<state_dir>/teardown.json``: what the AWS part (``dfr setup
     teardown``, in the admin shell) needs once ``_dfr_meta`` is gone; root:dfr 0640, so that the
     service user reads it and cannot write it in place. A second ``dfr teardown`` finds it and
     prints the AWS part's command again: ``./dfr-run teardown``, which gets the script, shows it
     and asks (S24). A DSQL canary its record says was not checked (or whose statement failed) it
-    looks at again first, the canary alone, and the record keeps what it finds. Its fields go into that script, so reading it checks each one's shape
-    (``from_json``, finding F1), and the host part writes only values that pass. The state
+    looks at again first, the canary alone, and the record keeps what it finds. Its fields go
+    into that script, so reading it checks each one's shape (``from_json``, finding F1), and the
+    host part writes only values that pass. The state
     directory is the service user's, who could put another file in the record's place: on the
     host (a group dfr) only a regular file root owns, and no one else can write, is read (F5).
 
@@ -88,7 +96,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from functools import partial
@@ -98,16 +106,18 @@ from typing import Any, Optional, TextIO
 from .. import activity, crash, envfile, host, systemd
 from ..errors import ReplicatorError
 from ..exit_codes import ExitCode
+from ..host_state import AWS_PART_NOTE
 from ..meta import operation
 from ..runnable import BINARY, ENV_FILE, STATE_DIR, Command, dfr, plain_path, program_command, quote, run_command
 from ..sentinel import state_dir as default_state_dir
 from ..systemd import UnitState
-from . import surface
+from . import prompt, surface
 from .live_line import LiveLine, took
-from .output import (TRACE_LEAD, Check, apart, command_lines, count, is_copy_marker, labelled, lead, listed, marked,
-                     prose_lines, trace_lines, when)
-from .prompt import Ask, ask_word, interactive as is_interactive, piped as is_piped, preview_then_ask
-from .report import Report, looks, render_text
+from .output import (TRACE_LEAD, Check, blocker_row, cells, command_lines, count, details_lines, is_copy_marker,
+                     labelled, labelled_rows, listed, look_row, next_block, preview_header, prose_lines, skeleton,
+                     state_line, stop_rows, trace_lines, when)
+from .prompt import Ask, ask_for, choice_question, confirm_question, interactive as is_interactive, preview_then_ask
+from .report import Report, render_text
 from .setup_names import FALLBACK_TAG
 
 TEARDOWN_RECORD = "teardown.json"           # in the state directory, 0640 root:dfr (the service user reads it)
@@ -116,7 +126,9 @@ FINAL_REPORTS = (("final-status.json", ("status", "--json")), ("final-trust-repo
 MODULE = "dsql_fallback_replicator.cli.teardown_cmd"
 SERVICE_USER = "dfr"
 UNIT = systemd.UNIT
-CITATION = "(getting started, Taking the fallback down)"
+CITATION = "(getting started, Taking the fallback down)"     # the record's sentences only (no screen cites)
+# The preview's stop row (G11-02): what the host part does to the service's unit.
+REPLICATION_OFF = "replication, and keep it off at boot"
 # How long each child may take: the trust report runs rollback's checks (its orphan scans), and the
 # drop may watch the DSQL canary for evidence.canary_interval_seconds.
 SECONDS = {"facts": 120.0, "status": 300.0, "rollback": 1800.0, "drop": 600.0, "systemctl": 120.0}
@@ -126,8 +138,10 @@ HOLD_SECONDS = {"start": SECONDS["facts"], "phase": 10.0, "end": 10.0}
 _PASSED_ON = ("DFR_STATE_DIR", "DFR_ENV_FILE")
 _RUNNING = ("active", "activating", "reloading", "deactivating")
 _WIDTH = 76                  # every printed line (S27)
-# The preview's would-do list (D34): the label at 2, its text at 21.
+# The record's full plan (D34's would-do list): the label at 2, its text at 21.
 _LABEL, _TEXT = 2, 21
+# The preview's rows (G11-02): a verb at 2 (stop, drop, delete, stays: 6 cells at most), its text at 10.
+_ROW = 10
 # Before the clone (host_state.no_clone): the preview's verdict (after "dry run: nothing changed; "
 # it is 76 columns, one line), and what the host part did; said once, no step line for what is not
 # done (re-test Q-03).
@@ -496,6 +510,9 @@ class HostFacts:
     existing: Optional[str] = None
     other_setup: Optional[str] = None
     triggers: int = 0
+    # Clone mode: the saved trigger definitions never restored, (name, statement), that go with
+    # _dfr_meta: the teardown's record keeps them before the drop (canonical 9), so that none is lost.
+    definitions: tuple[tuple[str, str], ...] = ()
 
 
 def facts_json(facts: HostFacts) -> dict[str, Any]:
@@ -506,8 +523,20 @@ def facts_json(facts: HostFacts) -> dict[str, Any]:
     if facts.existing is not None:
         document.update(existing=facts.existing, other_setup=facts.other_setup, triggers=facts.triggers)
     elif facts.triggers:
-        document["triggers"] = facts.triggers       # clone mode: what a delete drops with _dfr_meta (P-27)
+        document["triggers"] = facts.triggers       # clone mode: what the drop takes with _dfr_meta (P-27)
+    if facts.definitions:
+        document["definitions"] = [[name, statement] for name, statement in facts.definitions]
     return document
+
+
+def _definitions(document: Mapping[str, Any]) -> tuple[tuple[str, str], ...]:
+    """A facts document's saved trigger definitions, ``[[name, statement], …]``; ValueError for
+    another shape."""
+    found = document.get("definitions") or []
+    if not isinstance(found, list) or not all(isinstance(pair, list) and len(pair) == 2
+                                              and all(isinstance(part, str) for part in pair) for pair in found):
+        raise ValueError("definitions is not a list of [name, statement]")
+    return tuple((name, statement) for name, statement in found)
 
 
 def facts_from_json(document: Mapping[str, Any]) -> HostFacts:
@@ -537,7 +566,8 @@ def facts_from_json(document: Mapping[str, Any]) -> HostFacts:
                      resync_tables=tuple(str(t) for t in document.get("resync_tables") or ()),
                      resync_by=_optional(document, "resync_by"),
                      final_reports={str(k): int(v) for k, v in reports.items()},
-                     existing=existing, other_setup=_optional(document, "other_setup"), triggers=saved)
+                     existing=existing, other_setup=_optional(document, "other_setup"), triggers=saved,
+                     definitions=_definitions(document))
 
 
 def read_facts(cfg: Any, services: Any, *, now: datetime, unit_active: Optional[bool]) -> HostFacts:
@@ -588,15 +618,20 @@ def _existing_facts(cfg: Any, db: Any) -> dict[str, Any]:
 
     existing = init_record.effective_existing(cfg, db)
     other = other_setup(cfg, db) if existing is not None else None
-    saved = 0
+    found: list[Any] = []
     if db.dialect.is_mysql:
         try:
-            saved = len(triggers.saved(db, pending_only=True))
+            found = list(triggers.saved(db, pending_only=True))
         except Exception:  # noqa: BLE001 - not counted: the drop finds them all the same
-            saved = 0
+            found = []
         db.rollback()
+    saved = len(found)
     if existing is None:
-        return {"triggers": saved} if saved else {}
+        # Clone mode: their statements too, which the teardown's record keeps before the drop takes
+        # them with _dfr_meta (canonical 9).
+        definitions = tuple((str(item.name), str(item.statement)) for item in found
+                            if isinstance(getattr(item, "statement", None), str))
+        return {"triggers": saved, **({"definitions": definitions} if definitions else {})} if saved else {}
     return {"existing": existing, "other_setup": other, "triggers": saved}
 
 
@@ -1292,6 +1327,7 @@ class _Plan:
     # ingress rule the record carries for the AWS part (NC-43). None in clone mode.
     existing: Optional[str] = None
     access: Any = None
+    installed: bool = True                      # the service's unit is installed: the preview's stop row
 
     @property
     def rolled_back(self) -> bool:
@@ -1340,8 +1376,9 @@ class _Plan:
         if not self.cloned:
             return "stop and disable run" if self.service else "write the teardown record only"
         goes = " (with the freeze record)" if self.rolled_back else ""
-        if delete_clone and self.existing is None and self.facts.triggers:
-            goes = f" (with {count(self.facts.triggers, 'unrestored trigger definition')})"
+        if _forced(self):
+            # Whether the clone goes or stays (G11-02, G11-02b): they go with _dfr_meta.
+            goes = f" (with {count(_forced(self), 'saved trigger definition')})"
         role = self.cfg.source.database_role
         steps = ["save the final status and trust report", *(["stop and disable run"] if self.service else [])]
         if self.existing is not None and self.mysql and self.facts.triggers:
@@ -1375,9 +1412,11 @@ class _Plan:
         if not self.cloned:
             # The preparation made the clone's parameter group (MySQL); the clone's script, the rest.
             return ", ".join(parts + (["the clone's parameter group"] if mysql else [])) or _NOTHING_OF_ITS_OWN
-        groups = ["security group"] + (["parameter group"] if mysql else [])
         if self.clone:
-            parts.append(f"the clone's {' and '.join(groups)}")
+            # The clone's script makes a security group only when none fits (G11-01: the row named
+            # one that never existed); the AWS part deletes it only when it is there.
+            parts.append("the clone's parameter group (and its security group, if the clone script made one)"
+                         if mysql else "the clone's security group, if the clone script made one")
         if delete_clone and self.clone and self.original:
             # The AWS part checks the tag the clone script put on it (F2); without it, it keeps it.
             parts.append(f"the clone {self.clone} (a final snapshot is kept) if it is tagged "
@@ -1400,7 +1439,7 @@ class _Plan:
                 parts.append(f"the clone {self.clone} (the application's database since the rollback at "
                              f"{_clock(self.facts.frozen_at, self.now)})")
             elif delete_clone is None:
-                parts.append(f"the clone {self.clone}, unless you delete it below")
+                parts.append(f"the clone {self.clone}, unless you delete it")
             else:
                 parts.append(f"the clone {self.clone}")
         if self.original and self.original != self.clone:
@@ -1413,39 +1452,168 @@ class _Plan:
 
 
 def _goes_with_clone(plan: _Plan) -> str:
-    """The delete's parenthesis (re-test P-27): the final snapshot, and the unrestored trigger
-    definitions that go with _dfr_meta when the clone does, in the words of the done line and the
-    preview's row. ``first``: the host part drops them before the AWS part takes the snapshot,
-    which so never has them. Never that the original has them: no one can check that."""
-    n = plan.facts.triggers if plan.existing is None else 0
+    """The delete's parenthesis in the record's sentences (re-test P-27): the final snapshot, and
+    the unrestored trigger definitions that go with _dfr_meta, in the words of the done line. The
+    host part drops them before the AWS part takes the snapshot, which so never has them. Never
+    that the original has them: no one can check that."""
+    n = _forced(plan)
     if not n:
         return "a final snapshot is kept"
     return (f"a final snapshot is kept; {count(n, 'unrestored trigger definition')} {'is' if n == 1 else 'are'} "
             "dropped first, with _dfr_meta")
 
 
-def _preview(plan: _Plan, *, delete_clone: Optional[bool], terminal: bool, piped: bool = False) -> Report:
-    """The preview of both parts (D34's would-do list): ``delete_clone`` None while it is still to
-    be asked. Each label fits its 17 columns: "in the admin shell after:" stood alone on its line
-    and broke the rows' layout (the 2026-12-07 output review, finding F22). ``piped`` (a terminal
-    on stdin, not on stdout): the clone's offer is the command that asks, as next:'s first is
-    (``prompt.previewed``; the review of the safety batch, W11)."""
+def _forced(plan: _Plan) -> int:
+    """The saved trigger definitions never restored that go with ``_dfr_meta`` (``--force N``):
+    in clone mode without a rollback (``may_delete_clone``), whether the clone is deleted or kept,
+    as the preview's drop row says before the word (G11-02, G11-02b, canonical 9). After a rollback
+    the clone is the application's, where a DBA may still create them: none (the drop stops)."""
+    return plan.facts.triggers if plan.may_delete_clone and plan.existing is None else 0
+
+
+def _verdict(plan: _Plan) -> str:
+    """The preview's verdict, as the document of a dry run keeps it (``prompt.previewed``: ``dry
+    run: nothing changed; teardown would take the fallback down``) and the record's full plan."""
+    if not plan.cloned:
+        return NO_CLONE_PREVIEW
+    return ("teardown would take the fallback down" if plan.existing is None else
+            f"teardown would take the replicator off {plan.existing}")
+
+
+def _header(plan: _Plan) -> str:
+    """The preview's line 1 (G11-02, the sanctioned host-part form): ``would take the fallback down
+    (cannot be undone):``; before the clone the preparation's, on a database dfr did not make its
+    own subject. Never wrapped: a name too long for it gives way to ``its database``."""
+    if not plan.cloned:
+        return preview_header("take the preparation down", note="no clone was made")
+    if plan.existing is not None:
+        named = preview_header(f"take the replicator off {plan.existing}", note="cannot be undone")
+        if cells(named) <= _WIDTH:
+            return named
+        return preview_header("take the replicator off its database", note="cannot be undone")
+    return preview_header("take the fallback down", note="cannot be undone")
+
+
+def _meta_row(plan: _Plan) -> str:
+    """The drop row's text: ``_dfr_meta on the clone``, and what goes with it (G11-02)."""
+    place = plan.existing if plan.existing is not None else "the clone" if plan.clone else "the target"
+    n = _forced(plan)
+    goes = (", with the freeze record" if plan.rolled_back else
+            f", with {count(n, 'saved trigger definition')}" if n else "")
+    return f"_dfr_meta on {place}{goes}"
+
+
+def _stays_parts(plan: _Plan, delete_clone: bool) -> list[str]:
+    """What the host part and the AWS part leave, in the order the stays rows name it (G11-02,
+    G11-02b): the kept clone first (after a rollback, the application's; without the triggers
+    whose saved definitions go with _dfr_meta), the original, the DSQL cluster (re-test Q-02). Not
+    this host (Rule 49 overridden)."""
+    if plan.existing is not None:
+        return [f"the database {plan.existing} and its data", "the DSQL cluster",
+                f"the accounts made for dfr on {plan.existing}"]
+    parts = []
+    if plan.clone and plan.cloned and not (delete_clone and plan.may_delete_clone):
+        n = _forced(plan)
+        if plan.rolled_back:
+            parts.append(f"the clone {plan.clone} (the application's database)")
+        elif n:
+            parts.append(f"the clone {plan.clone}, " + ("without that trigger" if n == 1 else
+                                                         f"without those {n} triggers"))
+        else:
+            parts.append(f"the clone {plan.clone}")
+    if plan.original and plan.original != plan.clone:
+        parts.append(f"the original {plan.original}")
+    parts.append("the DSQL cluster")
+    return parts
+
+
+def _packed(label: str, parts: list[str]) -> list[tuple[str, str]]:
+    """``parts`` joined by commas into rows of at most 76 cells at the text column (G11-02b: the
+    kept clone and the original take two stays rows); a part too long for a row alone stands on
+    one of its own (``labelled_rows``: the one-word exemption)."""
+    rows: list[tuple[str, str]] = []
+    current = ""
+    for part in parts:
+        joined = f"{current}, {part}" if current else part
+        if current and _ROW + cells(joined) > _WIDTH:
+            rows.append((label, current))
+            current = part
+        else:
+            current = joined
+    if current:
+        rows.append((label, current))
+    return rows
+
+
+def _preview_rows(plan: _Plan, delete_clone: bool) -> list[tuple[str, str]]:
+    """The host part's rows (G11-02): one verb a change, the exact thing it changes, then what
+    stays. The AWS part's own preview names each AWS delete where its word is typed (G11-06): here
+    only the clone's delete, the one answer this part takes; the rest of the plan is the record's
+    (``_plan_record``)."""
+    facts = plan.facts
+    rows: list[tuple[str, str]] = []
+    if facts.resync_running and facts.resync_unit and plan.service:
+        rows.append(("stop", f"the resync of {_listed(list(facts.resync_tables[:3])) or 'its tables'}"))
+    if plan.service and plan.installed:
+        rows.append(("stop", REPLICATION_OFF))
+    if not plan.cloned:
+        if not rows:
+            rows.append(("write", "the teardown record, for the AWS part"))
+    else:
+        n = facts.triggers
+        if plan.existing is not None and plan.mysql and n:
+            # Before _dfr_meta goes, as their own definers (NC-45): they are its owner's.
+            rows.append(("create", f"the {count(n, 'saved trigger')} again, as "
+                                   f"{'its definer' if n == 1 else 'their definers'}"))
+        rows.append(("drop", _meta_row(plan)))
+        if plan.cfg.source.database_role == "admin":
+            rows.append(("drop", "the DSQL canary"))
+        else:
+            # The drop prints them for the DSQL admin role, as admin state drop's preview says (F1).
+            rows.append(("print", "the DSQL canary's statements, for the DSQL admin role"))
+        if delete_clone and plan.may_delete_clone:
+            rows.append(("delete", f"the clone {plan.clone}, in the AWS part"))
+    # The kept clone a row of its own (G11-02b): what it lacks, or whose it is, reads as its own.
+    parts = _stays_parts(plan, delete_clone)
+    kept = parts[:1] if parts and parts[0].startswith("the clone ") else []
+    return rows + [("stays", part) for part in kept] + _packed("stays", parts[len(kept):])
+
+
+# The look row of another file's host part (S32): nothing here stops its run, and the drop refuses
+# while it replicates.
+OTHER_RUN = "stop this file's run first, if it runs (Ctrl-C in its terminal)"
+# The look row when the target did not answer the teardown lock's holder (D9 of batch B).
+NOT_LOCKED = "a rollback started now is not refused: the teardown lock was not taken"
+
+
+def _preview(plan: _Plan, *, delete_clone: bool, noted: Optional[str] = None) -> Report:
+    """The host part's preview (G11-02, G11-02b): ``would take the fallback down (cannot be
+    undone):``, the verb rows, then the ``!`` rows the user must see before the word. Without a
+    terminal ``prompt.previewed`` puts ``dry run: nothing changed (no terminal to ask in)`` in the
+    header's place, and the rows follow it. The verdict stays the document's."""
+    looks = [*([look_row(OTHER_RUN)] if not plan.service and plan.cloned else []),
+             *([look_row(NOT_LOCKED)] if noted else [])]
+    sections: list[tuple[str, list[str]]] = [("", labelled_rows(_preview_rows(plan, delete_clone), column=_ROW))]
+    if looks:
+        sections.append(("", looks))
+    return Report(command="teardown", config=plan.config_path, checks=[], verdict=_verdict(plan), state=_header(plan),
+                  sections=sections, verbose_option=False, json_option=False, exit_code=ExitCode.OK)
+
+
+def _plan_record(plan: _Plan, *, delete_clone: Optional[bool]) -> str:
+    """The full plan of both parts, for the record only (G11-01, G11-02: the screen shows the host
+    part's rows): the facts that decided it (no rollback, so the clone is only the replicator's
+    copy; why a clone stays; a record replaced; a resync stopped first), what the host part does
+    now, what the AWS part deletes after (its Region and account), what it keeps for the service
+    and what stays. ``delete_clone`` None while the clone's choice is still to be asked."""
     checks: list[Check] = []
     if not plan.service:
-        # First, and a look: the drop refuses while this file's run replicates (admin_meta), and
-        # nothing here stops it (S32).
         checks.append(Check("warn", "service", f"not touched: its unit runs only {_service_path()}; stop this "
                             "file's run first, if it runs (Ctrl-C in its terminal)"))
     if plan.clone and not plan.rolled_back and plan.cloned:
         if plan.may_delete_clone:
-            # Beside the non-terminal preview's next: (confirmed, S4), the same with the clone's
-            # answer; under a pipe the one that asks, as next:'s first (W11).
-            offer = (() if terminal or delete_clone else (_again(True, plan.config_path),) if piped
-                     else (_with_flag(True, plan.config_path),))
-            note = (f"to delete it too ({_goes_with_clone(plan)}), without the pipe" if piped
-                    else f"to delete it too ({_goes_with_clone(plan)}), confirmed")
             checks.append(Check("warn", "clone", f"no rollback was made: the clone {plan.clone} is only the "
-                                f"replicator's copy", note if offer else None, offer))
+                                "replicator's copy"))
         elif plan.original is None:
             checks.append(Check("warn", "clone", f"{plan.clone} stays: {_NO_ORIGINAL}"))
         else:
@@ -1460,24 +1628,99 @@ def _preview(plan: _Plan, *, delete_clone: Optional[bool], terminal: bool, piped
         checks.append(Check("warn", "resync", f"a resync is reloading {tables}: the host part stops it first"))
     kept = plan.kept()
     lines = [*_section_line("on this host now:", plan.host_now(bool(delete_clone))),
-             # Where, after what (UX-12 of batch A's review: a row that opened on a bare parenthesis).
              *_section_line("in AWS, after:", f"{plan.admin_shell(bool(delete_clone))} ({plan.place()})"),
              *(_section_line("kept:", kept) if kept else []),
              *_section_line("stays:", plan.stays(delete_clone))]
-    verdict = ("teardown would take the fallback down" if plan.existing is None else
-               f"teardown would take the replicator off {plan.existing}") if plan.cloned else NO_CLONE_PREVIEW
-    return Report(command="teardown", config=plan.config_path, checks=checks, verdict=verdict,
-                  sections=[("", lines)], verbose_option=False, json_option=False, exit_code=ExitCode.OK)
+    report = Report(command="teardown", config=plan.config_path, checks=checks, verdict=_verdict(plan),
+                    sections=[("", lines)], verbose_option=False, json_option=False, exit_code=ExitCode.OK)
+    return render_text(report, verbose=True, title=False, show_next=False)
 
 
-def _then(plan_config: str) -> tuple[str, tuple[Command, ...]]:
-    """The AWS part: one command in the admin shell, which gets the script from the host, shows
-    what it deletes and asks the script's own word (S24, D38)."""
-    return (f"take the AWS part down; it shows what it deletes, then asks {CITATION}",
-            (run_command("teardown", plan_config),))
+def _choice_lines(clone: str) -> list[str]:
+    """The line over the clone's choice (walkthrough step 21): what the choice is about."""
+    return prose_lines(f"the clone {clone}: keep it, or delete it with the fallback?", indent=0, hang=0,
+                       width=_WIDTH)
 
 
-# What the verdict says of the DSQL canary, by what the drop did (admin_meta.CANARY_STATES).
+# The clone's choice, asked before the preview so that the preview shows the result (G11-01):
+# Enter keeps it.
+CHOICE = choice_question("delete", "delete it too")
+# The host part's one confirm word (G11-02).
+QUESTION = confirm_question("teardown", "take the host part down")
+
+
+def _keep_lines(lines: list[str] | str) -> None:
+    """Lines for the record only (canonical 3: the screen shows the state; the steps, the long
+    sentences and the statements are the log's)."""
+    text = lines if isinstance(lines, str) else "\n".join(lines)
+    activity.keep(text)
+
+
+def _keep_text(text: str) -> None:
+    """A sentence for the record, wrapped at 76 as the screens were."""
+    _keep_lines(prose_lines(text, indent=0, hang=0, width=_WIDTH))
+
+
+def _keep_definitions(plan: _Plan, delete_clone: bool) -> None:
+    """The saved trigger definitions that go with _dfr_meta, names and statements, into the record
+    before the drop (canonical 9): the preview's drop row said they go, and the word covers it."""
+    n = _forced(plan)
+    if not n:
+        return
+    kept = "" if delete_clone else f" (the kept clone lacks {'it' if n == 1 else 'them'})"
+    lines = [f"{'saved trigger definition that goes' if n == 1 else 'saved trigger definitions that go'} with "
+             f"_dfr_meta{kept}:"]
+    for name, statement in plan.facts.definitions:
+        lines += [f"  {name}", *(f"    {line}" for line in statement.splitlines())]
+    if not plan.facts.definitions:
+        lines.append(f"  {count(n, 'definition')}, their statements not read")
+    _keep_lines(lines)
+
+
+def _show(out: TextIO, screen: str, *, details: bool = False, color: bool = False) -> None:
+    """A screen, with the dim ``details:`` line after it on the terminal only when ``details``
+    and the record holds the detail (``output.details_lines``): the record keeps the screen without it."""
+    tail = details_lines(color=color) if details else []
+    if not tail:
+        out.write(screen + "\n")
+        return
+    activity.show(out, screen + "\n" + "\n".join(tail) + "\n", full=screen + "\n")
+
+
+# What the end says of the DSQL canary when someone still has it to see to (G11-03): a ! row.
+_CANARY_ROW = {"left": "the DSQL canary is left to the DSQL admin role",
+               "kept": "the DSQL canary is kept for another replicator"}
+# The canary the drop could not drop: line 1 says so, and next: is the host part again (G11-04's
+# canary variant, the same words on dfr alone).
+_CANARY_WHY = {"unchecked": "DSQL did not answer", "failed": "a statement failed"}
+_CANARY_NEXT = {"unchecked": "once DSQL answers, drop it before the AWS part",
+                "failed": "once the cause is fixed, drop it before the AWS part"}
+
+
+def _end(out: TextIO, lead_text: str, reason: str, config_path: str, *, canary: Optional[str] = None,
+         rows: Sequence[str] = (), details: bool = False, fresh: bool = True, took_s: Optional[float] = None,
+         why: Optional[str] = None, color: bool = False) -> None:
+    """The host part's end (G11-03): line 1, a ``!`` row for what someone still has to see to,
+    and one next:, the AWS part in the admin shell (``AWS_PART_NOTE``, as dfr alone says it). A
+    DSQL canary the drop could not drop comes first: line 1 ``not yet: the DSQL canary is not
+    dropped (…)`` and next: the host part again, which drops what is left before the AWS part
+    deletes this host's policies (F2; through dfr teardown, which keeps it in the record the AWS
+    part reads, R2-1). ``fresh``: this run kept the canary's statements (the record of a second
+    run has none), so ``details:`` points at them. ``took_s``: the run's seconds from the word."""
+    if canary in _CANARY_WHY:
+        first = state_line("not yet", f"the DSQL canary is not dropped ({why or _CANARY_WHY[canary]})", color=color)
+        steps = next_block(_CANARY_NEXT[canary], own_command(config_path, "teardown"), color=color)
+        details = details or canary == "failed" or why is not None
+    else:
+        first = state_line(lead_text, reason, took=took_s, color=color)
+        steps = next_block(AWS_PART_NOTE, run_command("teardown", config_path), color=color)
+        if canary in _CANARY_ROW:
+            rows = [*rows, look_row(_CANARY_ROW[canary], color=color)]
+        details = details or (fresh and canary == "left")
+    _show(out, skeleton(first, rows, steps), details=details, color=color)
+
+
+# What the record says of the DSQL canary, by what the drop did (admin_meta.CANARY_STATES).
 _CANARY_SAID = {
     "dropped": "the DSQL canary is dropped",
     "none": "no DSQL canary was left",
@@ -1487,16 +1730,16 @@ _CANARY_SAID = {
     "unchecked": "the DSQL canary was not checked",
     "failed": "the DSQL canary is not dropped",
 }
-# A step's mark for each (✓ done, · nothing to do, ! someone has something left to do).
+# A step's mark in the record (✓ done, · nothing to do, ! someone has something left to do).
 _CANARY_MARK = {"dropped": "✓", "gone": "✓", "none": "·", "left": "!", "kept": "!", "unchecked": "!",
                 "failed": "!"}
 
 
 def _done_words(meta: bool, canary: Optional[str], *, above: bool, service: bool = True) -> str:
-    """``run is off, _dfr_meta and the DSQL canary are dropped``, or what the drop did instead:
-    the verdict said the canary was dropped whatever the drop did (finding F1). ``above``: the
-    steps above say more (the first run; a second run has only the record). ``service`` False:
-    another file's host part, which never stops run (S32): no ``run is off``."""
+    """The record's sentence of what the host part did: ``run is off, _dfr_meta and the DSQL canary
+    are dropped``, or what the drop did instead (finding F1). ``above``: the steps above say more
+    (the first run; a second run has only the record). ``service`` False: another file's host
+    part, which never stops run (S32): no ``run is off``."""
     if meta and canary == "dropped":
         return "run is off, _dfr_meta and the DSQL canary are dropped" if service else \
             "_dfr_meta and the DSQL canary are dropped"
@@ -1508,45 +1751,17 @@ def _done_words(meta: bool, canary: Optional[str], *, above: bool, service: bool
     return f"{off}{gone}; {_CANARY_SAID[canary]}{more}"
 
 
-def _done_screen(verdict: str, config_path: str, *, canary: Optional[str] = None, look: bool = False,
-                 color: bool = False, owner: tuple[str, ...] | list[str] = ()) -> str:
-    """The host part's end: its verdict and the AWS part as ``next:`` (as ``dfr`` alone and
-    configure say the admin shell's step; it was a ``then:`` with no ``next:`` before it, the
-    2026-12-07 output review, findings NS15 and X13). While the canary may still be there and
-    nothing said who drops it (DSQL did not answer, a statement failed), its drop comes first:
-    after the AWS part this host can no longer reach DSQL (F2). Through ``dfr teardown`` again,
-    which drops what is left of it and keeps that in the record the AWS part reads; ``dfr admin
-    state drop``, as dfr, cannot write that record (the review of 2026-12-08, R2-1).
-
-    Its ``done`` is green only when the screen shows no ``!`` or ``✗`` (V2-02): a canary someone
-    still has to see to (its ``!`` step above, or the verdict's words on a second run), or ``look``
-    (a ``!`` item of the preview before the question), makes it yellow.
-
-    It ends with ``next_cmd.with_new_shell_more``'s dim ``More:`` line in both forms (benchmark
-    rank 7 (c), batch C): the AWS part runs in the admin shell, and a new one (another PC or
-    person, CloudShell in another Region) gets its tools with ``dfr setup tools``.
-
-    ``owner``: a database dfr did not make, the statements its owner runs for the accounts made for
-    dfr (``account_lines``, NC-67), after the AWS part and before the ``More:`` line."""
-    from .next_cmd import with_new_shell_more
-
-    note, commands = _then(config_path)
-    if canary in ("unchecked", "failed"):
-        first = ("once DSQL answers, run the host part again: it drops the DSQL canary before the AWS part deletes "
-                 "this host's policies (it drops only what is left)" if canary == "unchecked" else
-                 "once the cause is fixed, run the host part again: it drops the DSQL canary before the AWS part "
-                 "deletes this host's policies (it drops only what is left)")
-        report = Report(command="teardown", config=config_path, checks=[], verdict=verdict, next_note=first,
-                        next=(own_command(config_path, "teardown"),), then_note=note, then=commands,
-                        verbose_option=False, json_option=False)
-    else:
-        report = Report(command="teardown", config=config_path, checks=[], verdict=verdict, next_note=note,
-                        next=commands, verbose_option=False, json_option=False)
-    lines = render_text(report, title=False, color=color, look=look or _CANARY_MARK.get(canary or "") == "!")
-    config = None if service_file(config_path) else os.path.abspath(config_path)
-    # then: right after the block before it, no blank line (STYLE rule 2 of 2026-12-08; F-UX-18).
-    shown = lines.rstrip("\n").split("\n") + list(owner) if owner else lines.split("\n")
-    return "\n".join(apart(with_new_shell_more(shown, config, color=color)))
+def _owner_rows(cfg: Any, existing: Optional[str], *, color: bool = False) -> list[str]:
+    """A database dfr did not make (NC-67): the accounts made for dfr stay, their owner's to drop.
+    The statements (``account_lines``) go to the record; the screen's ``!`` row says they are
+    there (``details:``). None when no account is known."""
+    if existing is None or cfg is None:
+        return []
+    statements = account_lines(cfg, existing)
+    if not statements:
+        return []
+    _keep_lines(statements)
+    return [look_row(f"the replicator's accounts on {existing} stay, for its owner to drop", color=color)]
 
 
 def _refusal(what: str, *, why: Optional[str] = None, note: Optional[str] = None,
@@ -1694,97 +1909,101 @@ def _run(runner: Callable[..., Any], argv: list[str], seconds: float) -> tuple[i
     return int(done.returncode), done.stdout or "", done.stderr or ""
 
 
-def _step(out: TextIO, mark: str, text: str, *, color: bool = False) -> None:
-    """A step's line, its mark in its color with ``color`` (R-C of the 2026-12-08 output batch)."""
-    lines = prose_lines(text, indent=0, hang=4, width=_WIDTH, lead=f"  {mark} ")
-    out.write("\n".join([marked(lines[0], color=color), *lines[1:]]) + "\n")
+def _step(out: TextIO, mark: str, text: str) -> None:
+    """A step's line, for the record only (G11-03: the screen shows the end; the steps with their
+    times are the log's, what --verbose printed). ``out`` is the screen's stream, unused: the
+    record keeps the line where it is said."""
+    _keep_lines(prose_lines(text, indent=0, hang=4, width=_WIDTH, lead=f"  {mark} "))
 
 
-def _say(out: TextIO, text: str, *, color: bool = False) -> None:
-    """Prose at column 0, wrapped at 76; with ``color`` a verdict's outcome painted (``output.lead``:
-    ``host part stopped`` bold red, V2-02)."""
-    lines = prose_lines(text, indent=0, hang=0, width=_WIDTH)
-    out.write("\n".join([lead(lines[0], color=color), *lines[1:]]) + "\n")
-
-
-def _why_lines(out: TextIO, why: Optional[str], note: Optional[str], trace: Optional[str] = None,
-               color: bool = False) -> None:
-    """A drop child's error beyond its first line, under the step it stopped: its why, a bug's
-    crash file (``trace: <path>``, STYLE rule 32), then its note after a ``→`` (``format_error``'s
-    parts; the review of the K6 patch: only the what was read, and a marker that could not be
-    written lost what not to do)."""
+def _why_lines(out: TextIO, why: Optional[str], note: Optional[str], trace: Optional[str] = None) -> None:
+    """A drop child's error beyond its first line, under the step it stopped, in the record: its
+    why, a bug's crash file (``trace: <path>``, STYLE rule 32), then its note after a ``→``
+    (``format_error``'s parts; the review of the K6 patch: only the what was read, and a marker
+    that could not be written lost what not to do)."""
+    lines: list[str] = []
     for text in (why or "").splitlines():
-        out.write("\n".join(prose_lines(text, indent=4, hang=4, width=_WIDTH)) + "\n")
+        lines += prose_lines(text, indent=4, hang=4, width=_WIDTH)
     if trace:
-        out.write("\n".join(trace_lines(trace, width=_WIDTH, color=color, indent=4)) + "\n")
+        lines += trace_lines(trace, width=_WIDTH, indent=4)
         if note:
             # The bug's note (crash.CHILD_NOTE) asks for what dfr --version --verbose prints: its
             # command under it (crash.report_command).
-            out.write("\n".join(command_lines(note, (crash.report_command(),), here="host", label="→", label_indent=4,
-                                             width=_WIDTH, color=color)) + "\n")
-        return
-    if note:
-        out.write("\n".join(prose_lines(f"→ {note}", indent=4, hang=6, width=_WIDTH)) + "\n")
+            lines += command_lines(note, (crash.report_command(),), here="host", label="→", label_indent=4,
+                                   width=_WIDTH)
+    elif note:
+        lines += prose_lines(f"→ {note}", indent=4, hang=6, width=_WIDTH)
+    if lines:
+        _keep_lines(lines)
 
 
 def _recheck_canary(record: TeardownRecord, *, config_path: str, out: TextIO, err: TextIO, runner: Callable[..., Any],
                     environ: Mapping[str, str], directory: Path, ticks: Callable[[], float],
-                    color: bool = False) -> TeardownRecord:
+                    color: bool = False) -> tuple[TeardownRecord, bool]:
     """The DSQL canary the host part could not drop (DSQL did not answer, a statement failed),
     looked at again by the drop child, the canary alone (``drop CONFIG --canary``: never
     ``_dfr_meta``); the record keeps what it finds. A second ``dfr teardown`` said "not checked"
     from the record for good, after ``dfr admin state drop`` had dropped it too (the review of
-    the K6 patch). The record as it was when the child says nothing it can read."""
+    the K6 patch). The record as it was when the child says nothing it can read, and True: it
+    could not be checked again (the end says so, its why in the activity record)."""
     child_environ = {**environ, "DFR_STATE_DIR": str(directory)}
     with LiveLine(err, "checking the DSQL canary again", ticks=ticks, color=color):
         code, text, error = _run(runner, drop_argv(config_path, child_environ, drop_freeze=False, canary=True),
                                  SECONDS["drop"])
     result = _drop_result(code, text, error)
     if result.done is None:
-        _step(out, "!", f"the DSQL canary was not checked again: {result.error}", color=color)
-        _why_lines(out, result.why, result.note, result.trace, color=color)
-        return record
-    _canary_step(out, result.done, color=color)
+        _step(out, "!", f"the DSQL canary was not checked again: {result.error}")
+        _why_lines(out, result.why, result.note, result.trace)
+        return record, True
+    _canary_step(out, result.done)
     try:
         record = _check(replace(record, canary=result.done.canary))
     except ValueError:
-        return record
+        return record, False
     _write(directory / TEARDOWN_RECORD, json.dumps(record_json(record), indent=2).encode() + b"\n",
            owner=_record_owner())
-    return record
+    return record, False
 
 
 def _done_before(record: TeardownRecord, *, delete_clone: bool, config_path: str, out: TextIO,
                  cloned: bool = True, now: Optional[datetime] = None,
-                 recheck: Optional[Callable[[TeardownRecord], TeardownRecord]] = None, color: bool = False,
-                 cfg: Any = None) -> int:
-    """A second ``dfr teardown``: the host part is done, and the AWS part's commands again.
-    ``cloned`` False: still no clone, so the record is of a teardown before it (a newer
-    50-clone.yaml would have superseded it). What it says of the canary is what the drop did,
-    from the record (finding F1); a canary not checked (or whose statement failed) is looked at
-    again first (``recheck``, ``_recheck_canary``)."""
-    rechecked = recheck is not None and cloned and record.canary in ("unchecked", "failed")
+                 recheck: Optional[Callable[[TeardownRecord], tuple[TeardownRecord, bool]]] = None,
+                 color: bool = False, cfg: Any = None) -> int:
+    """A second ``dfr teardown``: ``nothing to do: the host part is already taken down``, and the
+    AWS part's command again (G11-03's next:). ``cloned`` False: still no clone, so the record is
+    of a teardown before it (a newer 50-clone.yaml would have superseded it). What it says of the
+    canary is what the drop did, from the record (finding F1); a canary not checked (or whose
+    statement failed) is looked at again first (``recheck``, ``_recheck_canary``): dropped now,
+    ``done: the host part is taken down``; else line 1 says it is not dropped yet. The record's
+    sentence (``host part done at … by …: …``) is the log's."""
+    rechecked = recheck is not None and cloned and record.canary in _CANARY_WHY
+    failed = False
     if rechecked:
         assert recheck is not None
-        record = recheck(record)
+        record, failed = recheck(record)
     done_at = f"host part done at {_clock(record.host_done_at, now)} by {record.by}"
     service = service_file(config_path)
+    rows: list[str] = []
     if not cloned:
         if delete_clone:
-            _say(out, "--delete-clone changes nothing now: there is no clone to delete")
-        out.write(_done_screen(f"{done_at}: {NO_CLONE_DONE if service else NO_CLONE_DONE_OTHER}", config_path,
-                               color=color) + "\n")
+            rows.append(look_row("--delete-clone changes nothing now: there is no clone to delete", color=color))
+        _keep_text(f"{done_at}: {NO_CLONE_DONE if service else NO_CLONE_DONE_OTHER}")
+        _end(out, "nothing to do", "the host part is already taken down", config_path, rows=rows, fresh=False,
+             color=color)
         activity.note("host part done before, no clone yet")
         return ExitCode.OK
     if delete_clone and not record.delete_clone:
-        _say(out, "--delete-clone changes nothing now: the host part is done, and its record keeps the clone")
+        rows.append(look_row("--delete-clone changes nothing now: the record keeps the clone", color=color))
     # As the AWS part reads the record (setup_forms.render_teardown): only with an original, if tagged (F2).
     what = (f"; the AWS part deletes the clone {record.clone} with a final snapshot if it is tagged "
             f"{FALLBACK_TAG}={record.original}" if record.delete_clone and record.clone and record.original
             and not record.rolled_back else "")
-    owner = account_lines(cfg, record.existing, color=color) if record.existing is not None and cfg is not None else []
-    out.write(_done_screen(f"{done_at}: {_done_words(True, record.canary, above=rechecked, service=service)}{what}",
-                           config_path, canary=record.canary, color=color, owner=owner) + "\n")
+    _keep_text(f"{done_at}: {_done_words(True, record.canary, above=rechecked, service=service)}{what}")
+    owner = _owner_rows(cfg, record.existing, color=color)
+    lead_text, reason = (("done", "the host part is taken down") if rechecked and not failed else
+                         ("nothing to do", "the host part is already taken down"))
+    _end(out, lead_text, reason, config_path, canary=record.canary, rows=[*rows, *owner], details=bool(owner),
+         fresh=rechecked, why="it could not be checked again" if failed else None, color=color)
     activity.note("host part done before" + (f", the DSQL canary checked again: {record.canary}" if rechecked else ""))
     return ExitCode.OK
 
@@ -1887,7 +2106,8 @@ def run_teardown(*, config_path: str, yes: bool, delete_clone: bool, out: TextIO
                            err=err, stdin=stdin, runner=runner, read_unit=read_unit, environ=environ, clock=clock,
                            instance_id=instance_id, role=role, ticks=ticks, color=color, service=service,
                            kept_shared=kept_shared, now=now, cloned=cloned, directory=directory, record=record,
-                           recheck=recheck, again=again, saved=saved, terminal=terminal, access=access)
+                           recheck=recheck, again=again, saved=saved, terminal=terminal, access=access,
+                           installed=unit is not None and unit.load != "not-found")
     finally:
         holding.end()
 
@@ -1920,7 +2140,8 @@ def _after_hold(holding: Any, *, cfg: Any, config_path: str, yes: bool, delete_c
                 environ: Mapping[str, str], clock: Callable[[], datetime], instance_id: Callable[[], Optional[str]],
                 role: Callable[[], Optional[str]], ticks: Callable[[], float], color: bool, service: bool,
                 kept_shared: bool, now: datetime, cloned: bool, directory: Path, record: Any, recheck: Any,
-                again: bool, saved: Optional[HostFacts], terminal: bool, access: Any = None) -> int:
+                again: bool, saved: Optional[HostFacts], terminal: bool, access: Any = None,
+                installed: bool = True) -> int:
     """``run_teardown`` from the lock on (``holding``), which it gives back however this ends."""
     from ..host_state import current_teardown
 
@@ -1929,9 +2150,9 @@ def _after_hold(holding: Any, *, cfg: Any, config_path: str, yes: bool, delete_c
     if holding.refused is not None:
         raise _refused_by(holding.refused, config_path=config_path, now=now)
     if holding.noted:
-        # The target did not answer the holder: nothing refuses a rollback while this one runs.
-        _step(out, "!", f"the teardown lock was not taken ({holding.noted}): a rollback started now is not "
-                        "refused", color=color)
+        # The target did not answer the holder: nothing refuses a rollback while this one runs. The
+        # preview's ! row says so before the word; --yes, the end's (NOT_LOCKED).
+        _keep_text(f"! the teardown lock was not taken ({holding.noted}): a rollback started now is not refused")
     # No clone: no target to read the facts from, and no _dfr_meta on it.
     if cloned:
         with LiveLine(err, "reading the state store", ticks=ticks, color=color):
@@ -1968,7 +2189,8 @@ def _after_hold(holding: Any, *, cfg: Any, config_path: str, yes: bool, delete_c
     plan = _Plan(cfg=cfg, config_path=config_path, facts=facts, clone=clone, original=original,
                  instance_id=_known(_INSTANCE_ID, instance_id()), role=_known(_ROLE, role()),
                  replaces=record if again else None, cloned=cloned, now=now, service=service,
-                 kept_shared=kept_shared, existing=existing, access=access if existing is not None else None)
+                 kept_shared=kept_shared, existing=existing, access=access if existing is not None else None,
+                 installed=installed)
     # The record it would write last, read back as the AWS part reads it: refused now, before the first
     # change, rather than after the drop, when nothing could print the AWS part.
     try:
@@ -1993,45 +2215,55 @@ def _after_hold(holding: Any, *, cfg: Any, config_path: str, yes: bool, delete_c
         raise _refusal("--delete-clone refused: the clone stays", why=why, note="take the host part down without it",
                        commands=(own_command(config_path, "teardown"),), code=ExitCode.CONFIG_ERROR)
     if facts.resync_running and (not facts.resync_unit or not service):
-        tables = _listed(list(facts.resync_tables[:3])) or "its tables"
-        by = f" by {facts.resync_by}" if facts.resync_by else ""
-        # Another file's host part stops no unit (S32): its resync ends first, wherever it runs.
-        where = "in a terminal" if not facts.resync_unit else f"in {facts.resync_unit}"
-        how = "stop it there (Ctrl-C) or let it end" if not facts.resync_unit else "let it end"
-        check = Check("fail", "resync", f"a resync {where}{by} is reloading {tables}: {how}",
-                      "then take the host part down", (own_command(config_path, "teardown"),))
-        report = Report(command="teardown", config=config_path, verdict="teardown refused: a resync is running",
-                        checks=[check], verbose_option=False, json_option=False, exit_code=ExitCode.RUNTIME_ERROR)
-        out.write(render_text(report, color=color) + "\n")
-        activity.note("refused: a resync is running")
-        return ExitCode.RUNTIME_ERROR
+        return _resync_refused(facts, config_path=config_path, out=out, color=color)
     chosen = delete_clone
-    shown = False                           # a preview on the screen showed a ! or ✗ item (V2-02)
     if not yes and terminal and plan.may_delete_clone and not delete_clone:
-        # One blank line before the question (V2-04 of the 2026-12-09 visual style v2).
-        asked = _preview(plan, delete_clone=None, terminal=True)
-        out.write(render_text(asked, show_next=False, more=False, color=color, preview=True) + "\n\n")
-        shown = looks(asked)
-        chosen = ask_word(f"Type delete to delete the clone too ({_goes_with_clone(plan)}), or press Enter to keep "
-                          "it", ["delete"], stdin=stdin, out=out, color=color) == "delete"
-        decided = (f"the clone {plan.clone} goes too, in the AWS part, if it is tagged {FALLBACK_TAG}="
+        # The clone's choice before the preview, so that the preview shows its result (G11-01,
+        # walkthrough step 21): the full plan, with the clone's fact, goes to the record only. Enter
+        # keeps it; a Ctrl-C here still changed nothing (a choice does not count as going on).
+        assert plan.clone is not None
+        _keep_lines(_plan_record(plan, delete_clone=None))
+        prompt.run_again((_again(False, config_path),))
+        out.write("\n".join(_choice_lines(plan.clone)) + "\n")
+        chosen = ask_for(CHOICE, ["delete"], stdin=stdin, out=out, color=color).word == "delete"
+        _keep_text(f"the clone {plan.clone} goes too, in the AWS part, if it is tagged {FALLBACK_TAG}="
                    f"{plan.original} (a final snapshot is kept)" if chosen else f"the clone {plan.clone} stays")
-        preview = Report(command="teardown", config=config_path, checks=[], verdict=decided,
-                         verbose_option=False, json_option=False)
+        out.write("\n")                 # one blank line under the answer, then the preview (G11-02)
     else:
-        # piped as preview_then_ask reads it, so that the item and next: offer the same way.
-        preview = _preview(plan, delete_clone=chosen, terminal=terminal,
-                           piped=not yes and not terminal and is_piped(stdin, out))
-    flag = (_with_flag(chosen, config_path),)
-    outcome = preview_then_ask(preview, Ask("teardown", "Type teardown to take the host part down now", flag),
-                               yes=yes, out=out, stdin=stdin, interactive=terminal, color=color)
+        _keep_lines(_plan_record(plan, delete_clone=chosen))
+    # The saved trigger definitions that go with _dfr_meta: their statements in the record before
+    # the word, whether the clone goes or stays (canonical 9).
+    _keep_definitions(plan, chosen)
+    preview = _preview(plan, delete_clone=chosen, noted=holding.noted)
+    ask = Ask("teardown", QUESTION, (_with_flag(chosen, config_path),), again=(_again(delete_clone, config_path),))
+    outcome = preview_then_ask(preview, ask, yes=yes, out=out, stdin=stdin, interactive=terminal, color=color)
     if outcome != "go":
         activity.note("previewed" if outcome == "previewed" else "declined at the prompt")
         return surface.find(("teardown",)).previewed_exit if outcome == "previewed" else ExitCode.OK
-    shown = shown or (not yes and terminal and looks(preview))     # preview_then_ask printed it
+    # The word, or --yes: the run's total counts from here (G11-03: `` (<total>)`` from a minute on).
+    begun = ticks()
+    # --yes showed no preview: its lock row is the end's.
+    rows = [look_row(NOT_LOCKED, color=color)] if holding.noted and yes else []
     return _host_part(plan, delete_clone=chosen, out=out, err=err, runner=runner, read_unit=read_unit,
-                      environ=environ, clock=clock, directory=directory, ticks=ticks, color=color, look=shown,
-                      holding=holding)
+                      environ=environ, clock=clock, directory=directory, ticks=ticks, color=color,
+                      holding=holding, begun=begun, rows=rows)
+
+
+def _resync_refused(facts: HostFacts, *, config_path: str, out: TextIO, color: bool = False) -> int:
+    """A resync no unit of this host part stops (in a terminal, or another file's host part, S32):
+    refused before anything changed, the resync named in a ✗ row, the host part again once it has
+    ended (exit 1, as before)."""
+    tables = _listed(list(facts.resync_tables[:3])) or "its tables"
+    by = f" by {facts.resync_by}" if facts.resync_by else ""
+    where = "in a terminal" if not facts.resync_unit else f"in {facts.resync_unit}"
+    how = "stop it there (Ctrl-C) or let it end" if not facts.resync_unit else "let it end"
+    first = state_line("refused", "a resync is running", color=color)
+    rows = [blocker_row(f"a resync {where}{by} is reloading {tables}: {how}", color=color)]
+    steps = next_block("once it has ended, take the host part down", own_command(config_path, "teardown"),
+                       color=color)
+    out.write(skeleton(first, rows, steps) + "\n")
+    activity.note("refused: a resync is running")
+    return ExitCode.RUNTIME_ERROR
 
 
 @dataclass(frozen=True)
@@ -2084,13 +2316,16 @@ def _drop_result(code: int, text: str, error: str) -> _DropResult:
 def _host_part(plan: _Plan, *, delete_clone: bool, out: TextIO, err: TextIO, runner: Callable[..., Any],
                read_unit: Callable[..., Optional[UnitState]], environ: Mapping[str, str],
                clock: Callable[[], datetime], directory: Path, ticks: Callable[[], float] = time.monotonic,
-               color: bool = False, look: bool = False, holding: Any = None) -> int:
-    """Step 4 of §3.18, in order; the record last. Each step says itself as a ✓ line, and the
-    verdict follows what the drop did (findings F1, F2, F9, F21 and X13). ``look``: the preview
-    before the question showed a ``!`` item (``_done_screen``). ``holding``: the teardown lock's
-    holder, told each phase (``saving the final reports``, ``stopping run``, ``dropping
-    _dfr_meta``)."""
+               color: bool = False, holding: Any = None, begun: Optional[float] = None,
+               rows: Sequence[str] = ()) -> int:
+    """Step 4 of §3.18, in order; the record last. Each step is a live line while it runs and a ✓
+    line in the activity record (G11-03: the screen says the end, the record the steps), and the
+    end follows what the drop did (findings F1, F2, F9, F21 and X13). ``holding``: the teardown
+    lock's holder, told each phase (``saving the final reports``, ``stopping run``, ``dropping
+    _dfr_meta``). ``begun``: ``ticks()`` at the word (the end's total); ``rows``: ``!`` rows for
+    the end (the lock not taken under --yes)."""
     holding = holding if holding is not None else _NoHold()
+    begun = ticks() if begun is None else begun
     facts = plan.facts
     facts_path = directory / TEARDOWN_FACTS
     # Its first change is the next phase, written before it: "at its question" means nothing was
@@ -2103,14 +2338,16 @@ def _host_part(plan: _Plan, *, delete_clone: bool, out: TextIO, err: TextIO, run
     # root:dfr like the record: the next dfr teardown, as root, trusts its rollback fact (_saved_facts).
     _write(facts_path, json.dumps(kept_facts_json(facts, plan.config_path), indent=2).encode() + b"\n",
            owner=_record_owner())
+    rest = _to_do(plan)
     if facts.resync_running and facts.resync_unit:
         with LiveLine(err, "stopping the resync", ticks=ticks, color=color):
             code, _, error = _run(runner, ["systemctl", "stop", systemd.RESYNC_UNIT], SECONDS["systemctl"])
         if code != 0:
             return _stopped(out, f"the resync did not stop: {_last_line(error) or f'systemctl exit {code}'}",
-                            "the resync", done="nothing else changed", delete_clone=delete_clone,
+                            "the resync", cause="systemctl could not stop it", done=None,
+                            to_do=f"stop the resync and replication, {rest}", delete_clone=delete_clone,
                             config_path=plan.config_path, color=color)
-        _step(out, "✓", "the resync stopped", color=color)
+        _step(out, "✓", "the resync stopped")
         holding.phase("saving the final reports")
     reports = dict(facts.final_reports)
     if plan.cloned and not reports:
@@ -2127,15 +2364,15 @@ def _host_part(plan: _Plan, *, delete_clone: bool, out: TextIO, err: TextIO, run
         # Their exit codes are in the record and the facts file: on a ✓ line "exit 1" read as a
         # failure, and the dry run behind the trust report often exits 1 (finding F21).
         _step(out, "✓", f"final status and trust report saved in {directory} "
-                        f"({', '.join(name for name, _ in FINAL_REPORTS)}){took(live.elapsed)}", color=color)
+                        f"({', '.join(name for name, _ in FINAL_REPORTS)}){took(live.elapsed)}")
     elif plan.cloned:
         _step(out, "✓", f"final status and trust report saved in {directory} "
-                        f"({', '.join(name for name, _ in FINAL_REPORTS)})", color=color)
-    saved = "the final reports are saved" if plan.cloned else "nothing else changed"
+                        f"({', '.join(name for name, _ in FINAL_REPORTS)})")
+    saved = "the final reports are saved" if plan.cloned else None
     # The unit runs only the service's file (S32): another one's host part leaves it as it is.
     unit = read_unit() if plan.service else None
     if not plan.service:
-        _step(out, "·", f"the service's unit is not touched: it runs only {_service_path()}", color=color)
+        _step(out, "·", f"the service's unit is not touched: it runs only {_service_path()}")
     elif unit is not None and unit.load != "not-found":
         holding.phase("stopping run")
         with LiveLine(err, "stopping and disabling run", ticks=ticks, color=color) as live:
@@ -2143,14 +2380,17 @@ def _host_part(plan: _Plan, *, delete_clone: bool, out: TextIO, err: TextIO, run
         after = read_unit()
         if code != 0 or after is None or after.active in _RUNNING:
             return _stopped(out, f"run was not disabled: {_last_line(error) or f'systemctl exit {code}'}",
-                            "the disable", done=saved, delete_clone=delete_clone, config_path=plan.config_path,
-                            color=color)
-        _step(out, "✓", f"run disabled: stopped, and not started at boot{took(live.elapsed)}", color=color)
+                            "the disable", cause="systemctl could not disable run", done=saved,
+                            to_do=f"stop replication, {rest}", delete_clone=delete_clone,
+                            config_path=plan.config_path, color=color)
+        _step(out, "✓", f"run disabled: stopped, and not started at boot{took(live.elapsed)}")
     else:
-        _step(out, "·", f"{UNIT} is not installed: nothing to disable", color=color)
+        _step(out, "·", f"{UNIT} is not installed: nothing to disable")
     if not plan.cloned:
         return _no_clone_done(plan, out=out, environ=environ, clock=clock, directory=directory, color=color,
-                              look=look)
+                              took_s=ticks() - begun, rows=rows)
+    off = (f"{saved}, replication is off" if plan.service and unit is not None and unit.load != "not-found"
+           else saved)
     # This module as dfr, as the facts: the confirmed drop, and what it did as JSON. It writes its
     # marker in this state directory (S12), next to the record below, whether or not the wrapper's
     # environment names it.
@@ -2158,12 +2398,13 @@ def _host_part(plan: _Plan, *, delete_clone: bool, out: TextIO, err: TextIO, run
     # The holder commits its last phase and holds no transaction while the drop runs (D9).
     holding.phase("dropping _dfr_meta")
     # On a database dfr did not make, the saved triggers go back as their definers first (NC-45).
-    # Clone mode's argv is as it was, with --force N when the clone goes too and the facts counted
-    # N saved trigger definitions never restored: those go with _dfr_meta, as the question, the
-    # note or the preview's row said (re-test P-27). Not counted, or another number pending at the
-    # drop, it still stops at them: nothing goes that was not said.
+    # Clone mode's argv is as it was, with --force N when the facts counted N saved trigger
+    # definitions never restored and no rollback was made: those go with _dfr_meta whether the
+    # clone goes or stays, as the preview's drop row said before the word (G11-02, G11-02b; re-test
+    # P-27). Not counted, or another number pending at the drop, it still stops at them: nothing
+    # goes that was not said.
     restoring = plan.existing is not None
-    force = plan.facts.triggers if delete_clone and plan.may_delete_clone and plan.existing is None else 0
+    force = _forced(plan)
     say = ("creating the saved triggers again, then dropping _dfr_meta" if restoring and plan.mysql
            and plan.facts.triggers else "dropping _dfr_meta and the DSQL canary")
     with LiveLine(err, say, ticks=ticks, color=color) as live:
@@ -2173,11 +2414,11 @@ def _host_part(plan: _Plan, *, delete_clone: bool, out: TextIO, err: TextIO, run
                                  SECONDS["drop"])
     result = _drop_result(code, text, error)
     if result.pending and result.file is not None and plan.existing is not None:
-        return _owners_triggers(plan, result, out=out, color=color)
+        return _owners_triggers(plan, result, out=out, done=off, color=color)
     if result.pending:
-        # The clone stays (kept, or after a rollback), or the drop found another number than the
+        # After a rollback (the clone the application's), or the drop found another number than the
         # facts counted (none included): still a stop.
-        return _kept_triggers(plan, result.pending, out=out, delete_clone=delete_clone, color=color)
+        return _kept_triggers(plan, result.pending, out=out, delete_clone=delete_clone, done=off, color=color)
     if result.done is None:
         if error and result.error != _last_line(error):
             # A traceback, or a bug's report its crash file could not hold: for the bug report, masked.
@@ -2186,26 +2427,27 @@ def _host_part(plan: _Plan, *, delete_clone: bool, out: TextIO, err: TextIO, run
             shown = redact(error)
             err.write(shown if shown.endswith("\n") else shown + "\n")
         return _stopped(out, f"the drop stopped: {result.error}", "the drop",
-                        done=f"{saved} and run is off" if plan.service else saved, delete_clone=delete_clone,
+                        cause=result.error or "the drop did not finish", done=off,
+                        to_do="drop _dfr_meta and the DSQL canary", delete_clone=delete_clone,
                         why=result.why, note=result.note, trace=result.trace, config_path=plan.config_path,
                         color=color)
-    from .admin_meta import meta_with
-
     done = result.done
     if plan.existing is not None:
-        _restored_steps(out, done, plan.existing, color=color)
+        _restored_steps(out, done, plan.existing)
     if done.meta:
-        _step(out, "✓", f"_dfr_meta dropped{meta_with(done)}{took(live.elapsed)}", color=color)
+        from .admin_meta import meta_with
+
+        _step(out, "✓", f"_dfr_meta dropped{meta_with(done, pending_word='saved')}{took(live.elapsed)}")
     elif plan.existing is not None:
-        _step(out, "·", f"no _dfr_meta on {plan.existing}: nothing to drop", color=color)
+        _step(out, "·", f"no _dfr_meta on {plan.existing}: nothing to drop")
     else:
-        _step(out, "·", "_dfr_meta does not exist: nothing to drop on the target", color=color)
+        _step(out, "·", "_dfr_meta does not exist: nothing to drop on the target")
     if plan.existing is not None:
         # Init's mark that it ran on the database (the target lock, NC-50) goes with _dfr_meta.
         from ..host_state import remove_existing_init
 
         remove_existing_init(directory, plan.config_path)
-    _canary_step(out, done, color=color)
+    _canary_step(out, done)
     record = plan.record(delete_clone=delete_clone, at=clock(), by=_by(activity.who(environ)),
                          final_reports=reports, canary=done.canary)
     _write(directory / TEARDOWN_RECORD, json.dumps(record_json(record), indent=2).encode() + b"\n",
@@ -2217,98 +2459,120 @@ def _host_part(plan: _Plan, *, delete_clone: bool, out: TextIO, err: TextIO, run
     what = (f"; the AWS part deletes the clone {plan.clone} too, if it is tagged {FALLBACK_TAG}={plan.original} "
             "(a final snapshot is kept)" if delete_clone else "")
     words = _done_words(done.meta, done.canary, above=True, service=plan.service)
-    owner = account_lines(plan.cfg, plan.existing, color=color) if plan.existing is not None else []
-    out.write(_done_screen(f"host part done: {words}; the final reports are in {directory}{what}", plan.config_path,
-                           canary=done.canary, look=look, color=color, owner=owner) + "\n")
+    _keep_text(f"host part done: {words}; the final reports are in {directory}{what}")
+    owner = _owner_rows(plan.cfg, plan.existing, color=color)
+    _end(out, "done", "the host part is taken down", plan.config_path, canary=done.canary, rows=[*owner, *rows],
+         details=bool(owner), took_s=ticks() - begun, color=color)
     activity.note("host part done" + (", the clone to delete" if delete_clone else "")
                   + ("" if done.canary_done else ", the DSQL canary not checked"))
     return ExitCode.OK
 
 
+def _to_do(plan: _Plan) -> str:
+    """What a stop before the drop leaves of the host part, for its ``to do`` row."""
+    return "drop _dfr_meta and the DSQL canary" if plan.cloned else "write the record"
+
+
 def _kept_triggers(plan: _Plan, names: tuple[str, ...], *, out: TextIO, delete_clone: bool,
-                   color: bool = False) -> int:
-    """The drop refused: saved trigger definitions were never restored, and the clone stays (kept,
-    or the application's after a rollback). Said in the teardown's words, with a person's command
-    that asks first: the drop's own refusal carried ``--yes`` (the teardown gave it, not the
-    person, S4) and a second ``next:`` (finding F9). After a rollback the clone stays the
-    application's, where a DBA may still create them; without one the target goes with the
-    fallback. No word says they exist only in ``_dfr_meta``: no one can check that (re-test P-27)."""
-    many = len(names) != 1
-    _step(out, "✗", f"_dfr_meta not dropped: {count(len(names), 'saved trigger definition')} "
-                    f"{'were' if many else 'was'} never restored ({listed(list(names), 5)})", color=color)
-    off = " and run is off" if plan.service else ""
-    _say(out, f"host part stopped at the drop: the final reports are saved{off}; nothing else changed, "
-              "and no teardown record was written", color=color)
+                   done: Optional[str] = None, color: bool = False) -> int:
+    """The drop refused: saved trigger definitions were never restored, and the preview did not
+    say they go (after a rollback the clone is the application's, where a DBA may still create
+    them; or the drop found another number than the facts counted). The section 6 form (G11-02b):
+    ``stopped at the drop: …``, done / to do, one next:, details: (their names are the record's).
+    After a rollback, or with the clone kept on a store whose rollback is not known, the next: is
+    ``admin state drop --force``, which asks first (S4; never ``--yes``); else the host part again,
+    which counts them and says they go. No word says they exist only in ``_dfr_meta``: no one can
+    check that (re-test P-27)."""
+    n = len(names)
+    many = n != 1
+    _step(out, "✗", f"_dfr_meta not dropped: {count(n, 'saved trigger definition')} "
+                    f"{'were' if many else 'was'} never restored ({listed(list(names), 5)})")
+    _keep_text(f"host part stopped at the drop: {done or 'nothing else changed'}; no teardown record was "
+               "written")
     them = "them" if many else "it"
-    if plan.rolled_back:
-        note = (f"if no one needs {them} (a DBA may still create {them} on the clone), drop {them} for good (it "
-                "asks first)")
+    counted = _forced(plan)
+    if plan.rolled_back or not plan.may_delete_clone:
+        cause = [f"{count(n, 'saved trigger definition')} {'were' if many else 'was'} never restored",
+                 f"{count(n, 'saved trigger')} never restored"]
+        label = (f"if no one needs {them} on the clone, drop {them} for good" if plan.rolled_back else
+                 f"if no one needs {them}, drop {them} for good")
+        words = ("admin", "state", "drop", *(("--drop-freeze",) if plan.rolled_back else ()), "--force")
+        step = own_command(plan.config_path, *words)
+        _keep_lines(command_lines("take the host part down again", (_again(delete_clone, plan.config_path),),
+                                  here="host", label="then:", label_indent=0, width=_WIDTH))
     else:
-        note = f"if this target goes with the fallback, drop {them} for good (it asks first)"
-    words = ("admin", "state", "drop", *(("--drop-freeze",) if plan.rolled_back else ()), "--force")
-    # One blank line before next: (R-D). The drop asks for its word, so it is its block's last line
-    # and the teardown again is then:'s (pasted as one block, the teardown's line was the drop's
-    # answer: refused, and nothing after it ran).
-    lines = command_lines(note, (own_command(plan.config_path, *words),), here="host", label="next:",
-                          label_indent=0, width=_WIDTH, color=color)
-    lines += command_lines("take the host part down again", (_again(delete_clone, plan.config_path),), here="host",
-                           label="then:", label_indent=0, width=_WIDTH, color=color)
-    out.write("\n" + "\n".join(lines) + "\n")
+        cause = [f"{count(n, 'saved trigger definition')} {'were' if many else 'was'} not counted before"
+                 if not counted else f"{count(n, 'saved trigger definition')}, not {counted} as counted",
+                 f"{count(n, 'saved trigger')} not counted before"]
+        label = "to drop them with _dfr_meta, take the host part down again" if many else \
+            "to drop it with _dfr_meta, take the host part down again"
+        step = _again(delete_clone, plan.config_path)
+    first = state_line("stopped at the drop", cause, color=color)
+    lines = skeleton(first, stop_rows(done, "drop _dfr_meta and the DSQL canary"), next_block(label, step, color=color))
+    _show(out, lines, details=True, color=color)
     activity.note("stopped at the drop: unrestored trigger definitions")
     return ExitCode.RUNTIME_ERROR
 
 
-def _restored_steps(out: TextIO, done: Any, existing: str, *, color: bool = False) -> None:
+def _restored_steps(out: TextIO, done: Any, existing: str) -> None:
     """The saved triggers created again as their definers, and those on their table already, not
-    as dfr saved them, taken as the owner's (NC-45)."""
+    as dfr saved them, taken as the owner's (NC-45): the record's steps."""
     if done.restored:
         one = len(done.restored) == 1
         _step(out, "✓", f"{count(len(done.restored), 'saved trigger')} created again as "
-                        f"{'its definer' if one else 'their definers'} ({listed(list(done.restored), 5)})", color=color)
+                        f"{'its definer' if one else 'their definers'} ({listed(list(done.restored), 5)})")
     for trigger, table in done.taken:
-        _step(out, "·", f"{trigger} is on {table} already, not as dfr saved it: taken as {existing}'s owner's",
-              color=color)
+        _step(out, "·", f"{trigger} is on {table} already, not as dfr saved it: taken as {existing}'s owner's")
 
 
-def _owners_triggers(plan: _Plan, result: _DropResult, *, out: TextIO, color: bool = False) -> int:
+def _owners_triggers(plan: _Plan, result: _DropResult, *, out: TextIO, done: Optional[str] = None,
+                     color: bool = False) -> int:
     """The drop on a database dfr did not make kept _dfr_meta (NC-64): saved triggers it could not
     create as their definers, whose statements it wrote to a file for the database's owner. No
     ``--force``: the host part goes on once the owner has created them (a second run counts them
-    as restored)."""
+    as restored). The section 6 form: the file once, in a ``!`` row (F-UX-19: one number); each
+    trigger's reason in the record."""
     assert plan.existing is not None and result.file is not None
     names = result.pending
     one = len(names) == 1
     _step(out, "✗", f"_dfr_meta not dropped: {count(len(names), 'saved trigger')} could not be created as "
                     f"{'its definer' if one else 'their definers'} ({listed(list(names), 5)}); "
-                    f"{'its statement is' if one else 'their statements are'} in {result.file}", color=color)
-    for name in names[:3]:
+                    f"{'its statement is' if one else 'their statements are'} in {result.file}")
+    for name in names:
         reason = result.reasons.get(name)
         if reason:
-            out.write("\n".join(prose_lines(f"{name}: {reason}", indent=2, hang=4, width=_WIDTH)) + "\n")
-    off = " and run is off" if plan.service else ""
-    _say(out, f"host part stopped at the drop: the final reports are saved{off}; nothing else changed, "
-              "and no teardown record was written", color=color)
-    # The file once, in the step above (F-UX-19: one number).
-    note = (f"{plan.existing}'s owner creates {'it as that account' if one else 'them as those accounts'} from that "
-            "file, then take the host part down again")
-    lines = command_lines(note, (own_command(plan.config_path, "teardown"),), here="host", label="next:",
-                          label_indent=0, width=_WIDTH, color=color)
-    out.write("\n" + "\n".join(lines) + "\n")
+            _keep_lines(prose_lines(f"{name}: {reason}", indent=2, hang=4, width=_WIDTH))
+    _keep_text(f"host part stopped at the drop: {done or 'nothing else changed'}; no teardown record was "
+               "written")
+    definers = "its definer" if one else "their definers"
+    first = state_line("stopped at the drop", [f"{count(len(names), 'saved trigger')} could not be created as "
+                                               f"{definers}",
+                                               f"{count(len(names), 'saved trigger')} not created again"],
+                       color=color)
+    rows = [*stop_rows(done, "drop _dfr_meta and the DSQL canary"),
+            look_row(f"{'its statement is' if one else 'their statements are'} in {result.file}", color=color)]
+    label = (f"once {plan.existing}'s owner has created {'it' if one else 'them'}, run it again")
+    if cells(f"next: [host] {label}:") > _WIDTH:
+        label = f"once its owner has created {'it' if one else 'them'}, run it again"
+    _show(out, skeleton(first, rows, next_block(label, own_command(plan.config_path, "teardown"), color=color)),
+          details=True, color=color)
     activity.note("stopped at the drop: saved triggers for the owner")
     return ExitCode.RUNTIME_ERROR
 
 
 def _no_clone_done(plan: _Plan, *, out: TextIO, environ: Mapping[str, str], clock: Callable[[], datetime],
-                   directory: Path, color: bool = False, look: bool = False) -> int:
+                   directory: Path, color: bool = False, took_s: Optional[float] = None,
+                   rows: Sequence[str] = ()) -> int:
     """The host part before the clone, after run is disabled: no _dfr_meta to drop, the record (the
-    clone kept, no final reports) and the AWS part's command, which takes the preparation down.
-    No step says what is not done: the preview's verdict said there is no clone (re-test Q-03)."""
+    clone kept, no final reports) and the AWS part's command, which takes the preparation down
+    (G11-03's no-clone form: ``done: the host part is taken down (no clone was made)``)."""
     record = plan.record(delete_clone=False, at=clock(), by=_by(activity.who(environ)))
     _write(directory / TEARDOWN_RECORD, json.dumps(record_json(record), indent=2).encode() + b"\n",
            owner=_record_owner())
     (directory / TEARDOWN_FACTS).unlink(missing_ok=True)
-    done = NO_CLONE_DONE if plan.service else NO_CLONE_DONE_OTHER
-    out.write(_done_screen(f"host part done: {done}", plan.config_path, look=look, color=color) + "\n")
+    _keep_text(f"host part done: {NO_CLONE_DONE if plan.service else NO_CLONE_DONE_OTHER}")
+    _end(out, "done", "the host part is taken down (no clone was made)", plan.config_path, rows=rows, took_s=took_s,
+         color=color)
     activity.note("host part done, no clone yet")
     return ExitCode.OK
 
@@ -2325,42 +2589,47 @@ def _with_flag(delete_clone: bool, config_path: Optional[str] = None) -> Command
                        confirmed=True)
 
 
-def _canary_step(out: TextIO, done: Any, *, color: bool = False) -> None:
-    """What became of the DSQL canary, as a step; the statements left to the DSQL admin role
-    under its ``→`` (``admin_meta.statement_lines``: SQL for the DSQL admin role's client, no
-    copy markers, R-A's exception)."""
+def _canary_step(out: TextIO, done: Any) -> None:
+    """What became of the DSQL canary, as a step in the record; the statements left to the DSQL
+    admin role under its ``→`` (``admin_meta.statement_lines``: SQL for the DSQL admin role's
+    client, no copy markers, R-A's exception): the screen's ``!`` row points at them (G11-03)."""
     from .admin_meta import canary_text, statement_lines
 
-    _step(out, _CANARY_MARK[done.canary], canary_text(done), color=color)
+    _step(out, _CANARY_MARK[done.canary], canary_text(done))
     lines = statement_lines(done, indent=4)
     if lines:
-        out.write("\n".join(lines) + "\n")
+        _keep_lines(lines)
 
 
-def _stopped(out: TextIO, what: str, at: str, *, done: str, delete_clone: bool, config_path: str,
-             why: Optional[str] = None, note: Optional[str] = None, trace: Optional[str] = None,
+def _stopped(out: TextIO, what: str, at: str, *, cause: str, done: Optional[str], to_do: str, delete_clone: bool,
+             config_path: str, why: Optional[str] = None, note: Optional[str] = None, trace: Optional[str] = None,
              color: bool = False) -> int:
-    """A step stopped the host part: where, what is done so far, and the host part again (it
-    skips the final reports once saved: the facts it read are kept for it). It said "nothing
-    after this step was done" when the drop had dropped _dfr_meta already (finding F2). ``why``
-    and ``note``: the stopped step's own, under its line (a drop marker that could not be
-    written says what not to do; the review of the K6 patch); ``trace``: a bug's crash file, between
-    them (STYLE rule 32)."""
-    _step(out, "✗", what, color=color)
-    _why_lines(out, why, note, trace, color=color)
-    _say(out, f"host part stopped at {at}: {done}; no teardown record was written", color=color)
+    """A step stopped the host part (G11-03, the section 6 form): ``stopped at <step>: <cause>``,
+    what is done so far and what is left (``done`` / ``to do``), one next: (the host part again,
+    which skips the final reports once saved: the facts it read are kept for it), then
+    ``details:``. The ✗ step with the child's why and note (a drop marker that could not be
+    written says what not to do; the review of the K6 patch) is the record's. ``trace``: a bug's
+    crash file, a row of its own (STYLE rule 32): never "take it down again", which ran into it;
+    see where it stands first, then attach the trace (the bug's then:)."""
+    _step(out, "✗", what)
+    _why_lines(out, why, note, trace)
+    _keep_text(f"host part stopped at {at}: {done or 'nothing changed'}; no teardown record was written")
+    first = state_line(f"stopped at {at}", [cause, "it did not finish"], color=color)
+    rows = stop_rows(done, to_do)
+    if note and not trace:
+        # What not to do now (a drop marker that could not be written): the screen's, a ! row.
+        rows.append(look_row(note, color=color))
     if trace:
-        # A bug in the child (STYLE rule 32, D15): never "take it down again", which ran into it;
-        # see where it stands first. The item above asks for the trace file and dfr --version --verbose.
         from ..host_state import alone
 
-        steps = command_lines(crash.NOT_AGAIN, (alone(config_path),), here="host", label="next:", label_indent=0,
-                              width=_WIDTH, color=color)
+        rows += trace_lines(trace, width=_WIDTH, color=color)
+        steps = next_block(crash.NOT_AGAIN, alone(config_path), color=color)
+        steps += command_lines(crash.ATTACH, (crash.report_command(),), here=None, label="then:", label_indent=0,
+                               width=_WIDTH, color=color)
     else:
-        steps = command_lines("once the cause is fixed, take the host part down again",
-                              (_again(delete_clone, config_path),), here="host", label="next:", label_indent=0,
-                              width=_WIDTH, color=color)
-    out.write("\n" + "\n".join(steps) + "\n")
+        steps = next_block("once that is fixed, take the host part down again", _again(delete_clone, config_path),
+                           color=color)
+    _show(out, skeleton(first, rows, steps), details=True, color=color)
     activity.note(f"stopped at {at}")
     return ExitCode.RUNTIME_ERROR
 

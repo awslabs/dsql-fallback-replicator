@@ -30,8 +30,8 @@ from ..meta import ledger, schema
 from ..runnable import Command, dfr, transactions_show_command
 from ..services import Services
 from . import surface
-from .output import WIDTH, Check, apart, command_lines, count, prose_lines, when
-from .prompt import Ask, preview_then_ask
+from .output import Check, apart, command_lines, count, look_row, prose_lines, state_line, when
+from .prompt import Ask, confirm_question, preview_then_ask
 from .report import Report
 
 
@@ -58,7 +58,10 @@ def run_ledger_show(cfg: ReplicatorConfig, services: Services, *, statuses: Sequ
         }, indent=2) + "\n")
         return ExitCode.OK
     now = now or datetime.now(timezone.utc)
-    out.write("\n".join(show_lines(rows, counts, statuses=statuses, limit=limit, now=now, color=color)) + "\n")
+    screen = "\n".join(show_lines(rows, counts, statuses=statuses, limit=limit, now=now, color=color)) + "\n"
+    # The record keeps the full rendering (the 2026-12-18 redesign, decision 1): the other way out too.
+    full = "\n".join(show_lines(rows, counts, statuses=statuses, limit=limit, now=now, verbose=True)) + "\n"
+    activity.show(out, screen, full=full)
     return ExitCode.OK
 
 
@@ -89,10 +92,13 @@ def _of(r: ledger.LedgerRow) -> str:
 
 
 def show_lines(rows: Sequence[ledger.LedgerRow], counts: dict[str, int], *, statuses: Sequence[str], limit: int,
-               now: datetime, color: bool = False) -> list[str]:
+               now: datetime, color: bool = False, verbose: bool = False) -> list[str]:
     """The counts, a line per transaction, and for incomplete ones the replays to run, with the
-    tables and the time already in the ledger (C18, D108). A blank line before the first
-    ``next:``; ``color``: the labels and commands painted (the review of 2026-12-08)."""
+    tables and the time already in the ledger (C18, D108): one next:, the first table's replay (the
+    conventions' one command; the transaction's row names every table). A blank line before
+    ``next:``; ``color``: the labels and commands painted (the review of 2026-12-08). ``verbose``
+    (the record's full rendering): a replay per table (each asks, so each a block of its own), and
+    the other way out, the acknowledgement, as a second next: that says "or" (CRIT-08)."""
     # Lowercase as every other command's first line; the times as every screen's (CRIT-08).
     lines = ["transactions: " + " · ".join(f"{counts[status]:,} {status}" for status in ledger.STATUSES)]
     if not rows:
@@ -109,16 +115,18 @@ def show_lines(rows: Sequence[ledger.LedgerRow], counts: dict[str, int], *, stat
         lines.append(f"  … more: {transactions_show_command().text} --limit {limit * 2}")
     incomplete = [r for r in rows if r.status == "incomplete"]
     if incomplete:
-        lines += command_lines("records of these transactions did not arrive; read them again (a record already "
-                               "applied loses to a newer change)", replay_commands(incomplete), here="host",
-                               label="next:", label_indent=0, color=color)
-        every = len(incomplete) < counts.get("incomplete", 0)
-        # The other way out is a second next: that says "or" (CRIT-08: no "Or," label anywhere
-        # else; then: is for the step that follows, on the other machine, R8), not a step after
-        # the replay.
-        lines += command_lines("or, once the cause is known, acknowledge them instead",
-                               (ack_command([r.tx_id for r in incomplete], every=every),), here="host",
-                               label="next:", label_indent=0, color=color)
+        # One line (conventions §3): a record already applied losing to a newer change is the
+        # runbook's to say, not the label's.
+        replays = replay_commands(incomplete)
+        lines += command_lines("read the records that did not arrive again", replays if verbose else replays[:1],
+                               here="host", label="next:", label_indent=0, color=color)
+        if verbose:
+            every = len(incomplete) < counts.get("incomplete", 0)
+            # The other way out is a second next: that says "or" (CRIT-08: no "Or," label anywhere
+            # else; then: is for the step that follows, R8), not a step after the replay.
+            lines += command_lines("or, once the cause is known, acknowledge them instead",
+                                   (ack_command([r.tx_id for r in incomplete], every=every),), here="host",
+                                   label="next:", label_indent=0, color=color)
     return apart(lines)
 
 
@@ -150,8 +158,8 @@ def ack_preview(incomplete: Sequence[ledger.LedgerRow], *, tx_ids: Sequence[str]
                     sections=[("", lines)], data={"would_acknowledge": [r.tx_id for r in incomplete]},
                     verbose_option=False, json_option=False)
     chosen = ("--all",) if every else tuple(w for tx in tx_ids for w in ("--tx", tx))
-    ask = Ask("yes", f"Type yes to acknowledge {'them' if many else 'it'}",
-              (dfr("admin", "transactions", "ack", *chosen, "--yes"),))
+    ask = Ask("yes", confirm_question("yes", f"acknowledge {'them' if many else 'it'}"),
+              (dfr("admin", "transactions", "ack", *chosen, "--yes"),), again=(dfr("admin", "transactions", "ack", *chosen),))
     return report, ask
 
 
@@ -173,8 +181,8 @@ def run_ledger_ack(cfg: ReplicatorConfig, services: Services, *, tx_ids: Sequenc
                           if ack_all or r.tx_id in wanted]
             db.rollback()
             if not incomplete:
-                out.write("nothing to acknowledge: no " + ("" if ack_all else "such ")
-                          + "incomplete transaction; nothing changed\n")
+                out.write(state_line("nothing to do", "no " + ("" if ack_all else "such ") + "incomplete transaction",
+                                     color=color) + "\n")
                 return ExitCode.OK
             report, ask = ack_preview(incomplete, tx_ids=list(dict.fromkeys(tx_ids)), every=ack_all,
                                       now=datetime.now(timezone.utc))
@@ -190,9 +198,8 @@ def run_ledger_ack(cfg: ReplicatorConfig, services: Services, *, tx_ids: Sequenc
         db.commit()
     finally:
         db.close()
-    out.write(f"acknowledged {count(changed, 'incomplete transaction')}\n")
+    out.write(state_line("done", f"{count(changed, 'incomplete transaction')} acknowledged", color=color) + "\n")
     if tx_ids and changed < len(set(tx_ids)):
-        # 81 columns unwrapped (the review of 2026-12-08, R7-integration).
-        out.write("\n".join(prose_lines("some transactions were not incomplete (already complete, acknowledged "
-                                         "or unknown)", indent=0, hang=0, width=WIDTH)) + "\n")
+        # A row under line 1 (conventions §2), wrapped at 76 (the review of 2026-12-08, R7-integration).
+        out.write(look_row("some were not incomplete (already complete, acknowledged or unknown)", color=color) + "\n")
     return ExitCode.OK

@@ -71,18 +71,24 @@ from ..target.dialect import META_SCHEMA
 from . import surface
 from .output import (
     SGR,
-    apart,
+    blocker_row,
     cells,
     command_lines,
     count,
     format_duration,
     listed,
+    look_row,
+    next_block,
     paint,
+    prose_lines,
+    say_details,
+    state_line,
+    stop_rows,
     when,
     wrap,
 )
-from .prompt import Ask, ask_line, preview_then_ask
-from .report import Report, render_text
+from .prompt import Answer, Ask, ask_line, confirm_question, preview_then_ask, say_cancelled
+from .report import Report, print_report
 
 # Replication state that `reset` empties. saved_objects, cutback_log, lease and meta_version stay.
 RESET_TABLES = ("checkpoint", "watermark", "stream_identity", "fragment_buffer", "dlq", "hold", "catalog_cache",
@@ -99,7 +105,7 @@ WARNING: the freeze protects the application's writes.
   watermark.
   To replicate from DSQL again, load every table from DSQL again after
   unfreezing, before the application uses the target again: the unfreeze
-  prints the steps, in order (runbook, Returning to DSQL after a rollback)."""
+  and then dfr give each step, in order."""
 
 
 # Printed by `drop` on a frozen target before anything else is decided, as unfreeze prints its own.
@@ -303,7 +309,7 @@ def run_unfreeze(cfg: ReplicatorConfig, services: Services, *, yes: bool, out: T
         state = lease.read_state(db)
         db.rollback()
         if state.frozen_at is None:
-            out.write("replication is not frozen; nothing changed\n")
+            out.write(state_line("nothing to do", "replication is not frozen", color=color) + "\n")
             return ExitCode.OK
         out.write(UNFREEZE_WARNING + "\n")
         if not yes:
@@ -311,15 +317,19 @@ def run_unfreeze(cfg: ReplicatorConfig, services: Services, *, yes: bool, out: T
             target = named_target(cfg)
             report = _preview("unfreeze", f"admin state unfreeze would lift the freeze on {target}: replication "
                                           "could start again", [f"  {_frozen_text(state)}"])
-            ask = Ask("yes", f"Type yes to lift the freeze on {target}",
-                      (dfr("admin", "state", "unfreeze", "--yes", "--reason", given or UNFREEZE_PLACEHOLDER),))
+            # One line of at most 70 cells (conventions §4): the preview above names the target.
+            again = dfr("admin", "state", "unfreeze", *(["--reason", given] if given else []))
+            ask = Ask("yes", confirm_question("yes", "lift the freeze"),
+                      (dfr("admin", "state", "unfreeze", "--yes", "--reason", given or UNFREEZE_PLACEHOLDER),),
+                      again=(again,))
             stopped = _asked(report, ask, yes=False, out=out, stdin=stdin, color=color)
             if stopped is not None:
                 return stopped
             # Only a terminal goes on without --yes: ask it there, as rollback asks its own.
             reason = given or ask_line(REASON_QUESTION, stdin=stdin, out=out)
             if not reason:
-                out.write("nothing changed: no reason was given\n")
+                # A cancel as the rollback's empty reason says it (canonical 5): run it again.
+                say_cancelled(out, "a reason", Answer(""), again=(again,), color=color)
                 activity.note("declined at the prompt")
                 return ExitCode.OK
         before = lease.unfreeze(db)
@@ -331,7 +341,7 @@ def run_unfreeze(cfg: ReplicatorConfig, services: Services, *, yes: bool, out: T
         marker = markers.return_to_dsql(db)
         db.rollback()
         unfrozen_at = marker.unfrozen_at if marker is not None else datetime.now(timezone.utc)
-        out.write(render_text(unfreeze_report(unfrozen_at, config_label=""), title=False, color=color) + "\n")
+        print_report(unfreeze_report(unfrozen_at, config_label=""), out, color=color, title=False)
         return ExitCode.OK
     finally:
         db.close()
@@ -339,12 +349,22 @@ def run_unfreeze(cfg: ReplicatorConfig, services: Services, *, yes: bool, out: T
 
 def unfreeze_report(unfrozen_at: datetime, *, config_label: str) -> Report:
     """The unfreeze's result: the one recipe back to DSQL, its time the unfreeze's (OP16). Nothing
-    was paused at the rollback, so there is nothing to turn on again (D48)."""
+    was paused at the rollback, so there is nothing to turn on again (D48). The screen's next: is
+    its first step, on one line without the guide's citation (2026-12-18 defaults); the full
+    rendering (the log, --verbose) has every step under then:, --json the note with the citation.
+    Line 1 is the state, with a lead (conventions §1); the verdict stays for --json. print_report
+    records line 1, so the state is built without recording it here."""
     at = unfrozen_at.astimezone(timezone.utc).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
     return Report(command="admin state unfreeze", config=config_label, checks=[],
                   verdict="unfrozen: replication may resume only after a resync from DSQL",
+                  state=state_line("done", "unfrozen; replication may resume only after a resync from DSQL",
+                                   record=False),
                   next_note=f"rebuild the target from DSQL, in this order {RETURN_SECTION}",
+                  next_label=UNFROZEN_LABEL,
                   next=return_to_dsql_steps(unfrozen_at=at), verbose_option=False, json_option=False)
+
+
+UNFROZEN_LABEL = "rebuild the target from DSQL, starting with its baseline"
 
 
 def run_reset(cfg: ReplicatorConfig, services: Services, *, yes: bool, out: TextIO,
@@ -364,7 +384,8 @@ def run_reset(cfg: ReplicatorConfig, services: Services, *, yes: bool, out: Text
         if not yes:
             report = _preview("reset", "admin state reset would empty the replication state",
                               _reset_impact(db, state.frozen_at is not None))
-            ask = Ask("yes", "Type yes to empty it", (dfr("admin", "state", "reset", "--yes"),))
+            ask = Ask("yes", confirm_question("yes", "empty it"), (dfr("admin", "state", "reset", "--yes"),),
+                      again=(dfr("admin", "state", "reset"),))
             stopped = _asked(report, ask, yes=False, out=out, stdin=stdin, color=color)
             if stopped is not None:
                 return stopped
@@ -380,11 +401,17 @@ def run_reset(cfg: ReplicatorConfig, services: Services, *, yes: bool, out: Text
                    "heartbeat_at = NULL, heartbeat_seq = heartbeat_seq + 1 WHERE id = 1")
         db.commit()
         kept = "saved trigger definitions, the rollback log" + (" and the freeze" if state.frozen_at else "")
-        out.write(_said("reset: the replication state is empty (shard positions, watermarks, dead letters, "
-                        "holds, transactions, catalogs, verification)") + _said(f"kept: {kept}"))
+        # Line 1 the state (a lead, no command name), what is kept its one row; what was emptied
+        # goes to the record (the 2026-12-18 redesign).
+        out.write(state_line("done", "the replication state is empty", color=color) + "\n")
+        activity.keep("  emptied  shard positions, watermarks, dead letters, holds, transactions, catalogs, "
+                      "verification")
+        out.write("\n".join(prose_lines(kept, indent=0, hang=8, width=76, lead="  kept  ")) + "\n")
         if state.frozen_at is not None:
-            # The frozen half of the one recipe back to DSQL: the reset is done, the unfreeze is next.
-            note, commands = f"then lift the freeze {RETURN_SECTION}", return_to_dsql_steps(unfrozen_at=None)[1:]
+            # The frozen half of the one recipe back to DSQL: the reset is done, the unfreeze is next
+            # (it prints the rest of the recipe); one line, no citation (2026-12-18 defaults).
+            note, commands = "lift the freeze, which prints the way back to DSQL", \
+                return_to_dsql_steps(unfrozen_at=None)[1:]
         else:
             note = "a first init again, with the baseline check"
             commands = (dfr("init", "--confirm-migration-complete"),)
@@ -892,9 +919,10 @@ def _drop_canary(found: CanaryFound, dsql: Optional[TargetDb], role: str) -> dic
     return {"canary": "dropped", "names": found.names}
 
 
-def meta_with(done: Dropped) -> str:
-    """`` (with the freeze record)``: what went with ``_dfr_meta``."""
-    gone = [count(done.pending, "unrestored trigger definition")] if done.pending else []
+def meta_with(done: Dropped, *, pending_word: str = "unrestored") -> str:
+    """`` (with the freeze record)``: what went with ``_dfr_meta``. ``pending_word``: the
+    teardown says a pending definition is a *saved* one, as its preview does."""
+    gone = [count(done.pending, f"{pending_word} trigger definition")] if done.pending else []
     if done.frozen:
         gone.append("the freeze record")
     return f" (with {' and '.join(gone)})" if gone else ""
@@ -939,31 +967,72 @@ def statement_lines(done: Dropped, *, indent: int = 2) -> list[str]:
 
 
 def again_note(done: Dropped) -> Optional[str]:
-    """Why the drop is to run again (it drops only what is left), when the canary may be left."""
+    """When the drop is to run again (it drops only what is left), when the canary may be left."""
     if done.canary == "unchecked":
-        return "once DSQL answers, run this again (it drops only what is left)"
+        return "once DSQL answers, run it again"
     if done.canary == "failed":
-        return "once the cause is fixed, run this again (it drops only what is left)"
+        return "once the cause is fixed, run it again"
     return None
 
 
-def drop_lines(done: Dropped, *, color: bool = False) -> list[str]:
-    """The drop's own screen, after the drop: the canary, ``_dfr_meta``, then what is left to do.
-    Its lines were sentences with periods and a "next" in the middle (X13): now one line for each,
-    said as the teardown's steps say them (``the DSQL canary dropped``, ``_dfr_meta dropped``), and
-    the command last, after one blank line (R-D), bold with ``color``."""
+def drop_record_lines(done: Dropped) -> list[str]:
+    """Each thing the drop did, one line each as the teardown's steps say them (``the DSQL canary
+    dropped``, ``_dfr_meta dropped``; X13): the record's rendering, above the screen's next:."""
     lines = _lines(canary_text(done)) + statement_lines(done)
     lines.append(f"{META_SCHEMA} dropped{meta_with(done)}" if done.meta else
                  f"{META_SCHEMA} does not exist: nothing to drop on the target")
+    return lines
+
+
+def drop_lines(done: Dropped, *, color: bool = False, record: bool = True) -> list[str]:
+    """The drop's own screen, after the drop (conventions' skeleton): line 1 what it did, a row
+    only for what the user must see, and the one next: when something is left to do. A canary
+    DSQL did not let it check or drop is a stop at the canary, its cause a row when DSQL gave one;
+    a canary left to the DSQL admin role is its statements under next:; a canary another
+    replicator writes stays, the override under next:. ``record``: line 1 is the record's."""
+    meta = f"{META_SCHEMA} dropped" if done.meta else None
     note = again_note(done)
     if note is not None:
-        lines += command_lines(note, (_drop_command(False, False),), here="host", label="next:", label_indent=0,
-                               color=color)
+        cause = "DSQL did not answer" if done.canary == "unchecked" else "its drop failed"
+        lines = [state_line("stopped at the DSQL canary", cause, color=color, record=record)]
+        if done.canary == "failed" and done.error:
+            lines.append(blocker_row(done.error, color=color))
+        lines += stop_rows(f"{meta}{meta_with(done)}" if meta else None)
+        return lines + ["", *next_block(note, _drop_command(False, False), color=color)]
+    dropped = done.canary == "dropped"
+    what = (f"{META_SCHEMA} and the DSQL canary dropped" if meta and dropped else meta if meta
+            else "the DSQL canary dropped" if dropped else None)
+    if what is not None:
+        lines = [state_line("done", [what + meta_with(done), what], color=color, record=record)]
     elif done.canary == "kept":
-        lines += command_lines("the last replicator on this DSQL cluster drops it; to drop it anyway",
-                               (_drop_command(False, False, True),), here="host", label="next:", label_indent=0,
-                               color=color)
-    return apart(lines)
+        lines = [state_line("nothing to do", "the DSQL canary is kept (another replicator writes it)", color=color,
+                            record=record)]
+    elif done.canary == "left":
+        lines = [state_line("nothing to do", "the DSQL canary is left to the DSQL admin role", color=color,
+                            record=record)]
+    else:
+        lines = [state_line("nothing to do", f"{META_SCHEMA} does not exist", color=color, record=record)]
+    if done.canary == "kept":
+        if what is not None:
+            lines.append(look_row(f"the DSQL canary is kept: {_shared(done.schema, done.shared_age)}",
+                                  color=color))
+        return lines + ["", *next_block("once no other replicator writes it, drop the DSQL canary",
+                                        _drop_command(False, False, True), color=color)]
+    if done.canary == "left":
+        block = [line[4:] for statement in done.statements for line in sql_lines(statement)]
+        return lines + ["", *next_block(LEFT_NOTE, where="admin shell", block=block, color=color)]
+    return lines
+
+
+def say_dropped(out: TextIO, done: Dropped, *, color: bool = False) -> None:
+    """The drop's screen to ``out``; its record keeps each thing it did (``drop_record_lines``)
+    above the same next:, and a stop at the canary ends with the dim details: line."""
+    screen = drop_lines(done, color=color)
+    plain = drop_lines(done, record=False) if color else screen
+    rest = plain[next((i for i, line in enumerate(plain) if not line), len(plain)):]
+    activity.show(out, "\n".join(screen) + "\n", full="\n".join([plain[0], *drop_record_lines(done), *rest]) + "\n")
+    if not done.canary_done:
+        say_details(out, color=color)
 
 
 def _mark_dropped(cfg: ReplicatorConfig, services: Services, state_dir: Optional[Path], *, frozen: bool) -> Path:
@@ -1032,7 +1101,7 @@ def run_drop(cfg: ReplicatorConfig, services: Services, *, yes: bool, force: boo
     directory = Path(state_dir or getattr(services, "state_dir", None) or default_state_dir())
 
     def said(done: Dropped) -> int:
-        out.write("\n".join(drop_lines(done, color=color)) + "\n")
+        say_dropped(out, done, color=color)
         if seen is not None:
             seen(done)
         return ExitCode.OK if done.canary_done else ExitCode.RUNTIME_ERROR
@@ -1069,7 +1138,9 @@ def run_drop(cfg: ReplicatorConfig, services: Services, *, yes: bool, force: boo
         if not exists and found.error is None and not found.statements:
             left = (f"the DSQL canary went with the deleted DSQL cluster {cfg.source.cluster_id}" if found.gone
                     else "no DSQL canary is left")
-            out.write("\n".join(_lines(f"nothing to drop: {META_SCHEMA} does not exist and {left}")) + "\n")
+            out.write(state_line("nothing to do", [f"{META_SCHEMA} does not exist and {left}",
+                                                   f"{META_SCHEMA} does not exist, nor does the DSQL canary"],
+                                 color=color) + "\n")
             if seen is not None:
                 seen(Dropped(meta=False, canary="gone" if found.gone else "none", **who))
             return ExitCode.OK
@@ -1098,8 +1169,9 @@ def run_drop(cfg: ReplicatorConfig, services: Services, *, yes: bool, force: boo
             # The one command with every flag it needs; in a terminal, yes confirms all of it.
             offer = ("drop all of it" if pending or frozen else "drop them" if len(gone) > 1 else "drop it" if gone
                      else "print them")
-            ask = Ask("yes", f"Type yes to {offer}",
-                      (_drop_command(frozen, bool(pending), drop_shared_canary, yes=True),))
+            ask = Ask("yes", confirm_question("yes", offer),
+                      (_drop_command(frozen, bool(pending), drop_shared_canary, yes=True),),
+                      again=(_drop_command(False, False, drop_shared_canary),))
             stopped = _asked(report, ask, yes=False, out=out, stdin=stdin, color=color)
             if stopped is not None:
                 return stopped
@@ -1147,8 +1219,8 @@ def run_drop(cfg: ReplicatorConfig, services: Services, *, yes: bool, force: boo
                 f"{count(len(pending), 'saved trigger definition')} {'was' if one else 'were'} never "
                 "restored: " + listed(names, 5),
                 names=names, frozen=frozen, why=why,
-                action=f"to drop {them} for good" if frozen else f"if this target goes with the fallback, drop "
-                                                                 f"{them} for good",
+                action=f"to drop {them} for good" if frozen else f"if the target is taken down too, drop {them} "
+                                                                 "for good",
                 commands=(_drop_command(frozen, True, drop_shared_canary, yes=True),))
         if watch:
             found = _watch_canary(cfg, found, dsql, out)    # after the refusals, which need no wait
@@ -1171,7 +1243,8 @@ def run_drop(cfg: ReplicatorConfig, services: Services, *, yes: bool, force: boo
             try:
                 _mark_dropped(cfg, services, state_dir, frozen=frozen)
             except ReplicatorError:
-                out.write("\n".join(drop_lines(done, color=color)) + "\n")   # what is dropped, then why no marker
+                # What is dropped, then why no marker: the error's line is the record's line 1.
+                out.write("\n".join(drop_lines(done, color=color, record=False)) + "\n")
                 raise
         return said(done)
     finally:

@@ -50,9 +50,9 @@ from ..supervisor.catalog_refresh import known_tables
 from ..target.catalog import load_catalog
 from ..target.db import TargetDb, as_utc
 from . import surface
-from .output import (Check, apart, cells, command_lines, count, format_duration, listed, marked, printable,
-                     prose_lines, section_lines, when, wrap)
-from .prompt import DRY_RUN, Ask, confirmed_note, preview_then_ask
+from .output import (Check, apart, cells, command_lines, count, format_duration, listed, look_row, marked, printable,
+                     prose_lines, section_lines, state_line, when, wrap)
+from .prompt import DRY_RUN, Ask, confirm_question, confirmed_note, preview_then_ask
 from .report import Report, render_json
 from .side_writer import Totals, side_writer
 
@@ -184,10 +184,17 @@ def run_list(cfg: ReplicatorConfig, services: Services, *, status: str, table: O
                               "letters": [{**x.as_json(raw=raw), "dsql_table": names.dsql.get(x.table_key or "")}
                                           for x in found]}, indent=2) + "\n")
         return ExitCode.OK
-    shown = printable("\n".join(list_lines(found, counts, names, status=status, more=more, limit=limit,
-                                           frozen=frozen, verbose=verbose, now=datetime.now(timezone.utc),
-                                           table=table)))
-    out.write(_painted(shown, color=color) + "\n")
+    now = datetime.now(timezone.utc)
+
+    def screen(full: bool) -> str:
+        return printable("\n".join(list_lines(found, counts, names, status=status, more=more, limit=limit,
+                                              frozen=frozen, verbose=full, now=now, table=table)))
+
+    shown = screen(verbose)
+    # The record keeps the full rendering (each letter's error class, shard and sequence: the
+    # 2026-12-18 redesign, decision 1); the screen shows what --verbose asked for.
+    kept = shown if verbose else screen(True)
+    activity.show(out, _painted(shown, color=color) + "\n", full=None if kept == shown else kept + "\n")
     return ExitCode.OK
 
 
@@ -324,8 +331,8 @@ def replay_preview(chosen: Sequence[Letter], names: Names, *, selection: Sequenc
                             "change is kept",
                     sections=[("", lines)],
                     data={"would_replay": [x.id for x in chosen]}, verbose_option=False, json_option=False)
-    ask = Ask("yes", f"Type yes to replay {'them' if many else 'it'}",
-              (dfr("admin", "dlq", "replay", *selection, "--yes"),))
+    ask = Ask("yes", confirm_question("yes", f"replay {'them' if many else 'it'}"),
+              (dfr("admin", "dlq", "replay", *selection, "--yes"),), again=(dfr("admin", "dlq", "replay", *selection),))
     return report, ask
 
 
@@ -393,16 +400,19 @@ def run_replay(cfg: ReplicatorConfig, services: Services, *, ids: Sequence[int],
         out.write(json.dumps({"schema_version": 1, "replayed": results, "not_pending": missing,
                               "totals": totals.as_json()}, indent=2) + "\n")
         return ExitCode.RUNTIME_ERROR if any(r["outcome"] == AGAIN for r in results) else ExitCode.OK
-    out.write(_painted(printable("\n".join(replay_lines(results, missing, tried=tried))), color=color) + "\n")
+    lines = replay_lines(results, missing, tried=tried)
+    activity.said(lines[0])
+    out.write(_painted(printable("\n".join(lines)), color=color) + "\n")
     return ExitCode.RUNTIME_ERROR if any(r["outcome"] == AGAIN for r in results) else ExitCode.OK
 
 
 def replay_lines(results: list[dict[str, Any]], missing: list[int], *,
                  tried: Optional[dict[int, int]] = None) -> list[str]:
-    """The result first (how many applied, how many still fail), then each dead letter with its
-    mark, then the one command to run next (C21, D108): lowercase as the preview, the items and
-    the ids not pending under the verdict (the 2026-12-07 output review, CRIT-07). ``tried``: the
-    attempts of each dead letter, counted with this one."""
+    """The result first, as line 1 (``done:`` how many applied, how many still fail; ``nothing to
+    do:`` none to replay: the 2026-12-18 redesign's leads), then each dead letter with its mark,
+    then the one command to run next (C21, D108): the items and the ids not pending under line 1
+    (the 2026-12-07 output review, CRIT-07). ``tried``: the attempts of each dead letter, counted
+    with this one."""
     tried = tried or {}
     again = [r for r in results if r["outcome"] == AGAIN]
     kinds = {"applied": 0, "skipped": 0, "held": 0}
@@ -412,13 +422,17 @@ def replay_lines(results: list[dict[str, Any]], missing: list[int], *,
             kinds[kind] += 1
     other = len(results) - sum(kinds.values()) - len(again)
     if not results:
-        lines = ["dlq replay: nothing to replay" + ("" if missing else " (no pending dead letters)")]
+        lines = [state_line("nothing to do", "no dead letter to replay" if missing else "no pending dead letters",
+                            record=False)]
     else:
-        parts = [f"{kinds['applied']} applied"] \
-            + ([f"{kinds['skipped']} skipped (a newer change is applied)"] if kinds["skipped"] else []) \
-            + ([f"{kinds['held']} held"] if kinds["held"] else []) + ([f"{other} other"] if other else []) \
-            + [f"{len(again)} still failing"]
-        lines = prose_lines(f"dlq replay done: {' · '.join(parts)}", indent=0, hang=2, width=76)
+        def parts(why: bool) -> str:
+            return " · ".join([f"{kinds['applied']} applied"]
+                              + ([f"{kinds['skipped']} skipped" + (" (a newer change is applied)" if why else "")]
+                                 if kinds["skipped"] else [])
+                              + ([f"{kinds['held']} held"] if kinds["held"] else [])
+                              + ([f"{other} other"] if other else []) + [f"{len(again)} still failing"])
+        # One line that never wraps (conventions §1): the skipped ones' reason goes first.
+        lines = [state_line("done", [parts(True), parts(False)], record=False)]
     for r in results:
         outcome = r["outcome"]
         said = outcome if outcome != AGAIN else "still failing" + (
@@ -519,8 +533,8 @@ def purge_preview(found: Sequence[tuple[int, str]], *, selection: Sequence[str],
         verdict += f": {len(pending)} pending, {done} replayed"
     report = Report(command="admin dlq purge", config="", checks=checks, verdict=verdict,
                     data={"would_delete": sorted(i for i, _ in found)}, verbose_option=False, json_option=False)
-    ask = Ask(PURGE_WORD, f"Type {PURGE_WORD} to delete {'them' if many else 'it'}",
-              (dfr("admin", "dlq", "purge", *selection, "--yes"),))
+    ask = Ask(PURGE_WORD, confirm_question(PURGE_WORD, f"delete {'them' if many else 'it'}"),
+              (dfr("admin", "dlq", "purge", *selection, "--yes"),), again=(dfr("admin", "dlq", "purge", *selection),))
     return report, ask
 
 
@@ -562,7 +576,7 @@ def run_purge(cfg: ReplicatorConfig, services: Services, *, ids: Sequence[int], 
             frozen = lease.read_state(db).frozen_at is not None
             db.rollback()
             if not found:
-                out.write("nothing to delete: no dead letter matches\n")
+                out.write(state_line("nothing to do", "no dead letter matches", color=color) + "\n")
                 return ExitCode.OK
             tables = _purged_tables([(r[2], None) for r in rows if str(r[1]) == "pending"], names)
             report, ask = purge_preview(found, frozen=frozen, tables=tables, selection=_selection(
@@ -585,12 +599,14 @@ def run_purge(cfg: ReplicatorConfig, services: Services, *, ids: Sequence[int], 
         db.commit()
     finally:
         db.close()
-    out.write("\n".join(prose_lines(f"deleted {count(len(rows), 'dead letter')}: {_purged(len(letters), done)}"
-                                    + (f"; {_read_as(sorted(recorded))}" if recorded else ""),
-                                    indent=0, hang=2, width=76)) + "\n")
+    # Line 1 the result; a purge of pending ones, what a rollback makes of it (D17) as its one row.
+    lines = [state_line("done", f"{count(len(rows), 'dead letter')} deleted ({_purged(len(letters), done)})",
+                        color=color)]
+    if recorded:
+        lines.append(look_row(_read_as(sorted(recorded)), color=color))
+    out.write("\n".join(lines) + "\n")
     return ExitCode.OK
 
 
 def _purged(pending: int, done: int) -> str:
-    return (f"{pending} pending (changes the target never got; a rollback misses them) · {done} replayed"
-            if pending else f"{done} replayed, none pending")
+    return f"{pending} pending, {done} replayed" if pending else f"{done} replayed, none pending"

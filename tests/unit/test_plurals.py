@@ -76,17 +76,22 @@ def test_every_allowed_plural_is_still_there() -> None:
     assert set(ALLOWED) - set(_bare_plurals()) == set()
 
 
-_SCRIPT_PLURAL = re.compile(rf"\$\{{?(?P<name>\w+)\}}? (?:{'|'.join(NOUNS)})\b")
+# The scripts count the nouns above, and the teardown its AWS calls (``($DELETED calls)``: since
+# the 2026-12-18 redesign its log's count; the screen's ``$NEED_COUNT items`` went with R-06).
+SCRIPT_NOUNS = (*NOUNS, "calls")
+_SCRIPT_PLURAL = re.compile(rf"\$\{{?(?P<name>\w+)\}}? (?:{'|'.join(SCRIPT_NOUNS)})\b")
 
 
 def _unguarded(script: str) -> list[str]:
     """The lines that print ``$N <noun>s`` with no ``$N == 1`` (or ``!= 1``) test on that line or
-    the one before: the branch that says ``1 item`` is missing."""
+    the one before, as ``[[ $N == 1 ]]`` or ``((N == 1))``: the branch that says ``1 item`` is
+    missing."""
     lines = script.splitlines()
     bare = []
     for index, line in enumerate(lines):
         for found in _SCRIPT_PLURAL.finditer(line):
-            guard = re.compile(rf"\$\{{?{found.group('name')}\}}? [!=]= 1 \]\]")
+            name = found.group("name")
+            guard = re.compile(rf"\$\{{?{name}\}}? [!=]= 1 \]\]|\(\( ?\$?{name} [!=]= 1 ?\)\)")
             if not (guard.search(line) or index and guard.search(lines[index - 1])):
                 bare.append(line.strip())
     return bare
@@ -106,3 +111,6 @@ def test_the_script_scan_finds_an_unguarded_count() -> None:
     assert _unguarded('echo "$LEFT items need you"') == ['echo "$LEFT items need you"']
     assert _unguarded('if [[ $LEFT == 1 ]]; then echo "1 item"\nelse echo "$LEFT items"; fi') == []
     assert _unguarded('N="${LEFT} tables"; [[ $LEFT != 1 ]] || N="1 table"') == []
+    assert _unguarded('T="($DELETED calls)"; ((DELETED != 1)) || T=${T/calls/call}') == []
+    other = 'T="($DELETED calls)"; ((LEFT != 1)) || T=${T/calls/call}'       # a test of another count
+    assert _unguarded(other) == [other]

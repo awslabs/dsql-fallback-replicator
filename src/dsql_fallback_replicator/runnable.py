@@ -183,7 +183,8 @@ def shell_sql(statement: str, *, on: Literal["target", "dsql"] = "target", write
     replicator's own connection. The statement goes in double quotes, so it may not hold ``"``,
     ``$``, a backtick or a newline. Without ``write`` the shell is read-only (S22: the target's
     session setting, DSQL's ``BEGIN READ ONLY``), so the statement must only read
-    (``reads_only``, S39); a write is printed with ``--write`` (DSQL's too, S23), which asks first."""
+    (``reads_only``, S39); a write is printed with ``--write`` (DSQL's too, S23), which runs at
+    once in a terminal (without one it needs ``--yes``)."""
     if re.search(r'["$`\n]', statement):
         raise ValueError(f"the statement cannot go in double quotes as it is: {statement!r}")
     if on not in ("target", "dsql"):
@@ -224,28 +225,21 @@ def after_config_change(*, init_section: bool, phase: Phase, started: bool,
                         existing: Optional[str] = None) -> tuple[str, tuple[Command, ...]]:
     """The note and the one command after a change of the configuration or the env file (S29).
 
-    Once replication has started: ``dfr start``, which restarts an active run after checking and
-    asking, and starts a stopped one after checking; it joins init when the change is in a section
-    init checks (``init_section``, INIT_KEY's digest: S8). Before the first start (``started``
-    False): ``dfr check``, since nothing printed on a preparation day starts replication (dfr
-    start uses it on the cut over day). ``phase``, the unit's state, picks the note. The notes
-    keep "the change" where health names what changed, and say what the command below does in
-    plain words, not "init checks" or "the start prepares"; "this" is that command, never named
-    inline (the 2026-12-07 output review, finding CFG-SET-3). ``existing`` (target.existing): no
-    cut over day is named (NC-33)."""
+    Once replication has started: ``dfr start``, which restarts an active run and starts a
+    stopped one, after its checks; it joins init when the change is in a section init checks
+    (``init_section``, INIT_KEY's digest: S8), which the note no longer tells apart. Before the
+    first start (``started`` False): ``dfr check``, since nothing printed on a preparation day
+    starts replication (dfr start uses it on the cut over day). ``phase``, the unit's state, picks
+    the note: ``restart replication to apply it`` while it is active, ``start replication to apply
+    it`` once stopped (the 2026-12-18 redesign, G02-running-config-changed and
+    G03-configure-edit-change-written: what dfr start does is its own screen's to say).
+    ``existing`` (target.existing): no cut over day is named (NC-33)."""
     if not started:
         if existing:
             return "replication uses it when it starts; to see what the checks say now", (check_command(),)
         return ("replication uses it when it starts, on the cut over day; to see what the checks say now",
                 (check_command(),))
-    if phase == "active":
-        note = ("apply it: this checks the change, then restarts replication with it (it shows what it changes, "
-                "then asks)" if init_section else
-                "apply it: this restarts replication with it (it checks, shows what it changes, then asks)")
-    else:
-        note = ("apply it: this checks the change, then starts replication with it (it shows what it changes, "
-                "then asks)" if init_section else
-                "apply it: this starts replication with it (it checks, then asks)")
+    note = "restart replication to apply it" if phase == "active" else "start replication to apply it"
     return note, (dfr("start"),)
 
 
@@ -808,6 +802,9 @@ def asks(command: Command) -> bool:
 # An operator or a redirection standing alone as a word (``&&``, ``||``, ``|``, ``;``, ``>``,
 # ``2>&1``): wrap_command keeps it on the line of the word before it (H15).
 _OPERATOR = re.compile(r"(?:&&|\|\|?|;|\d*(?:>>?|<)(?:&\d+)?)")
+# The options whose value is the next word: wrap_command keeps the value on the option's line
+# (``--confirm-target reporting-db``, G06), never the option at a line's end and its value below.
+_VALUED = frozenset({"--confirm-target", "--tables", "--reason", "--since"})
 
 
 def wrap_command(text: str, *, width: int = 76, indent: int = 4, more: int = 2) -> list[str]:
@@ -819,16 +816,22 @@ def wrap_command(text: str, *, width: int = 76, indent: int = 4, more: int = 2) 
     An operator or a redirection (``_OPERATOR``) stays on the line of the word before it, so no
     continuation line starts with one: read as a command of its own (a backslash lost on the
     way), it would change what runs (H15). The 72-column bootstrap block of the 2026-12-07
-    hands-on test's rename put ``&& ./dfr-run`` first on a line for a long rehearsal name. A
-    command that fits, or breaks elsewhere, is wrapped as before. Widths are terminal cells
-    (``cli.output.cells``: a Hangul table name takes 2 a character, V2-16). A ``dfr`` command is
-    printed in the rehearsal context's form (``shown``, D12 of batch D): every screen's commands
-    pass here."""
+    hands-on test's rename put ``&& ./dfr-run`` first on a line for a long rehearsal name. An
+    option that takes a value (``_VALUED``) and its value are one word when the two fit a
+    continuation line with its `` \\``: the break comes before the option (G06), and a value too
+    long for that stays a word of its own, alone on its line. Where the line breaks moves only:
+    what runs is the same. A command that fits, or breaks elsewhere, is wrapped as before. Widths
+    are terminal cells (``cli.output.cells``: a Hangul table name takes 2 a character, V2-16). A
+    ``dfr`` command is printed in the rehearsal context's form (``shown``, D12 of batch D): every
+    screen's commands pass here."""
     from .cli.output import cells       # here, not at the top: this module stays light
 
     words: list[str] = []
     for word in _words(shown(text), substitutions=True):
         if words and _OPERATOR.fullmatch(word):
+            words[-1] += " " + word
+        elif (words and words[-1] in _VALUED and not word.startswith("-")
+              and cells(" " * (indent + more) + words[-1] + " " + word) + 2 <= width):
             words[-1] += " " + word
         else:
             words.append(word)
@@ -849,9 +852,12 @@ def wrap_command(text: str, *, width: int = 76, indent: int = 4, more: int = 2) 
 # Values only a person knows: left in printed commands on purpose. <security-group-id>: the
 # clone's stop when the host has no security group of its own. <key>=<value>: the form dfr config
 # names for a word close to set (the 2026-12-07 output review, finding CFG-3). <original>: the
-# cluster a rehearsal's clone is made from, when config.yaml names none (configure_cmd).
+# cluster a rehearsal's clone is made from, when config.yaml names none (configure_cmd). <your
+# SQL> and <SQL 1>; <SQL 2>: the SQL of dfr shell's usage errors' fixes (G12-16), the person's own,
+# which is right above or one up-arrow away; never their SQL echoed (a password literal in it).
 OPERATOR_PLACEHOLDERS = ("<why you roll back>", "<why you unfreeze>", "<sns-topic-arn>", "<cut over time>",
-                         "<security-group-id>", "<key>", "<value>", "<original>")
+                         "<security-group-id>", "<key>", "<value>", "<original>", "<your SQL>",
+                         "<SQL 1>; <SQL 2>")
 
 
 def script_names(form: str, config: Optional[str]) -> tuple[str, str]:
@@ -893,9 +899,10 @@ BLOCK_WIDTH = 72
 # any). The 2026-12-07 hands-on test pasted the bootstrap block with an expired token: it printed
 # five errors for that one cause (send-command's ExpiredTokenException, three "--command-id:
 # expected one argument" from the lines after it, "dfr-setup.sh is incomplete", then "no such file
-# or directory: ./dfr-run"), and bash ran a script cut short. Worded as dfr-run's "nothing ran:
-# yes was not typed", and without the script's name, so that it fits a rehearsal's block too.
-NOTHING_CAME = "nothing ran: no whole script came from the host"
+# or directory: ./dfr-run"), and bash ran a script cut short. Without the script's name, so that it
+# fits a rehearsal's block too. Since the 2026-12-18 redesign (canonical 2) a line 1 of its own,
+# with the closed list's lead: the block prints it only when no refusal of its own (``W``) did.
+NOTHING_CAME = "stopped: no whole script came from the host"
 # The tools-only block's dfr setup option (hidden): the same preparation script, but its activity
 # line is the tools' (activity.TOOLS_FORM), not a preparation's. Pasted between a teardown's two
 # parts, a bare dfr setup's line ended the record: dfr then gave a new clone, then the preparation,
@@ -908,11 +915,6 @@ TOOLS_ONLY = "--tools-only"
 # (benchmark rank 7 (a)) a form of dfr setup's own, in its help: typed on the host's terminal it
 # prints this block, for a new admin shell (commands._tools_screen).
 TOOLS_WORDS = "setup tools"
-# The More line's parenthesis on the screens whose step runs in the admin shell and that print no
-# block (dfr alone, the host part's done screen): how a new admin shell, whose ~/dfr-setup is not
-# the one the tools were written in, gets them (benchmark rank 7 (c), ``new_shell_more``).
-NEW_SHELL = ("the block that writes ~/dfr-setup on a new admin shell: another PC or person, or CloudShell in another "
-             "Region")
 # The option the admin shell's blocks and dfr-fetch ask the host's scripts with (hidden, a
 # machine's): the script gzip -9 then base64 in lines of 76 (setup_cmd.packed), about half its
 # size, which Session Manager's 24,000-character cut no longer binds (benchmark rank 15). The
@@ -934,17 +936,18 @@ GUNZIP_CHECK = 'command -v gunzip > /dev/null || echo "gunzip is missing: instal
 PROBE_FORMS = ("prepare", "stream", "teardown")
 CLI_PROBE = ("elif ! aws dsql create-stream \\", "  --generate-cli-skeleton > /dev/null 2>&1; then")
 # A shell without the AWS CLI at all fails the probe too: its words fit both (the review of batch D,
-# D-UX-11; a printed block's, no bytes on the wire).
-OLD_CLI = ("this shell has no aws dsql create-stream:", "install or update the AWS CLI v2, then paste the block again")
+# D-UX-11; a printed block's, no bytes on the wire). One line with its one action after the ";"
+# (a pasted block prints no next:), kept in W and printed by the block's last line (canonical 2).
+OLD_CLI = "refused: this AWS CLI has no aws dsql create-stream; update it"
 # The replicator's install directory (deploy/install.sh's VENV): a block that finds it is pasted
 # on the host, where its send-command fails with AccessDenied for the host's own role, which read
 # as a permission to grant it (the benchmark review of 2026-12-09, rank 12 (2), quick win 14). The
 # directory, not /usr/local/bin/dfr: a PC may have another program of that name, and the test fits
 # BLOCK_WIDTH. Read when a block is made (a test points it at a directory of its own).
 HOST_MARK = "/opt/dsql-fallback-replicator"
-# What the block says there instead of fetching, before NOTHING_CAME (each line within BLOCK_WIDTH).
-ON_THE_HOST = ("this is the replicator host: paste the block in the admin shell",
-               "(AWS CloudShell, or a PC with AWS credentials), not here")
+# What the block says there instead of fetching (within BLOCK_WIDTH as its W= line), in place of
+# NOTHING_CAME: one line 1 with its action (canonical 2; G03-bootstrap-wrong-shell).
+ON_THE_HOST = "refused: this is the replicator host; paste it in the admin shell"
 
 
 def _block_lines(text: str, indent: int) -> list[str]:
@@ -986,8 +989,9 @@ def _fetch_lines(instance_id: Optional[str], region: Optional[str], config: Opti
       one error, and nothing else runs. It ends at the block's first ``fi``: pasting the block up
       to there gets the script without running it (F6, read it first).
     - Its first arm is the replicator host's (``HOST_MARK`` there): pasted on the host, the block
-      says where it belongs (``ON_THE_HOST``) and asks AWS nothing, so the host's role is never
-      named in an AccessDenied that reads as a permission to grant it; then ``NOTHING_CAME``.
+      keeps where it belongs (``ON_THE_HOST``) in ``W`` and asks AWS nothing, so the host's role
+      is never named in an AccessDenied that reads as a permission to grant it; the block's last
+      line says ``W`` in place of ``NOTHING_CAME``.
     - The waiter's stderr is dropped, as dfr-fetch drops it: it fails whenever the host's command
       did, and the host's own error, StandardErrorContent, is printed instead. A host that did not
       answer in time (the waiter gives up after about 100 seconds) leaves ``NOTHING_CAME`` alone,
@@ -1012,8 +1016,8 @@ def _fetch_lines(instance_id: Optional[str], region: Optional[str], config: Opti
       before the 2026-12-07 rename knows no prepare form), and its activity line keeps the words it
       always had.
     - ``probe`` (``PROBE_FORMS``' blocks): an arm after the host's, ``CLI_PROBE``, that says
-      ``OLD_CLI`` and fetches nothing when this AWS CLI has no ``aws dsql create-stream``; then
-      ``NOTHING_CAME``, as for every fetch that did not come."""
+      keeps ``OLD_CLI`` in ``W`` and fetches nothing when this AWS CLI has no ``aws dsql
+      create-stream``: the last line says it in place of ``NOTHING_CAME``."""
     instance = instance_id or "<instance-id>"
     where = region or "<region>"
     script, _ = script_names("prepare", config)
@@ -1031,12 +1035,14 @@ def _fetch_lines(instance_id: Optional[str], region: Optional[str], config: Opti
         parameters = ["  --parameters \\", f"  {value} \\"]
     return [
         *_and_lines("mkdir -p ~/dfr-setup && cd ~/dfr-setup", f"rm -f {script}", indent=0),
-        f"I={instance} R={where}",
+        # W: the block's own refusal, said by its last line; emptied first, so that a second paste
+        # in the same shell never says an earlier one (canonical 2).
+        f"I={instance} R={where} W=",
         *given,
         GUNZIP_CHECK,
         f"if [ -d {HOST_MARK} ]; then",
-        *(f'  echo "{line}"' for line in ON_THE_HOST),
-        *([*CLI_PROBE, *(f'  echo "{line}"' for line in OLD_CLI)] if probe else []),
+        f'  W="{ON_THE_HOST}"',
+        *([*CLI_PROBE, f'  W="{OLD_CLI}"'] if probe else []),
         "elif C=$(aws ssm send-command --region $R --instance-ids $I \\",
         "  --document-name AWS-RunShellScript \\",
         *parameters,
@@ -1057,7 +1063,8 @@ def _fetch_lines(instance_id: Optional[str], region: Optional[str], config: Opti
 
 def _if_whole(script: str, first: str, then: Optional[str] = None) -> list[str]:
     """The block's end: one ``if`` that runs ``first`` (``&& then``) only when the script came whole
-    (its last line ends in ``dfr-end``), else prints ``NOTHING_CAME`` and leaves status 1. The
+    (its last line ends in ``dfr-end``), else prints the block's own refusal (``W``: on the host,
+    an AWS CLI without aws dsql) or ``NOTHING_CAME``, one line 1, and leaves status 1. The
     script is absent after an error on the host, a refused fetch or a transfer that did not unpack
     (``-s``: grep says nothing of it): none of them runs (before the 2026-12-07 hands-on test bash
     ran a cut one). Read first (F6): the block up to its first ``fi``, the script, then the rest,
@@ -1066,7 +1073,7 @@ def _if_whole(script: str, first: str, then: Optional[str] = None) -> list[str]:
     test = f"if grep -qs 'dfr-end$' {script}; then"
     # Too long, it breaks before the script's name, never between "; then" and the name.
     test_lines = [test] if len(test) <= BLOCK_WIDTH else ["if grep -qs 'dfr-end$' \\", f"  {script}; then"]
-    return [*test_lines, *run, f'else echo "{NOTHING_CAME}"; false; fi']
+    return [*test_lines, *run, f'else echo "${{W:-{NOTHING_CAME}}}"; false; fi']
 
 
 def admin_shell_setup(instance_id: Optional[str], region: Optional[str], form: str = "prepare",
@@ -1125,23 +1132,6 @@ def admin_shell_tools(instance_id: Optional[str], region: Optional[str], config:
     script, _ = script_names("prepare", config)
     return [*_fetch_lines(instance_id, region, config, tools_only=True, probe=probe),
             *_if_whole(script, f"DFR_TOOLS_ONLY=yes bash {script}", then)]
-
-
-def new_shell_more(config: Optional[str] = None) -> str:
-    """The More line of a screen whose step runs in the admin shell and that prints no block (dfr
-    alone, the host part's done screen; benchmark rank 7 (c)): ``on this host, dfr setup tools``
-    (where it runs first: it comes right after an admin-shell step, where a person in a new admin
-    shell would type it; batch C's review, C-UX-6) and what its block is for
-    (``NEW_SHELL``). ``config``: another configuration than the service's (a rehearsal's), said as
-    ``setup tools of <file>``, as the plain refusal's More line names the program with its file:
-    that command is longer than a line (the runbook's rehearsal starts each command with
-    ``dfr --config rehearsal``); under the rehearsal's context ``dfr --config NAME setup tools``
-    (``shown``). Printed dim, wrapped at a hang of 6 (``output.prose_lines``)."""
-    if in_context(config):
-        return f"More: on this host, {shown('dfr setup tools')} ({NEW_SHELL})"
-    if config and config != HOST_CONFIG:
-        return f"More: on this host, setup tools of {config} ({NEW_SHELL})"
-    return f"More: on this host, dfr setup tools ({NEW_SHELL})"
 
 
 def admin_shell_run(form: str = "prepare", config: Optional[str] = None, env: str = "",

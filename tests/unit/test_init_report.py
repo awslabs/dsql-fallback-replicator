@@ -22,6 +22,7 @@ from typing import Any, Optional
 import mysql.connector
 import pytest
 
+from dsql_fallback_replicator import activity
 from dsql_fallback_replicator.cli import init_cmd
 from dsql_fallback_replicator.cli.output import when as when_text
 from dsql_fallback_replicator.cli.report import Report, from_json, render_json, render_text
@@ -85,22 +86,20 @@ def init(monkeypatch: pytest.MonkeyPatch) -> Any:
 # --------------------------------------------------------------------------- the goldens
 
 
-def test_a_clean_first_init_by_default(init: Any) -> None:
+def test_a_clean_first_init_by_default(init: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(activity, "_kept", [])
     code, text = init(Target(triggers=(), consumed=False), clean(), label=HOST_CONFIG, forward_cdc_stopped=True)
     assert code == 0
+    # The 2026-12-18 redesign: a note (·) and the passed checks are the record's and --verbose's; no
+    # More: line.
     assert text.splitlines() == [
         "init passed; dfr start would start run",
-        "  · notices  no SNS topic: nobody is told when the verdict changes",
-        "             → to be told, set one, then run the preparation again",
-        "               (runbook, Infrastructure):",
-        '    dfr config set "observability.sns_topic_arn=<sns-topic-arn>"',
         "",                                 # one blank line before next: (R-D)
-        f"next: start replication before {DEADLINE} (in 6d 23h); it tries",
-        "the conversion first:",
-        "    dfr start",
-        "",
-        "More: dfr init --verbose (19 checks passed)"]
+        f"next: [host] start replication before {DEADLINE} (in 6d 23h); it",
+        "tries the conversion first:",
+        "    dfr start"]
     assert rendered_problems(text) == []
+    assert "  · notices         no SNS topic" in activity.kept_text()      # the record keeps the note
 
 
 def test_a_clean_first_init_with_verbose(init: Any) -> None:
@@ -108,7 +107,7 @@ def test_a_clean_first_init_with_verbose(init: Any) -> None:
                       verbose=True)
     assert code == 0
     screen = text.splitlines()
-    assert screen[:2] == [f"dfr 0.1.0 init: {HOST_CONFIG}", "init passed; dfr start would start run"]
+    assert screen[0] == "init passed; dfr start would start run"      # no title: the service's configuration
     # F17, X15 (the 2026-12-07 output review): real plurals, one Kinesis line in the setup
     # script's units, and no "sentinel".
     assert "  ✓ configuration   aurora-mysql target, 0 warnings" in screen
@@ -117,7 +116,7 @@ def test_a_clean_first_init_with_verbose(init: Any) -> None:
     assert "  ✓ DSQL catalog    1 table read" in screen
     assert "  ✓ restarts        no restart stop" in screen          # the tool's name for it (re-test Q-50)
     assert [line for line in screen if line.startswith("  ✓ start")] == ["  ✓ start           dfr start would start run"]
-    assert screen[screen.index("") - 4].startswith("  · notices")          # the notes last (X5)
+    assert screen[screen.index("") - 3].startswith("  · notices")          # the notes last (X5)
     facts = screen[screen.index("") + 1:screen.index(next_lines(text)[0])]
     # Each thing once (re-test Q-46, Q-48, Q-49): the fact knows no writer or original here, so it
     # names host:port, last; the Kinesis item says how long records are kept; the baseline without
@@ -134,8 +133,8 @@ def test_a_clean_first_init_with_verbose(init: Any) -> None:
         "                at-timestamp)",
         f"  start before  {START_BEFORE:%Y-%m-%d %H:%M} UTC (in 6d 23h; Kinesis retention 168h)",
         ""]                                 # one blank line before next: (R-D)
-    assert next_lines(text) == [f"next: start replication before {DEADLINE} (in 6d 23h); it tries",
-                                "the conversion first:", "    dfr start"]
+    assert next_lines(text) == [f"next: [host] start replication before {DEADLINE} (in 6d 23h); it",
+                                "tries the conversion first:", "    dfr start"]
     assert not any(line.startswith("More:") for line in screen)
 
 
@@ -230,11 +229,9 @@ def test_a_look_is_shown_with_its_commands(init: Any) -> None:
         "                   needs these grants:",
         "    dfr setup sql",
         "",
-        f"next: start replication before {DEADLINE} (in 6d 23h); it tries",
-        "the conversion first:",
-        "    dfr start",
-        "",
-        "More: dfr init --verbose (20 checks passed)"]
+        f"next: [host] start replication before {DEADLINE} (in 6d 23h); it",
+        "tries the conversion first:",
+        "    dfr start"]
 
 
 @pytest.mark.parametrize("error", [
@@ -244,9 +241,8 @@ def test_a_look_is_shown_with_its_commands(init: Any) -> None:
                     action="check that the secret exists and the instance profile allows secretsmanager:GetSecretValue"),
 ])
 def test_a_target_that_does_not_open_says_its_checks_did_not_run(init: Any, error: ReplicatorError) -> None:
-    """F7 (the 2026-12-07 output review): the target's own checks did not run, said on next: and on
-    the More line, which stays within 76 columns with the note it counts (NS12) on a fresh host
-    without an SNS topic."""
+    """F7 (the 2026-12-07 output review): the target's own checks did not run, said on next: (the
+    2026-12-18 redesign: no More line), within 76 columns, on a fresh host without an SNS topic."""
     def refuse(cfg: ReplicatorConfig, **kwargs: Any) -> Any:
         raise error
 
@@ -255,9 +251,9 @@ def test_a_target_that_does_not_open_says_its_checks_did_not_run(init: Any, erro
     assert code == 1
     screen = text.splitlines()
     assert screen[0] == "init failed: 1 item blocks it"
-    assert next_lines(text)[:2] == ["next: fix the item above, then run init again (the target's own checks run",
-                                    "once it connects):"]
-    assert screen[-1] == "More: dfr init --verbose (1 note, 8 checks passed; target checks not run)"
+    assert next_lines(text)[:2] == ["next: [host] fix the item above, then run init again (the target's own",
+                                    "checks run once it connects):"]
+    assert not any(line.startswith("More:") for line in screen)
     assert "· notices" not in text                          # a failing screen leaves the note to --verbose
     assert rendered_problems(text, strict_width=True) == []
 
@@ -286,7 +282,9 @@ def test_a_target_secret_out_of_reach_names_secrets_manager_not_the_target_s_por
                       open_target=refuse)
     assert code == 1
     flat = " ".join(text.split())
-    assert "[target_unreachable]" in flat and says in flat, text
+    assert "[target_unreachable]" not in flat and says in flat, text        # the [code] is --verbose's
+    assert "[target_unreachable]" in init(Target(triggers=(), consumed=False), clean(), label=HOST_CONFIG,
+                                          forward_cdc_stopped=True, open_target=refuse, verbose=True)[1]
     assert "target's port" not in flat and "security groups" not in flat and "run itself retries" not in flat, text
     assert rendered_problems(text, strict_width=True) == [], text
 
@@ -297,7 +295,7 @@ def test_a_failed_init_names_what_blocks_and_init_with_its_options(init: Any) ->
     assert code == 1
     assert text.splitlines() == [
         "init failed: 1 item blocks it",
-        "  ✗ migration  not confirmed complete [migration_not_confirmed]",
+        "  ✗ migration  not confirmed complete",
         "               → finish the migration first: the application no longer",
         "                 writes to Aurora, and the migration's replication into DSQL",
         "                 has applied its last change and is stopped (while it runs,",
@@ -308,10 +306,8 @@ def test_a_failed_init_names_what_blocks_and_init_with_its_options(init: Any) ->
         "      --strict",
         _to(),
         "",
-        "next: fix the item above, then run init again:",          # X18
-        "    dfr init --accept-row-count-mismatch --strict",
-        "",
-        "More: dfr init --verbose (18 checks passed)"]
+        "next: [host] fix the item above, then run init again:",   # X18
+        "    dfr init --accept-row-count-mismatch --strict"]
     assert rendered_problems(text) == []
     # The plan's own pass is as if this init passed: a failed init does not show it.
     _, text = init(Target(triggers=(), consumed=False), clean(observability={"sns_topic_arn": TOPIC}),
@@ -329,9 +325,7 @@ def test_a_frozen_target(init: Any) -> None:
         "init: run would not start: replication is frozen by rollback",
         "",
         "the target belongs to the application now",
-        "(runbook, Returning to DSQL after a rollback)",
-        "",
-        "More: dfr init --verbose (16 checks passed)"]
+        "(runbook, Returning to DSQL after a rollback)"]
     assert "frozen by rollback" in text
     code, document = init(Target(states=[lease(frozen=True)]), clean(observability={"sns_topic_arn": TOPIC}),
                           label=HOST_CONFIG, as_json=True)
@@ -349,13 +343,12 @@ def test_dsql_out_of_reach_after_the_start_asks_for_no_fix(init: Any) -> None:
     screen = text.splitlines()
     assert screen[0] == "init: DSQL could not be checked; run does not need it to start"       # X3
     assert [line.split()[:2] for line in screen if line.startswith("  ✗")] == [["✗", "DSQL"]]
-    assert next_lines(text) == ["next: start run: it reads Kinesis, not DSQL:", "    dfr start"]
+    assert next_lines(text) == ["next: [host] start run: it reads Kinesis, not DSQL:", "    dfr start"]
     assert target.outcomes[-1]["started"] is True and target.outcomes[-1]["passed"] is False
     # Running: nothing to do, so a closing sentence and no next: (V2-10 a); the JSON keeps next.note.
     code, text = init(Target(states=[lease(running=True)], triggers=()), dsql_down=True)
     assert code == 3 and "next:" not in text
-    assert [line for line in text.splitlines() if not line.startswith("More: ")][-3:] == [
-        "", "run is running; it reads Kinesis, not DSQL", ""]
+    assert text.splitlines()[-2:] == ["", "run is running; it reads Kinesis, not DSQL"]     # no More: line
     _, document = init(Target(states=[lease(running=True)], triggers=()), dsql_down=True, as_json=True)
     assert json.loads(document)["next"] == {"note": "run is running; it reads Kinesis, not DSQL", "commands": []}
     # Before the start a DSQL failure is a failure (the first init needs DSQL).
@@ -375,8 +368,8 @@ def test_a_failed_cdc_stream_after_the_start_is_a_failure_not_an_outage(init: An
     code, text = init(Target(triggers=()), clean(observability={"sns_topic_arn": TOPIC}), label=HOST_CONFIG)
     assert code == 1
     assert text.splitlines()[0] == "init failed: 1 item blocks it"
-    assert "[cdc_stream_failed]" in text and "out of reach" not in text
-    assert next_lines(text) == ["next: fix the item above, then run init again:", "    dfr init"]
+    assert "[cdc_stream_failed]" not in text and "out of reach" not in text   # the [code] is --verbose's
+    assert next_lines(text) == ["next: [host] fix the item above, then run init again:", "    dfr init"]
     assert "it cannot recover: create a new one into\n" in text and "dfr-fetch" not in text
 
 
@@ -418,10 +411,19 @@ def test_a_failed_cdc_stream_s_item_is_paste_safe(init: Any, monkeypatch: pytest
     else:
         note = ["                → [admin shell] it cannot recover: create a new one into",
                 "                  the same Kinesis stream (runbook, CDC stream FAILED):"]
-    # The item ends with the blank line before next: (R-D).
-    assert item[1:] == [*note, "    cd ~/dfr-setup && ./dfr-run stream", *host, ""]
-    assert "<new-id>" not in text and "then:\n" not in text
+    # The item ends with the blank line before next: (R-D). The default screen has the first step
+    # only (the 2026-12-18 redesign): the host's steps under then: are --verbose's and the record's.
+    assert item[1:] == [*note, "    cd ~/dfr-setup && ./dfr-run stream", ""]
+    assert "<new-id>" not in text and "then:" not in text
     assert rendered_problems(text, strict_width=True) == []
+    _, verbose = init(Target(triggers=(), consumed=started), cfg, label=HOST_CONFIG, forward_cdc_stopped=True,
+                      verbose=True)
+    shown = verbose.splitlines()
+    at = shown.index("    cd ~/dfr-setup && ./dfr-run stream")
+    # --verbose aligns every label: its items hang 4 cells further.
+    assert shown[at + 1:at + 1 + len(host)] == [line.replace(" " * 16, " " * 20, 1) for line in host]
+    assert ("then: [host]" in verbose) is started and "then:\n" not in verbose
+    assert rendered_problems(verbose, strict_width=True) == []
     report = from_json(json_of(init(Target(triggers=(), consumed=started), cfg, label=HOST_CONFIG,
                                     forward_cdc_stopped=True, as_json=True)[1]))
     [failed] = [check for check in report.checks if check.code == "cdc_stream_failed"]
@@ -571,8 +573,11 @@ def test_a_writer_that_is_not_the_clone_s_blocks_the_first_init(init: Any, tmp_p
     assert code == 1
     joined = " ".join(lines(text))
     assert ("✗ target the writer instance app-1 is not an instance of the clone dfr setup clone made "
-            "(app-fallback-1): target.host does not reach the clone [target_not_clone]") in joined
+            "(app-fallback-1): target.host does not reach the clone") in joined
     assert "    dfr config target.host" in text.splitlines()
+    assert "[target_not_clone]" not in text                 # the [code] is --verbose's and the record's
+    assert "[target_not_clone]" in init(Target(triggers=(), consumed=False), loaded.config, forward_cdc_stopped=True,
+                                        verbose=True)[1]
     assert target.saved_identity is None                        # a failed init records nothing
 
 
@@ -584,7 +589,9 @@ def test_a_host_typed_by_hand_needs_a_look_and_a_later_init_is_not_asked(init: A
     assert code == 0
     assert "! target target.host was not written by dfr setup clone: check that it is the clone" in " ".join(
         lines(text))
-    assert "[target_manual]" in text
+    assert "[target_manual]" not in text                    # the [code] is --verbose's and the record's
+    assert "[target_manual]" in init(Target(triggers=(), consumed=False), loaded.config, forward_cdc_stopped=True,
+                                     verbose=True)[1]
     # With INIT_KEY there: no first-init check.
     record = InitRecord(datetime(2026, 12, 1, 5, 20, tzinfo=timezone.utc), "0.1.0", None, {})
     code, text = init(Target(triggers=(), consumed=False, record=record), loaded.config, forward_cdc_stopped=True)
@@ -662,7 +669,8 @@ def test_the_plan_s_failures_are_init_s_and_its_own_items_are_not_repeated(init:
     repeated = StartupItem("fail", "stream_identity", "stream identity", "init has not recorded the stream identity")
     target = Target(triggers=(), consumed=False, plan_items=(dead, repeated))
     code, text = init(target, clean(), forward_cdc_stopped=True)
-    assert code == 1 and "[dlq_threshold]" in text and "    dfr admin dlq list" in text.splitlines()
+    assert code == 1 and "    dfr admin dlq list" in text.splitlines()
+    assert "[dlq_threshold]" in init(target, clean(), forward_cdc_stopped=True, verbose=True)[1]
     assert "init has not recorded" not in text
     assert target.outcomes == []            # a failing check phase records nothing, not even a failure (R3)
 
@@ -725,9 +733,13 @@ def test_snapshot_mode_ends_with_the_load_of_the_tables(init: Any) -> None:
                           "cutover_at": datetime.now(timezone.utc) - timedelta(hours=1)})
     code, text = init(Target(triggers=(), consumed=False), cfg, forward_cdc_stopped=True)
     assert code == 0
-    # dfr start asks, so it is the last line of its block (the asking-last rule).
-    assert next_lines(text)[-3:] == ["    dfr start", "then: load every table from DSQL:", "    dfr admin resync --all"]
+    # dfr start asks, so it is the last line of its block (the asking-last rule). The default screen
+    # has the first step only (the 2026-12-18 redesign); the load follows it under then: in --verbose.
+    assert next_lines(text)[-1] == "    dfr start" and "then:" not in text
     assert "load the tables from DSQL" in " ".join(next_lines(text))
+    _, verbose = init(Target(triggers=(), consumed=False), cfg, forward_cdc_stopped=True, verbose=True)
+    assert next_lines(verbose)[-3:] == ["    dfr start", "then: load every table from DSQL:",
+                                        "    dfr admin resync --all"]
     assert "`" not in text
 
 

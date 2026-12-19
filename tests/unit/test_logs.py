@@ -257,3 +257,38 @@ def test_the_wrappers_render_reads_standard_input(monkeypatch: pytest.MonkeyPatc
     assert main(["/nonexistent/config.yaml", "logs", "--render"]) == 0
     captured = capsys.readouterr()
     assert captured.out.endswith("  ERROR  run stopped · code=2\n") and captured.err == ""
+
+
+# --------------------------------------------------------------------------- G09 of the 2026-12-18 redesign
+
+_ALIVE = {"owner": "<owner>", "verdict": "READY", "received_1m": 10, "applied_1m": 10, "lww_skipped_1m": 0,
+          "max_millis_behind": 0, "canary_lag_seconds": 1.7, "dlq_pending": 0, "hold": 0, "incomplete_tx": 0,
+          "record_balance": 0, "workers": 4}
+
+
+def test_the_heartbeat_is_one_line_its_verdict_and_lag_first() -> None:
+    """run's minute heartbeat (``alive``) took four lines a minute: one now, the fields that say
+    most first (the verdict, the canary's lag) while they fit 76 cells, `` …`` where some are left
+    out (``dfr logs -o cat`` shows every field). Another day's has its date, and fewer fields."""
+    assert logs.HEARTBEAT == "alive" and logs.HEARTBEAT_ORDER[:2] == ("verdict", "canary_lag_seconds")
+    lines = _view(_entry(_record(logging.INFO, "alive", **_ALIVE)),
+                  _entry(_record(logging.INFO, "alive", ts="2026-12-06T23:59:58.001+00:00", **_ALIVE)),
+                  _entry(_record(logging.INFO, "alive", verdict="READY", workers=4)),
+                  _entry(_record(logging.WARNING, "alive", verdict="DEGRADED", canary_lag_seconds=12.5,
+                                 dlq_pending=3), priority="4"))
+    assert lines == ["01:49:39 UTC  INFO   alive · verdict=READY canary_lag_seconds=1.7 …",
+                     "2026-12-06 23:59:58 UTC  INFO   alive · verdict=READY …",
+                     "01:49:39 UTC  INFO   alive · verdict=READY workers=4",          # all fit: no …
+                     "01:49:39 UTC  WARN   alive · verdict=DEGRADED canary_lag_seconds=12.5 …"]
+    assert all(len(line) <= 76 for line in lines)
+
+
+def test_a_field_with_spaces_too_long_for_its_line_breaks_at_them() -> None:
+    """A field is kept on one line with its key (the glue) only when it fits the room after the
+    message's column; a longer one (the target's engine and host) breaks at its own spaces, and a
+    word longer than the line stays whole on its own line, never cut."""
+    host = "dfr-handson-fallback.cluster-example0hash.ap-northeast-2.rds.amazonaws.com:3306"
+    lines = _view(_entry(_record(logging.INFO, "replicator started", target=f"aurora-mysql {host}", workers=4)))
+    assert lines == ['01:49:39 UTC  INFO   replicator started · target="aurora-mysql',
+                     f'                     {host}"',
+                     "                     workers=4"]

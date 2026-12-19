@@ -16,8 +16,10 @@ from typing import Any
 
 import pytest
 
+from dsql_fallback_replicator import activity
 from dsql_fallback_replicator.cli import admin_meta
 from dsql_fallback_replicator.cli.output import copy_marker
+from dsql_fallback_replicator.cli.report import render_json, render_text
 from dsql_fallback_replicator.exit_codes import ExitCode
 from dsql_fallback_replicator.meta import markers
 from dsql_fallback_replicator.meta.lease import LeaseState
@@ -68,30 +70,43 @@ def test_the_unfreeze_records_who_and_why(monkeypatch: pytest.MonkeyPatch) -> No
 
 
 def test_the_next_step_is_the_recipe_with_the_time_filled_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    activity.reset()
     _, text, db = unfreeze(monkeypatch)
+    # print_report records line 1 as the command's (the record's `said:`), once.
+    assert activity.said_text() == "done: unfrozen; replication may resume only after a resync from DSQL"
+    activity.reset()
     at = db.rows[0]["started_at"].astimezone(timezone.utc)
     assert at == T0 + timedelta(minutes=1)
+    # The screen: line 1 the state with its lead (conventions §1), one next:, the recipe's first
+    # step, its label on one line without the guide's citation (2026-12-18 defaults: no then: on a
+    # default screen).
     assert text == admin_meta.UNFREEZE_WARNING + "\n" + (
-        "unfrozen: replication may resume only after a resync from DSQL\n"
+        "done: unfrozen; replication may resume only after a resync from DSQL\n"
         "\n"                                            # one blank line before next: (R-D)
-        "next: rebuild the target from DSQL, in this order\n"
-        "(runbook, Returning to DSQL after a rollback):\n"
+        "next: [host] rebuild the target from DSQL, starting with its baseline:\n"
         f"{copy_marker(2, indent=2)}\n"                # a block to copy, its wrapped line counted (R-A)
         "    dfr config set baseline.mode=snapshot baseline.start=at-timestamp \\\n"
         f"      baseline.cutover_at={at:%Y-%m-%dT%H:%M:%SZ}\n"
-        f"{copy_marker(None, indent=2)}\n"
-        # Each step asks, so each is a block of its own, the next under then: with what it does
-        # (output.steps, step_note): pasted as one block, each line was the answer to the question
-        # of the one before it.
-        "then: check and prepare the target:\n"
-        "    dfr init\n"
-        "then: start replication:\n"
-        "    dfr start\n"
-        "then: load every table from DSQL:\n"
-        "    dfr admin resync --all\n"
-        "then: compare with DSQL:\n"
-        "    dfr verify\n")
+        f"{copy_marker(None, indent=2)}\n")
     assert rendered_problems(text) == []
+    # The full rendering (the log, --verbose): each step asks, so each is a block of its own, the
+    # next under then: with what it does (output.steps, step_note): pasted as one block, each line
+    # was the answer to the question of the one before it.
+    report = admin_meta.unfreeze_report(at, config_label="")
+    text = render_text(report, verbose=True)
+    assert text.endswith("then: check and prepare the target:\n"
+                         "    dfr init\n"
+                         "then: start replication:\n"
+                         "    dfr start\n"
+                         "then: load every table from DSQL:\n"
+                         "    dfr admin resync --all\n"
+                         "then: compare with DSQL:\n"
+                         "    dfr verify")
+    # --json keeps the verdict (no lead) and the note with the guide's section.
+    assert render_json(report)["verdict"] == "unfrozen: replication may resume only after a resync from DSQL"
+    assert text.startswith("done: unfrozen; replication may resume only after a resync from DSQL\n")
+    assert render_json(report)["next"]["note"] == ("rebuild the target from DSQL, in this order (runbook, Returning "
+                                                   "to DSQL after a rollback)")
     # One recipe (F80): the same commands as runnable's, the time the marker's.
     assert f"baseline.cutover_at={at:%Y-%m-%dT%H:%M:%SZ}" in return_to_dsql_steps(
         unfrozen_at=f"{at:%Y-%m-%dT%H:%M:%SZ}")[0].text
@@ -108,10 +123,14 @@ def test_the_warning_names_no_command_between_backticks(monkeypatch: pytest.Monk
     assert "`" not in admin_meta.UNFREEZE_WARNING
     code, text, db = unfreeze(monkeypatch, yes=False, reason=None)
     assert code == ExitCode.CONFIG_ERROR and db.rows == []
-    assert text.startswith(admin_meta.UNFREEZE_WARNING + "\ndry run: nothing changed; admin state unfreeze would ")
+    assert text.startswith(admin_meta.UNFREEZE_WARNING + "\ndry run: nothing changed (no terminal to ask in)\n"
+                           "admin state unfreeze would ")
     # The target named, its AWS place whole (qw11 of the 2026-12-09 CLI benchmark).
-    assert text.endswith('next: lift the freeze on db\n(ap-northeast-2, account 111122223333), confirmed:\n'
+    # The dry run's next: gives its question's offer alone (no ", confirmed": the shared skeleton).
+    assert text.endswith('next: [host] lift the freeze:\n'
                          '    dfr admin state unfreeze --yes --reason "<why you unfreeze>"\n')
+    # The target on the preview's line; next: one line, as its question (at most 70 cells).
+    assert "lift the freeze on db\n(ap-northeast-2, account 111122223333): replication could start again\n" in text
     assert rendered_problems(text) == []
     assert problems([Command(text.splitlines()[-1].strip(), confirmed=True)], tolerate=()) == []
 
@@ -120,7 +139,7 @@ def test_an_unfrozen_target_is_left_alone(monkeypatch: pytest.MonkeyPatch) -> No
     state = LeaseState(None, None, None, None, None, 60, 100, None, None, None)
     code, text, db = unfreeze(monkeypatch, state=state)
     assert code == ExitCode.OK and db.rows == []
-    assert text.endswith("replication is not frozen; nothing changed\n")
+    assert text == "nothing to do: replication is not frozen\n"
 
 
 @pytest.mark.parametrize("frozen", [True, False])
@@ -135,13 +154,14 @@ def test_reset_names_the_next_step_of_the_recipe(monkeypatch: pytest.MonkeyPatch
     out = io.StringIO()
     assert admin_meta.run_reset(config(), services, yes=True, out=out) == ExitCode.OK  # type: ignore[arg-type]
     lines = out.getvalue().splitlines()
+    assert lines[0] == "done: the replication state is empty"         # a lead, no command name
     if frozen:
         frozen_half = return_to_dsql_steps(unfrozen_at=None)
         assert frozen_half[0].text == "dfr admin state reset"           # this command, done
-        assert lines[-2:] == ["next: then lift the freeze (runbook, Returning to DSQL after a rollback):",
+        assert lines[-2:] == ["next: [host] lift the freeze, which prints the way back to DSQL:",
                               "    " + frozen_half[1].text]
     else:
-        assert lines[-2:] == ["next: a first init again, with the baseline check:",
+        assert lines[-2:] == ["next: [host] a first init again, with the baseline check:",
                               "    dfr init --confirm-migration-complete"]
     assert rendered_problems(out.getvalue()) == []
     assert problems([Command(lines[-1].strip())]) == []

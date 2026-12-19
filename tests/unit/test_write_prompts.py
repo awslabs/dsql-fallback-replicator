@@ -5,8 +5,8 @@
 registry, and each write form of a conditional one, runs through ``main.main`` with the recording
 fakes of ``readonly_fakes`` in four ways:
 
-1. a terminal, Enter at the question: the preview, ``Type <word> to …: ``, ``nothing changed: <word>
-   was not typed``, exit 0, and nothing written;
+1. a terminal, Enter at the question: the preview, ``Type <word> to …: `` (or ``Type <word> once …``),
+   ``cancelled: nothing changed (got an empty line, not <word>)``, exit 0, and nothing written;
 2. a terminal, the word typed: the write the case names happens;
 3. no terminal and no ``--yes``: ``dry run: nothing changed``, the command with its flag in ``next:``
    (marked confirmed), exit ``Leaf.previewed_exit``, and nothing written;
@@ -17,17 +17,18 @@ directories (the activity log aside), a process that is not a read (systemctl's 
 dfr start), or what a fake child of start, stop and teardown was asked to do.
 
 The exceptions of §3.8 carry their own cases: config set-password (the password typed twice is the
-confirmation, never from a pipe), configure (its answers, then the word), teardown (D38's word),
-start after a failed sample (``force``), run (the machine's without a terminal), rollback (D36's
-words) and the rollback dry run (S44): it asks nothing, records one ``dry_run`` row of
-``cutback_log`` and its commit and writes nothing else; on a frozen target not even that; ``dfr
-rollback`` declined in a terminal writes nothing, not even the row.
+confirmation, never from a pipe), configure (its answers alone: no final question since the
+2026-12-18 redesign), teardown (D38's word), start after a failed sample (``force``), run (the
+machine's without a terminal), rollback (D36's words) and the rollback dry run (S44): it asks
+nothing, records one ``dry_run`` row of ``cutback_log`` and its commit and writes nothing else; on
+a frozen target not even that; ``dfr rollback`` declined in a terminal writes nothing, not even the
+row. ``shell --write`` asks nothing (G12): in a terminal it runs at once after one line, and without
+one it needs ``--yes`` (exit 2); test_shell has those cases.
 """
 
 from __future__ import annotations
 
 import contextlib
-import itertools
 import os
 import re
 import subprocess
@@ -190,15 +191,17 @@ def _kwdefault(monkeypatch: pytest.MonkeyPatch, function: Any, **values: Any) ->
 
 
 class StartChildren(Probe):
-    """dfr start's children (as dfr) and systemctl, canned: a prepared target, not started."""
+    """dfr start's children (as dfr) and systemctl, canned: a prepared target, not started;
+    ``first``: a target not prepared yet (the first start, whose init asks)."""
 
-    def __init__(self, world: World, *, sample_fails: bool = False) -> None:
+    def __init__(self, world: World, *, sample_fails: bool = False, first: bool = False) -> None:
         super().__init__()
         from . import test_start_flow as flow
 
         self.world = world
         self.flow = flow
         self.sample_fails = sample_fails
+        self.first = first
         self.active = False
 
     def __call__(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
@@ -211,6 +214,8 @@ class StartChildren(Probe):
         words = _child_words(argv)
         if words[:2] == ["run", "--check"]:
             code, out = flow.run_check(0, started=False)
+        elif words[:1] == ["check"] and self.first:
+            code, out = flow.full_check(1)          # the target is not prepared: init's changes, asked
         elif words[:1] == ["check"]:
             code, out = flow.full_check(0, checks=[], needs_init=False, would_change=[], migration=False)
         elif words[:1] == ["init"]:
@@ -226,11 +231,12 @@ class StartChildren(Probe):
         return flow.RUNNING if self.active else flow.NEVER
 
 
-def _start(world: World, monkeypatch: pytest.MonkeyPatch, *, sample_fails: bool = False) -> Probe:
+def _start(world: World, monkeypatch: pytest.MonkeyPatch, *, sample_fails: bool = False,
+           first: bool = False) -> Probe:
     from dsql_fallback_replicator.cli import start_cmd
 
     _service(world, monkeypatch)
-    children = StartChildren(world, sample_fails=sample_fails)
+    children = StartChildren(world, sample_fails=sample_fails, first=first)
     _kwdefault(monkeypatch, start_cmd.run_start, runner=children, read_unit=children.unit, euid=lambda: 0,
                wait_seconds=0.0, sleep=lambda seconds: None)
     monkeypatch.setattr(start_cmd, "_changed_files", lambda config, env, since: [])
@@ -339,7 +345,7 @@ class WriteCase:
     setup: Optional[Setup] = None
     modes: tuple[str, ...] = MODES
     yes: tuple[str, ...] = ("--yes",)
-    yes_at: Optional[int] = None            # where --yes goes (the shell's: right after --write)
+    yes_at: Optional[int] = None            # where --yes goes (None: at the end)
     # The write the case names: a part of a statement, a file, a process or a child's words.
     wrote: Optional[str] = None
     previewed_exit: Optional[int] = None    # None: the leaf's
@@ -371,20 +377,28 @@ CONFIGURE_ANSWERS = ("aurora-mysql\n\n\nexampleclusterid0123456789\n\n\n"
                      "arn:aws:secretsmanager:us-east-1:111122223333:secret:rds!cluster-1a2b-AbC123\napp\n\n")
 
 WRITE_CASES: tuple[WriteCase, ...] = (
+    # configure asks no final question (decision 2 of the 2026-12-18 redesign): its answers write
+    # the file, and the word typed after them is never read (no "enter" case to decline).
     WriteCase(("configure",), state="unconfigured", before=CONFIGURE_ANSWERS, setup=_with(_configure),
-              modes=("enter", "word"), wrote="etc/config.yaml"),
+              modes=("word",), wrote="etc/config.yaml"),
     WriteCase(("config", "set", "observability.log_level=DEBUG"), wrote="etc/config.d/90-local.yaml"),
     WriteCase(("config", "set-password", PASSWORD_ENV), setup=_with(_password), modes=("enter", "word", "preview"),
               word="s3cret\ns3cret", wrote="etc/dfr.env"),
     WriteCase(("init", "--confirm-migration-complete"), state="not_prepared", wrote="CREATE SCHEMA"),
     WriteCase(("init", "--confirm-migration-complete"), state="not_prepared", engine=MYSQL, wrote="CREATE",
               label="MySQL"),
-    WriteCase(("start",), setup=_with(_start), wrote="systemctl enable"),
-    WriteCase(("start",), setup=_with(lambda w, m: _start(w, m, sample_fails=True)), word="force",
-              modes=("enter", "word"), wrote="systemctl enable", label="a failed sample"),
+    # The 2026-12-18 redesign (G06): only the first start asks, for init's changes; a start on a
+    # prepared target just runs, and a failed sample refuses (--force accepts it, on purpose).
+    WriteCase(("start",), state="not_prepared", setup=_with(lambda w, m: _start(w, m, first=True)),
+              yes=("--yes", "--confirm-migration-complete"), wrote="systemctl enable"),
+    WriteCase(("start",), setup=_with(_start), modes=("yes",), wrote="systemctl enable", label="a later start"),
+    WriteCase(("start", "--force"), setup=_with(lambda w, m: _start(w, m, sample_fails=True)), modes=("yes",),
+              wrote="systemctl enable", label="a failed sample"),
     WriteCase(("stop",), state="running", setup=_with(_stop), wrote="systemctl stop"),
     WriteCase(("stop", "--disable"), state="running", setup=_with(_stop), wrote="systemctl disable"),
-    WriteCase(("verify", "--tables", "app.orders"), state="running", wrote="verify_log"),
+    # verify asks nothing (G08, decision 2; without a terminal it runs too): --yes changes nothing,
+    # test_verify_compares_without_a_question runs it without.
+    WriteCase(("verify", "--tables", "app.orders"), state="running", modes=("yes",), wrote="verify_log"),
     # The world's configuration is the service's (S32): another file's host part never drives the unit.
     WriteCase(("teardown",), state="frozen", setup=_with(_service, _teardown), wrote="systemctl disable"),
     WriteCase(("admin", "resync", "--tables", "app.orders"), wrote="snapshot_progress"),
@@ -399,10 +413,6 @@ WRITE_CASES: tuple[WriteCase, ...] = (
     WriteCase(("admin", "state", "reset"), state="frozen", wrote="TRUNCATE"),
     WriteCase(("admin", "state", "drop"), wrote="DROP"),
     WriteCase(("admin", "transactions", "ack", "--all"), state="running", setup=_with(_ledger), wrote="tx_ledger"),
-    WriteCase(("shell", "target", "--write", "-c", "UPDATE app.orders SET note = 'x' WHERE id = 1"),
-              wrote="client", yes_at=3),
-    WriteCase(("shell", "dsql", "--write", "-c", "CREATE INDEX ASYNC o_note ON app.orders (note)"), wrote="client",
-              yes_at=3),
     WriteCase(("run", "--reset-crash-limit"), setup=_with(_sentinel), wrote=".sentinel"),
     # run in a terminal outside systemd (S37); without one it is systemd's (the machine's).
     WriteCase(("run",), setup=_with(_foreground_run), modes=("enter", "word"), wrote="lease"),
@@ -490,11 +500,11 @@ def test_a_write_command_shows_and_asks(case: WriteCase, mode: str, tmp_path: Pa
         else:
             # A terminal's screen: the word to type and the decline's lead are painted (the
             # 2026-12-09 visual style v2, P1); the words are read plain.
-            assert f"Type {word} to " in plain(ran.out), context
-            # configure says instead that its answers are lost (the 2026-12-07 output review, CONF-5).
-            said = ("stopped: nothing was written; " if case.argv == ("configure",) else
-                    f"nothing changed: {word} was not typed")
-            assert said in plain(ran.out), context
+            # The first start's question puts its precondition first (G06: "Type yes once ...").
+            assert f"Type {word} to " in plain(ran.out) or f"Type {word} once " in plain(ran.out), context
+            # Every write command's Enter: prompt.say_cancelled's line (configure asks no final
+            # question since the 2026-12-18 redesign, so it has no "enter" case).
+            assert f"cancelled: nothing changed (got an empty line, not {word})" in plain(ran.out), context
         assert ran.code == 0, context
         assert found.nothing, context
     elif mode == "word":
@@ -515,6 +525,17 @@ def test_a_write_command_shows_and_asks(case: WriteCase, mode: str, tmp_path: Pa
         assert "Type " not in ran.out, context
         assert case.wrote is None or _matches(found, case.wrote), context
         assert not found.nothing, context
+
+
+@pytest.mark.parametrize("mode", ["enter", "preview"])
+def test_verify_compares_without_a_question(mode: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """G08: verify only compares and records each table's result, which needs no undoing: in a
+    terminal (a newline pasted after it waits for the shell) and without one, it runs at once."""
+    case = WriteCase(("verify", "--tables", "app.orders"), state="running", wrote="verify_log")
+    world, ran, found = _run(case, mode, tmp_path, monkeypatch)
+    context = _context(ran, found)
+    assert "Type " not in plain(ran.out) and "dry run" not in ran.out, context
+    assert "unexpected internal error" not in ran.err and _matches(found, "verify_log"), context
 
 
 PIPED_CASES = [pytest.param(case, id=case.id) for case in WRITE_CASES
@@ -538,13 +559,12 @@ def test_a_pipe_on_a_terminal_s_output_says_why_and_names_the_command_that_asks(
     context = _context(ran, found)
     assert found.nothing and ran.code == leaf.previewed_exit == 2, context
     text = plain(ran.out)
-    # A line or a title may come first (unfreeze's warning, a configuration's title).
-    assert "dry run: nothing changed: stdout is not a terminal (a pipe?);" in text, context
-    asked, confirmed = text.split("next: run it without the pipe to be asked:\n", 1)[1].split("\nnext: or ", 1)
-    assert "--yes" not in asked and asked.strip(), context
-    # The note may wrap (unfreeze names its target and the target's AWS place): up to the command.
-    lead = " ".join(itertools.takewhile(lambda line: not line.startswith(" "), confirmed.split("\n")))
-    assert lead.endswith(", confirmed:") and " --yes" in confirmed, context
+    # A title may come first (a configuration's other than the service's). The 2026-12-18
+    # skeleton: one next:, the command that asks; the confirmed form is --verbose's.
+    assert "dry run: nothing changed (stdout is a pipe, not a terminal)\n" in text, context
+    asked = text.split("\nnext: [host] run it without the pipe to be asked:\n", 1)[1]
+    assert "--yes" not in asked and asked.strip() and "next:" not in asked, context
+    assert text.count("next:") == 1, context
     assert "Type " not in text, context
     assert rendered_problems(ran.out, strict_width=True, tolerate=()) == [], context
 
@@ -557,9 +577,9 @@ def test_every_write_leaf_has_a_case() -> None:
     for leaf in surface.LEAVES:
         if leaf.cls == "write":
             assert leaf.path in covered, f"{leaf.name} has no case"
-    # The write forms of the conditional leaves (S1): shell --write, run in a terminal and
-    # run --reset-crash-limit; rollback has its own cases below.
-    assert {("shell",), ("run",)} <= covered
+    # The write forms of the conditional leaves (S1): run in a terminal and run --reset-crash-limit;
+    # rollback has its own cases below. shell --write asks nothing (G12): test_shell's cases.
+    assert {("run",)} <= covered
 
 
 def test_every_case_is_a_write_as_parsed(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -629,9 +649,10 @@ def test_on_a_frozen_target_the_dry_run_records_nothing(argv: tuple[str, ...], t
 def test_rollback_under_a_pipe_is_the_dry_run_and_says_why(state: str, tmp_path: Path,
                                                          monkeypatch: pytest.MonkeyPatch) -> None:
     """``dfr rollback | tee`` at a terminal: still the dry run (D35, D36), recorded as any (S44), but
-    it says why: in "nothing to do now"'s place, with dfr rollback to run without the pipe; in the
-    other way on after a failed check; on an unfinished rollback, how to finish it (the benchmark
-    review of 2026-12-09, rank 10). Never "in a terminal", to someone at one."""
+    it says why: in "nothing to do now"'s place, with dfr rollback to run without the pipe; on an
+    unfinished rollback, how to finish it (the benchmark review of 2026-12-09, rank 10). After a
+    failed check, next: is its step and no line offers force: force is typed at the real rollback
+    (G10-01, decision 3). Never "in a terminal", to someone at one."""
     monkeypatch.delenv("DFR_NO_PROMPT", raising=False)
     world = make_world(state, PG, tmp_path / "host", monkeypatch)
     before = _files(world.root)
@@ -642,29 +663,25 @@ def test_rollback_under_a_pipe_is_the_dry_run_and_says_why(state: str, tmp_path:
     assert "Type " not in text and "nothing to do now" not in text and "in a terminal" not in text, context
     if state == "cutback_unfinished":
         assert found.nothing, context
-        assert ("next: stdout is not a terminal (a pipe?); finish it without the pipe (it shows what is left, then "
-                "asks): dfr rollback") in text, context
-    elif "rollback would proceed" in text:
+        assert text.endswith("next: [host] finish it without the pipe: dfr rollback"), context
+    elif "a rollback would go ahead" in text:
         assert len(_dry_run_rows(found)) == 1, context
-        assert ("next: stdout is not a terminal (a pipe?); on the day of a real rollback, stop the application's "
-                "writes to DSQL first, then run it without the pipe, which asks before each step (getting started, "
-                "The real rollback): dfr rollback") in text, context
+        assert text.endswith("next: [host] only on a rollback day, run it without the pipe: dfr rollback"), context
     else:
-        assert len(_dry_run_rows(found)) == 1 and "rollback would refuse" in text, context
-        # The way first, why after it: the pipe never reads as the way to accept them (the review of
-        # the safety batch, W4).
-        assert re.search(r"Or, on the day of a real rollback, accept (it|them) on purpose: without the pipe "
-                         r"\(stdout is not a terminal here\), the rollback asks before it accepts \1", text), context
-        assert "(a pipe?)" not in text, context
+        assert len(_dry_run_rows(found)) == 1 and text.startswith("dry run: a rollback now would be refused ("), \
+            context
+        # The pipe never reads as the way to accept them (the review of the safety batch, W4).
+        assert "--force" not in text and "accept" not in text and "(a pipe?)" not in text, context
     assert rendered_problems(ran.out, strict_width=True, tolerate=()) == [], context
 
 
 def test_rollback_declined_in_a_terminal_writes_nothing_not_even_a_dry_run_row(tmp_path: Path,
                                                                                monkeypatch: pytest.MonkeyPatch) -> None:
-    world, ran, found = _rollback(("rollback",), "running", tmp_path, monkeypatch, terminal=True, typed="\n\n\n")
+    world, ran, found = _rollback(("rollback",), "running", tmp_path, monkeypatch, terminal=True,
+                                  typed="DSQL incident\n\n")
     context = _context(ran, found)
-    assert "Type " in ran.out, context
-    assert "nothing changed" in ran.out, context
+    assert "Type force " in plain(ran.out), context
+    assert "cancelled: nothing changed (got an empty line, not force)" in plain(ran.out), context
     assert found.nothing and _dry_run_rows(found) == [], context
 
 
@@ -676,13 +693,18 @@ def test_rollback_apply_is_its_own_confirmation_and_freezes(tmp_path: Path, monk
     assert any("lease" in sql and "frozen_at" in sql for _, sql in found.statements), context
 
 
-def test_rollback_verify_asks_verify(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_rollback_verify_compares_without_asking_then_asks_the_rollback_s_questions(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Decision 2 (S38's question removed): in a terminal, rollback --verify compares at once (it
+    records only each table's result), then the preview and the reason; a cancel there freezes
+    nothing and records no rollback row."""
     world, ran, found = _rollback(("rollback", "--verify"), "running", tmp_path, monkeypatch, terminal=True,
-                                  typed="\n")
+                                  typed="\n\n")
     context = _context(ran, found)
-    assert "Type verify to " in plain(ran.out), context
-    assert "nothing changed: verify was not typed" in plain(ran.out), context
-    assert ran.code == 0 and found.nothing, context
+    assert "Type verify" not in plain(ran.out), context
+    assert "cancelled: nothing changed (got an empty line, not a reason)" in plain(ran.out), context
+    assert ran.code == 1 and _dry_run_rows(found) == [], context
+    assert not any("lease" in sql and "frozen_at" in sql for _, sql in found.statements), context
 
 
 def test_the_fixtures_see_a_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -4,9 +4,9 @@
 """The checks time alone heals, and the waits (rank 6 of the 2026-12-09 CLI benchmark; D10 to D13
 and D21 of batch B): when the writes check passes if no write arrives (``→ passes from about``),
 which failures heal by waiting, and ``dfr rollback --wait``: it passes, ends on the D95 refusal
-when a check gets worse, ends at its time with the force question, refuses before any question
-when a failure does not heal, gives its lock back on Ctrl-C, and the look right before the freeze
-compares with the wait's last look. Times are the harness's NOW (test_cutback_output) and the
+when a check gets worse, ends at its time with the reason and the force word, refuses before any
+question when a failure does not heal, gives its lock back on Ctrl-C, and the look right before
+the freeze compares with the wait's last look. A cancel offers no wait (G10-07). Times are the harness's NOW (test_cutback_output) and the
 fixed documents of the pass-time math, never compared with the real clock."""
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ from dsql_fallback_replicator.supervisor.health import STALE_CACHE_SECONDS
 
 from .runnable_checks import rendered_problems
 from .test_cutback_output import NOW, STATUS_AT, FakeDb, Scenario, config, install, services
-from .test_rollback_terminal import FORCE, REASON, ROLLBACK, WAIT_OFFER, Holder, Terminal, holding
+from .test_rollback_terminal import FORCE, HEADER, REASON, ROLLBACK, Holder, Terminal, again, cancelled, holding
 
 LABEL = "/etc/dsql-fallback-replicator/config.yaml"
 
@@ -213,9 +213,8 @@ def test_a_wait_whose_checks_pass_asks_the_same_questions(monkeypatch: pytest.Mo
     assert code == 0 and s.freezes == 1 and clock.slept == [10.0]
     screen, rest = text.split(f"the checks again at {when(NOW, NOW, ago=False)}, after 10s of waiting: every one "
                               "passes\n", 1)
-    assert "→ passes from about " in screen and "✗ writes" in screen
-    assert rest.startswith("  ✓ lag ") and "  ✓ writes        no application change applied" in rest
-    assert FORCE not in text and REASON + ROLLBACK in rest
+    assert screen == HEADER + "\n  ✗ the application still writes to DSQL (its last change 16s ago)\n\n"
+    assert FORCE not in text and rest.startswith("\n" + REASON + ROLLBACK)
     assert phases(taken) == [(["at its questions", "waiting for the checks", "at its questions", "rolling back"], 1)]
     # Nothing was accepted for the person: no check forced.
     assert "--force" not in text.split(ROLLBACK, 1)[1]
@@ -227,8 +226,11 @@ def test_a_check_that_gets_worse_ends_the_wait_on_the_refusal(monkeypatch: pytes
     s = Scenario(quiet=(4.0, 4.0), dlq=(0, 3), changes_at="recheck")
     code, text, _ = waiting(monkeypatch, s, "DSQL incident INC-1\nrollback\n")
     assert code == 1 and s.freezes == 0 and not s.applies
-    assert "rollback refused: 1 check got worse during the wait; nothing changed\n" in text
-    assert "  ✗ dead letters  now: 3 records were not applied" in text
+    assert text.endswith("\nrefused: 1 check got worse during the wait\n"
+                         "  ✗ 3 records were not applied (dead letters)\n"
+                         "\n"
+                         "next: [host] check again, and decide on what it finds now:\n"
+                         "    dfr rollback\n")
     assert REASON not in text and FORCE not in text
     assert phases(taken) == [(["at its questions", "waiting for the checks"], 1)]
     assert activity._notes == ["refused after the wait"]
@@ -237,13 +239,13 @@ def test_a_check_that_gets_worse_ends_the_wait_on_the_refusal(monkeypatch: pytes
 def test_a_wait_that_runs_out_names_the_check_then_asks_force(monkeypatch: pytest.MonkeyPatch) -> None:
     taken = holding(monkeypatch)
     s = Scenario(quiet=(4.0, 4.0))
-    code, text, clock = waiting(monkeypatch, s, "\n", wait=30.0)
+    code, text, clock = waiting(monkeypatch, s, "DSQL incident INC-1\n\n", wait=30.0)
     assert code == 1 and s.freezes == 0 and clock.slept == [10.0, 10.0, 10.0]
     applied = when(STATUS_AT - timedelta(seconds=4), NOW, ago=False)
-    assert (f"the wait ended after 30s:\nthe writes check still fails (last application change applied at "
-            f"{applied})\n  ✗ writes ") in text
-    # The same force question, declined: nothing accepted, and no --wait offered again.
-    assert text.endswith(FORCE + "nothing changed: force was not typed\n")
+    assert (f"the wait ended after 30s: the writes check still fails (last application\nchange applied at "
+            f"{applied})\n  ✗ the application still writes to DSQL") in text
+    # The same questions, force declined: nothing accepted, and no --wait offered again.
+    assert text.endswith(REASON + FORCE + cancelled("", "force") + again())
     assert phases(taken) == [(["at its questions", "waiting for the checks", "at its questions"], 1)]
     assert rendered_problems(text) == []
 
@@ -262,10 +264,11 @@ def test_a_wait_ends_when_a_failure_no_longer_heals(monkeypatch: pytest.MonkeyPa
             return report
         return look
 
-    code, text, clock = waiting(monkeypatch, s, "\n", looks=later)
+    code, text, clock = waiting(monkeypatch, s, "DSQL incident INC-1\n\n", looks=later)
     assert code == 1 and clock.slept == [10.0]
-    assert "the wait ended after 10s:\nthe writes check no longer passes by waiting (not measured)\n" in text
-    assert text.endswith(FORCE + "nothing changed: force was not typed\n")
+    assert "the wait ended after 10s: the writes check no longer passes by waiting\n(not measured)\n" in text
+    assert "  ✗ the application's writes are not measured (run's status is late)\n" in text
+    assert text.endswith(FORCE + cancelled("", "force") + again())
 
 
 def test_a_failure_waiting_does_not_heal_is_refused_before_any_question(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -274,23 +277,23 @@ def test_a_failure_waiting_does_not_heal_is_refused_before_any_question(monkeypa
     code, text, clock = waiting(monkeypatch, s, "DSQL incident INC-1\nrollback\n")
     assert code == 1 and s.freezes == 0 and clock.slept == []
     # Check again with what was typed (it shows the checks, then asks), not the dry run, a
-    # rehearsal it would record; the writes item's remedy is the --wait form too.
-    assert text.endswith("\nnot waiting: the dead letters check does not pass by waiting (2 records were\nnot "
-                         "applied); nothing changed\n\nnext: fix the items above, then check again:\n"
+    # rehearsal it would record.
+    assert text.endswith("\nrefused: the dead letters check does not pass by waiting\n"
+                         "  ✗ 2 records were not applied (dead letters)\n"
+                         "\n"
+                         "next: [host] fix it, then wait again:\n"
                          "    dfr rollback --wait 5m\n")
-    writes = text.split("  ✗ writes", 1)[1].split("\n  ✗ ", 1)[0]
-    assert "    dfr rollback --wait 5m" in writes and "    dfr rollback\n" not in writes + "\n"
     assert FORCE not in text and REASON not in text
     assert phases(taken) == [([], 1)] and activity._notes == ["not waiting"]
     assert rendered_problems(text) == []
 
 
-def test_a_declined_force_offers_the_wait_for_the_lag_too(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The writes' offer is the pass and two minutes (5m at least: WAIT_OFFER); the lag's has no
-    time to say, so 10m."""
-    code, text, _ = waiting(monkeypatch, Scenario(canary_lag=(9.0, 9.0)), "\n", wait=None)
-    assert code == 1 and "→ passes when the lag drops under 5s" in text
-    assert text.endswith(FORCE + "nothing changed: force was not typed\n" + WAIT_OFFER.replace("5m", "10m"))
+def test_a_declined_force_offers_no_wait_for_the_lag_either(monkeypatch: pytest.MonkeyPatch) -> None:
+    """G10-07: the force-declined wait offers went (during a DSQL outage a wait may never end):
+    a cancel's next: is to run it again. When the lag passes stays in the item (the log)."""
+    code, text, _ = waiting(monkeypatch, Scenario(canary_lag=(9.0, 9.0)), "DSQL incident INC-1\n\n", wait=None)
+    assert code == 1 and "  ✗ replication lag is at least 9.0s (threshold 5s)\n" in text
+    assert text.endswith(FORCE + cancelled("", "force") + again()) and "--wait" not in text
 
 
 def test_the_freeze_compares_with_the_wait_s_last_look(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -309,7 +312,8 @@ def test_the_freeze_compares_with_the_wait_s_last_look(monkeypatch: pytest.Monke
     code, text, _ = waiting(monkeypatch, s, "DSQL incident INC-1\nrollback\n", looks=restarted)
     assert s.collects == 3 and code == 1 and s.freezes == 0, text
     tail = text.split(ROLLBACK, 1)[1]
-    assert tail.startswith("rollback refused: ") and "writes" in tail
+    assert tail.startswith("refused: 1 check got worse during the checks\n"
+                           "  ✗ the application still writes to DSQL")
 
 
 def test_ctrl_c_during_the_wait_gives_the_lock_back_and_says_nothing_changed(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -326,7 +330,12 @@ def test_ctrl_c_during_the_wait_gives_the_lock_back_and_says_nothing_changed(mon
     # D21: no question answered yet (the wait comes before force): nothing is frozen before the word.
     monkeypatch.setattr(prompt, "interactive", lambda *a, **k: True)
     args = parse_args([LABEL, "rollback", "--wait", "5m"])
-    assert interrupted_text(args, "write", terminal=True) == "\nstopped (Ctrl-C) at the checks: nothing changed"
+    monkeypatch.setattr(activity, "words", ["rollback", "--wait", "5m"])
+    assert interrupted_text(args, "write", terminal=True) == (
+        "\nstopped (Ctrl-C) at the checks: nothing changed\n"
+        "\n"
+        "next: [host] to go ahead after all, run it again:\n"
+        "    dfr rollback --wait 5m")
     prompt.reset()
 
 
@@ -432,22 +441,6 @@ def test_the_wait_s_bounds(value: str, capsys: pytest.CaptureFixture[str]) -> No
 def test_the_wait_s_value_reaches_the_options() -> None:
     assert rollback_args("--wait", "5m").wait == 300.0 and rollback_args().wait is None
     assert dataclasses.replace(CutbackOptions(), wait=60.0).wait == 60.0
-
-
-@pytest.mark.parametrize("minutes", range(0, 40))
-def test_each_offered_wait_parses_as_printed(monkeypatch: pytest.MonkeyPatch, minutes: int) -> None:
-    """``_wait_for``'s time, the writes' pass ``minutes`` away (or none): 5m to 30m, else 10m, a
-    value --wait takes (d108's allow line for the command built at run time)."""
-    pass_at = NOW + timedelta(minutes=minutes)
-    monkeypatch.setattr(cutback_cmd, "_now", lambda: NOW)
-    writes = cutback_cmd.Check("fail", "writes", "the application still writes to DSQL: ...")
-    found = SimpleNamespace(quick=SimpleNamespace(pass_at=pass_at), checks=SimpleNamespace(failures=[writes]))
-    text = cutback_cmd._wait_for(found)  # type: ignore[arg-type]
-    assert text == f"{min(30, max(5, minutes + 2))}m"
-    assert 30 * 60 >= rollback_args("--wait", text).wait >= 5 * 60
-    lag = SimpleNamespace(quick=SimpleNamespace(pass_at=None), checks=SimpleNamespace(failures=[
-        cutback_cmd.Check("fail", "lag", "replication lag is at least 9.0s")]))
-    assert cutback_cmd._wait_for(lag) == "10m"  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("seconds", [30.0, 90.0, 300.0, 1800.0, 86400.0])

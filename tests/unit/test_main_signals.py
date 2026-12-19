@@ -32,7 +32,8 @@ from dsql_fallback_replicator.cli.main import Hangup, Hangups, interrupted_text,
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG = "/etc/dsql-fallback-replicator/config.yaml"
-LINE = re.compile(r"  → exit (\d+) · [0-9.]+s · error: (.+)$")
+# The command's line: its exit, its time, line 1 as the screen said it (said:), then the error.
+LINE = re.compile(r"  → exit (\d+) · [0-9.]+s(?: · said: .*?)? · error: (.+)$")
 
 # The child: a command whose handler says "waiting" and waits, so that a signal reaches it there,
 # with the activity log in the test's directory. Handlers are module attributes the parser reads
@@ -249,13 +250,15 @@ def test_no_handler_without_a_terminal_nor_for_run_itself(monkeypatch: pytest.Mo
 
 
 def test_the_screen_says_what_ended_it_in_ctrl_c_s_words(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The 2026-12-18 phrases with what ended it: ``terminated (SIGTERM): nothing changed`` where
+    Ctrl-C's cancel says nothing changed, and no next: (a signal is no person's choice)."""
     prompt.reset()
     stop = "terminated (SIGTERM)"
     assert interrupted_text(parse_args([CONFIG, "configure"]), "write", terminal=True, stop=stop) == \
-        "\nterminated (SIGTERM) at the questions: nothing was written"
+        "\nterminated (SIGTERM): nothing changed"
     monkeypatch.setattr(prompt, "asked", True)
     assert interrupted_text(parse_args([CONFIG, "admin", "state", "unfreeze"]), "write", terminal=False,
-                            stop=stop) == "terminated (SIGTERM) at the question: nothing changed"
+                            stop=stop) == "terminated (SIGTERM): nothing changed"
     monkeypatch.setattr(prompt, "asked", False)
     text = interrupted_text(parse_args([CONFIG, "start"]), "write", terminal=False, stop=stop)
     assert text.startswith("terminated (SIGTERM) while dfr start ran: it may have changed something\n")
@@ -269,9 +272,13 @@ def test_ctrl_c_at_the_rollback_s_checks_says_nothing_changed(monkeypatch: pytes
     prompt.reset()
     monkeypatch.setattr(prompt, "interactive", lambda *a, **k: True)
     checks = "\nstopped (Ctrl-C) at the checks: nothing changed"
-    for words in (["rollback"], ["rollback", "--wait", "5m"], ["rollback", "--dry-run"],
-                  ["rollback", "--apply", "--reason", "DSQL incident"]):
-        assert interrupted_text(parse_args([CONFIG, *words]), "write", terminal=True) == checks, words
+    # The real rollback's (canonical 5): the next: to run it again, as typed.
+    again = "\n\nnext: [host] to go ahead after all, run it again:\n    dfr rollback"
+    for words, tail in ((["rollback"], again), (["rollback", "--wait", "5m"], again + " --wait 5m"),
+                        (["rollback", "--dry-run"], ""), (["rollback", "--apply", "--reason", "DSQL incident"], "")):
+        monkeypatch.setattr(activity, "words", words)
+        assert interrupted_text(parse_args([CONFIG, *words]), "write", terminal=True) == checks + tail, words
+    monkeypatch.setattr(activity, "words", ["rollback"])
     assert interrupted_text(parse_args([CONFIG, "rollback"]), "write", terminal=False,
                             stop="terminated (SIGTERM)") == "terminated (SIGTERM) at the checks: nothing changed"
     changed = "\nstopped (Ctrl-C) while dfr rollback ran: it may have changed something"
@@ -283,10 +290,82 @@ def test_ctrl_c_at_the_rollback_s_checks_says_nothing_changed(monkeypatch: pytes
     monkeypatch.setattr(prompt, "interactive", lambda *a, **k: False)
     script = parse_args([CONFIG, "rollback", "--apply", "--reason", "DSQL incident"])
     assert interrupted_text(script, "write", terminal=False).startswith(changed[1:])
-    # A question asked and not answered (the verify offer, force): at the question, as before.
+    # A question asked and not answered (the reason, the word): cancelled, and run it again.
     monkeypatch.setattr(prompt, "asked", True)
     assert interrupted_text(parse_args([CONFIG, "rollback"]), "write", terminal=True) == (
-        "\nstopped (Ctrl-C) at the question: nothing changed")
+        "\ncancelled (Ctrl-C): nothing changed" + again)
+    prompt.reset()
+
+
+def test_ctrl_c_says_what_it_left_in_the_redesign_s_words(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The 2026-12-18 phrases: a status wait or watch says whether replication goes on; verify
+    before its first table compared nothing; a command that printed its own stop (prompt.told)
+    gets nothing more; the command's own again (prompt.again) is the one offered."""
+    from dsql_fallback_replicator.runnable import dfr
+
+    prompt.reset()
+    activity.reset()
+    status = parse_args([CONFIG, "status", "--wait"])
+    assert interrupted_text(status, "read-only", terminal=True) == "\nstopped (Ctrl-C): nothing changed"
+    monkeypatch.setattr(prompt, "replication_on", True)
+    assert interrupted_text(status, "read-only", terminal=True) == "\nstopped (Ctrl-C): replication goes on"
+    assert activity.said_text() == "stopped (Ctrl-C): replication goes on"
+    assert interrupted_text(status, "read-only", terminal=False, stop="terminated (SIGTERM)") == \
+        "terminated (SIGTERM): nothing changed (it only reads)"
+    # After a look (G09): the same screen, the look's verdict kept as the record's line 1 and the
+    # stop a note, a Ctrl-C's and a signal's alike (dfr logs --activity reads DEGRADED, not stopped).
+    activity.reset()
+    activity.said("DEGRADED  5 tables differ from DSQL")
+    watch = parse_args([CONFIG, "status", "--watch"])
+    assert interrupted_text(watch, "read-only", terminal=True) == "\nstopped (Ctrl-C): replication goes on"
+    assert interrupted_text(watch, "read-only", terminal=False, stop="terminated (SIGTERM)") == \
+        "terminated (SIGTERM): nothing changed (it only reads)"
+    assert activity.said_text() == "DEGRADED  5 tables differ from DSQL"
+    assert activity.result_text(1, 1.0, "interrupted") == (
+        "exit 1 · 1.0s · stopped (Ctrl-C): replication goes on · terminated (SIGTERM): nothing changed (it only "
+        "reads) · said: DEGRADED  5 tables differ from DSQL · error: interrupted")
+    # Another read-only command's line 1 is its stop, as before.
+    activity.said("READY  replication is current")
+    assert interrupted_text(parse_args([CONFIG, "check"]), "read-only", terminal=False) == \
+        "stopped (Ctrl-C): nothing changed (it only reads)"
+    assert activity.said_text() == "stopped (Ctrl-C): nothing changed (it only reads)"
+    activity.reset()
+    prompt.reset()
+    monkeypatch.setattr(activity, "words", ["verify", "--tables", "app.t"])
+    assert interrupted_text(parse_args([CONFIG, "verify", "--tables", "app.t"]), "write", terminal=True) == (
+        "\nstopped (Ctrl-C): nothing compared yet\n\nnext: [host] to go ahead after all, run it again:\n"
+        "    dfr verify --tables app.t")
+    prompt.tell_own_stop()
+    assert interrupted_text(parse_args([CONFIG, "start"]), "write", terminal=True) == ""
+    prompt.reset()
+    monkeypatch.setattr(prompt, "asked", True)
+    prompt.run_again((dfr("teardown"),))
+    assert interrupted_text(parse_args([CONFIG, "teardown"]), "write", terminal=False) == (
+        "cancelled (Ctrl-C): nothing changed\n\nnext: [host] to go ahead after all, run it again:\n"
+        "    dfr teardown")
+    prompt.reset()
+
+
+def test_a_cancel_without_main_s_words_offers_the_parsed_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without the words main records (``activity.words``: a caller that parsed them itself), the
+    command a cancel offers again is the parsed command's own, never ``dfr`` alone."""
+    from dsql_fallback_replicator.cli.main import again_commands
+
+    prompt.reset()
+    monkeypatch.setattr(activity, "words", [])
+    monkeypatch.setattr(prompt, "asked", True)
+    again = "cancelled (Ctrl-C): nothing changed\n\nnext: [host] to go ahead after all, run it again:\n    "
+    for words, offered in ((["teardown"], "dfr teardown"), (["admin", "state", "unfreeze"], "dfr admin state unfreeze"),
+                           (["admin", "dlq"], "dfr admin dlq"), (["configure"], "dfr configure")):
+        args = parse_args([CONFIG, *words])
+        assert [command.text for command in again_commands(args)] == [offered], words
+        assert interrupted_text(args, "write", terminal=False) == again + offered, words
+    prompt.reset()
+    monkeypatch.setattr(activity, "words", [])
+    assert interrupted_text(parse_args([CONFIG, "verify"]), "write", terminal=False) == (
+        "stopped (Ctrl-C): nothing compared yet\n\nnext: [host] to go ahead after all, run it again:\n"
+        "    dfr verify")
+    assert [command.text for command in again_commands(parse_args([CONFIG]))] == ["dfr"]      # dfr alone
     prompt.reset()
 
 

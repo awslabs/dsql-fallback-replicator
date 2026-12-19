@@ -187,7 +187,15 @@ def test_dfr_config_names_the_old_key_given_with_the_new_one(tmp_path: Path) -> 
                                  stdin=io.StringIO())
     screen = out.getvalue()
     assert code == 0, screen
-    assert f"  ! rollback.{OLD}\n" in screen and "the value used is 21" in " ".join(screen.split()), screen
+    # One row a look (the 2026-12-18 redesign): the old key, and the new by its last part when the
+    # whole would not fit; the value used is the record's and --verbose's.
+    assert f"  ! rollback.{OLD} is the old name of {NEW}\n" in screen, screen
+    assert all(len(line) <= 76 for line in screen.splitlines() if len(line.split()) > 1), screen
+    out = io.StringIO()
+    config_cmd.run_config("view", config_path=str(main), file=None, label=None, keys=[], assignments=[],
+                          changed=False, as_json=False, by=None, environ={}, out=out, err=io.StringIO(),
+                          stdin=io.StringIO(), verbose=True)
+    assert f"rollback.{OLD}" in out.getvalue() and "the value used is 21" in " ".join(out.getvalue().split())
 
 
 def test_dfr_config_verbose_shows_the_new_name(tmp_path: Path) -> None:

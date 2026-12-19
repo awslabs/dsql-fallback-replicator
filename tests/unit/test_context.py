@@ -170,15 +170,17 @@ def test_status_names_the_context(rehearsal: Path, state: str, changes: dict[str
         text = status_cmd.render(report, verbose=verbose)
         assert state in text and context_problems(text) == [], text
         assert rendered_problems(text, tolerate=()) == [], text
-    assert f"More: {HEAD} status --verbose" in status_cmd.render(report)
+    # No More: line (the 2026-12-18 redesign): a next: names the context, as every command does.
+    assert "More:" not in status_cmd.render(report)
     texts = dfr_texts(status_cmd.to_json(report))
     assert outside(texts) == [], texts
     if state == "BROKEN":
         # Its start is its foreground run under the context, and its journal its terminal (D-UX-1);
         # a start typed anyway is refused with the same way.
         shown_text = status_cmd.render(report)
-        assert f"    {HEAD} run" in shown_text and f"{HEAD} start" not in shown_text
-        assert "dfr logs" not in shown_text and "logs to its own terminal" in " ".join(shown_text.split())
+        assert shown_text.splitlines()[-2:] == ["next: [host] start replication in a terminal of its own:",
+                                                f"    {HEAD} run"]
+        assert f"{HEAD} start" not in shown_text and "dfr logs" not in shown_text
         with pytest.raises(ReplicatorError) as refused:
             refuse_other_config("start", str(rehearsal))
         assert [c.text for c in refused.value.commands] == [program_command(str(rehearsal), "run").text]
@@ -191,9 +193,10 @@ def test_without_the_context_status_names_no_command_for_verbose(tmp_path: Path)
     assert runnable.CONTEXT is None
     report = status_cmd.assemble(status.CFG, status.inputs(), config_label=str(tmp_path / "rehearsal.yaml"),
                                  now=status.NOW)
-    assert status_cmd.render(report).splitlines()[-1] == "More: the same command with --verbose"
+    # No More: line any more (the 2026-12-18 redesign), so none that would read the service's.
+    assert "--verbose" not in status_cmd.render(report) and "More:" not in status_cmd.render(report)
     service = status_cmd.assemble(status.CFG, status.inputs(), config_label=HOST_CONFIG, now=status.NOW)
-    assert status_cmd.render(service).splitlines()[-1] == "More: dfr status --verbose"
+    assert "More:" not in status_cmd.render(service)
 
 
 def test_an_error_and_a_bug_name_the_context(rehearsal: Path) -> None:
@@ -201,8 +204,10 @@ def test_an_error_and_a_bug_name_the_context(rehearsal: Path) -> None:
                           commands=(dfr("status"), dfr("logs", "--errors"),
                                     program_command(str(rehearsal), "config", "set", "a.b=1")))
     text = output.format_error(err)
-    # The journal is the service's: a rehearsal's run logs to its terminal (D-UX-1).
-    assert printed(text) == [f"{HEAD} status", f"{HEAD} config set a.b=1"], text
+    # The journal is the service's: a rehearsal's run logs to its terminal (D-UX-1). One next: on
+    # the screen, its first step (the 2026-12-18 skeleton); the full rendering has the rest.
+    assert printed(text) == [f"{HEAD} status"], text
+    assert printed(output.format_error(err, verbose=True)) == [f"{HEAD} status", f"{HEAD} config set a.b=1"]
     assert "(a rehearsal's run logs to its own terminal, not the service's journal):" in " ".join(text.split())
     assert context_problems(text) == []
     found = bug(ReplicatorError("unexpected internal error: a bug in dfr"), Written("/var/log/x.txt"), write=True,
@@ -260,14 +265,16 @@ def test_the_program_run_with_a_rehearsal_s_file_names_its_own_commands(
 
 def test_the_setup_host_screens_name_the_context(rehearsal: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """dfr setup tools and dfr setup FORM typed in a terminal on the host: the command is the
-    rehearsal's own; the admin shell's block is as it is (its scripts carry no context: D12)."""
+    rehearsal's own; the admin shell's block is as it is (its scripts carry no context: D12).
+    dfr setup tools names no command since the 2026-12-18 redesign (G12-14: its line 1 is the
+    service's and a rehearsal's alike): its block fetches the rehearsal's own file."""
     from dsql_fallback_replicator import host
 
     monkeypatch.setattr(host, "ec2_instance_id", lambda: "i-0123456789abcdef0")
-    assert runnable.new_shell_more(str(rehearsal)).startswith(f"More: on this host, {HEAD} setup tools (")
-    assert runnable.new_shell_more(HOST_CONFIG).startswith("More: on this host, dfr setup tools (")
     text = "\n".join(commands._tools_screen(status.CFG, str(rehearsal)))
-    assert f"{HEAD} setup tools" in " ".join(text.split()) and outside(printed(text)) == [], text
+    assert text.splitlines()[0] == commands.TOOLS_FOR and f"{HEAD} setup tools" not in " ".join(text.split()), text
+    assert f"F={rehearsal}" in [line.strip() for line in text.splitlines()] and "$F setup tools --packed" in text, text
+    assert outside(printed(text)) == [], text
     text = "\n".join(commands._instead_of_the_script(status.CFG, "clone", str(rehearsal), "#!/bin/bash\n"))
     assert f"{HEAD} setup clone" in " ".join(text.split()) and outside(printed(text)) == [], text
 
@@ -334,11 +341,29 @@ def test_the_more_lines_name_the_context(rehearsal: Path) -> None:
     from dsql_fallback_replicator.cli import admin_checkpoint, config_cmd
     from dsql_fallback_replicator.meta.checkpoint import CheckpointRow
 
-    assert config_cmd.more_line() == f"More: {HEAD} config --verbose (every value and where it comes from)"
+    # dfr config's view has no More line since the 2026-12-18 redesign: its one next: is bare dfr
+    # for its file, which names the context too.
+    import copy
+    import io
+
+    import yaml
+
+    from .conftest import _MINIMAL
+
+    data = copy.deepcopy(_MINIMAL)
+    data["observability"] = {"activity_log": None}
+    rehearsal.write_text(yaml.safe_dump(data))
+    rehearsal.chmod(0o640)
+    out = io.StringIO()
+    assert config_cmd.run_config("view", config_path=str(rehearsal), file=None, label=None, keys=[],
+                                 assignments=[], changed=False, as_json=False, by=None, environ={}, out=out,
+                                 err=io.StringIO(), stdin=io.StringIO(), verbose=False) == 0
+    assert out.getvalue().endswith(f"\nnext: [host] see what is left to do:\n    {HEAD}\n"), out.getvalue()
     row = CheckpointRow("shardId-000000000001", parent_shard_ids=(), sequence_number="1", last_ts_ns=None,
                         last_arrival_at=status.NOW - timedelta(seconds=20), caught_up_at=None, closed=False,
                         lease_owner=None, committed_at=None, reset_position=None, reset_at=None)
-    assert admin_checkpoint.show_lines([row], status.NOW)[-1].startswith(f"More: {HEAD} admin checkpoint --verbose")
+    # No screen points to --verbose any more (the 2026-12-18 skeleton): the checkpoints have no More:.
+    assert not any(line.startswith("More:") for line in admin_checkpoint.show_lines([row], status.NOW))
 
 
 def test_every_more_line_of_a_command_goes_through_shown() -> None:

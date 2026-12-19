@@ -414,8 +414,9 @@ def test_d4_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
     held = free_lease(owner_id="dfr@i-0aaaaaaaaaaaaaaaa:4242:1800000000", seconds_since_heartbeat=3.0)
     running = plan(monkeypatch, cfg, started(checked, lease=held)).item("config_not_checked")
     assert running is not None and [c.text for c in running.commands] == ["dfr start"]
-    assert running.note == ("apply it: this checks the change, then restarts replication with it (it shows what "
-                            "it changes, then asks)")
+    # While run is active, the note says the restart (runnable.after_config_change, G02-running-config-changed):
+    # what dfr start checks and asks is its own screen's to say.
+    assert running.note == "restart replication to apply it"
     reset = ShardProgress("shardId-000000000000", reset_position="trim-horizon", reset_at=NOW - timedelta(hours=1))
     after_reset = plan(monkeypatch, cfg, stored(checked, started=True, progress={reset.shard_id: reset}))
     assert after_reset.item("config_not_checked").mark == "warn"  # type: ignore[union-attr]

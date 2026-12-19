@@ -74,7 +74,7 @@ def test_run_in_a_terminal_shows_its_judgement_and_asks(monkeypatch: pytest.Monk
     lines = screen.getvalue().splitlines()
     # CRIT-13 (the 2026-12-07 output review): the verdict says run, once.
     assert lines[0].startswith("run would start: it reads from its checkpoints and writes to")
-    assert lines[-1] == "Type yes to start replication in the foreground (Ctrl-C stops it): yes"
+    assert lines[-1] == "Type yes to start replication in the foreground (Enter cancels): yes"
     assert all(len(line) <= 76 or " " not in line.strip() for line in lines)
 
 
@@ -84,7 +84,8 @@ def test_enter_starts_nothing_and_takes_no_lease(monkeypatch: pytest.MonkeyPatch
     screen = Terminal()
     code, log = foreground(cfg, tmp_path, Gate("ask", Keyboard("\n", screen), screen))
     assert code == ExitCode.OK
-    assert screen.getvalue().endswith("(Ctrl-C stops it): \nnothing changed: yes was not typed\n")
+    assert screen.getvalue().endswith("(Enter cancels): \ncancelled: nothing changed (got an empty line, not yes)\n"
+                                      "\nnext: [host] to go ahead after all, run it again:\n    dfr run\n")
     assert "replicator started" not in log and "fatal" not in log
     assert services(tmp_path).sentinel(cfg).consecutive_fatal == 0
 
@@ -97,7 +98,8 @@ def test_a_judgement_that_says_no_is_printed_and_asks_nothing(monkeypatch: pytes
     assert code == 1                       # run --check's code: a check says no
     text = screen.getvalue()
     assert text.startswith("run would not start: 1 item blocks it\n")
-    assert "Type" not in text and "[stream_identity]" in text
+    assert "Type" not in text and "  ✗ stream identity" in text
+    assert "[stream_identity]" not in text                 # the [code] is --verbose's and the record's
     assert rendered_problems(text) == []
     assert services(tmp_path).sentinel(cfg).consecutive_fatal == 0
 
@@ -202,17 +204,27 @@ def _stopped(cfg: ReplicatorConfig, tmp_path: Path) -> Any:
 
 
 def test_reset_crash_limit_shows_the_stop_and_asks(tmp_path: Path, cfg: ReplicatorConfig) -> None:
+    """The 2026-12-18 skeleton (no spec screen: the conventions'): a preview of what it removes,
+    the question with ``(Enter cancels)``; a cancel is its line alone (dfr run --reset-crash-limit
+    is an old name, S30: no screen prints it); done, line 1 says what it did and next: the start
+    (clearing does not start run)."""
     sentinel = _stopped(cfg, tmp_path)
     screen = Terminal()
     code = run_cmd.reset_crash_limit(cfg, services(tmp_path), gate=Gate("ask", Keyboard("\n", screen), screen))
     assert code == ExitCode.OK and sentinel.sentinel_path.exists()
-    assert screen.getvalue().startswith("run --reset-crash-limit: restarts are stopped (3 consecutive fatal exits,")
-    assert screen.getvalue().endswith("Type yes to clear the restart stop: \nnothing changed: yes was not typed\n")
+    shown = screen.getvalue()
+    assert shown.startswith("would clear the restart stop:\n  remove"), shown
+    assert f"{sentinel.sentinel_path}: systemd may start run again; dfr start starts it" in " ".join(shown.split())
+    assert shown.endswith("\n\nType yes to clear the restart stop (Enter cancels): \n"
+                          "cancelled: nothing changed (got an empty line, not yes)\n"), shown
+    assert "dfr run --reset-crash-limit" not in shown and rendered_problems(shown, strict_width=True) == []
+    assert "3 consecutive fatal exits" not in shown             # the stop's line is the record's
     screen = Terminal()
     code = run_cmd.reset_crash_limit(cfg, services(tmp_path), gate=Gate("ask", Keyboard("yes\n", screen), screen))
     assert code == ExitCode.OK and not sentinel.sentinel_path.exists()
-    assert screen.getvalue().endswith(f"sentinel removed: {sentinel.sentinel_path}\n"
-                                      "\nnext: start replication again:\n    dfr start\n")
+    assert screen.getvalue().endswith("(Enter cancels): yes\n"
+                                      "done: the restart stop is cleared\n"
+                                      "\nnext: [host] start replication again:\n    dfr start\n"), screen.getvalue()
 
 
 def test_reset_crash_limit_without_a_terminal_previews_and_exits_2(tmp_path: Path, cfg: ReplicatorConfig) -> None:
@@ -220,10 +232,17 @@ def test_reset_crash_limit_without_a_terminal_previews_and_exits_2(tmp_path: Pat
     out = io.StringIO()
     code = run_cmd.reset_crash_limit(cfg, services(tmp_path), gate=Gate("preview", io.StringIO(""), out))
     assert code == ExitCode.CONFIG_ERROR and sentinel.sentinel_path.exists()
-    assert out.getvalue().startswith("dry run: nothing changed; run --reset-crash-limit: restarts are stopped")
-    # Not the old form with its flag (it is an old name, S30): the start clears the stop itself.
-    assert out.getvalue().endswith("next: a start clears the stop itself, then starts replication (it shows why,\n"
-                                   "then asks):\n    dfr start\n")
+    # The 2026-12-18 redesign: line 1 says why nothing changed; the rows follow it, with no second
+    # line naming the command.
+    lines = out.getvalue().splitlines()
+    assert lines[0] == "dry run: nothing changed (no terminal to ask in)" and lines[1].startswith("  remove"), lines
+    assert f"{sentinel.sentinel_path}: systemd may start run again; dfr start starts it" in " ".join(
+        out.getvalue().split())
+    assert not any(line.startswith("run --reset-crash-limit") for line in lines), lines
+    # Not the old form with its flag (it is an old name, S30): the start clears the stop itself; no
+    # reassurance in the label.
+    assert out.getvalue().endswith("\n\nnext: [host] a start clears the stop itself, then starts replication:\n"
+                                   "    dfr start\n"), out.getvalue()
     assert rendered_problems(out.getvalue(), strict_width=True) == []
     out = io.StringIO()
     assert run_cmd.reset_crash_limit(cfg, services(tmp_path), gate=Gate("go", io.StringIO(""), out)) == 0
@@ -233,7 +252,7 @@ def test_reset_crash_limit_without_a_terminal_previews_and_exits_2(tmp_path: Pat
 def test_reset_crash_limit_without_a_sentinel_has_nothing_to_clear(tmp_path: Path, cfg: ReplicatorConfig) -> None:
     out = io.StringIO()
     assert run_cmd.reset_crash_limit(cfg, services(tmp_path), gate=Gate("preview", io.StringIO(""), out)) == 0
-    assert out.getvalue().startswith("no sentinel: ")
+    assert out.getvalue() == "nothing to do: no restart stop is set\n"
 
 
 def test_the_documents_of_run_check_are_unchanged() -> None:

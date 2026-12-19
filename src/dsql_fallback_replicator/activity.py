@@ -10,12 +10,28 @@ shell histories. Every command appends one line when it ends::
 
 ``run`` (the service) also writes one when it starts, since it ends days later. The screen output
 of a command follows its line, indented with ``    | ``, as ``observability.activity_log_verbose``
-says (``keeps_output``; the CLI benchmark of 2026-12-09, rank 10 (3)): by default (null) the
-commands that make the day's record (``RECORDED``: start, stop, init, rollback, teardown and the
-admin commands that change something), ``true`` every command that changes something, ``false``
-none; never run's own (the journal has it), a shell's, a read-only command's (``status --watch``
-is one) or ``config set-password``'s. The word typed at a question goes in with it (``typed``),
-never a free answer. Secrets are masked (``redact``); ANSI colors are dropped.
+says (``keeps_output``). Since the 2026-12-18 redesign (the user's decision 1: the screen shows
+only what is essential, the details are in the log) every command keeps its full rendering there,
+what ``--verbose`` prints, read with ``dfr logs --activity -n 1 --output``: null and ``true`` keep
+it, ``false`` keeps the lines only. Never kept: the views (``VIEWS``: status with --wait and
+--watch, logs, shell; ``--version`` and help never reach a record), run's own output (the journal
+has it) and ``config set-password``'s (``NEVER_KEPT``); the caller (``main._captured``) leaves out
+a script ``dfr setup`` prints for the admin shell and the row values of ``verify --pk
+--show-values``. The word typed at a question goes in with it (``typed``), never a free answer.
+Secrets are masked (``redact``); ANSI colors are dropped.
+
+What a command adds to its record (the recording side; ``dfr logs`` reads it):
+
+- ``keep(text)``: lines only the record holds, at this point of it (the steps, the checks, ids,
+  raw AWS text). Nothing on the screen.
+- ``show(stream, screen, full=...)``: ``screen`` on the terminal, ``full`` (the full rendering)
+  in the record in its place. Without ``full`` the record keeps ``screen``; ``full=""`` keeps
+  nothing (the dim ``details:`` line, a quoted answer).
+- A command that adds nothing: its record keeps what it printed (the screen), as before.
+- ``said(line1)``: the screen's line 1, which the record's line ends with (`` · said: <line 1>``,
+  before `` · error: ``): how the command ended, in its own words. The last call wins.
+- ``holds_detail()``: whether this command's record will keep its rendering (a ``details:`` line
+  points to it only then).
 
 Writing the log never changes how a command ends: a directory that does not exist (a laptop,
 a checkout) is skipped without a word, one that cannot be written gets one line on stderr.
@@ -31,6 +47,7 @@ in with ``note()``, at the end of the line ``main`` writes when it ends. A proce
 
 from __future__ import annotations
 
+import functools
 import getpass
 import io
 import os
@@ -58,8 +75,9 @@ SERVICE_USER = "dfr"             # who owns the log: a file root creates is give
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
-# The commands whose screen output the log keeps by default (``activity_log_verbose`` null): those
-# that make the day's record. ``rollback`` is every form of it (its dry run too).
+# The commands that made the day's record before the 2026-12-18 redesign, when only they kept their
+# screen by default. Kept for the code that still names them: since then every command but the
+# views keeps its full rendering (``keeps_output``).
 RECORDED: tuple[tuple[str, ...], ...] = (
     ("start",), ("stop",), ("init",), ("rollback",), ("teardown",),
     ("admin", "resync"), ("admin", "checkpoint", "reset"), ("admin", "checkpoint", "replay"),
@@ -69,13 +87,17 @@ RECORDED: tuple[tuple[str, ...], ...] = (
 # Never kept, whatever the setting: run's own output (the journal has it), a shell's (the client's
 # screen), set-password's (a password command's screen stays out of the log).
 NEVER_KEPT: tuple[tuple[str, ...], ...] = (("run",), ("shell",), ("config", "set-password"))
+# The views (the user's decision 1 of 2026-12-18): what they show is read again by running them, so
+# their record is the one line. --version and help (dfr help TOPIC too) exit while the words are
+# parsed and write no line at all.
+VIEWS: tuple[tuple[str, ...], ...] = (("status",), ("logs",), ("shell",))
 
 
 @dataclass
 class Settings:
     path: Optional[str] = DEFAULT_PATH
-    # observability.activity_log_verbose: None the record commands' screens (RECORDED), True every
-    # write's, False none.
+    # observability.activity_log_verbose: None and True every command's full rendering (but the
+    # views' and NEVER_KEPT's), False none (the lines only).
     verbose: Optional[bool] = None
 
 
@@ -88,18 +110,21 @@ def configure(path: Optional[str], verbose: Optional[bool]) -> None:
     current.path, current.verbose = path, verbose
 
 
-def keeps_output(path: Sequence[str], *, settings: Optional[Settings] = None, reset_crash_limit: bool = False) -> bool:
-    """Whether the screen output of the write command ``path`` (its leaf, ``surface.Leaf.path``)
-    follows its line: ``RECORDED`` by default (``verbose`` None), every one with True, none with
-    False, never ``NEVER_KEPT``'s. ``run --reset-crash-limit`` is a person's command, not the
-    service: kept with True, as before. The caller keeps read-only commands out (``main._captured``)."""
+def keeps_output(path: Sequence[str], *, settings: Optional[Settings] = None, reset_crash_limit: bool = False,
+                 check: bool = False) -> bool:
+    """Whether the full rendering of the command ``path`` (its leaf, ``surface.Leaf.path``;
+    ``()`` for dfr alone) follows its line: every command's with ``verbose`` None or True, none
+    with False; never a view's (``VIEWS``) nor ``NEVER_KEPT``'s. ``run --reset-crash-limit`` and
+    ``run --check`` (``check``) are a person's commands, not the service: kept (``run --dry-run``
+    prints records' values: not). The caller leaves out what only it can tell (``main._captured``:
+    a script printed for the admin shell, row values)."""
     chosen = settings or current
     leaf = tuple(path)
-    if leaf in NEVER_KEPT and not (leaf == ("run",) and reset_crash_limit):
+    if leaf in NEVER_KEPT and not (leaf == ("run",) and (reset_crash_limit or check)):
         return False
-    if chosen.verbose is None:
-        return leaf in RECORDED
-    return chosen.verbose
+    if leaf in VIEWS:
+        return False
+    return chosen.verbose is not False
 
 
 # The words of the command being run (without the configuration file; with a rehearsal's
@@ -109,6 +134,13 @@ words: list[str] = []
 
 # What this command adds to its line (note()), taken by the one line main writes when it ends.
 _notes: list[str] = []
+# The screen's line 1 (said()), the record line's last part before an error.
+_said: list[str] = []
+# What keep() was given while no capture ran: main._record appends it after the captured screen.
+_kept: list[str] = []
+SAID = "said: "
+# The longest line 1 a record keeps (a status line may pass 76 with a long table name).
+SAID_MAX = 200
 
 
 def note(result: str) -> None:
@@ -116,6 +148,33 @@ def note(result: str) -> None:
     pid 41234``. The service verbs and the configuration writes use it, not a line of their own."""
     if result:
         _notes.append(result)
+
+
+def reset() -> None:
+    """A new command in this process (``main``): no note, line 1 or kept text of an earlier one."""
+    _notes.clear()
+    _said.clear()
+    _kept.clear()
+
+
+def said(text: str) -> None:
+    """The screen's line 1 (``done: clone dfr-handson-fallback is ready (10m 1s)``, ``READY  …``,
+    ``error: …``), recorded at the end of this command's line as `` · said: <line 1>``: how it
+    ended, in its own words, which ``dfr logs --activity`` shows as its outcome. The last call
+    wins. Plain text, its first line only, `` · `` (the line's separator) said as ``, ``; masked
+    when the line is written. ``output.state_line`` and ``output.format_error`` call it."""
+    from .cli.output import plain   # here: cli.output imports this module
+
+    first = plain(text).strip().split("\n", 1)[0].strip()
+    if not first:
+        return
+    first = first.replace(" · ", ", ")
+    _said[:] = [first[:SAID_MAX]]
+
+
+def said_text() -> Optional[str]:
+    """The line 1 ``said`` recorded last, or None."""
+    return _said[-1] if _said else None
 
 
 def started() -> None:
@@ -213,8 +272,15 @@ def took(seconds: float) -> str:
 
 
 def result_text(code: int, seconds: float, error: Optional[str] = None) -> str:
+    """``exit 0 · 1.2s[ · <notes>][ · said: <line 1>][ · error: <what>]``: the notes, line 1
+    (``said``) and the error go to this one line, masked."""
     parts = [f"exit {code}", took(seconds), *(redact(text) for text in _notes)]
     _notes.clear()                   # the notes go to this one line
+    if _said:
+        # An error's own line 1 (``error: <what>``) is the error part already: said once.
+        if not (error and _said[-1] == f"error: {error}"):
+            parts.append(f"{SAID}{redact(_said[-1])}")
+        _said.clear()
     if error:
         parts.append(f"error: {redact(error)}")
     return " · ".join(parts)
@@ -300,10 +366,19 @@ class Tee(io.TextIOBase):
         return self.target.write(text)
 
     def kept_only(self, text: str) -> None:
-        """Keep ``text`` without writing it: what the terminal echoed itself (``typed``)."""
+        """Keep ``text`` without writing it: what the terminal echoed itself (``typed``), and the
+        lines only the record holds (``keep``, ``show``)."""
         if self.kept < MAX_OUTPUT * 2:
             self.keep.append(text)
             self.kept += len(text)
+
+    def shown_only(self, text: str) -> int:
+        """Write ``text`` to the terminal without keeping it: a screen whose record holds another
+        rendering (``show``), the dim ``details:`` line, a quoted answer."""
+        return self.target.write(text)
+
+    # The name the 2026-12-18 specs also use for it.
+    screen_only = shown_only
 
     def flush(self) -> None:
         self.target.flush()
@@ -334,21 +409,107 @@ def typed(stream: Any, word: Optional[str]) -> None:
 
 @dataclass
 class Capture:
-    """The screen output of one command while it runs, for the log (``keeps_output``)."""
+    """The screen output of one command while it runs, for the log (``keeps_output``). While it
+    runs it is the one ``keep`` and ``show`` add to (``active``)."""
 
     parts: list[str] = field(default_factory=list)
     saved: Optional[tuple[TextIO, TextIO]] = None
+    # The two streams' Tees (their counts) and what keep_only added: the cap's count, without
+    # summing every part at each keep (a long command keeps a line a step).
+    tees: tuple[Tee, ...] = ()
+    added: int = 0
 
     def start(self) -> None:
+        global _active
         self.saved = (sys.stdout, sys.stderr)
-        sys.stdout = Tee(sys.stdout, self.parts)  # type: ignore[assignment]
-        sys.stderr = Tee(sys.stderr, self.parts)  # type: ignore[assignment]
+        self.tees = (Tee(sys.stdout, self.parts), Tee(sys.stderr, self.parts))
+        sys.stdout, sys.stderr = self.tees  # type: ignore[assignment]
+        _active = self
+
+    def keep_only(self, text: str) -> None:
+        """``text`` into the record, not on the screen, within the cap the streams keep."""
+        if self.added + sum(tee.kept for tee in self.tees) < MAX_OUTPUT * 2:
+            self.parts.append(text)
+            self.added += len(text)
 
     def stop(self) -> str:
+        global _active
         if self.saved is not None:
             sys.stdout, sys.stderr = self.saved
             self.saved = None
+        if _active is self:
+            _active = None
         return "".join(self.parts)
+
+
+# The capture of the command now running (``Capture.start``), or None.
+_active: Optional[Capture] = None
+
+
+def capturing() -> bool:
+    """A command's screen is being captured for its record now."""
+    return _active is not None
+
+
+def _line_ended(text: str) -> str:
+    return text if not text or text.endswith("\n") else text + "\n"
+
+
+def keep(text: str) -> None:
+    """``text`` into this command's record only, never on the screen: what the default screen
+    leaves out and ``--verbose`` prints (the checks, the steps with their times, ids, raw AWS
+    text, values). Its place is the moment it is called, between the screen's lines, so that the
+    record reads as the full rendering in order. A line end is added when it has none. Without a
+    capture (a test, a library caller) it waits for ``main._record``; the record drops it when
+    the command keeps no output (a view, ``activity_log_verbose: false``)."""
+    if not text:
+        return
+    text = _line_ended(text)
+    if _active is not None:
+        _active.keep_only(text)
+    else:
+        _kept.append(text)
+
+
+def kept_text() -> str:
+    """What ``keep`` was given while no capture ran (``main._record`` appends it), and empties it."""
+    text = "".join(_kept)
+    _kept.clear()
+    return text
+
+
+def _terminal(stream: Any) -> Any:
+    while isinstance(stream, Tee):
+        stream = stream.target
+    return stream
+
+
+def show(stream: Any, screen: str, *, full: Optional[str] = None) -> None:
+    """``screen`` on the terminal, and in the record ``full`` in its place: the short default
+    screen out, its full rendering (what ``--verbose`` prints) kept. ``full`` None: the record
+    keeps ``screen`` (a plain write); ``""``: it keeps nothing (the dim ``details:`` line, an
+    answer quoted on the screen only). ``stream`` is the command's ``out`` or ``err``: the
+    capture's ``Tee``, or any stream (a test's, which gets ``screen``)."""
+    if full is None:
+        stream.write(screen)
+        return
+    if isinstance(stream, Tee):
+        _terminal(stream).write(screen)
+        if full:
+            stream.kept_only(_line_ended(full) if screen.endswith("\n") else full)
+        return
+    stream.write(screen)
+    keep(full)
+
+
+def holds_detail(settings: Optional[Settings] = None) -> bool:
+    """Whether this command's record will hold its full rendering: a capture runs (a command that
+    is no view), ``activity_log_verbose`` is not false, and the log can be written here (a path,
+    its directory, ``DFR_ACTIVITY`` not off). A ``details:`` line points to the record only then."""
+    chosen = settings or current
+    if _active is None or chosen.verbose is False or not chosen.path or os.environ.get(OFF_ENV) == "off":
+        return False
+    return Path(chosen.path).parent.is_dir()
 
 
 def read(settings: Optional[Settings] = None) -> list[str]:
@@ -366,38 +527,34 @@ def read(settings: Optional[Settings] = None) -> list[str]:
     return lines
 
 
+# --------------------------------------------------------------------------- the views' side (dfr logs --activity)
+
+# A record's own line starts with its time (``line``; install.sh writes the same form).
+_RECORD_TIME = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ  ")
+
+
 def entries(lines: Sequence[str]) -> list[list[str]]:
-    """Each command's line with the output lines that follow it."""
+    """Each command's line with the output lines that follow it. A line that is neither an output
+    line (``    | ``) nor starts with a record's time continues the command line before it: the
+    command of a record written before re-test batch 1 (P-14) could hold line breaks, and its
+    record is one command, which the views count once. It is joined with one space, so that
+    ``parse_line``'s and ``view_line``'s patterns still read it. Only the views read this (``dfr
+    logs --activity``); ``last`` and ``setup_lines`` read the raw lines."""
     found: list[list[str]] = []
     for row in lines:
         if row.startswith(OUTPUT_PREFIX) and found:
             found[-1].append(row)
+        elif row and not _RECORD_TIME.match(row) and found and len(found[-1]) == 1:
+            found[-1][0] = f"{found[-1][0]} {row}"
         elif row:
             found.append([row])
     return found
 
 
-def filtered(found: Sequence[list[str]], *, since: Optional[datetime] = None, until: Optional[datetime] = None,
-             grep: Optional[re.Pattern[str]] = None, output: bool = False) -> list[list[str]]:
-    """``entries``' commands from ``since`` to ``until`` (both included) whose line matches ``grep``,
-    or one of its kept output lines with ``output`` (``dfr logs --activity --since -1h --grep
-    teardown``, other30 of the 2026-12-09 CLI benchmark); ``-n`` counts after it. A line whose time
-    cannot be read is left out by a time filter."""
-    kept: list[list[str]] = []
-    for entry in found:
-        if since is not None or until is not None:
-            parsed = parse_line(entry[0])
-            if parsed is None or (since is not None and parsed.at < since) or (until is not None and parsed.at > until):
-                continue
-        if grep is not None and not any(grep.search(line) for line in (entry if output else entry[:1])):
-            continue
-        kept.append(entry)
-    return kept
-
-
 @dataclass(frozen=True)
 class Entry:
-    """A command's line, read back: ``2026-12-02T05:12:05Z  systemd  run  → exit 2 · 1.2s · error: …``."""
+    """A command's line, read back: ``2026-12-02T05:12:05Z  systemd  run  → exit 2 · 1.2s · error: …``.
+    ``exit_code`` is None for run's ``started`` line and install.sh's own (``view_line``)."""
 
     at: datetime
     user: str
@@ -405,6 +562,37 @@ class Entry:
     result: str
     exit_code: Optional[int]
     error: Optional[str]
+
+    def _parts(self) -> tuple[list[str], Optional[str]]:
+        """The result's parts before its error, and its line 1 (``said``) taken out of them."""
+        parts = self.result.split(_ERROR, 1)[0].split(" · ")
+        said = parts.pop()[len(SAID):] if len(parts) > 2 and parts[-1].startswith(SAID) else None
+        return parts, said
+
+    @property
+    def said(self) -> Optional[str]:
+        """The screen's line 1 the record kept (`` · said: <line 1>``), or None (an older record,
+        a view, an error whose line 1 is its error part)."""
+        return self._parts()[1]
+
+    @property
+    def notes(self) -> tuple[str, ...]:
+        """What the command added to its line (``note``), without the exit, the time, line 1 and
+        the error; install.sh's line: its result whole."""
+        if self.exit_code is None:
+            return () if self.result.startswith(STARTED) else (self.result,)
+        return tuple(part for part in self._parts()[0][2:] if part)
+
+    @property
+    def took(self) -> Optional[str]:
+        """How long it ran, as the line says it (``30.9s``, ``1m 12s``); None without an end."""
+        parts = self._parts()[0]
+        return parts[1] if self.exit_code is not None and len(parts) > 1 else None
+
+    @functools.cached_property
+    def outcome(self) -> str:
+        """How the command ended, in one word the views never cut (``outcome``)."""
+        return outcome(self)
 
 
 _LINE = re.compile(r"(?P<at>\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)  (?P<user>\S+)  (?P<command>.*?)"
@@ -424,6 +612,243 @@ def parse_line(row: str) -> Optional[Entry]:
     at = datetime.strptime(found.group("at"), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
     return Entry(at, found.group("user"), found.group("command"), result,
                  int(code.group(1)) if code else None, error)
+
+
+# The views' reading of a record's line (``view_line``): the time, the user, then the command and
+# its result after ``  → ``. A command whose own text holds ``  → `` (SQL given to dfr shell) is
+# split at the last ``  → started`` or ``  → exit N`` (the review of re-test batch 1, UX-7);
+# install.sh's own line (deploy/install.sh's record: ``→ installed …``, no exit) at its first arrow.
+_VIEW_LINE = re.compile(r"(?P<at>\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)  (?P<user>\S+)  (?P<rest>.*)")
+_ENDED = re.compile(r"  → (?=(?:started|exit -?\d+)(?: · |$))")
+_ARROW = "  → "
+STARTED = "started"
+
+
+@functools.lru_cache(maxsize=4096)
+def view_line(row: str) -> Optional[Entry]:
+    """A record's line as the views read it: ``parse_line``'s fields, and also install.sh's line
+    (its result whole, ``exit_code`` None). None for a line in another form. (A view reads each
+    line several times: folding, the boundary, the filter, the row.)"""
+    found = _VIEW_LINE.fullmatch(row)
+    if found is None:
+        return None
+    rest = found.group("rest")
+    ends = list(_ENDED.finditer(rest))
+    # A command logged empty (dfr alone, before P-15) leaves the arrow right after the user.
+    at_arrow = ends[-1].start() if ends else rest.find(_ARROW)
+    if at_arrow < 0:
+        return None
+    command, result = rest[:at_arrow], rest[at_arrow + len(_ARROW):]
+    code = _EXIT.match(result) if ends else None
+    error = result.split(_ERROR, 1)[1] if code and _ERROR in result else None
+    at = datetime.strptime(found.group("at"), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    return Entry(at, found.group("user"), command, result, int(code.group(1)) if code else None, error)
+
+
+# bash's $'…' (``_quoted``: a word with a line break) and the escapes it holds.
+_ANSI_C_WORD = re.compile(r"\$'((?:[^'\\]|\\.)*)'")
+_ANSI_C_ESCAPE = re.compile(r"\\(x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|.)")
+_ANSI_C_LETTERS = {"n": "\n", "r": "\r", "t": "\t", "v": "\v", "f": "\f", "a": "\a", "b": "\b", "e": "\x1b"}
+_SPACES = re.compile(r"\s+")
+
+
+def _unescaped(found: re.Match[str]) -> str:
+    code = found.group(1)
+    if code[0] in "xu" and len(code) > 1:
+        return chr(int(code[1:], 16))
+    return _ANSI_C_LETTERS.get(code, code)
+
+
+def display(command: str) -> str:
+    """A command as the views show it (display only; the file keeps it as written): ``dfr`` for a
+    record of dfr alone, and ``dfr --verbose`` for dfr alone with its own options (``--verbose``,
+    ``--json``, ``--set K=V``: a record of ``--verbose`` alone did not say it was bare dfr's; a
+    rehearsal's ``--config NAME`` keeps its text), a ``$'…'`` word in double quotes with its
+    escapes read, and every run of whitespace (the line breaks of an SQL text, an older record's
+    joined lines) one space, so that the two forms of multi-line SQL read alike and its verb
+    shows."""
+    shown = _ANSI_C_WORD.sub(lambda word: '"' + _ANSI_C_ESCAPE.sub(_unescaped, word.group(1)) + '"', command)
+    shown = _SPACES.sub(" ", shown).strip()
+    if not shown:
+        return "dfr"
+    first, words = verb(command)
+    # dfr alone with its own options (--verbose, --json, --set K=V) reads as dfr alone does
+    if first is None and words and "--config" not in words:
+        return f"dfr {shown}"
+    return shown
+
+
+# Status's words (supervisor.health.Verdict and status's UNAVAILABLE): a status line's lead.
+STATUS_WORDS = ("READY", "DEGRADED", "BROKEN", "FROZEN", "UNAVAILABLE")
+FETCHED = "fetched"
+# What an older record's note says of how it ended (before the record kept line 1, ``said``).
+_OLD_NOTES = (("declined at the prompt", "cancelled"), ("previewed", "dry run"), ("refused", "refused"),
+              ("stopped at", "stopped"))
+_OLD_DONE = re.compile(r"host part done|wrote |changed |set .+ in ")
+# An error that a refusal of the older words is (``teardown refused: …``, format_error's _REFUSAL).
+_REFUSED_ERROR = re.compile(r"(?:dfr )?(?:[a-z][a-z -]*? )?refused\b")
+# The error main records for a Ctrl-C or a signal (``interrupted``, ``terminated (SIGTERM)``).
+_STOP_ERRORS = re.compile(r"interrupted|terminated|hung up")
+# install.sh's line (deploy/install.sh's record): its command, and how its result reads, in the
+# form with an exit (``→ exit 0 · 4s · installed 0.1.0 (7f3e2a1)``, ``stopped at <step>``,
+# ``stopped (Ctrl-C)[ at <step>]``, ``refused: older schema N < M``).
+INSTALL_SH = "install.sh"
+_INSTALL_RESULTS = (("installed ", "done"), ("stopped", "stopped"), ("refused", "refused"))
+
+
+def said_outcome(said: str) -> Optional[str]:
+    """The lead of a recorded line 1: a status word (``READY  …``), one of the closed list of leads
+    (``done``, ``not yet``, ``cancelled``, ``stopped`` for ``stopped (Ctrl-C) at …`` …), or
+    ``fetched`` (a script the admin shell got); None for another line."""
+    from .cli.output import LEADS   # here: cli.output imports this module
+
+    for word in STATUS_WORDS:
+        if said == word or said.startswith(word + " "):
+            return word
+    if said == FETCHED:
+        return FETCHED
+    for lead in sorted(LEADS, key=len, reverse=True):
+        if said == lead or said.startswith((lead + ":", lead + " ")):
+            return lead
+    return None
+
+
+def verb(command: str) -> tuple[Optional[str], tuple[str, ...]]:
+    """A command's first word past its options (``teardown`` of ``--debug teardown --yes``), None
+    for a rehearsal's (``--config NAME`` before it) or one that cannot be split, and its words."""
+    try:
+        words = tuple(shlex.split(command))
+    except ValueError:
+        return None, ()
+    skip = False
+    for i, word in enumerate(words):
+        if skip:
+            skip = False
+        elif word == "--config":
+            return None, words           # a rehearsal's (batch D): not the service's fallback
+        elif word in _VALUED_OPTIONS:
+            skip = True
+        elif not word.startswith("-"):
+            return word, words[i:]
+    return ("dfr" if not words else None), words
+
+
+def outcome(entry: Entry) -> str:
+    """How a command ended, as the views say it in one word (G09 of the 2026-12-18 redesign): the
+    lead of its line 1 (``said_outcome``: done, not yet, cancelled, stopped, refused, error, cannot
+    tell, dry run …, or a status word); ``started`` for a start line; ``fetched`` for a script
+    ``dfr setup … --packed`` gave the admin shell (exit 0: the host cannot tell how it ran
+    there). An older record by its notes (``declined at the prompt`` cancelled, ``previewed`` dry
+    run, ``refused…``, ``stopped at…``; exit 0 with ``host part done…``, ``wrote …``, ``changed …``
+    or ``set … in …`` done) and its error (refused, a Ctrl-C's stopped, else error). install.sh's
+    line by its result: with an exit, ``installed …`` done, ``stopped …`` (a Ctrl-C's too) stopped
+    and ``refused…`` refused; its older line with no exit done unless it says refused or stopped.
+    Otherwise ``exit N``."""
+    said = entry.said
+    if said:
+        found = said_outcome(said)
+        if found is not None:
+            return found
+    if entry.exit_code is None:
+        if entry.result.startswith(STARTED):
+            return STARTED
+        if entry.result.startswith("refused"):
+            return "refused"
+        return "stopped" if entry.result.startswith("stopped") else "done"     # install.sh's own line
+    if entry.command.split(" ", 1)[0] == INSTALL_SH and entry.notes:
+        for start, word in _INSTALL_RESULTS:
+            if entry.notes[-1].startswith(start):
+                return word
+    if entry.exit_code == 0 and "--packed" in entry.command:
+        first, words = verb(entry.command)
+        if first == "setup" and "--packed" in words:
+            return FETCHED
+    for note in entry.notes:
+        for start, word in _OLD_NOTES:
+            if note.startswith(start):
+                return word
+        if entry.exit_code == 0 and _OLD_DONE.match(note):
+            return "done"
+    if entry.error:
+        if _REFUSED_ERROR.match(entry.error):
+            return "refused"
+        return "stopped" if _STOP_ERRORS.match(entry.error) else "error"
+    return f"exit {entry.exit_code}"
+
+
+# The note of a teardown's drop child (teardown_cmd._drop_said): nobody typed it.
+DROP_CHILD = "for dfr teardown"
+
+
+def commands(found: Sequence[list[str]]) -> list[list[str]]:
+    """``entries``' records as the views list them, one a command a person (or systemd) ran, before
+    any filter, count or ``-n``: a ``→ started`` line goes when a later line of the same user and
+    command says how it ended with no other start between (a killed command writes no end, so its
+    start stays, reading started); run's start always stays (run ends days later, and when it
+    started is what a reader wants). A teardown's drop child (its note ``for dfr teardown``) is
+    left out: the teardown's own row says how it ended. A line in another form is left out too.
+    The file keeps every line."""
+    read = [(entry, view_line(entry[0])) for entry in found]
+    kept: list[list[str]] = []
+    for i, (entry, line) in enumerate(read):
+        if line is None or (line.notes and line.notes[0].startswith(DROP_CHILD)):
+            continue
+        if line.exit_code is None and line.result.startswith(STARTED) and verb(line.command)[0] != "run":
+            later = next((other for _, other in read[i + 1:] if other is not None and other.user == line.user
+                          and other.command == line.command), None)
+            if later is not None and not later.result.startswith(STARTED):
+                continue
+        kept.append(entry)
+    return kept
+
+
+def boundaries(found: Sequence[list[str]]) -> list[tuple[int, datetime]]:
+    """Where a new fallback starts in ``commands``' list: the place before each first ``configure``
+    that ended done after a ``teardown`` that ended done (the host part), with that teardown's time
+    (the last such one before it). A rehearsal's lines (``--config NAME`` first, ``configure
+    --rehearsal``) neither make nor move one. Without a configure after a teardown (or with a
+    configuration written by hand) there is none, so a view hides nothing."""
+    marks: list[tuple[int, datetime]] = []
+    taken_down: Optional[datetime] = None
+    for i, entry in enumerate(found):
+        line = view_line(entry[0])
+        if line is None or not ("teardown" in line.command or "configure" in line.command):
+            continue
+        first, words = verb(line.command)
+        if first == "teardown" and line.outcome == "done":
+            taken_down = line.at
+        elif first == "configure" and "--rehearsal" not in words and line.outcome == "done" and taken_down:
+            marks.append((i, taken_down))
+            taken_down = None
+    return marks
+
+
+def boundary(found: Sequence[list[str]]) -> Optional[int]:
+    """The last place a new fallback starts (``boundaries``), or None."""
+    marks = boundaries(found)
+    return marks[-1][0] if marks else None
+
+
+def filtered(found: Sequence[list[str]], *, since: Optional[datetime] = None, until: Optional[datetime] = None,
+             grep: Optional[re.Pattern[str]] = None) -> list[list[str]]:
+    """``entries``' commands from ``since`` to ``until`` (both included) whose row matches ``grep``:
+    who ran it, the command (as written or as the views show it) or how it ended (``outcome``), in
+    both views (``dfr logs --activity --since -1h --grep teardown``, other30 of the 2026-12-09 CLI
+    benchmark; ``--grep '^teardown'`` is the command teardown, not ``setup teardown --packed``),
+    never a kept screen line; ``-n`` counts after it. A line whose time cannot be read is left out
+    by a time filter."""
+    kept: list[list[str]] = []
+    for entry in found:
+        line = view_line(entry[0])
+        if since is not None or until is not None:
+            if line is None or (since is not None and line.at < since) or (until is not None and line.at > until):
+                continue
+        if grep is not None:
+            words = (line.user, line.command, display(line.command), line.outcome) if line is not None else (entry[0],)
+            if not any(grep.search(word) for word in words):
+                continue
+        kept.append(entry)
+    return kept
 
 
 def last(command: str = "run", *, user: Optional[str] = None,

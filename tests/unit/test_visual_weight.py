@@ -181,9 +181,9 @@ def _verified() -> dict[str, Any]:
 
 def test_status_paints_its_verdict_word_by_the_state() -> None:
     ready = report(cache=_verified(), cfg=NOTIFIED)
-    assert _first(ready) == "<green>READY</green>  replication is current (lag 1.8s): safe to roll back"
+    assert _first(ready) == "<green>READY</green>  replication is current; every table matches DSQL"
     unverified = report(cfg=NOTIFIED)             # no verify block yet: not verified, a first round
-    assert _first(unverified).startswith("<bold>READY</bold>  replication is current; no table verified yet")
+    assert _first(unverified) == "<bold>READY</bold>  replication is current; verifying tables"
     broken = report(cache=_verified(), cfg=NOTIFIED, alive=False)
     assert broken.assessment.verdict is Verdict.BROKEN
     assert _first(broken).startswith("<bold-red>BROKEN</bold-red>  ")
@@ -196,39 +196,42 @@ def test_status_paints_its_verdict_word_by_the_state() -> None:
 
 
 def test_degraded_is_yellow_and_bold_while_run_is_starting_and_the_marks_keep_their_colors() -> None:
-    degraded = report(cache=_verified(), cfg=NOTIFIED, holds=3)
+    degraded = report(cache=_verified(), cfg=NOTIFIED, holds=3, dlq_pending=1)
     lines = tags(status_cmd.render(degraded, color=True)).splitlines()
     assert lines[0].startswith("<yellow>DEGRADED</yellow>  ")
-    assert lines[1].startswith("  <yellow>!</yellow> holds ") and lines[1].endswith("<dim>[hold]</dim>")
-    assert lines[-1] == "<dim>More: dfr status --verbose</dim>"           # the whole line, one span
+    assert lines[1] == "  <red>✗</red> 1 dead-letter record is pending"            # no [code] (decision 1)
+    assert lines[-2:] == ["<bold-cyan>next:</bold-cyan> <bold-blue>[host]</bold-blue> see the holds:",
+                          "    <bold>dfr status --verbose</bold>"]
     fresh = LeaseState("i-0abc:4123:1", "i-0abc", NOW - timedelta(seconds=20), NOW - timedelta(seconds=2), 2.0, 60,
                        100, None, None, None)
     starting = status_cmd.assemble(NOTIFIED, replace(inputs(cache=None), lease=fresh), config_label=LABEL, now=NOW)
     assert starting.assessment.codes == ("starting",)
-    assert _first(starting) == "<bold>DEGRADED</bold>  run started 20s ago and has not judged replication yet"
+    assert _first(starting) == "<bold>DEGRADED</bold>  replication is starting"
     # A FROZEN item's ✗ (a rollback not finished; ■ is gone, V2-06) and a BROKEN item's ✗ stay plain
-    # red (31), never the verdict's bold red; the frozen state's · is dim.
+    # red (31), never the verdict's bold red; what the freeze left is a yellow !.
     frozen = tags(status_cmd.render(report(frozen=True, applied=(NOW - timedelta(minutes=1), None)), color=True))
     assert "  <red>✗</red> rollback" in frozen and "<bold-red>✗" not in frozen and "■" not in frozen
-    assert "  <dim>·</dim> frozen" in frozen
-    broken = tags(status_cmd.render(report(cache=_verified(), cfg=NOTIFIED, alive=False), color=True))
-    assert "  <red>✗</red> " in broken
+    left = tags(status_cmd.render(report(frozen=True, holds=1), color=True))
+    assert "  <yellow>!</yellow> left at the freeze: 1 hold" in left
+    sentinel = tags(status_cmd.render(report(cache=_verified(), cfg=NOTIFIED, alive=False, sentinel=True), color=True))
+    assert "  <red>✗</red> " in sentinel
 
 
 def test_the_not_yet_status_is_bold_and_the_unreachable_target_bold_red() -> None:
     missing = host_state.NoClone(host_state.NO_TARGET, why=host_state.NO_CLONE_WHY, action=host_state.NO_CLONE_ACTION,
                                  commands=(Command("cd ~/dfr-setup && ./dfr-run clone", "admin shell"),))
     shown = tags(status_cmd.render_not_yet(missing, config_label=HOST_CONFIG, color=True))
-    assert shown.splitlines()[0] == "<bold>UNAVAILABLE</bold>  not yet: no clone (it is made on the cut over day)"
-    assert "<dim>(getting started, Create the clone)</dim>" in shown
+    assert shown.splitlines()[0] == f"<bold>UNAVAILABLE</bold>  {host_state.NO_CLONE_STATE}"     # G05-status-no-clone
+    assert "getting started" not in shown                                 # no citation (the 2026-12-18 redesign)
     assert plain(status_cmd.render_not_yet(missing, config_label=HOST_CONFIG, color=True)) == \
         status_cmd.render_not_yet(missing, config_label=HOST_CONFIG)
     from dsql_fallback_replicator.errors import TargetUnavailable
 
     out = status_cmd.render_unavailable(TargetUnavailable("cannot connect", why="connection refused"),
                                         config_label=HOST_CONFIG, now=NOW, copy=None, unit=None, color=True)
-    assert tags(out).splitlines()[0].startswith("<bold-red>UNAVAILABLE</bold-red>  ")
-    assert tags(out).splitlines()[-1] == "<dim>More: dfr status --verbose</dim>"
+    assert tags(out).splitlines()[0] == "<bold-red>UNAVAILABLE</bold-red>  the target does not answer"
+    assert tags(out).splitlines()[1] == "  <red>✗</red> cannot connect: connection refused (14:32 UTC)"
+    assert tags(out).splitlines()[-1] == "    <bold>dfr logs --errors</bold>"
 
 
 def test_the_watch_footer_is_one_dim_span() -> None:
@@ -258,23 +261,25 @@ class _Services:
 # --------------------------------------------------------------------------- check, init, errors (V2-01)
 
 def test_check_s_not_yet_screen_paints_its_outcome_bold_and_its_pointers_dim() -> None:
-    """The mockup ``dfr check: not yet, no clone`` (mockup 10): the outcome phrase bold (a planned
-    state, no hue), the ✗ red, the code and the citation dim, the lone "not yet" item's step lifted
-    to next: (P3, V2-10 b), its command bold, the rest plain."""
+    """The mockup ``dfr check: not yet, no clone`` (mockup 10), as the 2026-12-18 redesign draws it
+    (G02-no-clone): the ``not yet:`` lead bold (a planned state, no hue), no row (the lone "not
+    yet" item's step is lifted to next:, P3, V2-10 b), next: bold cyan and its tag bold magenta,
+    the label plain (the precondition, no citation), the command bold. The item and its dim code
+    are in the full rendering (--verbose)."""
     missing = host_state.NoClone(host_state.NO_TARGET, why=host_state.NO_CLONE_WHY, action=host_state.NO_CLONE_ACTION,
                                  commands=(Command("cd ~/dfr-setup && ./dfr-run clone", "admin shell"),))
     screen = check_cmd._no_clone_report(CFG, HOST_CONFIG, missing)
     shown = tags(render_text(screen, color=True))
     lines = shown.splitlines()
-    assert lines[0] == "check: <bold>run would not start yet</bold>: no clone yet"
-    assert lines[1].startswith("  <red>✗</red> prepared  not made yet: ")
-    assert lines[2].endswith("<dim>[no_clone]</dim>")
-    assert lines[3:] == [
+    assert lines[0] == "<bold>not yet:</bold> no clone until the cut over day"
+    assert "[no_clone]" not in shown and "✗" not in shown
+    assert tags(render_text(screen, verbose=True, color=True)).splitlines()[2].endswith("<dim>[no_clone]</dim>")
+    assert lines[1:] == [
         "",
-        "<bold-cyan>next:</bold-cyan> <bold-magenta>[admin shell]</bold-magenta> create the clone once the "
-        "migration's replication has",
-        "stopped <dim>(getting started, Create the clone)</dim>:",
+        "<bold-cyan>next:</bold-cyan> <bold-magenta>[admin shell]</bold-magenta> once the migration's replication "
+        "has stopped:",
         "    <bold>cd ~/dfr-setup && ./dfr-run clone</bold>"]
+    assert "<dim>" not in shown and "getting started" not in shown          # no citation on the screen
     assert plain(render_text(screen, color=True)) == render_text(screen)
 
 
@@ -299,21 +304,22 @@ def test_an_error_s_label_is_bold_red_and_a_not_yet_bold() -> None:
 
 
 def test_dfr_alone_paints_only_a_state_s_lead() -> None:
-    answer = next_cmd.Next("taken_down", f"{next_cmd.TAKEN_DOWN}; {next_cmd.NOTHING_LEFT}",
-                           note="nothing is left for the tool to do (getting started, Taking the fallback down)",
-                           closed=True)
-    shown = tags(next_cmd.render(answer, config_path=HOST_CONFIG, service=True, verbose=False, reads={}, color=True))
-    assert shown == ("<bold>taken down:</bold> both parts are done; nothing is left to do\n\n"     # V2-10 a
-                     "<dim>More: a new fallback: move config.yaml and config.d away, then dfr configure</dim>")  # P-3
-    left = next_cmd.Next("taken_down", next_cmd.TAKEN_DOWN, note="", closed=True,
-                         look=("canary", next_cmd.CANARY_LEFT))
+    """Line 1's lead is the state's weight (output.state_line); the rest of the line, a ! row's
+    text and the commands' words keep theirs (the 2026-12-18 redesign)."""
+    answer = next_cmd.Next("taken_down", next_cmd.TAKEN_DOWN, note="nothing is left for the tool to do", closed=True)
+    painted = next_cmd.render(answer, config_path=HOST_CONFIG, service=True, verbose=False, reads={}, color=True)
+    assert plain(painted) == "done: the fallback is taken down"                                # V2-10 a
+    assert tags(painted) == "<green>done:</green> the fallback is taken down"                  # the lead alone
+    left = next_cmd.Next("taken_down", next_cmd.TAKEN_DOWN, note=next_cmd.CANARY_NOTE, look=next_cmd.CANARY_LEFT,
+                         commands=(next_cmd.CANARY_HELP,))
     shown = tags(next_cmd.render(left, config_path=HOST_CONFIG, service=True, verbose=False, reads={}, color=True))
-    assert shown.splitlines()[1] == "  <yellow>!</yellow> canary  the host part did not drop the DSQL canary: the DSQL admin role"
-    assert "<dim>(getting started, Taking the fallback down)</dim>" in shown
-    running = next_cmd.Next("running", "replication is running (pid 4123)", note="to see how it is doing",
+    assert shown.splitlines()[1] == "  <yellow>!</yellow> the host part did not drop the DSQL canary"
+    assert "getting started" not in shown and "More:" not in shown
+    running = next_cmd.Next("running", "running: replication is on (since 03:06 UTC)", note="see how it is doing",
                             commands=(dfr("status"),))
-    shown = tags(next_cmd.render(running, config_path=HOST_CONFIG, service=True, verbose=False, reads={}, color=True))
-    assert shown.splitlines()[0] == "replication is running (pid 4123)"
+    painted = next_cmd.render(running, config_path=HOST_CONFIG, service=True, verbose=False, reads={}, color=True)
+    assert plain(painted.splitlines()[0]) == "running: replication is on (since 03:06 UTC)"
+    assert tags(painted).splitlines()[0] == "<bold>running:</bold> replication is on (since 03:06 UTC)"
 
 
 # --------------------------------------------------------------------------- questions (V2-13)
@@ -345,8 +351,8 @@ def test_a_preview_before_the_question_is_never_green_and_a_decline_is_bold() ->
     assert tags(out.getvalue()).splitlines() == [
         "init <bold>would pass</bold>; dfr start would start run",
         "",                                                   # one blank line before the question (V2-04)
-        "Type <bold>yes</bold> to make the changes above, or press Enter to stop: <bold>nothing changed:</bold> "
-        "yes was not typed"]
+        "Type <bold>yes</bold> to make the changes above, or press Enter to stop: <bold>cancelled:</bold> "
+        "nothing changed (got an empty line, not yes)"]                # the lead bold (2026-12-18)
     assert "\x1b[32m" not in out.getvalue()
     check = Report(command="check", config=HOST_CONFIG, checks=[], verdict="check: run would start",
                    verbose_option=False, json_option=False)

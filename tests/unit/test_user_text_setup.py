@@ -43,5 +43,9 @@ def test_the_clone_script_cites_the_guide_by_title(engine: str, platform: str, f
         assert not re.search(r"\b(?:step|Step) \d", script)
         return
     cited = re.findall(r"\(getting started, ([^)]+)\)", script)
-    assert cited and set(cited) <= set(GUIDE_TITLES), cited
+    # The preparation's end cites none since G04: its next: is one line, the clone's precondition
+    # first ("once the migration's replication has stopped:"). The clone's end cites none since
+    # G05 (G05-clone-ready: "done: clone X is ready", then "next: [host] start replication before
+    # <deadline>:"; no guide citation on a default screen). What either cites is still a title.
+    assert (cited or form in ("cli", "clone")) and set(cited) <= set(GUIDE_TITLES), cited
     assert not re.search(r"\b(?:step|Step) \d", script)

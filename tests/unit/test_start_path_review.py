@@ -94,10 +94,12 @@ def test_done_takes_a_live_line_away_and_leaves_a_stream_of_lines_alone() -> Non
 
 def test_a_code_after_a_word_too_wide_goes_on_a_line_of_its_own() -> None:
     item = Check("fail", "target", f"cannot read secret {ARN}", "check that the secret exists", (), "target_secret")
+    # The [code] is --verbose's and the record's (the 2026-12-18 redesign): there it is laid out.
     text = render_text(Report(command="run --check", config="x", checks=[item], verdict="run would not start",
-                              exit_code=1), more=False, facts=False, width=76)
+                              exit_code=1), more=False, facts=False, width=76, verbose=True)
     lines = text.splitlines()
-    assert f"            {ARN}" in lines and "            [target_secret]" in lines
+    # The ARN too long for the text column: alone at indent 4 (G06-F10); the code at the column.
+    assert f"    {ARN}" in lines and "            [target_secret]" in lines
     assert all(len(line) <= 76 for line in lines if " " in line.strip())
 
 

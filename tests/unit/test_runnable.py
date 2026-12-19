@@ -800,6 +800,14 @@ def test_rendered_problems_catches_each_class() -> None:
     assert rendered_problems(preview.replace(", confirmed:", " once it is confirmed:"), tolerate=()) == found
     wrapped_note = preview.replace("replay them, confirmed:", "replay them although 2 checks fail,\nconfirmed:")
     assert rendered_problems(wrapped_note, tolerate=()) == []
+    # A dry run's screen (no terminal, G04-prepare-dry-run): its next: is the --yes form whatever
+    # its label says; dfr-run's names the Region and account there instead of the word.
+    dry = ("\x1b[1mdry run\x1b[m: nothing changed (no terminal to ask in)\n  Kinesis stream   dfr-cdc\n\n"
+           "next: [admin shell] create them in ap-northeast-2, account 111122223333:\n"
+           "    cd ~/dfr-setup && ./dfr-run prepare --yes")
+    assert rendered_problems(dry, tolerate=()) == []
+    assert rendered_problems(dry.replace(" (no terminal to ask in)", "; 1 stream"), tolerate=()) != []
+    assert rendered_problems(dry.split("\n", 1)[1], tolerate=()) != []
     # A refusal's fix without a note (output.command_lines): the word alone after the label and its tag.
     alone = "next: confirmed:\n    dfr admin dlq replay --all --yes"
     assert rendered_problems(alone, tolerate=()) == []
@@ -885,7 +893,7 @@ def _joined_tail(lines: list[str], count: int) -> str:
 
 
 # The blocks' last line, for a script that did not come whole (the 2026-12-07 hands-on test).
-NOTHING_LINE = 'else echo "nothing ran: no whole script came from the host"; false; fi'
+NOTHING_LINE = 'else echo "${W:-stopped: no whole script came from the host}"; false; fi'
 
 
 def test_the_bootstrap_block_ends_in_dfr_run_and_the_tools_block_writes_only_the_tools() -> None:
@@ -901,18 +909,20 @@ def test_the_bootstrap_block_ends_in_dfr_run_and_the_tools_block_writes_only_the
     the host, the block says so and asks AWS nothing; its first line, 72 columns, is the longest
     (at the commands' indent of 4, 76; the gunzip check is 71). Since other34 of that benchmark the
     blocks of the forms that call aws dsql (PROBE_FORMS) ask the AWS CLI for create-stream first,
-    with no request: an older CLI is said before the fetch, in two lines."""
+    with no request: an older CLI is said before the fetch, in two lines. Since the 2026-12-18
+    redesign (canonical 2) both refusals are kept in W (emptied on the block's second line, so a
+    second paste never says an old one) and said once, as the last line's line 1 in place of
+    NOTHING_CAME: 26 lines."""
     setup = runnable.admin_shell_setup("i-0abc1234def567890", "us-east-1")
     probe = ["elif ! aws dsql create-stream \\", "  --generate-cli-skeleton > /dev/null 2>&1; then",
              # An older CLI, or none (the review of batch D, D-UX-11).
-             '  echo "this shell has no aws dsql create-stream:"',
-             '  echo "install or update the AWS CLI v2, then paste the block again"']
+             '  W="refused: this AWS CLI has no aws dsql create-stream; update it"']
     assert setup[0] == "mkdir -p ~/dfr-setup && cd ~/dfr-setup && rm -f dfr-prepare.sh"
+    assert setup[1] == "I=i-0abc1234def567890 R=us-east-1 W="
     assert setup[2] == runnable.GUNZIP_CHECK == 'command -v gunzip > /dev/null || echo "gunzip is missing: install gzip"'
-    assert setup[3:11] == ["if [ -d /opt/dsql-fallback-replicator ]; then",
-                          '  echo "this is the replicator host: paste the block in the admin shell"',
-                          '  echo "(AWS CloudShell, or a PC with AWS credentials), not here"',
-                          *probe, "elif C=$(aws ssm send-command --region $R --instance-ids $I \\"]
+    assert setup[3:9] == ["if [ -d /opt/dsql-fallback-replicator ]; then",
+                         '  W="refused: this is the replicator host; paste it in the admin shell"',
+                         *probe, "elif C=$(aws ssm send-command --region $R --instance-ids $I \\"]
     assert setup[-6:-1] == ["  S=$(printf '%s\\n' \"$O\" | base64 --decode 2> /dev/null |",
                             "    gunzip -c 2> /dev/null) && printf '%s\\n' \"$S\" > dfr-prepare.sh",
                             "fi", "if grep -qs 'dfr-end$' dfr-prepare.sh; then",
@@ -920,7 +930,7 @@ def test_the_bootstrap_block_ends_in_dfr_run_and_the_tools_block_writes_only_the
     assert setup[-1] == NOTHING_LINE
     assert runnable.NOTHING_CAME in NOTHING_LINE
     assert "    --instance-id $I 2> /dev/null" in setup and "    --output text) &&" in setup
-    assert len(setup) == 28 and not any(line.startswith("sed ") for line in setup)
+    assert len(setup) == 26 and not any(line.startswith("sed ") for line in setup)
     assert max(len(line) for line in setup) == 72 == runnable.BLOCK_WIDTH and "dfr-tools 2" not in "\n".join(setup)
     assert "  --parameters 'commands=[\"/usr/local/bin/dfr setup --packed\"]' \\" in setup
     tools = runnable.admin_shell_tools("i-0abc1234def567890", "us-east-1")
@@ -956,7 +966,7 @@ def test_the_bootstrap_block_ends_in_dfr_run_and_the_tools_block_writes_only_the
         assert asks == (form != "clone")
         assert block == runnable.admin_shell_tools("i-0abc1234def567890", "us-east-1", then=f"./dfr-run {form}",
                                                    probe=asks)
-        fetched = [*tools[:6], *(probe if asks else []), *tools[6:-2]]
+        fetched = [*tools[:5], *(probe if asks else []), *tools[5:-2]]
         assert block == [*fetched, f"  DFR_TOOLS_ONLY=yes bash dfr-prepare.sh && ./dfr-run {form}", NOTHING_LINE]
         assert "--local" not in "\n".join(block) and "awk" not in "\n".join(block)
     staging = "/etc/dsql-fallback-replicator/rehearsal-ecommerce-staging.yaml"
@@ -964,7 +974,7 @@ def test_the_bootstrap_block_ends_in_dfr_run_and_the_tools_block_writes_only_the
         "if grep -qs 'dfr-end$' dfr-prepare-rehearsal-ecommerce-staging.sh; then", "  DFR_TOOLS_ONLY=yes bash \\",
         "    dfr-prepare-rehearsal-ecommerce-staging.sh && \\", "    ./dfr-run teardown-rehearsal-ecommerce-staging",
         NOTHING_LINE]
-    assert "I=<instance-id> R=<region>" in runnable.admin_shell_tools(None, None)
+    assert "I=<instance-id> R=<region> W=" in runnable.admin_shell_tools(None, None)
 
 
 def test_after_config_change_names_runnable_commands() -> None:
@@ -1075,17 +1085,16 @@ _BEFORE = "replication uses it when it starts, on the cut over day; to see what 
 
 
 # S29: one command whatever the unit's state; nothing printed before the first start starts replication.
-# The notes in plain words, "this" for the command below (the 2026-12-07 output review, CFG-SET-3).
+# The notes in plain words (the 2026-12-07 output review, CFG-SET-3), as the 2026-12-18 redesign says
+# them (G02-running-config-changed, G03-configure-edit-change-written): what to do, whether or not the
+# change is in a section init checks; dfr start's own screen says what it checks.
 @pytest.mark.parametrize(("init_section", "phase", "started", "note", "commands"), [
-    (True, "active", True, "apply it: this checks the change, then restarts replication with it (it shows what "
-     "it changes, then asks)", ["dfr start"]),
-    (True, "stopped", True, "apply it: this checks the change, then starts replication with it (it shows what "
-     "it changes, then asks)", ["dfr start"]),
+    (True, "active", True, "restart replication to apply it", ["dfr start"]),
+    (True, "stopped", True, "start replication to apply it", ["dfr start"]),
     (True, "stopped", False, _BEFORE, ["dfr check"]),
     (True, "never", False, _BEFORE, ["dfr check"]),
-    (False, "active", True, "apply it: this restarts replication with it (it checks, shows what it changes, then "
-     "asks)", ["dfr start"]),
-    (False, "stopped", True, "apply it: this starts replication with it (it checks, then asks)", ["dfr start"]),
+    (False, "active", True, "restart replication to apply it", ["dfr start"]),
+    (False, "stopped", True, "start replication to apply it", ["dfr start"]),
     (False, "never", False, _BEFORE, ["dfr check"]),
 ])
 def test_after_a_configuration_change(init_section: bool, phase: str, started: bool, note: str,
@@ -1183,6 +1192,19 @@ def test_wrap_command() -> None:
     assert wrap("bash x.sh 2>&1 | tee x.log", indent=0, width=16) == ["bash \\", "  x.sh 2>&1 | \\", "  tee x.log"]
     assert wrap("aws x --output text > dfr-prepare.sh", indent=0, width=22) == [
         "aws x --output \\", "  text > \\", "  dfr-prepare.sh"]
+    # G06: an option that takes a value keeps it on its line, the break before the option, never
+    # the option at a line's end and its value below; what runs is the same words.
+    start = "dfr start --yes --confirm-migration-complete --confirm-target reporting-db"
+    assert wrap(start) == ["    dfr start --yes --confirm-migration-complete \\", "      --confirm-target reporting-db"]
+    assert " ".join(line.removesuffix(" \\").strip() for line in wrap(start)) == start
+    for option in ("--tables", "--reason", "--since"):
+        assert wrap(f"dfr x {'y' * 56} {option} value")[-1] == f"      {option} value", option
+    # A value too long for a continuation line with its option stays a word of its own (exempt,
+    # alone on its line), as before; an option's next word that is an option is no value.
+    long = "dfr start --confirm-target " + "z" * 70
+    assert wrap(long) == ["    dfr start --confirm-target \\", "      " + "z" * 70]
+    assert wrap(f"dfr verify {'w' * 50} --tables --pk 1") == [f"    dfr verify {'w' * 50} --tables \\",
+                                                               "      --pk 1"]
 
 
 def test_the_run_line_is_wrapped_into_76_columns() -> None:

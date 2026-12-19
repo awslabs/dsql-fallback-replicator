@@ -1,10 +1,10 @@
-"""The → notes of status's reasons are at most 2 lines (V2-10 c of the 2026-12-09 visual style v2).
+"""The notes of status's reasons are at most 2 lines (V2-10 c of the 2026-12-09 visual style v2).
 
-A note says what to do; the explanation is the cited guide's. Measured where status prints it at
-the widest label: the text column 20 (4 + ``status_cmd.MAX_LABEL`` + 2), within 76 columns, with
-the commands of the reason's first block (``status_cmd._item_lines``: ``output.steps``; the admin
-shell's group of stream_failed, and what follows a command that asks, go under ``then:``, which is
-no part of the note)."""
+A note says what to do; the explanation is the cited guide's. Since the 2026-12-18 redesign the
+screen prints no note (its next: is ``status_cmd.STEPS``'); the notes are the JSON's ``action``
+and the SNS notices', and keep the measure they had on the screen: the text column 20 within 76
+columns, with the commands of the reason's first block (``output.steps``; the admin shell's group
+of stream_failed, and what follows a command that asks, are no part of the note)."""
 
 from __future__ import annotations
 
@@ -12,11 +12,10 @@ from typing import Any
 
 import pytest
 
-from dsql_fallback_replicator.cli import status_cmd
 from dsql_fallback_replicator.cli.output import command_lines, steps
 from dsql_fallback_replicator.supervisor import health
 
-COLUMN = 4 + status_cmd.MAX_LABEL + 2
+COLUMN = 20             # the widest label's text column on the screen before 2026-12-18
 WIDTH = 76
 
 
@@ -26,10 +25,6 @@ def note_lines(note: str, code: str, doc: dict[str, Any]) -> list[str]:
     lines = command_lines(note, groups[0][1] if groups else (), here="host", label="→", label_indent=COLUMN,
                           width=WIDTH)
     return [line for line in lines if line.startswith(" " * COLUMN)]
-
-
-def test_the_widest_label_puts_the_text_at_column_20() -> None:
-    assert COLUMN == 20
 
 
 @pytest.mark.parametrize("code", sorted(health.ACTIONS))

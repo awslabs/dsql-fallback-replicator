@@ -33,7 +33,7 @@ from dsql_fallback_replicator.exit_codes import StatusExitCode
 from dsql_fallback_replicator.logs import JsonFormatter
 from dsql_fallback_replicator.redact import redact
 from dsql_fallback_replicator.target import connect
-from dsql_fallback_replicator.target.credentials import CredentialResolver
+from dsql_fallback_replicator.target.credentials import WRAPPER_READS, CredentialResolver, put_it_in
 
 from .conftest import _MINIMAL
 from .test_init_frozen import FakeDb, Target, init  # noqa: F401 - init: the init harness fixture
@@ -271,11 +271,19 @@ def test_the_wrappers_file_is_named_when_it_does_not_set_the_variable(tmp_path: 
                                                                     "exist")):
         err = _missing(environ)
         assert said in (err.why or "")
-        action = err.action or ""
-        assert action == (f"put it in {environ[ENV_FILE_ENV]} (asked twice, not shown): commands through the dfr "
-                          "wrapper read the file each time, the service when it starts")
+        # next:'s label on one line (the 2026-12-18 skeleton): the file when the label fits, else
+        # the variable that names it; how the file is written and read is the why's last line.
+        assert err.action == put_it_in(environ[ENV_FILE_ENV])
+        assert (err.why or "").splitlines()[-1] == WRAPPER_READS == (
+            "dfr config set-password asks for it twice and does not show it; commands through the dfr wrapper "
+            "read the file each time, the service when it starts")
+        screen = format_error(err).splitlines()
+        assert screen[2] == f"next: [host] {err.action}:" and len(screen[2]) <= 76
         # set-password's own next: says how run reads it (dfr start, or nothing yet).
         assert [c.text for c in err.commands] == [f"dfr config set-password {VAR}"]
+    # The installed file is named on next:'s line; a path too long for it gives way to the variable.
+    assert put_it_in(DEFAULT_ENV_FILE) == f"put it in {DEFAULT_ENV_FILE}"
+    assert put_it_in("/" + "x" * 60 + "/env") == f"put it in the file {ENV_FILE_ENV} names"
 
 
 def test_a_shell_whose_alias_does_not_name_the_file_is_told_so(default_file: Path) -> None:
@@ -478,7 +486,8 @@ def test_init_prints_its_connection_line_without_the_password(init: Any,  # noqa
         "admin_credentials": CredentialsConfig(username="dfr_admin", password_env=ADMIN_VAR)})})
     _, out = init(state, cfg, open_target=open_target, verbose=True)     # the connection line is a passed check
     assert sent == {"dfr_admin": ADMIN_PASSWORD, "dfr_run": PASSWORD}
-    assert f"connected to {cfg.target.host}:3306 as dfr_admin (writer)" in " ".join(out.split())
+    # The account first, then where (G06-check-before-init-verbose).
+    assert f"connected as dfr_admin (writer) to {cfg.target.host}:3306" in " ".join(out.split())
     _absent(out)
     assert ADMIN_PASSWORD not in out and "Quokka" not in out
 
@@ -569,8 +578,17 @@ def test_a_command_reads_the_password_from_the_wrappers_file(tmp_path: Path, mon
     monkeypatch.delenv(VAR)
     assert main([str(config), "status"]) == StatusExitCode.UNAVAILABLE
     err = capsys.readouterr().err
-    flat = " ".join(err.split())                      # S27: wrapped at 76 columns
+    # The default screen: line 1 and one next: (the 2026-12-18 skeleton); the why is the full
+    # rendering's (--verbose, the record).
+    lines = err.splitlines()
+    assert lines[0] == f"error: environment variable {VAR} is not set", err
+    assert [line for line in lines if line.startswith("next:")] == [f"next: [host] {put_it_in(str(path))}:"], err
+    assert f"    dfr config set-password {VAR}" in lines and "does not set it" not in err
+    assert max(map(len, lines)) <= 76, err
+    assert main([str(config), "status", "--verbose"]) == StatusExitCode.UNAVAILABLE
+    flat = " ".join(capsys.readouterr().err.split())                      # S27: wrapped at 76 columns
     assert f"environment variable {VAR} is not set" in flat and f"{path} ({ENV_FILE_ENV}) does not set it" in flat
+    assert WRAPPER_READS in flat
     # A file other users can open is refused before the configuration is read.
     path.write_text(f"{PASSWORD_LINE}\n")
     path.chmod(0o644)

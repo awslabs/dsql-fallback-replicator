@@ -134,8 +134,7 @@ def test_secret_error_sets_its_kind_on_every_error_and_names_the_access_script_i
     denied = _denied_ours()
     assert denied.detail_kind == credentials.DENIED_OURS
     assert denied.action == credentials.ACCESS_GRANTS and [c.text for c in denied.commands] == [RUN_ACCESS]
-    assert credentials.ACCESS_GRANTS == ("the access script gives the host's role this permission: run it again "
-                                         "(getting started, Grant access to an existing database)")
+    assert credentials.ACCESS_GRANTS == "run the access script again: it grants this permission"   # one next: line
     kms = STANDS["kms"]()
     assert kms.detail_kind == credentials.KMS_REFUSED
     assert isinstance(kms, ReplicatorError) and kms.action is not None
@@ -171,7 +170,7 @@ def test_access_step_fires_for_each_failure_the_access_script_fixes(service: Pat
     assert missing.exit_code == 2 and missing.kind == "refused" and missing.counts_as_crash is False
     assert missing.item == ("not done yet: the access script grants the host's access to reporting-db; the target's "
                             "checks wait for it")
-    assert missing.action == "grant it (getting started, Grant access to an existing database)"
+    assert missing.action == host_state.NO_ACCESS_ACTION == "grant the host access to the database"
     assert [c.text for c in missing.commands] == [RUN_ACCESS] and missing.commands[0].where == "admin shell"
     why = (missing.why or "").splitlines()
     assert why[0] == host_state.NO_ACCESS_WHY
@@ -268,9 +267,14 @@ def test_run_check_check_and_init_say_no_access_yet(tmp_path: Path, service: Pat
     flat = " ".join(text.split())
     assert "run would not start yet: no access to the target yet" in flat
     assert "✗ prepared not done yet: the access script grants the host's access to reporting-db" in flat
-    assert "[no_access]" in flat and RUN_ACCESS in flat and "clone" not in flat
-    assert "next: [admin shell] grant it (getting started, Grant access to an existing database):" in flat
+    assert "[no_access]" not in flat and RUN_ACCESS in flat and "clone" not in flat   # its code: --verbose's
+    assert f"next: [admin shell] {host_state.NO_ACCESS_ACTION}: {RUN_ACCESS}" in flat, text
+    assert "getting started" not in flat, text           # no default screen cites the guide
     assert rendered_problems(text, strict_width=True) == [], text
+    out = io.StringIO()                     # the [code] is --verbose's and the record's
+    check_cmd.run_check(cfg, Refused(tmp_path / "state", _denied_ours()), config_label=str(service), out=out,
+                        verbose=True)
+    assert "[no_access]" in out.getvalue()
     out = io.StringIO()
     assert check_cmd.run_check(cfg, Refused(tmp_path / "state", _no_answer()), config_label=str(service), out=out,
                                as_json=True) == 1
@@ -282,7 +286,10 @@ def test_run_check_check_and_init_say_no_access_yet(tmp_path: Path, service: Pat
     out = io.StringIO()
     assert init_cmd.run_init(cfg, Refused(tmp_path / "state", _denied_ours()), config_label=str(service),
                              out=out) == 1
-    assert "init cannot run yet: no access to the target yet" in out.getvalue()
+    # The 2026-12-18 redesign: line 1 is the planned state; next: puts the precondition first, no citation.
+    assert "not yet: this host has no access to reporting-db" in out.getvalue().splitlines()
+    assert "next: [admin shell] grant this host access to reporting-db:" in out.getvalue()
+    assert "getting started" not in out.getvalue()
     # A failure the access script does not fix keeps its own item.
     out = io.StringIO()
     check_cmd.run_check(cfg, Refused(tmp_path / "state", STANDS["password"]()), config_label=str(service), out=out)
@@ -322,10 +329,11 @@ def test_dfr_alone_says_the_access_is_not_done_when_the_target_does_not_answer(w
     world.target, world.timeout = "hang", 0.2
     text = _expect(world, state="no_access", first="not yet: the host's access to the target is not done",
                    command=RUN_ACCESS)
-    flat = " ".join(text.split())
-    assert flat.startswith("not yet: the host's access to the target is not done (the access script grants it); "
-                           "the preparation is done"), text
-    assert "grant it (getting started, Grant access to an existing database)" in flat
+    # Line 1 alone, then the access script under its label (the reads are --verbose's).
+    assert text == ("not yet: the host's access to the target is not done\n"
+                    "\n"
+                    f"next: [admin shell] {host_state.NO_ACCESS_ACTION}:\n"
+                    f"    {RUN_ACCESS}\n"), text
 
 
 def test_dfr_alone_says_it_for_the_host_s_own_secret_refused(world: World) -> None:

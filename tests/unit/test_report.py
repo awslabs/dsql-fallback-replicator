@@ -74,11 +74,8 @@ def _report(**changes: object) -> Report:
 DEFAULT = """\
 init failed: 1 item blocks it
   ! mapping         app.customers.full_name: a DSQL column the target lacks
-                    [columns_not_replicated]
                     → leave it out on purpose, then check again:
     dfr admin mapping refresh
-                    then: [host] check and prepare the target:
-    dfr init
   ✗ replication slots
                     inactive slot dms_slot retains 1,204 MiB of WAL
                     → once the forward CDC is gone, drop it:
@@ -87,13 +84,10 @@ init failed: 1 item blocks it
       "SELECT pg_drop_replication_slot('dms_slot')"
   -- to here ---------------------------------------------------------------
 
-next: fix the items above, then run init again:
-    dfr init --confirm-migration-complete
+next: [host] fix the items above, then run init again:
+    dfr init --confirm-migration-complete"""
 
-More: dfr init --verbose (1 note, 2 checks passed)"""
-
-VERBOSE = f"""\
-dfr {__version__} init: /etc/dsql-fallback-replicator/config.yaml
+VERBOSE = """\
 init failed: 1 item blocks it
   ✓ state store     _dfr_meta ready
   ✓ DSQL            reachable as admin
@@ -121,13 +115,14 @@ init failed: 1 item blocks it
               writer app-fallback-1
   reads from  cutover_at 2026-12-01 04:59:00 UTC
 
-next: fix the items above, then run init again:
+next: [host] fix the items above, then run init again:
     dfr init --confirm-migration-complete"""
 
 
 def test_the_default_screen_shows_only_what_needs_a_look() -> None:
-    # D34, R6: no title for the service's file, no ok item, no note without commands, no verbose
-    # item, no facts and no further detail lines; the More line counts what passed (R9).
+    # D34 and the 2026-12-18 skeleton: no title for the service's file, no ok item, no note (with
+    # a command or without), no verbose item, no facts, no further detail lines, no [code], no
+    # then: and no More line; next: tagged.
     text = render_text(_report())
     assert text == DEFAULT
     assert rendered_problems(text) == []
@@ -140,6 +135,8 @@ def test_the_verbose_screen_shows_everything_in_check_order() -> None:
 
 
 def test_a_rehearsal_names_its_configuration_by_default() -> None:
+    # Only another configuration than the service's has a title, with --verbose too.
+    assert not render_text(_report(), verbose=True).startswith("dfr ")
     text = render_text(_report(config="/etc/dsql-fallback-replicator/rehearsal.yaml"))
     # R1's title on one line (V2-09): a path that fits stays on the title's line.
     assert text.splitlines()[:2] == ["dfr 0.1.0 init: /etc/dsql-fallback-replicator/rehearsal.yaml",
@@ -149,30 +146,140 @@ def test_a_rehearsal_names_its_configuration_by_default() -> None:
     assert render_text(_report(config="/etc/dsql-fallback-replicator/rehearsal.yaml"), title=False) == DEFAULT
 
 
-def test_more_only_when_the_screen_left_something_out() -> None:
+def test_no_screen_has_a_more_line() -> None:
+    """The 2026-12-18 skeleton (conventions §9, R9 overridden): no More: line on any screen, the
+    full rendering is --verbose's and the record's. ``more`` is kept for the callers."""
     blocking = [Check("fail", "lag", "run is not running", "start it", (dfr("start"),))]
-    assert "More:" not in render_text(_report(checks=blocking, facts=[]))
-    assert render_text(_report(checks=blocking)).splitlines()[-1] == "More: dfr init --verbose"       # facts
-    assert render_text(_report(checks=[*blocking, Check("ok", "a", "b")], facts=[])).splitlines()[-1] \
-        == "More: dfr init --verbose (1 check passed)"
-    assert "More:" not in render_text(_report(verbose_option=False))
-    assert "More:" not in render_text(_report(), more=False)
-    assert "More:" not in render_text(_report(), verbose=True)
-    # The command R9 names runs as printed: the dry run is typed run --dry-run, and a command that
-    # needs its options gives them.
-    # NS12: a failing start-path screen leaves its notes to --verbose and counts them.
-    assert render_text(_report(command="dry run")).splitlines()[-1] == \
-        "More: dfr run --dry-run --verbose (1 note, 2 checks passed)"
-    resync = _report(command="admin resync", more_command=dfr("admin", "resync", "--tables", "app.t", "--verbose"))
-    assert render_text(resync).splitlines()[-1] == "More: dfr admin resync --tables app.t --verbose (2 checks passed)"
+    for report in (_report(checks=blocking), _report(checks=[*blocking, Check("ok", "a", "b")], facts=[]),
+                   _report(command="dry run"), _report(command="admin resync",
+                                                       more_command=dfr("admin", "resync", "--tables", "app.t"))):
+        for options in ({}, {"more": True}, {"verbose": True}):
+            assert "More:" not in render_text(report, **options)  # type: ignore[arg-type]
+
+
+def test_the_full_rendering_can_head_its_checks_and_facts() -> None:
+    """``Report.headings``: with --verbose (and in the record) ``checks:`` over the items and
+    ``facts:`` over the facts, each after one blank line (G06)."""
+    text = render_text(_report(headings=True), verbose=True).splitlines()
+    assert text[:3] == ["init failed: 1 item blocks it", "", "checks:"]
+    assert text[text.index("facts:") - 1] == "" and text[text.index("facts:") + 1].startswith("  target  ")
+    assert "checks:" not in render_text(_report(headings=True))
+
+
+def test_the_full_rendering_starts_with_the_screen_s_rows() -> None:
+    """G10-09: with headings the full rendering (--verbose, the record) shows the screen's ✗/!
+    rows (the items' short form) under line 1 first, then the heading over every item; a text
+    in place of True is the heading (``checks (0s)``, G06's ``checks (16s):``)."""
+    waiting = Check("fail", "verified", "3 tables have never been verified against DSQL", code="not_verified",
+                    short="3 tables are not verified yet (verification is running)",
+                    step=("wait until every table is verified", (dfr("status", "--wait"),)))
+    report = _report(checks=[Check("ok", "target", "as the first init recorded"), waiting], facts=[],
+                     next_note=None, next=(), state="dry run: a rollback now would be refused", headings="checks (0s)")
+    full = render_text(report, verbose=True).splitlines()
+    assert full[:4] == ["dry run: a rollback now would be refused",
+                        "  ✗ 3 tables are not verified yet (verification is running)", "", "checks (0s):"]
+    assert any(line.startswith("  ✗ verified  3 tables have never been verified") for line in full)
+    assert render_text(report).splitlines()[:2] == full[:2]               # the screen's own first lines
+    assert "checks:" in render_text(replace(report, headings=True), verbose=True).splitlines()
+
+
+def test_a_lone_not_yet_item_under_a_not_yet_line_1_prints_no_row() -> None:
+    """A planned state gets no ✗ (conventions §9, shared 1): under ``not yet:`` its step is the
+    next: and it prints no row; the full rendering shows it as a note (``·``)."""
+    item = Check("fail", "clone", "there is no clone yet", "make the clone",
+                 (run_command("clone"), dfr("start")), code="no_clone")
+    report = _report(checks=[Check("ok", "config", "fine"), item], facts=[], next_note=None, next=(),
+                     state="not yet: there is no clone yet")
+    assert render_text(report).splitlines() == [
+        "not yet: there is no clone yet", "", "next: [admin shell] make the clone:",
+        "    cd ~/dfr-setup && ./dfr-run clone"]
+    full = render_text(report, verbose=True).splitlines()
+    assert "  · clone   there is no clone yet [no_clone]" in full and "then: start replication:" in full
+    # The same item under another line 1 keeps its ✗ row.
+    assert "  ✗ clone  there is no clone yet" in render_text(replace(report, state=None, verdict="init failed"))
+
+
+def test_a_value_next_is_alone_at_indent_4() -> None:
+    """``next_value`` (canonical 8): the rollback's writer endpoint under next:, no tag (no machine
+    runs a value), bold with color."""
+    endpoint = "dfr-handson-fallback.cluster-example0hash.ap-northeast-2.rds.amazonaws.com"
+    report = _report(checks=[Check("warn", "target", "before it takes the load, set backup retention")], facts=[],
+                     verdict="done: dfr-handson-fallback is the application's database now",
+                     next_label="once it is ready, point the application at this writer endpoint",
+                     next_value=endpoint)
+    assert render_text(report).splitlines() == [
+        "done: dfr-handson-fallback is the application's database now",
+        "  ! target  before it takes the load, set backup retention", "",
+        "next: once it is ready, point the application at this writer endpoint:", f"    {endpoint}"]
+    assert f"    \x1b[1m{endpoint}\x1b[0m" in render_text(report, color=True)
+    # The document keeps its next note and commands.
+    assert render_json(report)["next"]["commands"] == [{"text": "dfr init --confirm-migration-complete",
+                                                        "where": "host"}]
+
+
+def test_a_short_row_and_a_step_make_the_short_screen() -> None:
+    """``Check.short`` and ``Check.step`` (screen only, G10): the one-line row, no label, code or
+    remedy; the first blocker's step is the one next: when the report has none."""
+    item = Check("fail", "verify", "3 of 7 tables are not verified since their last reload", "verify them",
+                 (dfr("verify"),), code="verify_incomplete", short="3 tables are not verified yet",
+                 step=("wait until every table is verified", (dfr("status", "--wait"),)))
+    report = _report(checks=[item], facts=[], next_note=None, next=(), state="refused: a rollback now would lose rows")
+    assert render_text(report).splitlines() == [
+        "refused: a rollback now would lose rows", "  ✗ 3 tables are not verified yet", "",
+        "next: [host] wait until every table is verified:", "    dfr status --wait"]
+    full = render_text(report, verbose=True)
+    assert "[verify_incomplete]" in full and "    dfr verify" in full and "status --wait" not in full
+    assert "short" not in json.dumps(render_json(report)) and "status --wait" not in json.dumps(render_json(report))
+    # An item with no remedy of its own: the full rendering ends with its step as the one next: too.
+    bare = replace(item, action=None, commands=())
+    full = render_text(replace(report, checks=[bare]), verbose=True).splitlines()
+    assert full[-2:] == ["next: [host] wait until every table is verified:", "    dfr status --wait"]
+
+
+def test_print_report_keeps_the_full_rendering_in_the_record() -> None:
+    import io
+    import sys
+
+    from dsql_fallback_replicator import activity
+    from dsql_fallback_replicator.cli.report import print_report
+
+    screen = io.StringIO()
+    saved = sys.stdout
+    sys.stdout = screen
+    capture = activity.Capture()
+    capture.start()
+    try:
+        shown = print_report(_report(), sys.stdout)
+    finally:
+        kept = capture.stop()
+        sys.stdout = saved
+    assert screen.getvalue() == DEFAULT + "\n" and shown == DEFAULT
+    assert kept == VERBOSE + "\n"
+    assert print_report(_report(), io.StringIO(), verbose=True) == VERBOSE
+
+
+def test_print_report_records_line_1_except_a_preview_s() -> None:
+    """The record line ends ``said: <line 1>`` (``dfr logs --activity`` shows how it ended); a
+    preview's line 1 is not the end: its question's answer is."""
+    import io
+
+    from dsql_fallback_replicator import activity
+    from dsql_fallback_replicator.cli.report import print_report
+
+    activity.reset()
+    print_report(_report(), io.StringIO())
+    assert activity.said_text() == _report().screen_line
+    activity.reset()
+    print_report(replace(_report(), state="would take the fallback down:"), io.StringIO(), preview=True)
+    assert activity.said_text() is None
+    activity.reset()
 
 
 def test_sections_are_shown_by_default_and_facts_only_with_verbose() -> None:
     plan = ("Plan:", ["  1. freeze replication: _dfr_meta.lease", "  2. restore the triggers"])
     report = _report(checks=[Check("ok", "lag", "1.8s")], sections=[plan], next_note=None, next=())
     assert render_text(report).splitlines() == [
-        "init passed", "", "Plan:", "  1. freeze replication: _dfr_meta.lease", "  2. restore the triggers",
-        "More: dfr init --verbose (1 check passed)"]
+        "init passed", "", "Plan:", "  1. freeze replication: _dfr_meta.lease", "  2. restore the triggers"]
     verbose = render_text(report, verbose=True)
     assert "Plan:" in verbose and "  reads from  cutover_at" in verbose
     assert "reads from" not in render_text(report, verbose=True, facts=False)
@@ -188,6 +295,30 @@ def test_a_long_label_stands_alone_and_its_text_starts_at_column_20() -> None:
                                       "  ! lag             3s"]
 
 
+def test_a_word_too_long_for_the_text_column_stands_alone_at_indent_4() -> None:
+    """G06-F10 (G06-check-before-init-verbose): a word that does not fit at the row's text column
+    goes alone on its own line at indent 4 (a one-word line, exempt from the 76 columns), never
+    past 76 at the column; one that fits stays at the text column, and so do the words after it.
+    A first word too long leaves the label alone on its line."""
+    endpoint = "abcdefghijklmnopqrstuvwxyz.dsql.ap-northeast-2.on.aws"
+    writer = "dfr-handson-fallback.cluster-example0hash.ap-northeast-2.rds.amazonaws.com:3306"
+    report = _report(checks=[Check("ok", "DSQL", f"connected as admin to {endpoint}"),
+                             Check("ok", "target", f"connected as appadmin (writer) to {writer}"),
+                             Check("fail", "state store", f"{writer} does not answer")], facts=[], next=())
+    assert render_text(report, verbose=True).splitlines()[1:8] == [
+        "  ✓ DSQL         connected as admin to",
+        f"                 {endpoint}",
+        "  ✓ target       connected as appadmin (writer) to",
+        f"    {writer}",
+        "  ✗ state store",
+        f"    {writer}",
+        "                 does not answer"]
+    screen = render_text(report)
+    assert screen.splitlines()[1:4] == ["  ✗ state store", f"    {writer}", "                 does not answer"]
+    assert all(len(line) <= 76 for line in screen.splitlines() if line.strip() != writer)
+    assert rendered_problems(screen, strict_width=True, tolerate=()) == []
+
+
 def test_commands_sit_at_indent_4_whatever_the_label_width() -> None:
     for label in ("a", "fourteen chars", "a label of twenty one"):
         report = _report(checks=[Check("fail", label, "x", "fix it", (dfr("status"),))], facts=[], next=())
@@ -201,12 +332,13 @@ def test_a_long_command_wraps_with_a_backslash_and_a_lone_long_word_stays_whole(
     report = _report(checks=[], facts=[], next_note="verify them", next=(dfr("verify", "--tables", tables),))
     lines = render_text(report).splitlines()
     # One command wrapped on 2 lines: one block of 2 lines to copy, between markers (R-A).
-    assert lines[1:] == ["", "next: verify them:", _copy(2), "    dfr verify --tables \\", f"      {tables}", _to()]
+    assert lines[1:] == ["", "next: [host] verify them:", _copy(2), "    dfr verify --tables \\", f"      {tables}",
+                         _to()]
     assert render_json(report)["next"]["commands"] == [{"text": f"dfr verify --tables {tables}", "where": "host"}]
     word = "arn:aws:secretsmanager:ap-northeast-2:111122223333:secret:rds!cluster-0123456789abcdef-0123-AbCdEf"
     # --write: the word is no SQL that only reads, which a read-only shell line must be (S39).
     lone = render_text(_report(checks=[], facts=[], next=(Command(f"dfr shell target --write -c {word}"),)))
-    assert lone.splitlines()[1:] == ["", "next: fix the items above, then run init again:", _copy(2),
+    assert lone.splitlines()[1:] == ["", "next: [host] fix the items above, then run init again:", _copy(2),
                                      "    dfr shell target --write -c \\", f"      {word}", _to()]
     assert rendered_problems(lone) == []
 
@@ -226,23 +358,26 @@ def test_tags_follow_the_label_when_the_commands_run_elsewhere() -> None:
         '    cd ~/dfr-setup && SG="<security-group-id>" ./dfr-run clone',
         _to(),
         "",
-        "next: fix the items above, then run init again:",
+        "next: [host] fix the items above, then run init again:",
         "    dfr init --confirm-migration-complete",
-        "then: [admin shell] then get the stream's:",
-        "    cd ~/dfr-setup && ./dfr-fetch stream",
-    ]
+    ]                                   # report.then: the full rendering's (no then: on a screen)
+    assert render_text(report, verbose=True).splitlines()[-2:] == [
+        "then: [admin shell] then get the stream's:", "    cd ~/dfr-setup && ./dfr-fetch stream"]
     shell = render_text(report, here="admin shell").splitlines()
     assert shell[2] == "           → get the clone's script, then run it:"
     assert shell[8] == "next: [host] fix the items above, then run init again:"
-    assert shell[10] == "then: then get the stream's:"
+    assert render_text(report, here="admin shell", verbose=True).splitlines()[-2] == "then: then get the stream's:"
     tagged = render_text(report, here=None).splitlines()
     assert tagged[2].endswith("→ [admin shell] get the clone's script, then run it:")
     assert tagged[8] == "next: [host] fix the items above, then run init again:"
     both = _report(checks=[Check("fail", "x", "y", "on both", (dfr("status"), fetch_command("clone")))], facts=[],
                    next=())
-    # NS5: the second machine's group is "then:" (the 2026-12-07 output review).
-    assert render_text(both).splitlines()[2:6] == ["       → on both:", "    dfr status", "       then: [admin shell]:",
-                                                   "    cd ~/dfr-setup && ./dfr-fetch clone"]
+    # NS5: the second machine's group is "then:" (the 2026-12-07 output review), in the full
+    # rendering; the default screen keeps the first step.
+    assert render_text(both).splitlines()[2:4] == ["       → on both:", "    dfr status"]
+    assert "then:" not in render_text(both)
+    assert render_text(both, verbose=True).splitlines()[2:6] == [
+        "       → on both:", "    dfr status", "       then: [admin shell]:", "    cd ~/dfr-setup && ./dfr-fetch clone"]
     assert rendered_problems(render_text(report)) == [] and rendered_problems(render_text(both)) == []
 
 
@@ -283,12 +418,15 @@ def test_nothing_to_run_ends_with_a_closing_sentence() -> None:
 
 
 def test_the_code_never_wraps_away_from_the_word_before_it() -> None:
+    # The [code] is the full rendering's (the 2026-12-18 redesign, R3 overridden).
     detail = "app.orders differed from DSQL at its last verification: 3 missing, 1 diff"
-    text = render_text(_report(checks=[Check("warn", "verify", detail, code="verify_mismatch")], facts=[], next=()))
-    assert text.splitlines()[1:3] == [
+    report = _report(checks=[Check("warn", "verify", detail, code="verify_mismatch")], facts=[], next=())
+    assert "[verify_mismatch]" not in render_text(report)
+    assert render_text(report, verbose=True).splitlines()[1:3] == [
         "  ! verify  app.orders differed from DSQL at its last verification: 3",
         "            missing, 1 diff [verify_mismatch]"]
-    colored = render_text(_report(checks=[Check("warn", "verify", "x", code="c")], facts=[], next=()), color=True)
+    colored = render_text(_report(checks=[Check("warn", "verify", "x", code="c")], facts=[], next=()), color=True,
+                          verbose=True)
     assert "\x1b[2m[c]\x1b[0m" in colored and "\x1b[33m!\x1b[0m" in colored
 
 
@@ -410,11 +548,12 @@ def test_a_child_s_crash_file_shows_without_verbose() -> None:
         "what", "why", "note", "commands", "kind", "detail"}
     report = from_json(document)
     screen = render_text(report).splitlines()
-    # The path too long for the line: alone on the next (a one-word line, as format_error's).
+    # The path too long for the line: alone on the next at indent 4 (a one-word line, as
+    # format_error's; G06-F10).
     assert screen[:4] == ["run would not start: unexpected internal error: a bug in dfr",
                           "  ✗ error  KeyError: 'shard_id'",
                           "           trace:",
-                          f"             {path}"]
+                          f"    {path}"]
     assert screen[4:6] == ["           → attach the trace file and what this prints to a GitHub issue:",
                            "    dfr --version --verbose"]
     assert "AccessDenied" not in "\n".join(screen)
@@ -445,9 +584,11 @@ def test_a_next_command_for_the_other_machine_goes_under_then() -> None:
     report = _report(checks=[], facts=[], next_note="check, get the script, then check again",
                      next=(dfr("status"), fetch_command("clone"), dfr("init")))
     assert render_text(report).splitlines()[1:] == [
-        "", "next: check, get the script, then check again:", "    dfr status", "then: [admin shell]:",
+        "", "next: [host] check, get the script, then check again:", "    dfr status"]
+    assert render_text(report, verbose=True).splitlines()[1:] == [
+        "", "next: [host] check, get the script, then check again:", "    dfr status", "then: [admin shell]:",
         "    cd ~/dfr-setup && ./dfr-fetch clone", "then: check and prepare the target:", "    dfr init"]
-    assert rendered_problems(render_text(report)) == []
+    assert rendered_problems(render_text(report)) == [] and rendered_problems(render_text(report, verbose=True)) == []
 
 
 def test_a_more_line_past_76_columns_folds_its_parenthesis() -> None:
@@ -465,7 +606,7 @@ def test_a_more_line_past_76_columns_folds_its_parenthesis() -> None:
     assert more_lines(report) == ["More: dfr check --verbose",
                                   "  (1 note, 12 checks passed; the target's own checks, the row counts and the",
                                   "  triggers did not run)"]
-    assert render_text(report).splitlines()[-3:] == more_lines(report)
+    assert "More:" not in render_text(report)          # kept for the callers; no screen prints it
     assert rendered_problems(render_text(report), strict_width=True) == []
     # A long command with nothing in parentheses is the line alone: no empty line after it.
     alone = Report(command="admin", config=HOST_CONFIG, checks=[], verdict="dry run: nothing changed",
@@ -475,8 +616,9 @@ def test_a_more_line_past_76_columns_folds_its_parenthesis() -> None:
 
 
 def test_a_code_without_text_is_not_pushed_right() -> None:
-    text = render_text(_report(checks=[Check("warn", "x", "", code="c")], facts=[], next=()))
+    text = render_text(_report(checks=[Check("warn", "x", "", code="c")], facts=[], next=()), verbose=True)
     assert text.splitlines()[1] == "  ! x  [c]"
+    assert render_text(_report(checks=[Check("warn", "x", "", code="c")], facts=[], next=())).splitlines()[1] == "  ! x"
 
 
 def test_the_confirmed_mark_survives_the_document_and_the_checklist() -> None:
@@ -505,19 +647,32 @@ def test_the_confirmed_mark_survives_the_document_and_the_checklist() -> None:
 
 def test_a_refused_screen_says_its_confirmed_next_is_confirmed() -> None:
     """S4: a refusal shown to whoever typed the flag (rollback's checks fail after --apply) names
-    the same command with its flag, marked confirmed; its next: says ", confirmed:" as the
-    non-terminal preview's does, so that the rendered D108 check reads it without a tolerance line
-    and the line is known not to ask. A preview's note, confirmed already, is not said twice."""
+    the same command with its flag, marked confirmed; its next: says ", confirmed:", so that the
+    rendered D108 check reads it without a tolerance line and the line is known not to ask. A
+    note confirmed already is not said twice. A dry run's screen (``dry run: nothing changed
+    (…)``, the non-terminal preview) gives the offer alone (G06): its line 1 says nothing
+    changed, and the D108 check reads its next: as confirmed (``runnable_checks._DRY_RUN``)."""
+    from dsql_fallback_replicator.cli.output import NO_TERMINAL
+    from dsql_fallback_replicator.cli.prompt import PIPED_STATE
+
     # With --yes: rollback --apply alone asks in a terminal since rank 9 of the 2026-12-09 CLI benchmark.
     fix = replace(dfr("rollback", "--apply", "--force", "--reason", "<why you roll back>", "--yes"), confirmed=True)
     refused = _report(checks=[], facts=[], verdict="rollback refused: 1 check fails; nothing changed",
                       next_note="fix the items above and check again, or accept them on purpose", next=(fix,))
     text = render_text(refused)
-    assert "next: fix the items above and check again, or accept them on purpose, confirmed:" in " ".join(
+    assert "next: [host] fix the items above and check again, or accept them on purpose, confirmed:" in " ".join(
         text.split())
     assert rendered_problems(text, strict_width=True, tolerate=()) == []
-    previewed = render_text(replace(refused, next_note="roll back, confirmed"))
-    assert "next: roll back, confirmed:" in previewed and "confirmed, confirmed" not in previewed
+    again = render_text(replace(refused, next_note="roll back, confirmed"))
+    assert "next: [host] roll back, confirmed:" in again and "confirmed, confirmed" not in again
+    # A dry run's: the offer alone, whether no terminal or a pipe; the document keeps the mark.
+    for state in (NO_TERMINAL, PIPED_STATE):
+        dry = replace(refused, state=state, next_note="roll back")
+        previewed = render_text(dry)
+        assert previewed.endswith("\nnext: [host] roll back:\n"
+                                  '    dfr rollback --apply --force --reason "<why you roll back>" --yes'), previewed
+        assert "confirmed" not in previewed and rendered_problems(previewed, strict_width=True, tolerate=()) == []
+        assert render_json(dry)["next"]["commands"][0]["confirmed"] is True
     # A person's command under the same note: nothing is said, and the check still fails it.
     person = render_text(replace(refused, next=(replace(fix, confirmed=False),)))
     assert "confirmed" not in person and rendered_problems(person, tolerate=()) != []

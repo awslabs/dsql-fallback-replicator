@@ -45,9 +45,10 @@ def test_status_without_run_is_broken_and_says_why_first(target: DbTarget) -> No
         assert time.monotonic() - started < 2          # 21-10
         assert code == StatusExitCode.BROKEN
         lines = text.splitlines()
-        assert lines[0] == "BROKEN  replication is not running"
-        assert lines[1].startswith("  ✗ run ") and "run is not running" in lines[1]
-        assert lines[-1] == "More: dfr status --verbose"
+        # The 2026-12-18 redesign: line 1 says it, then the one next: (no dim More: line); the
+        # reason's own words are --verbose's.
+        assert lines == ["BROKEN  replication is not running", "", "next: [host] start replication:",
+                         "    dfr start"], text
         code, raw = status(target, cfg, as_json=True)
         document = json.loads(raw)
         assert document["schema_version"] == 1 and document["verdict"] == "BROKEN" and document["exit_code"] == 2
@@ -81,11 +82,16 @@ def test_status_follows_a_running_replicator(target: DbTarget) -> None:
         live_code, text = seen["result"]
         assert live_code == StatusExitCode.READY, text
         assert text.splitlines()[0].startswith("READY  replication is current"), text
-        assert text.splitlines()[-1] == "More: dfr status --verbose" and len(text.splitlines()) <= 3
+        # Line 1 alone, or line 1 and the one next: (a wait for the verification); no More: line.
+        lines = text.splitlines()
+        assert "More:" not in text and (len(lines) == 1 or (len(lines) == 4 and lines[1] == ""
+                                                            and lines[2].startswith("next: [host] "))), text
         verbose = seen["verbose"][1]
-        assert "  Shards              1 of 1 active" in verbose and "pid " in verbose
-        assert all(len(line) <= 80 for line in verbose.splitlines())
-        assert "    shardId-000000000000    " in verbose
+        # The shards under their heading, one line each (G07); the service's pid in its row.
+        assert "  Kinesis shards (1 of 1 active):" in verbose.splitlines()
+        assert "\n  Service             pid " in verbose
+        assert all(len(line) <= 76 for line in verbose.splitlines())
+        assert "\n    shardId-000000000000  behind " in verbose
         # run stopped: the same store now says so.
         code, text = status(target, cfg)
         assert code == StatusExitCode.BROKEN and "replication is not running" in text
@@ -146,7 +152,7 @@ def test_status_before_init_is_unavailable(target: DbTarget) -> None:
     # dfr start next; the schema's own words only with --verbose and in the JSON document.
     code, text = status(target, target.config())
     assert code == StatusExitCode.UNAVAILABLE, text
-    assert text.startswith("UNAVAILABLE  not yet: the ") and "replication has not started" in text, text
+    assert text.startswith("UNAVAILABLE  not yet: replication has not started\n"), text
     assert "\nnext: " in text and "_dfr_meta does not exist" not in text, text
     code, raw = status(target, target.config(), as_json=True)
     assert code == StatusExitCode.UNAVAILABLE and "_dfr_meta does not exist on the target" in raw, raw
@@ -208,7 +214,7 @@ def test_an_unfreeze_after_a_rollback_needs_a_full_resync(target: DbTarget) -> N
         assert [c["text"] for r in document["reasons"] if r["code"] == "resync_required"
                 for c in r["commands"]] == ["dfr admin resync --all"]           # it asks (S4)
         code, text = status(target, cfg)
-        assert text.splitlines()[0] == "BROKEN  the target needs a full resync from DSQL: not safe to roll back"
+        assert text.splitlines()[0] == "BROKEN  the target needs a full resync from DSQL"     # why: its ✗ row
         db = open_db(target)
         try:
             markers.record_rebaselined(db, by="ssm-user", tables=2)
@@ -243,8 +249,12 @@ def test_a_running_resync_and_an_interrupted_one_as_status_reads_them(target: Db
             db.close()
         code, raw = status(target, cfg, as_json=True)
         assert code == StatusExitCode.BROKEN and "resync_unfinished" in _codes(raw)
+        assert [c["text"] for r in json.loads(raw)["reasons"] if r["code"] == "resync_unfinished"
+                for c in r["commands"]] == [f"dfr admin resync --tables {tables[0]}"]
+        # One next: (the 2026-12-18 redesign), the first problem's: run is down, so dfr start; the
+        # half-reloaded table is a ✗ row under line 1.
         code, text = status(target, cfg)
-        assert f"    dfr admin resync --tables {tables[0]}" in text.splitlines()
+        assert f"  ✗ {tables[0]}: delete phase" in text and text.endswith("    dfr start\n"), text
     finally:
         drop(target, schema)
 
@@ -266,7 +276,9 @@ def test_a_changed_drop_in_is_not_applied_until_run_restarts(target: DbTarget, t
 
         def done() -> bool:
             doc = status_doc(target)
-            if doc is None or "config" not in doc:
+            # The canary measured too: the note's restart is next: once nothing else is to be done
+            # (the 2026-12-18 redesign), and lag not measured yet is a reason.
+            if doc is None or "config" not in doc or doc["lag"].get("canary_seconds") is None:
                 return False
             seen["doc"] = doc
             seen["same"] = status(target, loaded, as_json=True)
@@ -283,6 +295,8 @@ def test_a_changed_drop_in_is_not_applied_until_run_restarts(target: DbTarget, t
         assert "config_not_applied" not in _codes(seen["same"][1])
         assert "config_not_applied" in _codes(seen["changed"][1])
         assert json.loads(seen["changed"][1])["configuration"]["changed"] == ["rollback"]
-        assert "    dfr start" in seen["text"][1].splitlines() and "dfr init" not in seen["text"][1]
+        assert seen["text"][1].splitlines()[-2:] == [
+            "next: [host] restart replication to apply the changed configuration:", "    dfr start"], seen["text"][1]
+        assert "dfr init" not in seen["text"][1]
     finally:
         drop(target, schema)

@@ -39,10 +39,9 @@ ASKS = [
     # dfr: a write asks its word without --yes.
     "dfr start", "dfr init", "dfr stop", "dfr admin resync --all", "dfr config set target.port=5432",
     "dfr admin checkpoint reset --all --to oldest --accept-stream-replaced", "dfr teardown",
-    "dfr verify", "dfr verify --tables app.a",
     # a password, the questions; a session; a pager; a redraw or a follow until Ctrl-C.
     "dfr config set-password DFR_TARGET_PASSWORD", "dfr configure", "dfr shell target",
-    "dfr shell target --write -c 'SELECT 1'", "dfr logs", "dfr logs --since '2026-12-01 10:00:00 UTC'",
+    "dfr shell target --write", "dfr logs", "dfr logs --since '2026-12-01 10:00:00 UTC'",
     "dfr logs -f --no-pager", "dfr status --watch",
     # the conditional leaves
     "dfr rollback", "dfr rollback --apply --verify", "dfr run", "dfr run --reset-crash-limit",
@@ -78,10 +77,13 @@ READS_ONLY = [
     "dfr", "dfr status", "dfr status --tables", "dfr check", "dfr config", "dfr admin dlq",
     "dfr start --yes", "dfr init --yes", "dfr admin state reset --yes", "dfr logs --no-pager",
     "dfr logs | tail -n 20", "dfr logs > out.txt", "dfr logs --activity", "dfr verify --pk 1 --tables app.a",
+    # verify only compares and records each table's result: it asks nothing (G08, decision 2)
+    "dfr verify", "dfr verify --tables app.a", "dfr verify --yes",
     "dfr rollback --dry-run", "dfr rollback --apply --yes", "dfr rollback --apply --verify --yes",
     "dfr rollback --apply --json", "dfr run --check", "dfr run --dry-run",
     "dfr run --reset-crash-limit --yes", "dfr shell target -c 'SELECT 1'", "dfr shell dsql -f q.sql",
-    "dfr shell target --write --yes -c 'DROP TABLE x'", "dfr configure --example", "dfr start --help",
+    "dfr shell target --write --yes -c 'DROP TABLE x'", "dfr shell target --write -c 'SELECT 1'",  # G12: no question
+    "dfr configure --example", "dfr start --help",
     "dfr --version", "dfr no-such-command", "./dfr-run stream --yes", "aws sts get-caller-identity --no-cli-pager",
     "aws iam list-role-policies --role-name r --no-cli-pager", "aws ec2 describe-instances | jq .",
     "aws rds modify-db-cluster --db-cluster-identifier c --no-deletion-protection --no-cli-pager",
@@ -141,6 +143,9 @@ def _leaves() -> list[tuple[tuple[str, ...], frozenset[str], surface.Leaf]]:
 # The leaves that ask whatever --yes says, or that read the terminal without being a write: a
 # session (shell), a pager (logs), the service in the foreground (run), the terminal's own rollback.
 _ASK_WITH_YES = {("config", "set-password"), ("configure",), ("logs",), ("rollback",), ("run",), ("shell",)}
+# The leaves that take --yes and ask nothing either way: verify (G08, decision 2) keeps the flag
+# for the scripts that pass it.
+_YES_CHANGES_NOTHING = {("verify",)}
 
 
 def test_every_command_that_takes_yes_asks_without_it_and_is_quiet_with_it() -> None:
@@ -149,6 +154,9 @@ def test_every_command_that_takes_yes_asks_without_it_and_is_quiet_with_it() -> 
     taking = [(path, leaf) for path, options, leaf in _leaves() if "--yes" in options]
     assert taking
     for path, leaf in taking:
+        if leaf.path in _YES_CHANGES_NOTHING:
+            assert not surface.holds_terminal(list(path)) and not surface.holds_terminal([*path, "--yes"]), path
+            continue
         assert surface.holds_terminal(list(path)), path
         assert leaf.cls in ("write", "machine") or leaf.path == ("shell",), path
         assert surface.holds_terminal([*path, "--yes"]) is (leaf.path in _ASK_WITH_YES), path
@@ -292,8 +300,9 @@ def test_a_leaf_whose_handler_reads_the_terminal_is_one_that_asks() -> None:
         if _reads_the_terminal((handler.__module__, handler.__name__), graph, direct):
             reading.append(leaf.path)
             assert surface.holds_terminal(list(path)) or leaf.path in _SHARED_HANDLER, (path, handler.__name__)
-    # The analysis sees the questions it must: a session, a word, a line, a password.
-    assert {("shell",), ("init",), ("admin", "state", "unfreeze"), ("config", "set-password"), ("teardown",),
+    # The analysis sees the questions it must: a word, a line, a password. (A shell's session is
+    # the client's, and shell --write asks nothing since G12: holds_terminal knows the session.)
+    assert {("init",), ("admin", "state", "unfreeze"), ("config", "set-password"), ("teardown",),
             ("config",)} <= set(reading), reading
     assert not {("status",), ("check",), ("admin", "dlq"), ("admin", "transactions")} & set(reading), reading
 
@@ -304,7 +313,7 @@ def test_the_options_holds_terminal_reads_are_the_parser_s() -> None:
     options = {leaf.path: given for _, given, leaf in _leaves()}
     reads = {("logs",): {"--activity", "-f", "--no-pager"}, ("status",): {"--watch"}, ("shell",): {"--write", "--yes"},
              ("run",): {"--check", "--dry-run", "--reset-crash-limit", "--yes"},
-             ("rollback",): {"--dry-run", "--apply", "--verify", "--yes"}, ("verify",): {"--pk", "--yes"},
+             ("rollback",): {"--dry-run", "--apply", "--yes", "--json"}, ("verify",): {"--pk", "--yes"},
              ("configure",): {"--example"}}
     for path, flags in reads.items():
         assert flags <= options[path], (path, flags - options[path])
@@ -329,7 +338,7 @@ def test_command_lines_put_each_block_after_a_question_under_then() -> None:
     reset, start, resync = rebuild_after_stream_replaced_commands()
     lines = command_lines("accept the new stream and load every table again", (reset, start, resync), here="host",
                           label="next:", label_indent=0, width=76)
-    assert lines == ["next: accept the new stream and load every table again:",
+    assert lines == ["next: [host] accept the new stream and load every table again:",
                      f"    {reset.text}", "then: start replication:", f"    {start.text}",
                      "then: load every table from DSQL:", f"    {resync.text}"]
     assert asking_guard.text_problems("\n".join(lines)) == []
@@ -343,7 +352,9 @@ _RECIPE_NOTES = ["check and prepare the target", "start replication", "load ever
 
 def test_a_recipe_reads_the_same_under_next_and_under_an_item() -> None:
     """Each step after the first says what it does, under a screen's next: as under an item's →
-    (BARE-THEN: four bare then: lines under next:, four then: [host]: under the item)."""
+    (BARE-THEN: four bare then: lines under next:, four then: [host]: under the item). Since the
+    2026-12-18 skeleton a default screen prints no then: (the first step only; the next screen
+    gives the next): the item's recipe is the full rendering's (--verbose, the record)."""
     from dsql_fallback_replicator.cli.report import Report, render_text
 
     assert [output.step_note(before, command) for before, command in zip(_RECIPE, _RECIPE[1:])] == _RECIPE_NOTES[1:]
@@ -351,11 +362,15 @@ def test_a_recipe_reads_the_same_under_next_and_under_an_item() -> None:
                                         label="next:", label_indent=0, width=76))
     item = Check("fail", "state", "the replication state was dropped", action="rebuild the target from DSQL",
                  commands=_RECIPE, code="state_dropped")
-    item_text = render_text(Report("start", "config.yaml", [item], exit_code=1))
+    report = Report("start", "config.yaml", [item], exit_code=1)
+    item_text = render_text(report, verbose=True)
     for note in _RECIPE_NOTES[1:]:
         assert f"\nthen: {note}:\n" in next_text, next_text
         assert f"then: [host] {note}:\n" in item_text, item_text
     assert not re.search(r"then:( \[host\])?:$", next_text + "\n" + item_text, re.M)
+    shown = render_text(report)
+    assert "then:" not in shown and shown.endswith("    dfr init"), shown
+    assert asking_guard.text_problems(shown) == asking_guard.text_problems(item_text) == []
 
 
 def test_a_listing_ends_its_block_before_the_change_of_what_it_lists() -> None:
@@ -373,7 +388,9 @@ def test_a_listing_ends_its_block_before_the_change_of_what_it_lists() -> None:
 
 def test_an_error_s_two_ways_are_two_blocks() -> None:
     """CFG-EXAMPLE-LOST: configure without a terminal gives both ways, each with its exact
-    command, the --example one under a second next: that says "or"; the document names both."""
+    command, the --example one under a second next: that says "or"; the document names both.
+    Since the 2026-12-18 skeleton the default screen has one next: (tagged, at column 0) and the
+    second way is the full rendering's (--verbose, the record), still a block of its own."""
     from dsql_fallback_replicator.cli.configure_cmd import run_configure
     from dsql_fallback_replicator.cli.report import error_json
     from dsql_fallback_replicator.errors import ConfigError
@@ -381,13 +398,22 @@ def test_an_error_s_two_ways_are_two_blocks() -> None:
 
     with pytest.raises(ConfigError) as refused:
         run_configure(io.StringIO(), stdin=io.StringIO(""), err=io.StringIO())
+    # A refusal before anything was asked (configure_cmd): refused:, never error:.
     assert output.format_error(refused.value) == """\
-error: configure asks questions and needs a terminal
+refused: the questions need a terminal
 
-  next: run it in a terminal:
+next: [host] run it in a terminal:
+    dfr configure"""
+    full = output.format_error(refused.value, verbose=True)
+    assert full == """\
+refused: the questions need a terminal
+
+next: [host] run it in a terminal:
     dfr configure
-  next: or print every setting, explained, into a file to edit:
-    cd ~ && dfr configure --example > config.yaml"""
+
+next: [host] or print every setting, explained, into a file to edit:
+    cd ~ && dfr configure --example > config.yaml""", full
+    assert asking_guard.text_problems(full) == [], full
     error = error_json(refused.value, command="configure", config=None)["error"]
     assert error["note"] == "run it in a terminal; or print every setting, explained, into a file to edit"
     assert [c["text"] for c in error["commands"]] == ["dfr configure", "cd ~ && dfr configure --example > config.yaml"]
@@ -395,17 +421,23 @@ error: configure asks questions and needs a terminal
 
 def test_a_report_s_item_and_its_next_keep_the_rule() -> None:
     """An item's → and next: of one report, rendered: the drop's question apart from the take-down,
-    the start apart from the watch."""
+    the start apart from the watch. Since the 2026-12-18 skeleton the later steps (then:) are
+    the full rendering's (--verbose, the record); the default screen stops after each first step,
+    so the question is still the last line of its block."""
     from dsql_fallback_replicator.cli.report import Report, render_text
 
     item = Check("fail", "triggers", "2 triggers saved", action="drop them for good (it asks first)",
                  commands=(Command("dfr admin state drop"), Command("dfr teardown")), code="kept")
     report = Report("teardown", "config.yaml", [item], next_note="start, then watch it",
                     next=(Command("dfr start"), Command("dfr status --watch")), exit_code=1)
-    text = render_text(report)
+    text = render_text(report, verbose=True)
     assert asking_guard.text_problems(text) == [], text
     assert "    dfr admin state drop\n" in text and "then: [host] take the host part down:\n    dfr teardown\n" in text, text
     assert "    dfr start\nthen: watch it:\n    dfr status --watch" in text, text
+    shown = render_text(report)
+    assert asking_guard.text_problems(shown) == [], shown
+    assert "    dfr admin state drop\n" in shown and "dfr teardown" not in shown and "then:" not in shown, shown
+    assert shown.endswith("next: [host] start, then watch it:\n    dfr start"), shown
 
 
 def test_the_scripts_block_refuses_a_command_that_asks_before_its_last() -> None:

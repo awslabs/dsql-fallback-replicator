@@ -61,12 +61,14 @@ from ..runnable import ENV_FILE, Command, dfr, logs_command, return_to_dsql_step
 from ..source.retention import with_margin
 from ..startup import APPLICATION_WRITES
 from ..systemd import UnitState
-from ..target.dialect import META_SCHEMA
 from . import live, prompt, service_cmd
-from .output import GLUE, Check, color_enabled, count, format_duration, marked, prose_lines
+from .check_cmd import AWS_NOT_CREATED, screen_rows
+from .output import (CANCELLED_CTRL_C, GLUE, GO_ON_AGAIN, RUN_AGAIN, STOPPED_CTRL_C, Check, after_ctrl_c, cells,
+                     color_enabled, count, format_duration, labelled_rows, lead, look_row, next_block, padded, plain,
+                     preview_header, prose_lines, say_details, state_line, steps, stop_rows)
 from .prompt import Gate
 from .report import Report, render_text, told_why
-from .service_cmd import CheckResult, enabled, running_text, say
+from .service_cmd import CheckResult, enabled, running_text
 
 COMMAND = "start"
 WIDTH = 76
@@ -181,19 +183,24 @@ def _prose(text: str, indent: int = 0) -> list[str]:
     return prose_lines(text, indent=indent, hang=indent, width=WIDTH)
 
 
-def _reads_from(fact: Optional[str], cfg: Any, *, started: bool) -> str:
+def _reads_from(fact: Optional[str], cfg: Any, *, started: bool, seconds: bool = False) -> str:
     """Where run reads from, as the children's ``reads from`` fact says it (``_Judgement.fact``),
     with the start margin a shard with no checkpoint starts by (``5m before cutover_at 2026-12-03
     04:59 UTC``; retention.with_margin). Without the fact: its checkpoints once started, else the
     configuration's cut over time, else the stream."""
+    moment = getattr(getattr(cfg, "baseline", None), "cutover_at", None)
     if fact:
         fact = fact.split(" (baseline.start:", 1)[0]
-        return "its checkpoints" if fact == "the checkpoints" else with_margin(fact)
+        if fact == "the checkpoints":
+            return "its checkpoints"
+        if seconds and isinstance(moment, datetime) and f"cutover_at {_utc(moment)}" in fact:
+            return with_margin(f"cutover_at {moment.astimezone(timezone.utc):%Y-%m-%d %H:%M:%S} UTC")
+        return with_margin(fact)
     if started:
         return "its checkpoints"
-    moment = getattr(getattr(cfg, "baseline", None), "cutover_at", None)
     if isinstance(moment, datetime):
-        return with_margin(f"cutover_at {_utc(moment)}")
+        stamp = f"{moment.astimezone(timezone.utc):%Y-%m-%d %H:%M:%S} UTC" if seconds else _utc(moment)
+        return with_margin(f"cutover_at {stamp}")
     return "the stream"
 
 
@@ -282,6 +289,7 @@ class _Judgement:
     sample: Optional[CheckResult] = None        # the sample before the question
     unchecked: Optional[str] = None             # could not check, starting anyway (after the first start)
     init_unchecked: bool = False                # init could not check the change (DSQL), run starts anyway
+    clone_confirmed: bool = False               # the clone's question confirmed the migration (canonical 7)
 
     @property
     def data(self) -> dict[str, Any]:
@@ -347,13 +355,9 @@ class _Start:
         self.options = options
         self.gate = gate
         # The CLI's color decision for stdout (the gate carries it): bold commands, painted labels and
-        # marks on the screens. The progress lines and the live line go to err, which has its own
-        # (a terminal's stdout with err into a file: none there; the review of 2026-12-08, CL-1).
+        # leads. The live line goes to err, which has its own (CL-1 of the 2026-12-08 review).
         self.color = gate.color
         self.err_color = err_color
-        # A ! or ✗ shown on this start's screen (its preview's items, a "cannot tell" after init, a
-        # sample that failed with --force): started then takes the look hue, not ok's (V2-02).
-        self.looked = False
         self.out = out
         self.err = err
         self.verbose = verbose
@@ -365,20 +369,34 @@ class _Start:
         self.environ = environ
         self.before = before
         self.began = clock()
-        self.show_progress = gate.mode == "ask" or prompt._isatty(err)
-        # F8: one live line under the running step, on a real terminal only (STYLE rule 7).
+        self.began_at = time.monotonic()
+        self.answered_at: Optional[float] = None        # the total on line 1 counts from the answer (G06)
+        # One live line under the running stage, on a real terminal only (STYLE rule 7, G06-start-first-
+        # progress); a stand-in terminal (the tests') and no terminal print no progress at all.
         self.live: Optional[live.Live] = (live.Live(err, color=self.err_color)
-                                          if self.show_progress and live.terminal(err) else None)
-        self.step: Optional[str] = None
+                                          if (gate.mode == "ask" or prompt._isatty(err)) and live.terminal(err)
+                                          else None)
+        self.step: Optional[str] = None                 # the stage's live text
+        self.stage = "checking"                         # what a Ctrl-C stopped (G06-start-ctrl-c)
         self.took = 0.0
-        # init passed in this start: a later refusal says its changes are made (re-test P-23).
+        # init passed in this start: a later stop says its changes are made (re-test P-23).
         self.init_passed = False
+        # The record's detail block (G06-start-first-end): the check child's items and their time,
+        # the facts, and the steps with their durations.
+        self.steps: list[str] = []
+        self.check_seconds = 0.0
+        self.judged: Optional[_Judgement] = None
+        self.migration_fact: Optional[str] = None
+        self.detail_kept = False
+        self.items_kept = False                         # a screen's full rendering holds the child's items
+        self.wants_details = False                      # a failure, a stop, cannot tell: the details: line
         self.cfg = _load(self.path, environ)
         target = getattr(self.cfg, "target", None)
         # How the screens name the target: the clone and its original, the database, or the host
         # (re-test P-6). Display only: the drop marker and the records read cfg.target.host.
         self.place: Optional[str] = target.place() if target is not None else None
-        # target.existing: the database's identifier is the word of the first start (NC-35).
+        self.noun: str = target.noun() if target is not None and hasattr(target, "noun") else "the target"
+        # target.existing: the database's identifier (NC-35), confirmed by name to init's child.
         self.existing: Optional[str] = getattr(getattr(self.cfg, "target", None), "existing", None)
         self.state_dir = _state_dir(environ)
         self.sentinel_detail = _sentinel_detail(self.cfg, self.state_dir)
@@ -387,30 +405,23 @@ class _Start:
     # ----------------------------------------------------------------- helpers
 
     def progress(self, text: str) -> None:
-        """A stage (``checking as run would…``) or a step's line. On a real terminal a stage is the
-        live line's text, taken away after it as check's and init's are (V2-14); a stand-in
-        terminal (the tests') keeps it as a line."""
-        if self.show_progress:
-            if self.live is not None:
-                self.live.clear()
-                if text.endswith("…"):
-                    self.step = text
-                    self.live.show(text)
-                    return
-            self.err.write(marked(text, color=self.err_color) + "\n")
-            self.err.flush()
-            self.step = text if text.endswith("…") else self.step
+        """A stage (``checking the clone and DSQL…``): the live line's text on a real terminal, its
+        clock kept while the same stage goes on (one stage across the check children, G06);
+        nothing elsewhere. The steps' ✓ lines go to the record (``record_step``)."""
+        self.step = text
+        if self.live is not None and self.live.what != text:
+            self.live.show(text)
 
     def quiet(self) -> None:
         """The live line taken away before the screen goes on (on stdout, below it)."""
         if self.live is not None:
             self.live.clear()
 
-    def done(self, text: str) -> None:
-        """A step's ✓ line: on a real terminal with how long it took, from 10 seconds on."""
-        self.progress(text + (live.took(self.took) if self.live is not None else ""))
+    def record_step(self, mark: str, text: str, seconds: Optional[float] = None) -> None:
+        """A step's line for the record's ``steps:`` block, with how long it took."""
+        self.steps.append(f"{mark} {text}" + (f" ({format_duration(seconds)})" if seconds is not None else ""))
 
-    def child(self, words: Sequence[str], timeout: float) -> CheckResult:
+    def child(self, words: Sequence[str], timeout: float, *, checks: bool = False) -> CheckResult:
         began = time.monotonic()
         if self.live is not None and self.step and self.live.what is None:
             self.live.show(self.step)
@@ -418,41 +429,82 @@ class _Start:
             return service_cmd.run_child(self.path, words, runner=self.runner, timeout=timeout, environ=self.environ)
         finally:
             self.took = time.monotonic() - began
-            if self.live is not None:
-                self.live.clear()
+            if checks:
+                self.check_seconds += self.took
 
-    def screen(self, report: Report, *, show_next: bool = True) -> None:
+    def keep(self, text: str) -> None:
+        """Lines for the record only; --verbose prints them (it prints what the record holds)."""
+        if not text:
+            return
+        if self.verbose:
+            self.out.write(text if text.endswith("\n") else text + "\n")
+        else:
+            activity.keep(text)
+
+    def show(self, screen: str, full: Optional[str] = None) -> None:
+        """A screen to stdout and its full rendering to the record (--verbose: the full one)."""
         self.quiet()
-        self.out.write(render_text(report, verbose=self.verbose, more=False, facts=False, show_next=show_next,
-                                   width=WIDTH, color=self.color) + "\n")
+        if self.verbose and full is not None:
+            self.out.write(full)
+        else:
+            activity.show(self.out, screen, full=full)
 
-    def refuse(self, verdict: str, checks: Sequence[Check], code: int, *, note: Optional[str] = None,
+    def write_report(self, report: Report, *, details: bool = False, rows: Sequence[str] = ()) -> None:
+        """A start's own screen (a refusal, a stop, a not yet): the default rendering, the full one
+        kept; line 1 recorded as the command's. ``rows`` (a stop's done and to do) go right under
+        line 1's own rows, before the first blank line."""
+        self.quiet()
+        activity.said(report.screen_line)
+        screen = _spliced(render_text(report, verbose=False, color=self.color, width=WIDTH, title=False), rows)
+        full = _spliced(render_text(dataclasses.replace(report, checks=_planned(report.checks), headings=True),
+                                    verbose=True, width=WIDTH, title=False, facts=False), rows)
+        if self.verbose:
+            self.out.write(full + "\n")
+        else:
+            activity.show(self.out, screen + "\n", full=full + "\n")
+        self.wants_details = self.wants_details or details
+        self.items_kept = self.items_kept or bool(report.checks)
+
+    def refuse(self, state: str, checks: Sequence[Check], code: int, *, label: Optional[str] = None,
                commands: Sequence[Command] = (), sections: Sequence[tuple[str, list[str]]] = (),
-               activity_note: Optional[str] = None) -> int:
+               activity_note: Optional[str] = None, details: bool = True, to_do: Optional[str] = "start replication",
+               rows: Optional[Sequence[str]] = None) -> int:
+        """A start that changes nothing, or stops (conventions §1, §2, §6): line 1, the ✗ rows,
+        next: clears the first one; once init passed, what it made and what is left (``to_do``
+        None: nothing is, as under a freeze); before that, ``rows`` when given (an init that
+        stopped in its apply phase: ``stopped_rows``)."""
         if self.init_passed:
-            verdict = f"{verdict}; {INIT_MADE}"
-        self.screen(Report(command=COMMAND, config=self.path, checks=list(checks), verdict=verdict, next_note=note,
-                           next=tuple(commands), sections=list(sections), exit_code=code))
+            rows = stop_rows(done=f"{self.noun} is prepared for replication", to_do=to_do)
+        rows = list(rows or ())
+        self.write_report(Report(command=COMMAND, config=self.path, checks=screen_rows(checks), state=state,
+                                 verdict=state, next_label=label, next=tuple(commands), sections=list(sections),
+                                 exit_code=code), details=details, rows=rows)
         activity.note(activity_note or f"refused: exit {code}")
         return code
 
     def cannot_tell(self, result: CheckResult, code: int, activity_note: str,
                     whether: str = "whether run would start") -> int:
-        """Exit 3's refusal (X3): the child's items with their remedies; a child that did not
-        finish left none, so the next step is the checks themselves (X18, the 2026-12-07 output
-        review: a refusal ends with the way on)."""
+        """Exit 3's refusal (X3): ``cannot tell: <why>``, the child's items; a child that did not
+        finish left none, so the next step is the checks themselves."""
+        del whether
         checks = _fails(result)
-        note, commands = (None, ()) if checks else ("see what the checks say, then start again", (dfr("check"),))
-        return self.refuse(_cannot_tell(result, whether), checks, code, note=note, commands=commands,
-                           activity_note=activity_note)
+        line = state_line("cannot tell", _cannot_tell_forms(result), record=False)
+        unanswered = _unanswered(result)
+        if unanswered is not None:
+            # Line 1 names who does not answer and why: no row says it again; its step is next:.
+            return self.refuse(line, [], code, label=_first_line(unanswered.action or "") if unanswered.commands
+                               else "see what the checks say", commands=tuple(unanswered.commands) or (dfr("check"),),
+                               activity_note=activity_note)
+        return self.refuse(line, checks, code, label=None if checks else "see what the checks say",
+                           commands=() if checks else (dfr("check"),), activity_note=activity_note)
 
     def again(self, **flags: bool) -> Command:
         return dfr(*self.options.start_words(**flags))
 
     def confirmed(self, *, confirm: bool = False) -> Command:
-        """``dfr start [its flags] --yes``, confirmed (S4): the non-terminal preview's line."""
+        """``dfr start --yes [its flags]``, confirmed (S4): the non-terminal preview's line."""
         words = self.options.start_words(confirm=confirm, target=self.existing if confirm else None)
-        return dataclasses.replace(dfr(*words, "--yes"), confirmed=True)
+        return dataclasses.replace(dfr(words[0], "--yes", *words[1:]), confirmed=True)
 
     def target_confirmed(self) -> bool:
         """Without a terminal the first start's changes on target.existing are confirmed by
@@ -460,6 +512,56 @@ class _Start:
         if self.existing:
             return self.options.confirm_migration and self.options.confirm_target == self.existing
         return self.options.confirm_migration
+
+    # ----------------------------------------------------------------- the record's detail block
+
+    def detail_text(self) -> str:
+        """``checks (16s):`` with the check child's rows, ``facts:`` and ``steps:`` (G06-start-first-
+        end's record), each after one blank line."""
+        lines: list[str] = []
+        judged = self.judged
+        source = (judged.full or judged.run) if judged is not None else None
+        if source is not None and source.report is not None and source.report.checks and not self.items_kept:
+            found = source.report.data.get("not_prepared") or ()
+            # A teardown's record stands: the not-yet items' steps are not the way on (taken_down).
+            also = NOT_YET_CODES if self.teardown is not None else ()
+            rendered = render_text(Report(command="check", config=None, verdict="-",
+                                          checks=_planned(source.report.checks, found, self.noun, also=also)),
+                                   verbose=True, title=False, facts=False, show_next=False, width=WIDTH)
+            took = f" ({format_duration(self.check_seconds)})" if self.check_seconds >= 1 else ""
+            lines += ["", f"checks{took}:", *rendered.splitlines()[1:]]
+        facts = self.facts(judged) if judged is not None else []
+        facts = [(label, value) for label, value in facts if value]
+        if facts:
+            width = max(cells(label) for label, _ in facts)
+            lines += ["", "facts:"]
+            for label, value in facts:
+                lines += prose_lines(value, indent=0, hang=width + 4, width=WIDTH, lead=f"  {padded(label, width)}  ")
+        if self.steps:
+            lines += ["", "steps:"]
+            for step in self.steps:
+                # ``✗ conversion  37 records …``: its lines go on under the text after the label.
+                label = step.find("  ", 2)
+                hang = 2 + label + 2 if 0 < label < 20 else 4
+                lines += prose_lines(step, indent=2, hang=hang, width=WIDTH, lead="  ")
+        return "\n".join(lines) + "\n" if lines else ""
+
+    def facts(self, judged: _Judgement) -> list[tuple[str, str]]:
+        facts: list[tuple[str, str]] = []
+        configuration = judged.fact("configuration")
+        if configuration:
+            facts.append(("configuration", configuration))
+        if self.started(judged) is False:
+            facts.append(("reads from", _reads_from(judged.fact("reads from"), self.cfg, started=False, seconds=True)))
+        if self.migration_fact:
+            facts.append(("migration", self.migration_fact))
+        return facts
+
+    def keep_detail(self) -> None:
+        if self.detail_kept:
+            return
+        self.detail_kept = True
+        self.keep(self.detail_text())
 
     # ----------------------------------------------------------------- the flow
 
@@ -470,14 +572,77 @@ class _Start:
             refused = confirm_target_refusal(self.cfg, self.options.confirm_target)
             if refused is not None:
                 raise refused
+        prompt.run_again((self.again(),))           # a Ctrl-C at the question offers it (main)
         try:
-            if self.before.active == "active":
-                return self.active()
-            return self.stopped()
-        except _Refused as refused:
-            return refused.code
+            try:
+                code = self.active() if self.before.active == "active" else self.stopped()
+            except _Refused as refused:
+                code = refused.code
+        except KeyboardInterrupt as exc:
+            if type(exc) is not KeyboardInterrupt:  # a hangup (SIGTERM): main's words
+                raise
+            code = self.interrupted()
         finally:
             self.quiet()                # an error or Ctrl-C under a stage: its live line goes first
+        self.keep_detail()
+        if self.wants_details:
+            say_details(self.out, COMMAND, color=self.color)
+        return code
+
+    def interrupted(self) -> int:
+        """Ctrl-C (G06-start-ctrl-c): before the answer nothing changed; at the question main says
+        so; after it, where it stopped, what is done and what is left, and the way on."""
+        # The terminal echoed ^C on the live line, which quiet() erases: it is written back (to the
+        # terminal only, never the record), so that line 1 sits under it (G06-start-ctrl-c).
+        was_live = self.live is not None and self.live.shown
+        self.quiet()
+        if not prompt.went_on:
+            if prompt.asked:
+                raise KeyboardInterrupt     # at the question: main's cancelled (Ctrl-C) and its next:
+            self.echo_ctrl_c(was_live)
+            after_ctrl_c(self.out)
+            activity.said(CANCELLED_CTRL_C)
+            self.out.write("\n".join([lead(CANCELLED_CTRL_C, color=self.color, phrases=False), "",
+                                      *next_block(RUN_AGAIN, (self.again(),), color=self.color)]) + "\n")
+            prompt.tell_own_stop()
+            activity.note("cancelled (Ctrl-C)")
+            return ExitCode.INTERRUPTED
+        self.echo_ctrl_c(was_live)
+        after_ctrl_c(self.out)
+        prepared = f"{self.noun} is prepared for replication"
+        then = "restart replication" if self.before.active == "active" else "start replication"
+        label, commands = GO_ON_AGAIN, (self.again(),)
+        if self.stage == "preparing" and not self.init_passed:
+            at, rows = f"preparing {self.noun}", stop_rows(to_do=f"the rest of the preparation, then {then}")
+        elif self.stage == "starting":
+            asked = "systemd was asked to " + then
+            at = "restarting replication" if self.before.active == "active" else "starting replication"
+            rows = labelled_rows([("done", f"{self.noun} is prepared; {asked}" if self.init_passed else asked)],
+                                 column=9)
+            label, commands = "see whether replication is on", (dfr("status"),)
+        elif self.init_passed:
+            at = "the conversion check" if self.stage == "sample" else "the check"
+            rows = stop_rows(done=prepared, to_do=then)
+        else:
+            at, rows = None, []
+        first = STOPPED_CTRL_C + (f" at {at}" if at else "")
+        line = state_line(first, color=self.color)
+        self.out.write("\n".join([line, *rows, "", *next_block(label, commands, color=self.color)]) + "\n")
+        prompt.tell_own_stop()
+        activity.note(f"stopped (Ctrl-C) at {at}" if at else "stopped (Ctrl-C)")
+        self.wants_details = True
+        return ExitCode.INTERRUPTED
+
+    def echo_ctrl_c(self, was_live: bool) -> None:
+        """``^C`` back on the terminal where the live line was (``Live.stream``: the terminal
+        itself, not the record's copy), when a live line was shown at the Ctrl-C."""
+        if not was_live or self.live is None:
+            return
+        try:
+            self.live.stream.write("^C")
+            self.live.stream.flush()
+        except (OSError, ValueError):       # the terminal went away: the stop is said all the same
+            pass
 
     def active(self) -> int:
         """Step 3: already running, or the restart path."""
@@ -485,37 +650,42 @@ class _Start:
         changed = _changed_files(self.path, self.environ.get("DFR_ENV_FILE") or ENV_FILE, self.before.since)
         if not changed:
             return self.nothing_changed(now)
-        self.progress("checking as run would…")
-        judged = _Judgement(self.child(RUN_CHECK, RUN_CHECK_SECONDS))
+        self.progress(f"checking {self.noun} and DSQL…")
+        judged = self.judged = _Judgement(self.child(RUN_CHECK, RUN_CHECK_SECONDS, checks=True))
         self.judge(judged, restart=True)
         return self.confirm_and_go(judged, restart=True, changed=changed)
 
     def nothing_changed(self, now: datetime) -> int:
+        """G06-start-already-running: nothing to do; not enabled at boot, it enables it (no question:
+        dfr stop --disable undoes it)."""
         pid = f"pid {self.before.main_pid}" if self.before.main_pid else "running"
         state = running_text(self.before, now, age=False)
         age = format_duration((now - self.before.since).total_seconds()) if self.before.since else None
-        line = f"already running: {state}{f' ({age})' if age else ''}; nothing changed since it started"
+        boot = "enabled at boot" if enabled(self.before) else "not enabled at boot"
+        record = [*prose_lines(f"{state}{f' ({age})' if age else ''}, {boot}", indent=14, hang=14, width=WIDTH,
+                               lead="  · running   "),
+                  *prose_lines("no configuration file or env file is newer than its start", indent=14, hang=14,
+                               width=WIDTH, lead="  · changed   ")]
         if enabled(self.before):
-            say(self.out, line, color=self.color)
+            line = state_line("nothing to do", "replication is already on", color=self.color)
+            self.show("\n".join([line, "", *next_block("see how it is doing", (dfr("status"),), color=self.color)])
+                      + "\n")
+            self.keep("\n".join(["", *record]))
             activity.note(f"already running, {pid}")
             return ExitCode.OK
-        report = Report(command=COMMAND, config=self.path, checks=[], verdict=line,
-                        sections=[("would change:", _prose("enable it at boot: it does not start at boot now", 2))],
-                        verbose_option=False)
-        question = "Type yes to enable it at boot, or press Enter to leave it as it is"
-        refused = service_cmd.ask(self.gate, report, prompt.Ask("yes", question, (dfr("start", "--yes"),)),
-                                  verbose=self.verbose)
-        if refused is not None:
-            return refused
-        return service_cmd.act("enable", out=self.out, runner=self.runner, read_unit=self.read_unit,
+        prompt.going()
+        code = service_cmd.act("enable", out=self.out, runner=self.runner, read_unit=self.read_unit,
                                wait_seconds=0.0, sleep=self.sleep, clock=self.clock, began=self.began,
-                               color=self.color)
+                               color=self.color, settled=self.quiet)
+        self.keep("\n".join(["", *record]))
+        return code
 
     def stopped(self) -> int:
-        self.progress("checking as run would…")
-        judged = _Judgement(self.child(RUN_CHECK, RUN_CHECK_SECONDS))
+        self.progress(f"checking {self.noun} and DSQL…")
+        judged = self.judged = _Judgement(self.child(RUN_CHECK, RUN_CHECK_SECONDS, checks=True))
         self.judge(judged, restart=False)
         if self.first_start(judged) and not judged.init:
+            self.stage = "sample"
             judged.sample = self.sample()
         return self.confirm_and_go(judged, restart=False, changed=[])
 
@@ -534,8 +704,7 @@ class _Start:
         if run.code == ExitCode.FROZEN or judged.data.get("frozen") is True or _has(run, "frozen"):
             raise _Refused(self.frozen(run))
         # A teardown before the clone (D38) leaves no _dfr_meta either: its record comes before the
-        # check's no clone yet, which would offer to create a clone for a fallback taken down (or,
-        # with the Kinesis stream gone, the AWS preparation: NS1).
+        # check's no clone yet, which would offer to create a clone for a fallback taken down.
         if self.teardown is not None and (_has(run, "state_store") or any(_has(run, code) for code in NOT_YET_CODES)):
             raise _Refused(self.taken_down(run))
         if self.drop is not None and not self.prepared_after_drop(run):
@@ -546,19 +715,20 @@ class _Start:
             if self.started(judged) is not True and activity.last("run") is None:
                 raise _Refused(self.cannot_tell(run, 3, "refused: cannot tell before the first start"))
             judged.unchecked = service_cmd.could_not_check(run)
+            self.record_step("!", judged.unchecked)
             return
         needs_full = (self.started(judged) is False or any(check.code in INIT_CLEARS for check in _fails(run))
                       or _has(run, "config_not_checked"))
         if needs_full:
-            self.progress("checking what init would change…")
             words = ("check", "--json", "--for-start", "--again", "start", *self.options.accept_flags())
-            judged.full = self.child(words, CHECK_SECONDS)
+            judged.full = self.child(words, CHECK_SECONDS, checks=True)
         source = judged.full or run
         if judged.full is not None and judged.full.code == 3:
             if self.started(judged) is True:
                 judged.init_unchecked = True
                 judged.full = None
                 source = run
+                self.record_step("!", INIT_UNCHECKED)
             else:
                 raise _Refused(self.cannot_tell(judged.full, ExitCode.RUNTIME_ERROR, "refused: init cannot tell"))
         others = [check for check in _fails(source) if check.code not in INIT_CLEARS and check.code != "sentinel"]
@@ -569,6 +739,10 @@ class _Start:
         judged.init = judged.full is not None and (bool(data.get("needs_init")) or any(
             check.code != _MIGRATION for check in clears) or _has(source, "config_not_checked"))
         judged.migration = judged.init and (bool(data.get("migration_needed")) or _has(source, _MIGRATION))
+        if judged.migration and _clone_confirmed(self.cfg):
+            # Canonical 7: the clone's question confirmed the migration (its 50-clone.yaml says so).
+            judged.migration = False
+            judged.clone_confirmed = True
 
     def prepared_after_drop(self, run: CheckResult) -> bool:
         """An init passed after the drop: ``_dfr_meta`` is there again with an INIT_KEY (a drop removes
@@ -577,106 +751,161 @@ class _Start:
 
     def frozen(self, run: CheckResult) -> int:
         item = _item(run, "frozen")
-        check = Check("fail", "replication", "frozen: the target is the application's database now",
-                      "to return to DSQL, follow its steps (runbook, Returning to DSQL after a rollback)", (), "frozen")
         boot = enabled(self.before)
-        return self.refuse(_frozen_verdict(item), [check], ExitCode.FROZEN,
-                           note="keep run off at boot" if boot else None,
-                           commands=(stop_command(disable=True),) if boot else (), activity_note="refused: frozen")
+        return self.refuse(state_line("refused", _frozen_forms(item), record=False), [], ExitCode.FROZEN,
+                           label="keep run off at boot" if boot else None,
+                           commands=(stop_command(disable=True),) if boot else (), activity_note="refused: frozen",
+                           details=False, to_do=None)
 
     def taken_down(self, run: CheckResult) -> int:
-        """A teardown's record stands (S12): refused, and the way on as ``dfr`` gives it (the review
-        of V1-V7, C2). Before the clone the checks read no Kinesis stream while the record stands:
-        they give the AWS preparation (``aws_missing``, ``cdc_not_active``) only once its AWS part is
-        done and the host was configured again (V5), else ``dfr``, which reads it (``no_clone``).
-        After the clone the stream gone or denied (the AWS part deletes the host's policies) is the
-        AWS part done, as ``dfr`` counts it (``next_cmd.AWS_PART_DONE``)."""
+        """A teardown's record stands (S12, G06-start-taken-down): refused, with the way on as ``dfr``
+        gives it. Configured again since, before the AWS preparation: that preparation's not yet.
+        Before the clone (D38) bare dfr's teardown judgement decides (``teardown_judgement``): both
+        parts done, canonical 1's block; the AWS part left, its step; anything else, ``dfr``. After
+        the clone the Kinesis stream gone or denied is the AWS part done (``next_cmd``'s
+        AWS_PART_DONE): the files moved away and configure again; the stream still there: the AWS
+        part is left. The record: the host part's time and the Kinesis stream as it was read (the
+        check child's items, or dfr's read)."""
         record = self.teardown
         assert record is not None
-        verdict = (f"not started: this fallback was taken down at {_utc(record.host_done_at)} ({record.by}, "
-                   "dfr teardown)")
-        check = Check("fail", "prepared", "a start does not set up a fallback again after a teardown", None, (),
-                      "taken_down")
         refused = "refused: taken down"
+        # The record's own line, one blank line under the full rendering (G06-start-taken-down).
+        host_part = f"\nthe teardown's host part: {_utc(record.host_done_at)} ({record.by})"
         if _has(run, "aws_missing") or _has(run, "cdc_not_active"):
-            return self.refuse(verdict, [check], ExitCode.CONFIG_ERROR, note=CONFIGURED_AGAIN_NOTE,
-                               commands=(Command("dfr"),), activity_note=refused)
+            return self.not_yet(run, code=ExitCode.CONFIG_ERROR, activity_note=refused)
         if _has(run, "no_clone") or _has(run, "no_access"):
-            return self.refuse(verdict, [check], ExitCode.CONFIG_ERROR, note=host_state.TEARDOWN_NOTE,
-                               commands=(Command("dfr"),), activity_note=refused)
+            from .next_cmd import AWS_PART_STATE
+
+            # Before the clone (D38) run --check reads no stream: bare dfr's teardown judgement does
+            # (next_cmd.teardown_answer), so line 1 and next: are dfr's (G06-start-taken-down).
+            answer, reads = self.teardown_judgement()
+            read = reads.get("Kinesis stream")
+            kinesis = _prose(f"Kinesis stream: {read}") if read else []
+            if answer is not None and answer.state == "taken_down" and answer.look is None:
+                return self.moved_away("\n".join([host_part, *kinesis]), refused)
+            if (answer is not None and answer.state == "teardown_aws_next" and answer.look is None
+                    and not answer.blocks and answer.headline == AWS_PART_STATE):
+                code = self.refuse("refused: the fallback is being taken down", [], ExitCode.CONFIG_ERROR,
+                                   label="delete the AWS resources", commands=(run_command("teardown"),),
+                                   activity_note=refused, details=False)
+            else:
+                # Anything else (a host part that stopped, a canary left, a configuration to set back,
+                # old tools, a read that failed): bare dfr says what is left, with its own step.
+                code = self.refuse(f"refused: {host_state.TEARDOWN_REASON}", [], ExitCode.CONFIG_ERROR,
+                                   label="see what is left of it", commands=(Command("dfr"),),
+                                   activity_note=refused, details=False)
+            self.keep("\n".join([host_part, *kinesis]))
+            return code
         # The Kinesis stream: run --check stops before it without _dfr_meta; init's checks read it.
         gone = _has(run, "kinesis_missing") or _has(run, "kinesis_denied")
         if not gone:
-            self.progress("checking the Kinesis stream…")
-            full = self.child(("check", "--json", "--for-start", "--again", "start"), CHECK_SECONDS)
+            full = self.child(("check", "--json", "--for-start", "--again", "start"), CHECK_SECONDS, checks=True)
+            if self.judged is not None:
+                # The record's checks: block is the check child's, with the Kinesis item it read.
+                self.judged.full = full
             gone = _has(full, "kinesis_missing") or _has(full, "kinesis_denied") or any(
                 check.label == "Kinesis stream" and "does not exist" in check.detail for check in _fails(full))
         if not gone:
-            return self.refuse(verdict, [check], ExitCode.CONFIG_ERROR,
-                               note="take the AWS part down too", commands=(run_command("teardown"),),
-                               activity_note=refused)
+            code = self.refuse("refused: the fallback is being taken down", [], ExitCode.CONFIG_ERROR,
+                               label="delete the AWS resources", commands=(run_command("teardown"),),
+                               activity_note=refused, details=False)
+            self.keep(host_part)
+            return code
         if host_state.configured_again(self.path, record.host_done_at) is not None:
-            return self.refuse(verdict, [check], ExitCode.CONFIG_ERROR, note=CONFIGURED_AGAIN_NOTE,
-                               commands=(Command("dfr"),), activity_note=refused)
-        return self.refuse(verdict, [check], ExitCode.CONFIG_ERROR,
-                           note="to set it up again: (getting started, Taking the fallback down)",
-                           activity_note=refused)
+            code = self.refuse(f"not yet: {AWS_NOT_CREATED}", [], ExitCode.CONFIG_ERROR,
+                               label="create the AWS resources", commands=(run_command("prepare"),),
+                               activity_note=refused, details=False)
+            self.keep(host_part)
+            return code
+        return self.moved_away(host_part, refused)
+
+    def teardown_judgement(self) -> tuple[Optional[Any], Mapping[str, str]]:
+        """Bare dfr's teardown judgement for this host (``next_cmd.teardown_answer``, as configure's
+        ``host_answer`` asks it) and what it read, for the record; (None, {}) when it cannot judge."""
+        from . import next_cmd
+
+        try:
+            probes = dataclasses.replace(next_cmd.default_probes(), state_dir=lambda: self.state_dir)
+            ctx = next_cmd._Context(config_path=self.path, service=True, now=self.clock(), probes=probes,
+                                    cfg=self.cfg)
+            answer = next_cmd.teardown_answer(ctx)
+        except Exception:  # noqa: BLE001 - a judgement that fails says "see what is left of it: dfr"
+            return None, {}
+        return answer, dict(ctx.reads)
+
+    def moved_away(self, record_lines: str, refused: str) -> int:
+        """Canonical 1 (G06-start-taken-down): ``refused: the fallback is taken down`` and the block
+        that moves this host's files away and configures again; ``record_lines`` for the record."""
+        self.quiet()
+        line = state_line("refused", "the fallback is taken down", color=self.color)
+        # Canonical 1: the block bare dfr and configure print, for this host's configuration (its
+        # directory; config.d only when it is there).
+        screen = "\n".join([line, "", *next_block(host_state.NEW_FALLBACK_NOTE,
+                                                  block=host_state.move_away_block(self.path), where="host",
+                                                  color=self.color)]) + "\n"
+        activity.said(plain(line))
+        self.show(screen)
+        self.keep(record_lines)
+        activity.note(refused)
+        return ExitCode.CONFIG_ERROR
 
     def dropped(self) -> int:
         marker = self.drop
         assert marker is not None
-        verdict = (f"not started: the replication state of this target was dropped at {_utc(marker.dropped_at)} "
-                   f"({marker.by}, dfr admin state drop)")
-        check = Check("fail", "prepared", "a start does not prepare a target again after a drop",
-                      "rebuild it from DSQL (runbook, Returning to DSQL after a rollback)",
-                      return_to_dsql_steps(unfrozen_at=_zulu(marker.dropped_at)), "state_dropped")
-        return self.refuse(verdict, [check], ExitCode.CONFIG_ERROR, activity_note="refused: dropped")
+        steps = return_to_dsql_steps(unfrozen_at=_zulu(marker.dropped_at))
+        self.keep(f"dropped at {_utc(marker.dropped_at)} ({marker.by}, dfr admin state drop)")
+        return self.refuse("refused: the replication state of this target was dropped", [], ExitCode.CONFIG_ERROR,
+                           label="rebuild it from DSQL", commands=steps[:1], activity_note="refused: dropped",
+                           details=False)
 
     def check_said_no(self, result: CheckResult, *, restart: bool, after_init: bool = False) -> int:
-        """P1's screen (F10, X18): what the start did first (``not started: 1 item blocks it
-        (nothing changed)``), the check's items, then ``next: fix the item above, then start
-        again``; nothing asked, the check's code. The child and its exit code are the activity
-        note's. ``after_init``: the check after init's apply phase said no, so init's changes are
-        made (``not started: 1 item blocks it; init's changes are made``), never "nothing changed"
-        (the 2026-12-07 output review, finding F10)."""
+        """A check said no (F10, X18): ``refused: <the first blocker>``, its ✗ rows, next: clears
+        the first; after init's apply phase, ``stopped at the check`` with what init made. The
+        child and its exit code are the activity note's."""
+        del restart
         report = result.report
         assert report is not None
         checks = [check for check in report.checks
-                  if check.state != "fail" or (check.code not in INIT_CLEARS and check.code != "sentinel")]
-        fails = sum(1 for check in checks if check.state == "fail")
-        blocks = count(fails, "item blocks it", "items block it")
-        if after_init:
-            verdict = (f"not restarted: {blocks}; {INIT_MADE}, the running run was left as it is"
-                       if restart else f"not started: {blocks}; {INIT_MADE}")
-        else:
-            verdict = (f"not restarted: {blocks}; the running run was left as it is" if restart
-                       else f"not started: {blocks} (nothing changed)")
-        items = "the item" if fails == 1 else f"the {count(fails, 'item')}"
-        self.screen(dataclasses.replace(report, verdict=verdict, checks=checks, config=self.path,
-                                        next_note=f"fix {items} above, then start again", next=(self.again(),)))
+                  if check.state == "fail" and check.code not in INIT_CLEARS and check.code != "sentinel"]
+        lead_text = "stopped at the check" if after_init else "refused"
+        state = state_line(lead_text, count(max(1, len(checks)), "check fails", "checks fail"), record=False)
         child = "dfr check" if report.command.startswith("check") else "run --check"
-        activity.note(f"refused: {child} exit {result.code}")
-        return result.code or ExitCode.RUNTIME_ERROR
+        return self.refuse(state, checks, result.code or ExitCode.RUNTIME_ERROR,
+                           label=None if any(check.commands for check in checks) else "fix it, then start again",
+                           commands=() if any(check.commands for check in checks) else (self.again(),),
+                           activity_note=f"refused: {child} exit {result.code}")
 
-    def not_yet(self, result: CheckResult) -> int:
-        """Before the clone, or the AWS preparation (X1, F1): ``not started yet: no clone yet
-        (nothing changed)``, the item and its step; no check child, no question (STYLE rule 1)."""
+    def not_yet(self, result: CheckResult, *, code: Optional[int] = None, activity_note: Optional[str] = None) -> int:
+        """Before the clone, the AWS preparation or the access (G06-start-before-clone): ``not yet:``,
+        no row, next: the admin shell's step; no check child, no question (STYLE rule 1)."""
         report = result.report
         assert report is not None
         item = next(check for check in report.checks if check.code in NOT_YET_CODES)
-        self.screen(dataclasses.replace(report, verdict=_not_yet_verdict(item), config=self.path))
-        activity.note(f"refused: run --check exit {result.code}")
-        return result.code or ExitCode.RUNTIME_ERROR
+        state, label = _not_yet(item, self.existing, config=self.path)
+        exit_code = code if code is not None else (result.code or ExitCode.RUNTIME_ERROR)
+        if report.sections:
+            # A block before the step (the tools-only block, V4): its own next: and then:, as dfr
+            # check gives them, under the row.
+            self.write_report(Report(command=COMMAND, config=self.path, checks=[item], state=state, verdict=state,
+                                     sections=list(report.sections), exit_code=exit_code))
+        else:
+            # The lone not-yet item gives its step as next: and prints no row (report.render_text).
+            item = dataclasses.replace(item, action=label, commands=_first_step(item.commands), alternatives=())
+            self.write_report(Report(command=COMMAND, config=self.path, checks=[item], state=state, verdict=state,
+                                     exit_code=exit_code))
+        activity.note(activity_note or f"refused: run --check exit {result.code}")
+        return exit_code
 
     # ----------------------------------------------------------------- the sample (step 4)
 
     def sample(self) -> CheckResult:
-        self.progress("trying the conversion (30s)…")
+        self.progress("checking that recent changes convert…")
         return self.child(SAMPLE, SAMPLE_SECONDS)
 
     def sample_outcome(self, result: CheckResult) -> tuple[str, Optional[Check]]:
         """``ok`` (its line), ``none`` (no record read: a note), ``failed`` (records that do not
-        convert: the item), or refused here (another fail, could not check)."""
+        convert: the item), or refused here (another fail, could not check). The step line and the
+        sample's table go to the record."""
         from .shadow_cmd import sample_line
 
         document = result.document or {}
@@ -686,294 +915,304 @@ class _Start:
         failed = _item(result, "conversion_failed")
         others = [check for check in _fails(result) if check.code != "conversion_failed" and check.code != "sentinel"]
         if others or (result.code not in (0, 1) and failed is None) or "tables" not in document:
-            raise _Refused(self.refuse(f"not started: {_verdict(result)}", others or _fails(result),
-                                       result.code or ExitCode.RUNTIME_ERROR, activity_note="refused: the sample"))
+            raise _Refused(self.refuse(state_line("refused", [f"the 30s sample: {_verdict(result)}",
+                                                              "the 30s sample did not finish"], record=False),
+                                       others or _fails(result), result.code or ExitCode.RUNTIME_ERROR,
+                                       activity_note="refused: the sample"))
+        seconds = self.took
         if failed is not None:
-            first, *rest = failed.detail.splitlines() or [""]
-            item = Check("fail", "conversion", "\n".join([first, *rest]), CONVERSION_NOTE, (), "conversion_failed")
+            item = Check("fail", "conversion", failed.detail, CONVERSION_NOTE, (), "conversion_failed")
+            self.record_step("✗", f"conversion  {_first_line(failed.detail)} [conversion_failed]")
+            self.keep_sample(result, failed)
             return "failed", item
         line = sample_line(document)
         converted = sum(int(t.get("converted", 0)) for t in (document.get("tables") or {}).values())
+        self.record_step("✓" if converted else "·", f"the 30s sample: {line}", seconds)
         if converted:
             return "ok", Check("ok", "conversion", line)
-        # A note, no remedy (re-test P-7, R6: a note without a command is --verbose's before the word);
-        # the runbook's no_records row says how to try the conversion (a test row, a longer dry run).
         return "none", Check("info", "conversion", line, None, (), "no_records")
 
-    def sample_sections(self, result: Optional[CheckResult]) -> list[tuple[str, list[str]]]:
-        if not self.verbose or result is None or not result.document or "tables" not in result.document:
-            return []
+    def keep_sample(self, result: CheckResult, failed: Check) -> None:
+        """A failed sample's detail for the record (G06-start-sample-failed-force): each failed
+        record's table, column and error, the sample's table, and the way to accept them."""
         from .shadow_cmd import table_lines
 
-        return [("the 30s sample:", table_lines(result.document))]
+        lines = ["", "the 30s sample:", *prose_lines(failed.detail.replace("\n", " · "), indent=2, hang=2,
+                                                      width=WIDTH)]
+        if result.document and result.document.get("tables"):
+            lines += table_lines(result.document)
+        again = dfr("start", *self.options.accept_flags(), "--force") if self.init_passed else self.again(force=True)
+        lines += ["", *prose_lines("to start although they do not convert (run sets them aside as dead letters):",
+                                   indent=0, hang=0, width=WIDTH), "    " + again.text]
+        self.sample_detail = "\n".join(lines)
+
+    sample_detail: Optional[str] = None
 
     def failed_count(self, result: CheckResult) -> int:
         tables = (result.document or {}).get("tables") or {}
         return sum(sum(int(n) for n in (t.get("failed") or {}).values()) for t in tables.values())
 
-    def force_ask(self, result: CheckResult) -> prompt.Ask:
-        count = self.failed_count(result)
-        return prompt.Ask("force", f"Type force to start although {_n(count, 'record does', 'records do')} not "
-                                   "convert (run sets them aside as dead letters), or press Enter to stop",
-                          (self.again(force=True),))
+    def failed_reason(self, result: CheckResult) -> list[str]:
+        """``37 records of ecommerce.orders`` (``of 3 tables`` when several, or too long)."""
+        tables = (result.document or {}).get("tables") or {}
+        failing = [name for name, t in tables.items() if sum(int(n) for n in (t.get("failed") or {}).values())]
+        total = _n(self.failed_count(result), "record", "records")
+        forms = [f"{total} of {failing[0]}"] if len(failing) == 1 else []
+        return forms + [f"{total} of {count(len(failing), 'table')}"]
 
-    def sample_refused(self, item: Check) -> int:
-        """A failed sample without a terminal (or without --force): exit 1, with both commands (D1),
-        each a remedy of its own (S13): both ask, and in one block the second was the first's
-        answer."""
-        check = dataclasses.replace(item, action="fix the mapping or the policy (policy.lossy, "
-                                    "policy.fractional_seconds, policy.zero_date), then start again",
-                                    commands=(self.again(),),
-                                    alternatives=(("or start although they do not convert (run sets them aside as "
-                                                   "dead letters)", (self.again(force=True),)),))
-        return self.refuse("not started: the 30s sample found records that do not convert", [check],
-                           ExitCode.RUNTIME_ERROR, activity_note="refused: the sample found records that do not "
-                           "convert")
+    def sample_refused(self, result: CheckResult) -> int:
+        """A failed sample on a prepared target that never started (G06-start-sample-failed-force):
+        refused, in a terminal too; dfr help conversion_failed says how to accept them (--force)."""
+        state = state_line("refused", [f"{form} fail the conversion check" for form in self.failed_reason(result)],
+                           record=False)
+        code = self.refuse(state, [], ExitCode.RUNTIME_ERROR, label="read what to do",
+                           commands=(dfr("help", "conversion_failed"),),
+                           activity_note="refused: the sample found records that do not convert")
+        if self.sample_detail:
+            self.keep(self.sample_detail)
+        return code
 
     # ----------------------------------------------------------------- the preview (step 5)
 
     def confirm_and_go(self, judged: _Judgement, *, restart: bool, changed: list[str]) -> int:
-        now = self.clock()
         first = self.first_start(judged)
-        checks = self.checks(judged)
-        sections: list[tuple[str, list[str]]] = []
-        word, flagged, sample_failed = "yes", [self.confirmed()], None
         if judged.sample is not None:
-            outcome, item = self.sample_outcome(judged.sample)
+            outcome, _ = self.sample_outcome(judged.sample)
+            if outcome == "failed" and not self.options.force:
+                return self.sample_refused(judged.sample)
             if outcome == "failed":
-                assert item is not None
-                sample_failed = item
-                if self.options.force:
-                    checks.append(dataclasses.replace(item, state="warn", action="--force starts anyway: run sets "
-                                                      "them aside as dead letters"))
-                elif self.gate.mode != "ask":
-                    return self.sample_refused(item)
-                else:
-                    checks.append(item)
-                    word = "force"
-            elif item is not None:
-                checks.append(item)
-            sections += self.sample_sections(judged.sample)
+                self.forced = self.failed_reason(judged.sample)[0]
         if self.sentinel_detail is not None and not restart:
-            title, item = sentinel_check(self.sentinel_detail)
-            checks.insert(0, item)
-        verdict = self.verdict(judged, restart=restart, changed=changed, now=now, sample_failed=sample_failed)
-        if judged.unchecked:
-            checks.insert(0, Check("warn", "check", judged.unchecked, None, (), None))
-        if judged.init_unchecked:
-            checks.insert(0, Check("warn", "init", INIT_UNCHECKED, None, (), None))
-        if judged.init:
-            sections.append(("init would change:", change_lines(judged.would_change, host=self.place,
-                                                                verbose=self.verbose)))
-        sections.append(self.would_change(judged, restart=restart, first=first, now=now))
-        if judged.migration and self.existing:
-            # A database that exists now (NC-35): its identifier is the word, whatever the flags in
-            # a terminal; without one both flags confirm it.
-            if self.gate.mode == "go" and not self.target_confirmed():
-                return self.migration_refused(judged.data)
-            if self.gate.mode != "go":
-                from .init_cmd import existing_lines
-
-                sections.append(("", existing_lines(self.cfg, judged.data, width=WIDTH)))
-                flagged = [self.confirmed(confirm=True)]
-                word = self.existing
-        elif judged.migration and not self.options.confirm_migration:
-            if self.gate.mode == "go":
-                return self.migration_refused()
-            sections.append(("", self.migration_lines()))
-            flagged = [self.confirmed(confirm=True)]
-        question = (self.force_ask(judged.sample).question if word == "force" and judged.sample else
-                    self.question(judged, restart=restart))
-        report = Report(command=COMMAND, config=self.path, checks=checks, verdict=verdict, sections=sections,
-                        verbose_option=False, json_option=False)
-        self.looked = any(check.state in ("warn", "fail") for check in checks)
-        asked = prompt.Ask(word, question, tuple(flagged))
-        refused = service_cmd.ask(self.gate, report, asked, verbose=self.verbose)
-        if refused is not None:
-            return refused
-        return self.go(judged, restart=restart, first=first)
-
-    def checks(self, judged: _Judgement) -> list[Check]:
-        source = judged.full or judged.run
-        report = source.report
-        if report is None:
-            return []
-        # What init clears is in "init would change:"; the sentinel is its own item (j); an outage
-        # run starts through is the one "could not check" line. The notices are configure's
-        # preview's, check's, init's and READY's: the asking screen asks one thing (re-test Q-61);
-        # --verbose shows everything, them too (the review of re-test batch 8, UX-3).
-        return [check for check in report.checks
-                if check.code not in INIT_CLEARS and not (check.state == "fail" and check.code == "sentinel")
-                and not (judged.unchecked and check.state == "fail") and (self.verbose or check.label != "notices")]
-
-    def verdict(self, judged: _Judgement, *, restart: bool, changed: list[str], now: datetime,
-                sample_failed: Optional[Check]) -> str:
+            title, _ = sentinel_check(self.sentinel_detail)
+            self.record_step("·", title)
         if restart:
-            state = running_text(self.before, now, age=False)
             sections = _changed_sections(judged.full or judged.run)
             what = ", ".join([part for part in (sections, f"in {', '.join(changed)}" if changed else "") if part])
-            return f"start: run is running ({state}); the configuration changed since it started ({what})"
-        if self.sentinel_detail is not None:
-            title, _ = sentinel_check(self.sentinel_detail)
-            return f"start: {title}"
-        if judged.init and self.first_start(judged):
-            return "start: the target is not prepared yet: init prepares it first"
-        if judged.init:
-            return "start: the configuration changed since init checked it: init records it first"
-        # The preview is a plan on one line when it can be (V2-13 of the 2026-12-09 visual style v2),
-        # in the words of the sample's own ✓ line (shadow_cmd.sample_line).
-        if sample_failed is not None:
-            return "start: run would start, but some records of the 30s sample do not convert"
-        if judged.sample is not None:
-            document = judged.sample.document or {}
-            from .shadow_cmd import sample_counts
+            self.record_step("·", f"the configuration changed since run started ({what})")
+        from .init_cmd import one_way_changes
 
-            converted, tables, failed = sample_counts(document)
-            if converted:
-                return (f"start: run would start; {_n(converted, 'record', 'records')} of "
-                        f"{_n(tables, 'table', 'tables')} converted, none failed")
-            if "tables" in document:
-                return "start: run would start; the 30s sample read no record of a replicated table"
-        return "start: run would start"
+        asks = judged.init and (first or one_way_changes(judged.would_change))
+        if judged.migration and self.gate.mode == "go" and not self.target_confirmed():
+            return self.migration_refused(judged.data)
+        if judged.clone_confirmed and first:
+            self.migration_fact = "confirmed by the clone's question (50-clone.yaml)"
+        elif judged.migration and self.options.confirm_migration:
+            self.migration_fact = "confirmed by --confirm-migration-complete"
+        if not asks or self.gate.mode == "go":
+            if judged.migration and self.migration_fact is None and self.gate.mode == "go":
+                self.migration_fact = "confirmed by --confirm-migration-complete"
+            return self.go(judged, restart=restart, first=first)
+        return self.preview_and_ask(judged, restart=restart, first=first)
 
-    def would_change(self, judged: _Judgement, *, restart: bool, first: bool, now: datetime
-                     ) -> tuple[str, list[str]]:
-        report = judged.run.report
-        reads = _reads_from(judged.fact("reads from"), self.cfg, started=not first)
-        if restart:
-            return ("" if judged.init else "would change:",
-                    _prose("then run restarts with the change (a few seconds without replication)" if judged.init
-                           else "restart run with the change (a few seconds without replication)",
-                           0 if judged.init else 2))
-        if judged.init:
-            steps = "the check, a 30s sample of the conversion, then" if first else "the check, then"
-            return "", _prose(f"once init passes: {steps} run starts (also at boot) and reads from {reads}")
-        lines: list[str] = []
-        if self.sentinel_detail is not None:
-            lines += _prose("clear the restart stop, then start replication (also at boot)", 2)
-        elif first:
-            lines += _prose(f"start replication: run reads from {reads} and writes to the target; the service "
-                            "starts at every boot too", 2)
-            deadline = _deadline(report, now)
-            if deadline:
-                lines += _prose(deadline, 2)
-        else:
-            lines += _prose(f"start replication: run reads from {reads}; also at boot", 2)
-        return "would change:", lines
+    def preview(self, judged: _Judgement, *, first: bool, verbose: bool) -> list[str]:
+        """The preview's lines (G06): ``would prepare <the target> for replication (one way):`` and
+        its rows; on a first start that asks for the migration (target.existing, a target of your
+        own) where run reads from and what only replication may write to from now on."""
+        from .init_cmd import change_row_lines, change_rows, target_name
 
-    def question(self, judged: _Judgement, *, restart: bool) -> str:
-        """F18: what the word does, in the screen's words (``the changes above``: init's list), and
-        how to decline; ``start replication`` stays, the main thing the word confirms (S30). On
-        target.existing the first start's word is the database's identifier (NC-35). The first
-        start's question counts the tables the check child counted (re-test P-19)."""
-        if judged.init and judged.migration and self.existing and not restart:
-            return (f"Type {self.existing} to make the changes above and start replication{judged.replicates}, or press "
-                    "Enter to stop")
-        # A migration of _dfr_meta is one way (qw13 of the 2026-12-09 CLI benchmark): the word says so.
-        one_way = f" (migrating {META_SCHEMA} is one way)" if judged.meta_migrates else ""
-        if restart:
-            return (f"Type yes to make the changes above{one_way} and restart replication, or press Enter to leave "
-                    "run as it is" if judged.init else
-                    "Type yes to restart replication, or press Enter to leave run as it is")
-        # The word confirms everything that joins: the migration, init, the stop it clears (S30).
-        stop = ", clear the restart stop" if self.sentinel_detail is not None else ""
-        if judged.init and judged.migration and not self.options.confirm_migration:
-            return (f"Type yes to confirm the migration has finished, make the changes above{one_way}{stop} and start "
-                    f"replication{judged.replicates}, or press Enter to stop")
-        if judged.init:
-            return f"Type yes to make the changes above{one_way}{stop} and start replication, or press Enter to stop"
-        if stop:
-            return "Type yes to clear the restart stop and start replication, or press Enter to stop"
-        return "Type yes to start replication, or press Enter to stop"
+        target = self.cfg.target if self.cfg is not None else None
+        action = "prepare {} for replication" if first else "change {}"
+        name = target_name(target, f"would {action} (one way):", width=WIDTH) if target is not None else "the target"
+        header = preview_header(action.format(name), note="one way", color=self.color and not verbose)
+        rows = change_rows(judged.would_change, target, verbose=verbose) if target is not None else []
+        looks: list[str] = []
+        if first and judged.migration:
+            rows.append(("reads from", _reads_from(judged.fact("reads from"), self.cfg, started=False)))
+            tables = _replicated(judged)
+            if tables is not None:
+                looks.append(f"from now on, only replication may write to its {count(tables, 'replicated table')}")
+            children = [str(name) for name in judged.data.get("fk_children") or ()]
+            if children:
+                looks.append(f"foreign keys of {count(len(children), 'table')} outside replication are not checked")
+        lines = [header, *change_row_lines(rows, width=WIDTH)]
+        lines += [look_row(text, color=self.color and not verbose) for text in looks]
+        return lines
+
+    def question(self, judged: _Judgement, *, restart: bool, first: bool) -> tuple[str, str]:
+        """The question and the non-terminal next:'s label (G06): ``Type yes to prepare it and
+        replicate 7 tables (Enter cancels)``; ``Type yes once the migration's replication has
+        stopped`` when no clone confirmed it; a later start ``update it`` (``_dfr_meta``) or
+        ``change it`` (a trigger), then start or restart replication."""
+        if first and judged.migration and not self.options.confirm_migration:
+            once = "the migration's replication has stopped"
+            return prompt.confirm_question("yes", once=once), f"once {once}"
+        if first:
+            tables = _replicated(judged)
+            verb = f"prepare it and replicate {count(tables, 'table')}" if tables else "prepare it and start replication"
+            return prompt.confirm_question("yes", verb), "prepare it and start replication"
+        then = "restart replication" if restart else "start replication"
+        verb = f"{'update' if judged.meta_migrates else 'change'} it and {then}"
+        return prompt.confirm_question("yes", verb), verb
+
+    def preview_and_ask(self, judged: _Judgement, *, restart: bool, first: bool) -> int:
+        question, label = self.question(judged, restart=restart, first=first)
+        flagged = (self.confirmed(confirm=judged.migration),)
+        ask = prompt.Ask("yes", question, flagged, again=(self.again(),))
+        screen_lines = self.preview(judged, first=first, verbose=False)
+        full_lines = self.preview(judged, first=first, verbose=True)
+        if first and judged.migration:
+            from .init_cmd import existing_lines
+
+            target = getattr(self.cfg, "target", None)
+            extra = existing_lines(self.cfg, judged.data, width=WIDTH) if self.existing else self.migration_lines()
+            full_lines += ["", *extra] if target is not None else []
+        if self.gate.mode == "preview":
+            return self.previewed(judged, ask, label, screen_lines, full_lines)
+        self.quiet()
+        self.show("\n".join(screen_lines) + "\n\n", "\n".join(full_lines) + "\n\n")
+        try:
+            answer = prompt.ask_for(question, ["yes"], stdin=self.gate.input, out=self.gate.output,
+                                    width=self.gate.width, color=self.color)
+        except (OSError, ValueError):       # the terminal went away: nothing changed
+            self.gate.output.write("\n")
+            answer = prompt.Answer(None)
+        if answer.word != "yes":
+            prompt.say_cancelled(self.gate.output, ask, answer, color=self.color)
+            activity.note("declined at the prompt")
+            return ExitCode.OK
+        self.answered_at = time.monotonic()
+        if first and judged.migration:
+            self.migration_fact = "confirmed at the question"
+        return self.go(judged, restart=restart, first=first)
+
+    def previewed(self, judged: _Judgement, ask: prompt.Ask, label: str, screen_lines: list[str],
+                  full_lines: list[str]) -> int:
+        """No terminal (G06): ``dry run: nothing changed (no terminal to ask in)``, the same rows, and
+        next: the command with --yes (and the migration's flags), exit 2."""
+        def report(lines: list[str]) -> Report:
+            shown = Report(command=COMMAND, config=self.path, checks=[], state=plain(lines[0]),
+                           verdict=f"start: {plain(lines[0]).removesuffix(':')}",
+                           sections=[("", [plain(line) for line in lines[1:]])], verbose_option=False,
+                           json_option=False, exit_code=ExitCode.CONFIG_ERROR)
+            done = prompt.previewed(shown, ask, piped=prompt.piped(self.gate.input, self.gate.output))
+            # next: is the start's own label (G06: ``prepare it and start replication:``), not the
+            # question's offer.
+            offered = (prompt.offer_note(ask), prompt.confirmed_note(ask))
+            return dataclasses.replace(done, next_note=label) if done.next_note in offered else done
+
+        screen = report(screen_lines)
+        activity.said(screen.screen_line)
+        shown = render_text(screen, color=self.color, width=WIDTH, title=False)
+        full = render_text(report(full_lines), verbose=True, width=WIDTH, title=False)
+        self.show(shown + "\n", full + "\n")
+        activity.note("previewed (no terminal)")
+        del judged
+        return ExitCode.CONFIG_ERROR
 
     def migration_lines(self) -> list[str]:
         # init's words, in one place (re-test P-5).
         from .init_cmd import migration_lines
 
         target = getattr(self.cfg, "target", None)
-        # The question's name with its Region, as init's (the review of re-test batch 8, S1).
         return migration_lines(target.place(region=True) if target is not None else "the target in the configuration",
                                width=WIDTH)
 
     def migration_refused(self, data: Optional[Mapping[str, Any]] = None) -> int:
-        """--yes without a terminal, a first init and no --confirm-migration-complete (§5.1 step 5).
-        On a database that exists now (F-UX-10): what is confirmed, the conditions and the changes
-        (``init_cmd.existing_lines`` from the check's ``data``), the terminal's run first, which
-        shows them and asks for the database's name, and the confirmation by name second."""
+        """--yes without a terminal, a first init and no --confirm-migration-complete (§5.1 step 5):
+        refused, exit 2; next: the confirmed command, once the migration's replication has stopped
+        (target.existing: by its name too, NC-36). The conditions go to the record."""
         command = self.confirmed(confirm=True)
         if self.existing:
             from .init_cmd import existing_lines
 
-            existing = self.existing
-            check = Check("fail", "migration", f"the first init changes {existing} (target.existing), and --yes "
-                          "asks nothing", f"in a terminal, without --yes: it shows the changes and asks for "
-                          f"{existing}'s name", (self.again(),), _MIGRATION,
-                          alternatives=(("or, only once you have read the changes below, confirm them by its name",
-                                         (command,)),))
-            return self.refuse(f"not started: the changes on {existing} are not confirmed", [check],
-                               ExitCode.CONFIG_ERROR, sections=[("", existing_lines(self.cfg, data or {}, width=WIDTH))],
-                               activity_note="refused: the changes are not confirmed")
-        check = Check("fail", "migration", "the first init needs the migration from Aurora to DSQL confirmed "
-                      "finished, and --yes asks nothing", "once the application no longer writes to Aurora and "
-                      "the migration's replication is stopped, confirmed", (command,), _MIGRATION)
-        return self.refuse("not started: the migration is not confirmed finished", [check], ExitCode.CONFIG_ERROR,
-                           activity_note="refused: the migration is not confirmed")
+            self.keep("\n".join(existing_lines(self.cfg, data or {}, width=WIDTH)))
+            state = f"refused: the changes on {self.existing} are not confirmed"
+        else:
+            self.keep("\n".join(self.migration_lines()))
+            state = "refused: the migration is not confirmed finished"
+        return self.refuse(state, [], ExitCode.CONFIG_ERROR, label="once the migration's replication has stopped",
+                           commands=(command,), activity_note="refused: the changes are not confirmed"
+                           if self.existing else "refused: the migration is not confirmed", details=False)
 
     # ----------------------------------------------------------------- after the word (steps 6-8)
 
     def go(self, judged: _Judgement, *, restart: bool, first: bool) -> int:
+        prompt.going()                      # from here a Ctrl-C may have changed something
         if judged.init:
             self.init(judged)
-            self.progress("checking as run would…")
+            began = time.monotonic()
             again = self.child(RUN_CHECK, RUN_CHECK_SECONDS)
+            seconds = time.monotonic() - began
+            self.stage = "check"
             blocking = [check for check in _fails(again) if check.code != "sentinel"]
             if again.code == 3:
                 # Could not check (an outage, or the child did not finish): after the first start run
                 # waits for it; before it, refused as step 2 refuses it (§5.1).
                 if first:
                     return self.cannot_tell(again, 3, "refused: cannot tell after init")
-                self.progress(f"  {service_cmd.could_not_check(again)}")
-                self.looked = True
+                self.record_step("!", service_cmd.could_not_check(again), seconds)
             elif again.code == ExitCode.FROZEN or _has(again, "frozen"):
                 return self.frozen(again)           # a rollback froze the target while init ran
             elif blocking:
                 return self.check_said_no(again, restart=restart, after_init=True)
             else:
-                # The restart stop alone fails it: the start clears the stop next (the review of re-test
-                # batch 8, S2).
-                self.done("  ✓ the check passed" if not _fails(again) else "  ✓ the check passed but for the restart stop")
+                self.record_step("✓", "the check passed" if not _fails(again) else
+                                 "the check passed but for the restart stop", seconds)
             if first:
+                self.stage = "sample"
                 sampled = self.sample()
-                outcome, item = self.sample_outcome(sampled)
-                if outcome == "failed" and item is not None and not self.options.force:
-                    code = self.force_after_init(sampled, item)
-                    if code is not None:
-                        return code
-                    # force was typed under the sample's ✗ item: started: is yellow, not green (V2-02).
-                    self.looked = True
-                elif item is not None:
-                    mark = {"ok": "✓", "failed": "!"}.get(outcome, "·")
-                    self.looked = self.looked or mark == "!"
-                    self.done(f"  {mark} {item.detail.splitlines()[0] if item.detail else ''}")
+                outcome, _ = self.sample_outcome(sampled)
+                if outcome == "failed" and not self.options.force:
+                    return self.sample_stopped(sampled)
+                if outcome == "failed":
+                    self.forced = self.failed_reason(sampled)[0]
+        elif first:
+            self.record_step("·", f"reads from {_reads_from(judged.fact('reads from'), self.cfg, started=False, seconds=True)}")
+        else:
+            self.record_step("·", "reads from its checkpoints; also at boot")
         if self.sentinel_detail is not None and not restart:
             self.clear_sentinel()
-        self.progress("restarting…" if restart else "starting…")
+        self.stage = "starting"
+        self.progress("restarting replication…" if restart else "starting replication…")
         snapshot = first and getattr(getattr(self.cfg, "baseline", None), "mode", None) == "snapshot"
         verb = "restart" if restart else "start"
         also = ("enable",) if restart and not enabled(self.before) else ()
+        took = time.monotonic() - (self.answered_at if self.answered_at is not None else self.began_at)
         return service_cmd.act(verb, out=self.out, runner=self.runner, read_unit=self.read_unit,
                                wait_seconds=self.wait_seconds, sleep=self.sleep, clock=self.clock, began=self.began,
-                               snapshot=snapshot, also=also, color=self.color, look=self.looked, settled=self.quiet,
-                               into=self.existing)
+                               snapshot=snapshot, also=also, color=self.color, settled=self.quiet,
+                               into=self.existing, took=took, step=self.started_step, ending=self.ending,
+                               rows=[look_row(f"{self.forced} went to dead letters", color=self.color)]
+                               if self.forced else [])
+
+    forced: Optional[str] = None
+
+    def started_step(self, state: UnitState, now: datetime) -> None:
+        verb = "restarted" if self.before.active == "active" else "started"
+        boot = ", enabled at boot" if enabled(state) else ""
+        up = state.active == "active"
+        self.record_step("✓" if up else "✗", f"{verb if up else 'not ' + verb}: {service_cmd.run_state(state, now)}"
+                         + (boot if up else ""))
+
+    def ending(self) -> None:
+        """After act's screen: the record's detail block."""
+        self.keep_detail()
+
+    def sample_stopped(self, sampled: CheckResult) -> int:
+        """A sample that fails after the preparation (G06-start-sample-failed-force): no second
+        question; a stop screen with what is done and left; dfr help conversion_failed says how to
+        accept them (dfr start --force)."""
+        self.quiet()
+        line = state_line("stopped at the conversion check", [f"{form} fail" for form in self.failed_reason(sampled)],
+                          color=self.color)
+        rows = stop_rows(done=f"{self.noun} is prepared for replication", to_do="start replication")
+        self.show("\n".join([line, *rows, "", *next_block("read what to do", (dfr("help", "conversion_failed"),),
+                                                         color=self.color)]) + "\n")
+        if self.sample_detail:
+            self.keep(self.sample_detail)
+        activity.note(f"refused: the sample found records that do not convert; {INIT_MADE}")
+        self.wants_details = True
+        return ExitCode.RUNTIME_ERROR
 
     def init(self, judged: _Judgement) -> None:
         """The init child with the digest shown (S33); raises _Refused when it did not pass."""
-        self.progress("preparing the target (init)…")
+        self.stage = "preparing"
+        self.progress(f"preparing {self.noun}…")
         words = ["init", "--yes", "--json"]
         if judged.digest:
             words += ["--expect", judged.digest]
         words += ["--again", "start"]
-        if judged.migration or self.options.confirm_migration:
+        if judged.migration or judged.clone_confirmed or self.options.confirm_migration:
             words.append("--confirm-migration-complete")
             if self.existing:
                 words += ["--confirm-target", self.existing]       # confirmed by its name (NC-36)
@@ -984,54 +1223,73 @@ class _Start:
             # read as "changed nothing" (the review of re-test batch 1, UX-3).
             self.init_passed = True
             activity.note("init passed")
-            self.done("  ✓ init passed")
+            self.record_step("✓", "init passed", self.took)
             return
+        at = f"stopped at preparing {self.noun}"
         if result.data.get("code") == "changed_since_shown":
+            from .init_cmd import change_row_lines, change_rows
+
             changes = [c for c in result.data.get("would_change") or () if isinstance(c, Mapping)]
-            raise _Refused(self.refuse(
-                "not started: what init would change changed since it was shown; nothing was written", [],
-                ExitCode.CONFIG_ERROR, note="look again (it shows the new list, then asks)", commands=(dfr("start"),),
-                sections=[("init would change now:", change_lines(changes, host=self.place, verbose=self.verbose))],
-                activity_note="refused: changed since shown"))
+            rows = change_row_lines(change_rows(changes, self.cfg.target)) if self.cfg is not None else []
+            # The new list is what the next run shows before it asks: the record's here (conventions
+            # §3: no reassurance in the label; the start's own flags in its command).
+            code = self.refuse("refused: what init would change changed since it was shown", [],
+                               ExitCode.CONFIG_ERROR, label="see the new list", commands=(self.again(),),
+                               activity_note="refused: changed since shown", details=False)
+            self.keep("\n".join(["", "it would change now:", *rows]))
+            raise _Refused(code)
         if result.report is None:
             # It did not finish: killed at the timeout, it may have been in its apply phase (and
-            # runuser's child can outlive it). Nothing is said about what it wrote. F11: the
-            # child's words and digest are --verbose's (the activity log has the note).
-            detail = "it may still be running on the target; nothing was started"
-            if self.verbose and result.command:
-                detail += f"\nthe child: {result.command}"
-            check = Check("fail", "init", detail, "wait for it, then see what the checks say before starting again",
-                          (dfr("check"),), "init_timeout")
-            verdict = f"not started: {result.detail}" if result.detail else "not started: init did not finish"
-            raise _Refused(self.refuse(verdict, [check], ExitCode.RUNTIME_ERROR,
+            # runuser's child can outlive it). F11: the child's words are the record's.
+            if result.command:
+                self.keep(f"the child: {result.command}")
+            self.keep("it may still be running on the target; nothing was started")
+            said = result.detail or "init did not finish"
+            raise _Refused(self.refuse(state_line(at, [said, said.replace("the preparation (init)", "init"),
+                                                       "init did not finish"], record=False), [], ExitCode.RUNTIME_ERROR,
+                                       label="wait for it, then see what the checks say", commands=(dfr("check"),),
                                        activity_note="refused: init did not finish"))
         if result.code == 3 and self.started(judged) is True:
-            self.progress("\n".join(prose_lines(INIT_UNCHECKED, indent=2, hang=4, width=WIDTH, lead="  ! ")))
+            self.record_step("!", INIT_UNCHECKED)
             return
         report = result.report
-        verdict = report.verdict_line
-        written = any("written before it stopped" in " ".join([title, *lines]) for title, lines in report.sections)
-        # An error document (init raised), or none, does not say which phase it stopped in.
-        known = result.document is not None and "error" not in result.document
-        suffix = "" if written or not known or "nothing was written" in verdict else "; nothing was written"
-        checks = [c for c in report.checks if c.state in ("fail", "warn")]
-        # (h): init's items; of its sections only what it wrote before it stopped (all with --verbose).
-        sections = [(title, lines) for title, lines in report.sections
-                    if self.verbose or "written before it stopped" in " ".join([title, *lines])]
-        raise _Refused(self.refuse(f"not started: {verdict}{suffix}", checks, ExitCode.RUNTIME_ERROR,
-                                   sections=sections, activity_note="refused: init failed"))
+        checks = [c for c in report.checks if c.state == "fail"]
+        # init's apply phase stopped (conventions §6): what it wrote is the done row, the rest of the
+        # preparation the to do row; its section ("written before it stopped:", a withdrawn pass) is
+        # the record's.
+        written = [(title, lines) for title, lines in report.sections if "written before it stopped" in title]
+        rows = self.stopped_rows(written[0][1]) if written else None
+        if len(checks) == 1 and checks[0].label == "error" and not checks[0].commands:
+            # An error document (init raised): its words on line 1, no row that says them again.
+            code = self.refuse(state_line(at, [_first_line(checks[0].detail), "init stopped"], record=False),
+                               [], ExitCode.RUNTIME_ERROR, label="see what the checks say", commands=(dfr("check"),),
+                               rows=rows, activity_note="refused: init failed")
+        else:
+            reason = count(len(checks), "check fails", "checks fail") if checks else report.verdict_line
+            # The first blocker's step is next:; with none to run, what the checks say.
+            stepless = not any(check.commands for check in checks)
+            code = self.refuse(state_line(at, reason, record=False), checks, ExitCode.RUNTIME_ERROR,
+                               label="see what the checks say" if stepless else None,
+                               commands=(dfr("check"),) if stepless else (), rows=rows,
+                               activity_note="refused: init failed")
+        for title, lines in written:
+            self.keep("\n".join(["", title, *lines]))
+        raise _Refused(code)
 
-    def force_after_init(self, sampled: CheckResult, item: Check) -> Optional[int]:
-        """A sample that fails after a preparation: a second question, ``force`` (exit 1 without a
-        terminal, unless --force); Enter says init's changes are made, not "nothing changed"."""
-        if self.gate.mode != "ask":
-            return self.sample_refused(item)
-        report = Report(command=COMMAND, config=self.path, checks=[item],
-                        verdict="start: init passed, but the 30s sample found records that do not convert",
-                        sections=self.sample_sections(sampled), verbose_option=False)
-        declined = f"not started: force was not typed; {INIT_MADE}"
-        return service_cmd.ask(self.gate, report, dataclasses.replace(self.force_ask(sampled), declined=declined),
-                               verbose=self.verbose)
+    def stopped_rows(self, lines: Sequence[str]) -> list[str]:
+        """An apply phase that stopped (G06's stop variant, conventions §6): ``  done   <what it
+        wrote>`` (``part of the preparation (see the record)`` when that is too long for its row;
+        none when it wrote nothing) and ``  to do  the rest of the preparation, then start
+        replication``. ``lines``: init's ``written before it stopped:`` section; its lines at indent
+        0 (a withdrawn pass) are the record's only."""
+        written = [line.strip() for line in lines if line.startswith("  ") and line.strip()]
+        then = "restart replication" if self.before.active == "active" else "start replication"
+        done: Optional[str] = None
+        if written and written != ["nothing"]:
+            done = ", ".join(written)
+            if cells(f"  done   {done}") > WIDTH:
+                done = "part of the preparation (see the record)"
+        return stop_rows(done=done, to_do=f"the rest of the preparation, then {then}")
 
     def clear_sentinel(self) -> None:
         from ..sentinel import Sentinel
@@ -1039,7 +1297,7 @@ class _Start:
         if self.cfg is None:
             return
         Sentinel.for_config(self.cfg, self.state_dir).clear()
-        self.progress("  the restart stop is cleared")
+        self.record_step("·", "the restart stop is cleared")
 
 
 def _verdict(result: CheckResult) -> str:
@@ -1059,6 +1317,119 @@ def _not_yet_verdict(item: Check) -> str:
         return f"not started: {host_state.TEARDOWN_REASON} (nothing changed)"
     reason = host_state.NO_ACCESS if item.code == "no_access" else host_state.NO_CLONE
     return f"not started yet: {reason} (nothing changed)"
+
+
+def _not_yet(item: Check, existing: Optional[str], *, config: Optional[str] = None) -> tuple[str, str]:
+    """A "not yet" item's line 1 and next:'s label (G06-start-before-clone): dfr check's words. A
+    configuration other than the service's (``config``, ``runnable.in_context``) before its clone
+    is a rehearsal's: ``host_state.REHEARSAL_NO_CLONE_STATE`` with ``REHEARSAL_NO_CLONE_ACTION``,
+    as ``host_state.no_clone`` says it."""
+    from .check_cmd import not_yet_words
+
+    return not_yet_words(item, existing, config=config)
+
+
+def _spliced(text: str, rows: Sequence[str]) -> str:
+    """``text`` with ``rows`` after its first paragraph (line 1 and its rows)."""
+    if not rows:
+        return text
+    lines = text.split("\n")
+    at = lines.index("") if "" in lines else len(lines)
+    return "\n".join([*lines[:at], *rows, *lines[at:]])
+
+
+def _first_line(text: str) -> str:
+    return (text.splitlines() or [""])[0]
+
+
+def _first_step(commands: Sequence[Command]) -> tuple[Command, ...]:
+    groups = steps(commands)
+    return tuple(groups[0][1]) if groups else ()
+
+
+def _planned(checks: Sequence[Check], found: Sequence[Any] = (), noun: str = "the target", *,
+             also: Sequence[str] = ()) -> list[Check]:
+    """The items init clears are planned steps, not failures: a note (``·``) in the record, with no
+    remedy (the screen's next: is the one step); the check child's not-prepared item in the screens'
+    words (``check_cmd.prepared_row``: ``found`` is its document's ``data.not_prepared``). ``also``:
+    further codes read the same way (a teardown's record: the not-yet items, whose steps are not
+    the way on)."""
+    from .check_cmd import prepared_row
+
+    planned: list[Check] = []
+    for check in checks:
+        if check.code == "not_prepared" and found:
+            planned.append(prepared_row(found, noun))
+        elif check.state == "fail" and (check.code in INIT_CLEARS or check.code in also):
+            planned.append(dataclasses.replace(check, state="info", action=None, commands=(), alternatives=(),
+                                               short=None, step=None))
+        else:
+            planned.append(check)
+    return planned
+
+
+def _replicated(judged: _Judgement) -> Optional[int]:
+    """The replicated tables the check child counted (its ``tables`` fact), else None."""
+    found = re.match(r"(\d+) replicated\b", judged.fact("tables") or "")
+    return int(found[1]) if found else None
+
+
+def _frozen_forms(item: Optional[Check]) -> list[str]:
+    """``replication is frozen by rollback (2026-12-04 10:03 UTC, jdoe: INC-1234)``, then shorter."""
+    found = _FROZEN.search(item.detail.splitlines()[0]) if item is not None and item.detail else None
+    plain_form = "replication is frozen by rollback"
+    if not found:
+        return [plain_form]
+    reason = f": {found['reason']}" if found["reason"] else ""
+    return [f"{plain_form} ({found['at']}, {found['by']}{reason})", f"{plain_form} ({found['at']}, {found['by']})",
+            plain_form]
+
+
+# Who does not answer, by the item's code (``cannot tell: DSQL does not answer (<cause>)``, as
+# dfr check says it: G06-check-before-init).
+_UNANSWERED = {"dsql_unreachable": "DSQL", "target_unreachable": "the target",
+               "kinesis_unreachable": "the Kinesis stream"}
+
+
+def _who(check: Check) -> Optional[str]:
+    if check.code in _UNANSWERED:
+        return _UNANSWERED[check.code or ""]
+    if check.label == "DSQL" and getattr(check, "kind", None) == "unavailable":
+        return "DSQL"
+    return None
+
+
+def _unanswered(result: CheckResult) -> Optional[Check]:
+    """The one failing item of something that does not answer, or None."""
+    fails = _fails(result)
+    return fails[0] if len(fails) == 1 and _who(fails[0]) else None
+
+
+def _cannot_tell_forms(result: CheckResult) -> list[str]:
+    """What could not be judged, for ``cannot tell: <why>`` (X3), longest first."""
+    text = _cannot_tell(result)
+    why = text.split(": ", 2)[-1] if text.count(": ") >= 2 else text
+    item = _unanswered(result)
+    if item is not None:
+        who = _who(item)
+        return [f"{who} does not answer ({_first_line(item.detail)})", f"{who} does not answer"]
+    return [why, "the checks did not answer"]
+
+
+def _clone_confirmed(cfg: Any) -> bool:
+    """Canonical 7: a clone's migration is confirmed by the clone's question when the loaded
+    configuration's ``50-clone.yaml`` was written by ``dfr setup clone`` (its header)."""
+    if cfg is None or getattr(getattr(cfg, "target", None), "clone_of", None) is None:
+        return False
+    try:
+        from ..config import loader
+        from .init_cmd import CLONE_DROP_IN
+
+        loaded = loader.last_loaded()
+        layer = loaded.layer(CLONE_DROP_IN) if loaded is not None else None
+    except Exception:  # noqa: BLE001 - the question asks when it cannot be read
+        return False
+    return layer is not None and getattr(layer, "written_by", None) == "dfr setup clone"
 
 
 # X3 (the 2026-12-07 output review, STYLE rule 5): "cannot tell", after the thing judged.

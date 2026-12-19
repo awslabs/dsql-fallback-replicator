@@ -120,18 +120,15 @@ def test_with_the_sentinel_process_down_clears_the_restart_stop_first() -> None:
 
 def test_exit_2_on_the_screen() -> None:
     lines = render(report(EXIT_2, last_run=LAST_RUN)).splitlines()
-    # No notices item under a BROKEN reason (S11): --verbose's Notices row keeps it. The two
-    # commands are one block to copy (R-A of the 2026-12-08 output batch).
+    # The cause of the stop is its ✗ row; next: the first of its steps (the 2026-12-18 redesign:
+    # one command; check's own screen gives the start once it passes).
     assert lines == [
         "BROKEN  replication is not running",
-        "  ✗ run  run is not running, last heartbeat 1h ago [process_down]",
-        "         → run stopped with exit 2 at 2026-11-01 14:30 UTC: init has not",
-        "           passed on this target; see what stops it, then start it:",
-        "  -- copy from here: 2 lines -----------------------------------------------",
-        "    dfr check",
-        "    dfr start",
-        "  -- to here ---------------------------------------------------------------",
-        "More: dfr status --verbose"]
+        "  ✗ run stopped with exit 2 at 2026-11-01 14:30 UTC: init has not passed on",
+        "    this target",
+        "",
+        "next: [host] see what stops replication:",
+        "    dfr check"]
     assert rendered_problems("\n".join(lines), strict_width=True, tolerate=()) == []
     assert to_json(report(EXIT_2, last_run=LAST_RUN))["last_run"] == {
         "at": EXITED.isoformat(), "exit_code": 2, "error": "init has not passed on this target"}

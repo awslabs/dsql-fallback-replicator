@@ -49,12 +49,16 @@ def test_a_target_the_server_cannot_name_fails_the_dry_run(monkeypatch: pytest.M
     names no command with its confirmation (S44, S4)."""
     code, text = cutback(monkeypatch, Scenario(target="unknown"))
     assert code == ExitCode.RUNTIME_ERROR
-    assert text.startswith("dry run recorded: rollback would refuse: 1 check fails (checks took 4s);\n"
-                           "nothing changed on the target\n"
-                           "  ✗ target  cannot tell whether this is the cluster the first init recorded:")
-    assert "[target_unsure]" in text and "accept it with --force" in " ".join(text.split())
-    assert "    dfr config target.host\n" in text
-    assert "--apply" not in text
+    # G10: the row and its step; no [code] on the default screen, the remedy in --json and the log.
+    assert text == ("dry run: a rollback now would be refused (1 check fails)\n"
+                    "  ✗ cannot tell whether target.host is the cluster the first init recorded\n"
+                    "\n"
+                    "next: [host] see where target.host points:\n"
+                    "    dfr config target.host\n")
+    assert "--apply" not in text and "--force" not in text
+    _, raw = cutback(monkeypatch, Scenario(target="unknown"), as_json=True)
+    [target] = [i for i in json.loads(raw)["items"] if i["label"] == "target"]
+    assert target["code"] == "target_unsure" and "accept it with --force" in target["note"]
 
 
 def test_a_target_the_server_cannot_name_blocks_apply_without_force(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -68,15 +72,22 @@ def test_a_target_the_server_cannot_name_blocks_apply_without_force(monkeypatch:
     s = Scenario(target="unknown")
     code, text = cutback(monkeypatch, s, "apply")
     assert code == ExitCode.RUNTIME_ERROR and s.freezes == 0
-    assert text.startswith("rollback refused: 1 check fails; nothing changed\n")
+    assert text.startswith("refused: 1 check fails, and --force was not given\n"
+                           "  ✗ cannot tell whether target.host is the cluster the first init recorded\n")
 
 
 def test_force_accepts_a_target_the_server_cannot_name(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The done screen keeps the item, accepted, with the command that shows where target.host points."""
+    """The done screen says what force accepted and, in words, to check where target.host points
+    before the application writes (G10-06, G10-08); the full rendering keeps the item, accepted,
+    with the command that shows it."""
     s = Scenario(target="unknown")
     code, text = cutback(monkeypatch, s, "apply", force=True, reason="DSQL incident INC-1")
     assert code == ExitCode.OK and s.freezes == 1
-    assert text.startswith("rollback complete (--force: 1 check accepted)")
+    assert text.startswith("done: db is the application's database now\n"
+                           "  ✗ accepted with force: an unconfirmed target.host\n")
+    assert "  ! before the application writes, check where target.host points\n" in text
+    _, text = cutback(monkeypatch, Scenario(target="unknown"), "apply", force=True, reason="DSQL incident INC-1",
+                      verbose=True)
     flat = " ".join(text.split())
     assert "(accepted with --force) [target_unsure] → check where target.host points before the application " \
            "writes to it: dfr config target.host" in flat
@@ -91,20 +102,22 @@ def test_another_cluster_still_refuses_with_force(monkeypatch: pytest.MonkeyPatc
 
 def test_in_a_terminal_typing_force_accepts_a_target_the_server_cannot_name(monkeypatch: pytest.MonkeyPatch) -> None:
     s = Scenario(target="unknown")
-    code, text = terminal(monkeypatch, s, "force\nDSQL incident INC-1\nrollback\n")
+    code, text = terminal(monkeypatch, s, "DSQL incident INC-1\nforce\n")
     assert code == ExitCode.OK and s.freezes == 1, text
-    first, after = text.split(FORCE, 1)
-    assert first.startswith("rollback would refuse: 1 check fails (checks took 4s)\n")
-    assert "[target_unsure]" in first
-    assert after.startswith(REASON + ROLLBACK + "rollback complete (--force: 1 check accepted)")
+    first, after = text.split(REASON + FORCE, 1)
+    assert first.endswith("  ✗ cannot tell whether target.host is the cluster the first init recorded\n\n")
+    assert "[target_unsure]" not in first and ROLLBACK not in text
+    assert after.startswith("done: db is the application's database now\n")
 
 
 @pytest.mark.parametrize("answer", ["", "yes", "Force", "y"])
 def test_in_a_terminal_not_typing_force_changes_nothing(monkeypatch: pytest.MonkeyPatch, answer: str) -> None:
     s = Scenario(target="unknown")
-    code, text = terminal(monkeypatch, s, f"{answer}\nDSQL incident INC-1\nrollback\n")
+    code, text = terminal(monkeypatch, s, f"DSQL incident INC-1\n{answer}\n")
     assert code == ExitCode.RUNTIME_ERROR and s.freezes == 0                # the dry run's code
-    assert text.endswith(FORCE + "nothing changed: force was not typed\n")
+    got = f'"{answer}"' if answer else "an empty line"
+    assert text.endswith(FORCE + f"cancelled: nothing changed (got {got}, not force)\n"
+                         "\nnext: [host] to go ahead after all, run it again:\n    dfr rollback\n")
 
 
 # --------------------------------------------------------------------------- 2. init, the migration question
@@ -170,7 +183,8 @@ def test_only_the_word_yes_confirms_the_migration(typed: str, answer: bool) -> N
     if answer:
         assert text.endswith(question)
     else:
-        assert text.rstrip("\n").endswith("nothing changed: yes was not typed")
+        # The cancel line (the 2026-12-18 redesign, conventions §4) names what was typed.
+        assert "cancelled: nothing changed (got " in text and text.rstrip("\n").endswith(", not yes)")
     shown = text.split(question, 1)[0] + question       # the screen until the answer (a fake echoes nothing)
     assert max(len(line) for line in shown.splitlines()) <= 80
     assert rendered_problems(text.split(question, 1)[0]) == []
@@ -212,7 +226,13 @@ def test_the_first_init_in_a_terminal_goes_on_only_after_yes(monkeypatch: pytest
     assert "✓ migration complete (confirmed)" in lines(text)
     assert "db.cluster-x.ap-northeast-2.rds.amazonaws.com" in " ".join(asked.getvalue().split())
     for callback in (partial(commands.ask_migration_complete, stdin=Terminal("y\n"), out=Terminal()), None):
+        # The item stays, and init refuses: the [code] is in the full rendering only (--verbose
+        # and the record, the 2026-12-18 redesign).
+        code, text = init(Target(triggers=(), consumed=False), verbose=True, ask_migration_complete=callback)
+        assert code == ExitCode.RUNTIME_ERROR
+        assert "✗ migration not confirmed complete [migration_not_confirmed]" in lines(text), text
+        assert "    dfr init --confirm-migration-complete\n" in text
         code, text = init(Target(triggers=(), consumed=False), ask_migration_complete=callback)
         assert code == ExitCode.RUNTIME_ERROR
-        assert "✗ migration not confirmed complete [migration_not_confirmed]" in lines(text)
+        assert "✗ migration not confirmed complete" in lines(text) and "[migration_not_confirmed]" not in text, text
         assert "    dfr init --confirm-migration-complete\n" in text

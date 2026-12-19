@@ -6,7 +6,7 @@
 After ``dfr teardown`` and its AWS part (``./dfr-run teardown``), the host keeps ``teardown.json``.
 A person who configures the host again (``config.yaml`` written after the host part) wants to
 prepare again: ``dfr`` alone, and status, check and init before the clone, give the preparation
-as on a host never prepared (``not yet: the AWS preparation is not done`` with the bootstrap
+as on a host never prepared (``not yet: the AWS resources are not created`` with the bootstrap
 block), not "taken down" and not "a teardown is recorded on this host". The ``setup`` lines from
 before the teardown are the earlier fallback's.
 
@@ -53,17 +53,22 @@ utc = timezone.utc
 DONE = NOW - timedelta(hours=2)                 # the host part
 AGAIN = NOW - timedelta(hours=1)                # dfr configure, after it
 BEFORE = DONE - timedelta(days=1)               # the configuration of the fallback taken down
-TAKEN = "taken down: both parts are done; nothing is left to do"
+TAKEN = next_cmd.TAKEN_DOWN                     # "done: the fallback is taken down"
+AWS_PART = next_cmd.AWS_PART_STATE              # "not yet: the AWS part of the teardown is not done"
 GONE = {"missing": KinesisRead("missing", f"Kinesis stream {KINESIS_ARN} does not exist"),
         "denied": KinesisRead("denied", f"access to Kinesis stream {KINESIS_ARN} was denied")}
 NOT_DONE = {"ok": _kinesis_ok(), "unreachable": KinesisRead("unreachable", "Kinesis is out of reach (timeout)"),
             "error": KinesisRead("error", "Kinesis answered something else")}
-# The first lines of dfr alone's row 7, as on a host never prepared (NEXT-2 for the denial), in
-# status's, init's and check's words for the state (V2-01).
-FIRST = {"denied": ["not yet: the AWS preparation is not done (the host has no access to the",
-                    "Kinesis stream dfr-cdc)"],
-         "missing": ["not yet: the AWS preparation is not done (the host cannot read the Kinesis",
-                     "stream dfr-cdc: it does not exist)"]}
+# The first lines of dfr alone's screen, as on a host never prepared (G02-aws-missing-bootstrap,
+# G02-aws-missing-stream-gone): one line for both; the Kinesis read is the verbose screen's.
+FIRST = {gone: [f"not yet: {host_state.AWS_NOT_DONE}", ""] for gone in ("denied", "missing")}
+
+
+def _taken_down(text: str) -> None:
+    """G02-taken-down: line 1, then the block that moves the files away and configures again."""
+    lines = text.splitlines()
+    assert lines[:3] == [TAKEN, "", f"next: [host] {host_state.NEW_FALLBACK_NOTE}:"], text
+    assert _command_lines(text)[-1] == "dfr configure" and "./dfr-run" not in text, text
 
 
 @pytest.fixture
@@ -102,9 +107,9 @@ def test_configured_again_after_both_parts_dfr_gives_the_preparation(world: Worl
     _check_screen(text)
     lines = text.splitlines()
     assert lines[:2] == FIRST[gone], text
-    assert lines[2] == "" and lines[3].startswith("next: [admin shell] create the AWS resources, with admin AWS")
+    assert lines[2] == f"next: [admin shell] {host_state.AWS_RUN_NOTE}:"
     assert _command_lines(text)[-1] == BLOCK_END and "      DFR_TOOLS_ONLY=yes bash dfr-prepare.sh && ./dfr-run prepare --local" in lines
-    assert f"    I={INSTANCE} R=ap-northeast-2" in lines
+    assert f"    I={INSTANCE} R=ap-northeast-2 W=" in lines
     assert "taken down" not in text and "./dfr-run teardown" not in text and "dfr-run clone" not in text
     # One read of the stream: the configuration's is the teardown's.
     assert world.calls == [f"kinesis {KINESIS_ARN}"]
@@ -140,8 +145,8 @@ def test_not_configured_since_it_stays_taken_down(world: World) -> None:
     for written in (BEFORE, DONE):
         world.written = written
         code, text = world.run()
-        assert code == 0 and text == f"{TAKEN}\n\n{next_cmd.NEW_FALLBACK_MORE}\n", text
-        assert _command_lines(text) == []
+        assert code == 0, text
+        _taken_down(text)
         assert json.loads(world.run(as_json=True)[1])["data"]["state"] == "taken_down"
 
 
@@ -155,8 +160,9 @@ def test_a_config_d_edit_after_the_teardown_is_not_a_new_configuration(world: Wo
     world.written = BEFORE
     world.drop_in("90-local.yaml", {"target": {"database": "shop"}}, AGAIN)
     code, text = world.run()
-    assert code == 0 and text == f"{TAKEN}\n\n{next_cmd.NEW_FALLBACK_MORE}\n", text
-    assert _command_lines(text) == []
+    assert code == 0, text
+    _taken_down(text)
+    assert "config.d" in _command_lines(text)[3], text        # both moved away
     assert json.loads(world.run(as_json=True)[1])["data"]["state"] == "taken_down"
 
 
@@ -168,7 +174,7 @@ def test_an_aws_part_not_done_comes_first(world: World, read: str) -> None:
     world.kinesis = "hang" if read == "hang" else NOT_DONE[read]
     world.timeout = 0.2 if read == "hang" else world.timeout
     code, text = world.run()
-    assert code == 0 and text.startswith("the host part was taken down at 04:00 UTC (dfr teardown)"), text
+    assert code == 0 and text.startswith(f"{AWS_PART}\n\nnext: [admin shell] {next_cmd.AWS_PART_NOTE}:"), text
     assert _command_lines(text) == ["cd ~/dfr-setup && ./dfr-run teardown"]
     assert json.loads(world.run(as_json=True)[1])["data"]["state"] == "teardown_aws_next"
 
@@ -190,18 +196,21 @@ def test_another_configuration_before_the_aws_part_is_set_back_first(world: Worl
     before the canary's dfr teardown too, with the AWS part as the step after it."""
     if changed == "dsql cluster":
         _record_of(world, dsql_cluster="earlierclusterid0123456789", canary=canary)
+        row = "  ✗ the DSQL cluster is not the host part's (earlierclusterid0123456789)"
         named = ("the record names the DSQL cluster earlierclusterid0123456789; the configuration the DSQL "
                  "cluster exampleclusterid0123456789")
     else:
         _record_of(world, kinesis_stream_arn=KINESIS_ARN + "-earlier", canary=canary)
+        row = "  ✗ the Kinesis stream is not the host part's (dfr-cdc-earlier)"
         named = (f"the record names the Kinesis stream {KINESIS_ARN}-earlier; the configuration the Kinesis "
                  f"stream {KINESIS_ARN}")
     _again(world)
     code, text = world.run()
     flat = " ".join(text.split())
-    assert code == 0 and flat.startswith("the host part was taken down at 04:00 UTC (dfr teardown) with another "
-                                         f"configuration: {named}"), text
-    assert "set the configuration back as it was (the AWS part reads it), then take the AWS part down" in flat
+    # The ✗ row of one line (conventions §2); both values whole in --verbose (and the record).
+    assert code == 0 and text.splitlines()[:3] == [AWS_PART, row, ""], text
+    assert named in " ".join(world.run(verbose=True)[1].split())
+    assert "next: [admin shell] once it is set back, delete the AWS resources:" in flat
     assert _command_lines(text) == ["cd ~/dfr-setup && ./dfr-run teardown"], text
     assert rendered_problems(text, strict_width=True) == [], text
     assert json.loads(world.run(as_json=True)[1])["data"]["state"] == "teardown_aws_next"
@@ -213,7 +222,7 @@ def test_the_same_configuration_installed_again_goes_on_to_the_aws_part(world: W
     _record_of(world)
     _again(world)
     _, text = world.run()
-    assert text.startswith("the host part was taken down at 04:00 UTC (dfr teardown)\n"), text
+    assert text.startswith(f"{AWS_PART}\n\n"), text
     assert "another configuration" not in text and _command_lines(text) == ["cd ~/dfr-setup && ./dfr-run teardown"]
 
 
@@ -224,7 +233,8 @@ def test_a_canary_left_keeps_its_order(world: World, canary: str) -> None:
     world.teardown(DONE, canary=canary)
     _again(world)
     _, text = world.run()
-    assert _command_lines(text) == ["dfr teardown"] and "it did not drop the DSQL canary" in " ".join(text.split())
+    assert _command_lines(text) == ["dfr teardown"] and text.startswith("not yet: the DSQL canary is not dropped"), text
+    assert "drop the DSQL canary while this host still has access" in text
     world.kinesis = GONE["denied"]
     _, text = world.run()
     assert text.splitlines()[:2] == FIRST["denied"] and _command_lines(text)[-1] == BLOCK_END, text
@@ -234,8 +244,8 @@ def test_a_teardown_stopped_halfway_comes_first(world: World) -> None:
     (world.state_dir / TEARDOWN_FACTS).write_text("{}")
     _again(world).kinesis = GONE["missing"]
     code, text = world.run()
-    assert code == 0 and text.startswith("a teardown stopped halfway:"), text
-    assert _command_lines(text) == ["dfr teardown"]
+    assert code == 0 and text.startswith("stopped at the teardown's host part\n"), text
+    assert f"next: [host] {next_cmd.GO_ON_AGAIN}:" in text and _command_lines(text) == ["dfr teardown"]
 
 
 def test_the_record_stands_and_nothing_is_written(world: World) -> None:
@@ -261,7 +271,7 @@ def test_the_new_preparation_ends_the_record_as_before(world: World) -> None:
     assert _command_lines(text) == ["cd ~/dfr-setup && ./dfr-run prepare"], text
     world.kinesis, world.cdc = _kinesis_ok(), _cdc()
     _, text = world.run()
-    assert text.startswith("not yet: no clone (it is made on the cut over day); the preparation is done"), text
+    assert text.startswith(host_state.NO_CLONE_STATE), text
     assert _command_lines(text) == ["cd ~/dfr-setup && ./dfr-run clone"]
 
 
@@ -313,7 +323,7 @@ def test_a_configuration_the_service_user_owns_is_not_trusted(world: World, monk
     owner = world.path.stat().st_uid
     monkeypatch.setattr(host_state, "_service_uid", lambda: owner)
     _, text = world.run()
-    assert text.startswith("taken down: both parts are done"), text
+    _taken_down(text)
     monkeypatch.setattr(host_state, "_service_uid", lambda: owner + 4242)
     _, text = world.run()
     assert _command_lines(text)[-1] == BLOCK_END, text
@@ -377,16 +387,19 @@ def test_status_check_and_init_give_the_preparation_once_configured_again(
         return clients[-1]
 
     screens = _screens(cfg, path, state, denied)
+    # Their own layouts (status's, check's and init's owners'): the state's words, and the
+    # preparation's block under dfr's label (G02-aws-missing-bootstrap). The 2026-12-18 redesign:
+    # line 1 is the planned state (G02's words); the [code] is --verbose's.
     assert screens["status"].startswith(
-        "UNAVAILABLE  not yet: the AWS preparation is not done (the host has no\n"
-        "             access to the Kinesis stream dfr-cdc)\n"), screens["status"]     # hang 13 (V2-03)
+        f"UNAVAILABLE  not yet: {host_state.AWS_NOT_DONE}\n\n"
+        f"next: [admin shell] {host_state.AWS_BLOCK_NOTE}:\n"), screens["status"]
     assert screens["check"].startswith(
-        "check: run would not start yet: the AWS preparation is not done\n"
-        "  ✗ prepared  not yet: the host has no access to the Kinesis stream dfr-cdc\n"
-        "              [aws_missing]\n"), screens["check"]                                # alone (V2-06)
-    assert "\ninit cannot run yet: the AWS preparation is not done\n" in screens["init"], screens["init"]
+        "not yet: the AWS resources are not created\n"
+        "  ✗ prepared  not yet: the host has no access to the Kinesis stream dfr-cdc\n"), screens["check"]
+    assert "\nnot yet: the AWS resources are not created\n" in screens["init"], screens["init"]
     for name, screen in screens.items():
-        assert "\nnext: [admin shell] create the AWS resources, with admin AWS credentials, on\n" in screen, name
+        assert host_state.AWS_NOT_DONE in " ".join(screen.split()), (name, screen)
+        assert f"\nnext: [admin shell] {host_state.AWS_RUN_NOTE}:\n" in screen, (name, screen)
         assert "    DFR_TOOLS_ONLY=yes bash dfr-prepare.sh && ./dfr-run prepare --local" in screen, name
         assert "teardown" not in screen, name
         assert rendered_problems(screen, strict_width=True) == [], screen
@@ -396,7 +409,7 @@ def test_status_check_and_init_give_the_preparation_once_configured_again(
     out = io.StringIO()
     status_cmd.run_status(cfg, Unopened(state, aws=Aws(DENIED)), config_label=str(path), out=out, as_json=True)
     error = json.loads(out.getvalue())["error"]
-    assert error["what"].startswith("not yet: the AWS preparation is not done") and error["note"] == (
+    assert error["what"].startswith(f"not yet: {host_state.AWS_NOT_DONE}") and error["note"] == (
         host_state.AWS_RUN_NOTE)
 
 

@@ -22,7 +22,7 @@ from typing import Any, Optional
 import pytest
 from botocore import exceptions as botocore_errors
 
-from dsql_fallback_replicator import systemd
+from dsql_fallback_replicator import host_state, systemd
 from dsql_fallback_replicator.cli import status_cmd
 from dsql_fallback_replicator.cli.status_cmd import read_copy, run_status
 from dsql_fallback_replicator.cli.surface import TOOLS_VERSION
@@ -84,26 +84,20 @@ def test_with_run_s_copy_status_says_what_run_last_saw(tmp_path: Path) -> None:
     write_copy(tmp_path)
     code, text = status(Unreachable(tmp_path))
     assert code == StatusExitCode.UNAVAILABLE
-    # S8 (the 2026-12-07 output review): "the replication state", not the schema's name; the
-    # moments at the minute (STYLE rule 4); no " · " item cut over two lines.
+    # The 2026-12-18 redesign: line 1 what did not answer, its error a ✗ row (the moment at the
+    # minute, STYLE rule 4), one next:; what run last saw is --verbose's rows.
     assert text.splitlines() == [
-        "UNAVAILABLE  the target does not answer:",
-        "             status cannot read the replication state",
-        "  cannot connect to the target app-fallback.cluster-x:5432/app as dfr_run:",
+        "UNAVAILABLE  the target does not answer",
+        "  ✗ cannot connect to the target app-fallback.cluster-x:5432/app as dfr_run:",
         "    connection to server failed: timeout expired (12:40 UTC)",
-        "  last seen by run 12:39 UTC (31s ago): lag 1.8s · 0 held · 0 dead letters",
         "",
-        "next: run retries the target without a limit; if it stays out of reach, see",
-        "what run logs:",
-        "    dfr logs --errors",
-        "",
-        "More: dfr status --verbose"]
+        "next: [host] see the errors replication logs while it retries:",
+        "    dfr logs --errors"]
     assert rendered_problems(text, strict_width=True, tolerate=()) == []
     code, verbose = status(Unreachable(tmp_path), verbose=True)
-    assert code == 3 and verbose.splitlines()[:2] == ["dfr 0.1.0 status: /etc/dsql-fallback-replicator/config.yaml",
-                                                      "UNAVAILABLE  the target does not answer:"]
+    assert code == 3 and verbose.splitlines()[:3] == text.splitlines()[:3]       # no title: the service's
     # "since" stays with its time (the hands-on re-test, Q-62): it ended the Service row's first line.
-    assert verbose.splitlines()[5:13] == [
+    assert verbose.splitlines()[4:12] == [
         "  Service             active (running), pid 41234,",
         "                      since 05:12:00 UTC (7h 28m ago) ·",
         "                      run retries the target",
@@ -112,6 +106,7 @@ def test_with_run_s_copy_status_says_what_run_last_saw(tmp_path: Path) -> None:
         "  Safety margin       6d 23h until unapplied changes expire, as of",
         "                      12:39 UTC (31s ago)",
         ""]
+    assert verbose.splitlines()[-2:] == text.splitlines()[-2:]
     assert rendered_problems(verbose, strict_width=True, tolerate=()) == []
 
 
@@ -146,17 +141,12 @@ def test_a_secrets_manager_outage_is_not_called_the_target_s(tmp_path: Path) -> 
     code, text = status(Unreachable(tmp_path, error))
     assert code == StatusExitCode.UNAVAILABLE
     assert text.splitlines() == [
-        "UNAVAILABLE  Secrets Manager does not answer:",
-        "             status cannot read the target's credentials",
-        "  secret dfr (ap-northeast-2): Could not connect to the endpoint URL:",
+        "UNAVAILABLE  Secrets Manager does not answer",
+        "  ✗ secret dfr (ap-northeast-2): Could not connect to the endpoint URL:",
         '    "https://secretsmanager.ap-northeast-2.amazonaws.com/" (12:40 UTC)',
-        "  last seen by run 12:39 UTC (31s ago): lag 1.8s · 0 held · 0 dead letters",
         "",
-        "next: run retries it without a limit; if it lasts, check the network path to",
-        "Secrets Manager and the instance metadata service, and see what run logs:",
-        "    dfr logs --errors",
-        "",
-        "More: dfr status --verbose"]
+        "next: [host] see the errors replication logs while it retries:",
+        "    dfr logs --errors"]
     assert rendered_problems(text, strict_width=True, tolerate=()) == []
     # What run retries, in the Service row, is Secrets Manager too.
     verbose = status(Unreachable(tmp_path, error), verbose=True)[1]
@@ -181,16 +171,11 @@ def test_without_the_host_s_aws_credentials_neither_the_target_nor_secrets_manag
     code, text = status(Unreachable(tmp_path, secret))
     assert code == StatusExitCode.UNAVAILABLE
     assert text.splitlines() == [
-        "UNAVAILABLE  the host's AWS credentials cannot be read:",
-        "             status cannot sign in to the target",
-        "  secret dfr (ap-northeast-2): Unable to locate credentials (12:40 UTC)",
-        "  last seen by run 12:39 UTC (31s ago): lag 1.8s · 0 held · 0 dead letters",
+        "UNAVAILABLE  the host's AWS credentials cannot be read",
+        "  ✗ secret dfr (ap-northeast-2): Unable to locate credentials (12:40 UTC)",
         "",
-        "next: run retries them without a limit; if it lasts, check the instance",
-        "metadata service and the host's instance role, and see what run logs:",
-        "    dfr logs --errors",
-        "",
-        "More: dfr status --verbose"]
+        "next: [host] see the errors replication logs while it retries:",
+        "    dfr logs --errors"]
     assert rendered_problems(text, strict_width=True, tolerate=()) == []
     # With iam_auth: the IAM token is signed on this host, from the same credentials.
     out = io.StringIO()
@@ -199,18 +184,19 @@ def test_without_the_host_s_aws_credentials_neither_the_target_nor_secrets_manag
     assert run_status(IAM_CFG, Unreachable(tmp_path, error), config_label="/etc/dsql-fallback-replicator/config.yaml",
                       out=out, verbose=True, now=lambda: NOW) == StatusExitCode.UNAVAILABLE
     lines = out.getvalue().splitlines()
-    assert lines[2:6] == [
-        "             status cannot sign in to the target",
-        "  cannot create an IAM database authentication token now: Unable to locate",
+    assert lines[:5] == [
+        "UNAVAILABLE  the host's AWS credentials cannot be read",
+        "  ✗ cannot create an IAM database authentication token now: Unable to locate",
         "    credentials (12:40 UTC)",
+        "",
         "  Service             active (running), pid 41234,"]
     assert " · run retries the AWS credentials" in " ".join(out.getvalue().split())
     assert rendered_problems(out.getvalue(), strict_width=True, tolerate=()) == []
 
 
 def test_without_a_copy_it_says_so(tmp_path: Path) -> None:
-    code, text = status(Unreachable(tmp_path))
-    assert code == 3 and "  no copy of run's status on this host" in text.splitlines()
+    code, text = status(Unreachable(tmp_path), verbose=True)
+    assert code == 3 and "  Last seen by run    no copy of run's status on this host" in text.splitlines()
     write_copy(tmp_path, {"version": 7})          # another version's: not read
     assert read_copy(CFG, tmp_path) is None
     (tmp_path / "x").write_text("")
@@ -383,24 +369,27 @@ def test_before_the_clone_status_says_so_and_opens_nothing(tmp_path: Path, monke
     clone yet is a screen of its own, with the command that makes it (exit 3), and the shared
     why (host_state.no_clone), which holds for a password variable and IAM too. It reads not yet
     (STYLE rule 1): UNAVAILABLE stays, the words say not yet; the files with --verbose."""
+    from dsql_fallback_replicator import host_state
+
     cfg, label = service
     out = io.StringIO()
     services = Untouched(state_dir=tmp_path / "state")
     code = run_status(cfg, services, config_label=label, out=out, now=lambda: NOW)
     assert code == StatusExitCode.UNAVAILABLE and services.aws.calls == 1
-    assert out.getvalue() == (
-        "UNAVAILABLE  not yet: no clone (it is made on the cut over day)\n"
-        "  the clone's script makes it and tells this host its endpoint\n"
-        "\n"                                # one blank line before next: (R-D)
-        "next: [admin shell] create the clone once the migration's replication has\n"
-        "stopped (getting started, Create the clone):\n"                  # the headline says when
-        "    cd ~/dfr-setup && ./dfr-run clone\n")
+    # G05-status-no-clone: line 1 and next: in dfr's words (status's layout of the rest is its owner's).
+    assert out.getvalue().startswith(f"UNAVAILABLE  {host_state.NO_CLONE_STATE}\n"), out.getvalue()
+    assert out.getvalue().endswith(
+        "\n\n"                              # one blank line before next: (R-D)
+        f"next: [admin shell] {host_state.NO_CLONE_ACTION}:\n"
+        "    cd ~/dfr-setup && ./dfr-run clone\n"), out.getvalue()
     assert rendered_problems(out.getvalue(), strict_width=True) == []
     assert "secret" not in out.getvalue()
     out = io.StringIO()
     run_status(cfg, Untouched(state_dir=tmp_path / "state"), config_label=label, out=out, now=lambda: NOW,
                verbose=True)
-    assert "\n  target.clone_of is app and config.d/50-clone.yaml is not there\n\nnext:" in out.getvalue()
+    assert out.getvalue().startswith("dfr 0.1.0 status:")
+    assert (f"UNAVAILABLE  {host_state.NO_CLONE_STATE}\n  {host_state.NO_CLONE_WHY}\n"
+            "  target.clone_of is app and config.d/50-clone.yaml is not there\n\nnext:") in out.getvalue()
     # A rehearsal's configuration names its own clone script.
     rehearsal = tmp_path / "rehearsal.yaml"
     rehearsal.write_text("# a rehearsal's configuration\n")
@@ -426,24 +415,23 @@ def test_before_the_aws_preparation_status_names_it_not_the_clone(tmp_path: Path
                       now=lambda: NOW)
     text = out.getvalue()
     assert code == StatusExitCode.UNAVAILABLE
-    # dfr's words for a denial before any preparation (NEXT-2): "no access", not "AccessDenied".
-    assert text.startswith(
-        "UNAVAILABLE  not yet: the AWS preparation is not done (the host has no\n"
-        "             access to the Kinesis stream dfr-cdc)\n"         # hang 13 (V2-03)
-        "  the preparation has not run, or stopped before its end\n"         # one line (re-test batch 3)
-        "\n"
-        "next: [admin shell] create the AWS resources, with admin AWS credentials, on\n"   # CONF-1, CRIT-10
-        "your PC or in CloudShell (getting started, Create the AWS resources):\n"          # 2 lines (V2-10 c)
-        "  -- copy from here: 28 lines ----------------------------------------------\n"   # R-A (the host's arm: 3 lines; the CLI probe's: 4, other34)
-        "    mkdir -p ~/dfr-setup && cd ~/dfr-setup && rm -f dfr-prepare.sh\n"
-        "    I=i-0abc1234def567890 R=us-east-1\n"), text
+    # dfr's line 1 and the bootstrap block under its label (G02-aws-missing-bootstrap); the read
+    # that decided it is --verbose's ("no access", never "AccessDenied", NEXT-2).
+    lines = text.splitlines()
+    assert lines[0] == f"UNAVAILABLE  not yet: {host_state.AWS_NOT_DONE}", text
+    at = lines.index(f"next: [admin shell] {host_state.AWS_BLOCK_NOTE}:")
+    assert lines[at - 1] == "" and lines[at + 1].startswith("  -- copy from here: "), text
+    assert lines[at + 2:at + 3] == ["    mkdir -p ~/dfr-setup && cd ~/dfr-setup && rm -f dfr-prepare.sh"], text
+    # The host's arm and the CLI probe's set W (canonical 2): it starts empty.
+    assert lines[at + 3] == "    I=i-0abc1234def567890 R=us-east-1 W=", text
+    assert "AccessDenied" not in text, text
     assert "./dfr-run clone" not in text and rendered_problems(text, strict_width=True) == []
     out = io.StringIO()
     run_status(cfg, Untouched(Kinesis(DENIED), tmp_path / "state"), config_label=label, out=out, as_json=True,
                now=lambda: NOW)
     document = json.loads(out.getvalue())
     assert document["exit_code"] == 3 and document["error"]["kind"] == "refused"
-    assert document["error"]["what"].startswith("not yet: the AWS preparation is not done")
+    assert document["error"]["what"] == f"not yet: {host_state.AWS_NOT_DONE}"
     # A preparation was printed here before: the script again.
     log = tmp_path / "activity.log"
     log.write_text(activity.line(["setup"], result=f"exit 0 · 0.4s · tools {TOOLS_VERSION}", now=NOW,
@@ -452,12 +440,10 @@ def test_before_the_aws_preparation_status_names_it_not_the_clone(tmp_path: Path
     out = io.StringIO()
     run_status(cfg, Untouched(Kinesis(DENIED), tmp_path / "state"), config_label=label, out=out, now=lambda: NOW)
     assert out.getvalue().endswith(
-        "next: [admin shell] create the AWS resources\n"
-        "(getting started, Create the AWS resources):\n"
+        f"next: [admin shell] {host_state.AWS_AGAIN_NOTE}:\n"
         "    cd ~/dfr-setup && ./dfr-run prepare\n"), out.getvalue()
-    # After a preparation the denial is a real permission problem: it is named.
-    assert out.getvalue().startswith("UNAVAILABLE  not yet: the AWS preparation is not done (the host cannot read\n"
-                                     "             the Kinesis stream dfr-cdc: AccessDenied)\n"), out.getvalue()
+    # After a preparation (G02-aws-missing-rerun): not complete, the denial its fact.
+    assert out.getvalue().startswith(f"UNAVAILABLE  not yet: {host_state.AWS_NOT_COMPLETE}\n"), out.getvalue()
 
 
 def test_before_the_clone_a_slow_aws_sends_to_dfr_and_a_watch_reads_it_once(
@@ -465,8 +451,6 @@ def test_before_the_clone_a_slow_aws_sends_to_dfr_and_a_watch_reads_it_once(
     """A read that does not answer within the limit cannot tell whether the preparation is done:
     dfr reads it and says (``see the next step``). A watch keeps its first answer (it keeps to the
     files as they loaded too): no refresh waits on AWS."""
-    from dsql_fallback_replicator import host_state
-
     monkeypatch.setattr(host_state, "AWS_READ_SECONDS", 0.2)
     cfg, label = service
     slow = Kinesis(hang=True)
@@ -479,7 +463,7 @@ def test_before_the_clone_a_slow_aws_sends_to_dfr_and_a_watch_reads_it_once(
     assert code == StatusExitCode.UNAVAILABLE and slow.calls == 1
     screens = out.getvalue().split("UNAVAILABLE  ")[1:]
     assert len(screens) == 3 and len(set(screens)) == 1
-    assert screens[0].endswith("next: see the next step (it checks the AWS preparation first):\n    dfr\n")
+    assert screens[0].endswith(f"next: [host] {host_state.NEXT_STEP_NOTE}:\n    dfr\n"), screens[0]
 
 
 def test_before_the_clone_status_json_is_the_error_document(tmp_path: Path) -> None:
@@ -498,3 +482,62 @@ def test_once_the_clone_is_made_status_reads_the_target(tmp_path: Path) -> None:
     code = run_status(cfg, Unreachable(tmp_path), config_label=label, out=out, now=lambda: NOW)
     assert code == StatusExitCode.UNAVAILABLE
     assert "the target does not answer" in out.getvalue() and "no clone yet" not in out.getvalue()
+
+
+class BeforeStart:
+    """After the clone, before dfr start: ``_dfr_meta`` is not there; the Kinesis stream was made
+    at ``created`` with a 168h retention."""
+
+    def __init__(self, created: datetime, state_dir: Path) -> None:
+        self.state_dir = state_dir
+        self.created = created
+        self.aws = self
+        self.calls = 0
+
+    def kinesis_stream(self, arn: str) -> Any:
+        from dsql_fallback_replicator.source.aws import KinesisStreamInfo
+
+        self.calls += 1
+        return KinesisStreamInfo(arn, "ACTIVE", self.created, 168)
+
+    def open_target(self, cfg: Any, **_: Any) -> Any:
+        from dsql_fallback_replicator.meta import schema
+
+        raise schema.StateStoreVersionError("_dfr_meta does not exist on the target")
+
+
+def test_before_the_first_start_status_closes_the_label_with_the_one_deadline(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """G07-status-before-start: status's deadline is host_state's one rule (the stream's floor plus
+    its retention, less the clock margin), so bare dfr, check and status say the same moment; one
+    DescribeStreamSummary read."""
+    from dsql_fallback_replicator import activity
+    from dsql_fallback_replicator.config import layers
+
+    cfg, label = _cloned(tmp_path, made=True)
+    monkeypatch.setattr(status_cmd, "HOST_CONFIG", label)
+    monkeypatch.setattr(host_state, "HOST_CONFIG", label)
+    monkeypatch.setattr(activity, "current", activity.Settings(path=None))
+    # A model built in code: no load of another test's file stands for it (a rehearsal's init).
+    monkeypatch.setattr(layers, "_LAST", None)
+    created = datetime(2026, 12, 18, 2, 48, tzinfo=timezone.utc)
+    services = BeforeStart(created, tmp_path / "state")
+    out = io.StringIO()
+    code = run_status(cfg, services, config_label=label, out=out, now=lambda: NOW)
+    assert code == StatusExitCode.UNAVAILABLE and services.calls == 1, out.getvalue()
+    assert out.getvalue().splitlines() == [
+        "UNAVAILABLE  not yet: replication has not started",
+        "",
+        "next: [host] start replication before 2026-12-25 02:47 UTC:",
+        "    dfr start"], out.getvalue()
+    assert rendered_problems(out.getvalue(), strict_width=True) == []
+    deadline = status_cmd.start_deadline(cfg, services)
+    assert deadline == host_state.start_deadline(cfg.baseline.cutover_at, created, 168)
+    assert f"next: [host] {host_state.start_label(deadline)}:" in out.getvalue().splitlines()
+    # A cutover_at later than the stream's creation moves the floor, by the same rule.
+    later = cfg.model_copy(update={"baseline": cfg.baseline.model_copy(update={
+        "cutover_at": created + timedelta(days=1)})})
+    assert status_cmd.start_deadline(later, services) == host_state.start_deadline(
+        created + timedelta(days=1), created, 168)
+    # No answer, no deadline: the label is the plain step.
+    assert status_cmd.start_deadline(cfg, None) is None

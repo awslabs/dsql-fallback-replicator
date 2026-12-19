@@ -63,7 +63,7 @@ def test_a_plan_that_passes_exits_0_and_closes_its_connection(monkeypatch: pytes
     patch_plan(monkeypatch, stored(cfg))
     services = CheckServices(tmp_path=tmp_path)
     code, text = check(cfg, services)
-    assert code == 0 and text.startswith("run would start\n\nnext: start replication before ")
+    assert code == 0 and text.startswith("run would start\n\nnext: [host] start replication before ")
     assert [db.closed for db in services.opened] == [True]
     assert runnable(rendered_problems(text)) == []
 
@@ -74,7 +74,7 @@ def test_the_sentinel_is_checked(monkeypatch: pytest.MonkeyPatch, tmp_path: Any)
     services = CheckServices(tmp_path=tmp_path)
     sentinel = services.sentinel(cfg)
     sentinel.sentinel_path.write_text("5 consecutive fatal exits, the last at 2026-12-01 10:00:00 UTC: X: y\n")
-    code, text = check(cfg, services)
+    code, text = check(cfg, services, verbose=True)          # the [code] is --verbose's (and the record's)
     # S30: dfr start clears the sentinel itself, after showing why.
     assert code == 1 and "[sentinel]" in text and "    dfr start\n" in text and "--reset-crash-limit" not in text
     assert runnable(rendered_problems(text)) == []
@@ -84,7 +84,7 @@ def test_frozen_exits_4(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
     cfg = config()
     frozen = lease.LeaseState(None, None, None, None, None, 60, 0, NOW, "ops", "drill")
     patch_plan(monkeypatch, started(cfg, lease=frozen))
-    code, text = check(cfg, CheckServices(tmp_path=tmp_path))
+    code, text = check(cfg, CheckServices(tmp_path=tmp_path), verbose=True)
     assert code == 4 and "[frozen]" in text
 
 
@@ -104,7 +104,9 @@ def test_the_target_out_of_reach_could_not_check(tmp_path: Any) -> None:
     # before run's first start the network to check, then dfr check (no run yet to reconnect).
     assert text.splitlines()[:2] == ["run cannot tell: the target does not answer",
                                      "  ✗ target  cannot connect to the target as dfr_run (timed out):"]
-    assert "[target_unreachable]" in text and "    dfr check" in text and "security groups" in " ".join(text.split())
+    assert "    dfr check" in text and "security groups" in " ".join(text.split())
+    _, verbose = check(config(), CheckServices(error=error, tmp_path=tmp_path), verbose=True)
+    assert "[target_unreachable]" in verbose                 # the [code] is --verbose's and the record's
 
 
 def test_a_connection_lost_during_the_plan_could_not_check(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
@@ -123,7 +125,7 @@ def test_a_connection_lost_during_the_plan_could_not_check(monkeypatch: pytest.M
 def login(cfg: ReplicatorConfig, why: str, tmp_path: Any) -> tuple[int, str]:
     error = ReplicatorError("cannot connect to the target app-fallback.cluster-x:5432/postgres as dfr_run", why=why,
                             action="old")
-    return check(cfg, CheckServices(error=error, tmp_path=tmp_path))
+    return check(cfg, CheckServices(error=error, tmp_path=tmp_path), verbose=True)
 
 
 @pytest.mark.parametrize("credentials, why, command", [

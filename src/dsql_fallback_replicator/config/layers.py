@@ -485,15 +485,16 @@ def _user() -> str:
 
 def write_commands(path: Path | str) -> tuple[Command, ...]:
     """Write the configuration from a few questions where it was looked for (S16; getting started,
-    Write the configuration): ``dfr configure`` for the service's file, which shows it and
-    installs it after a typed word; the program with the file for another one (a rehearsal's)."""
+    Write the configuration): ``dfr configure`` for the service's file, which writes it after the
+    last answer; the program with the file for another one (a rehearsal's)."""
     if str(path) == HOST_CONFIG:
         return (dfr("configure"),)
     return (Command(f"{BINARY} {quote(str(path))} configure"),)
 
 
-# What writes a configuration that is not there (S16).
-WRITE_NOTE = "write it from a few questions (it shows the file, then asks)"
+# What writes a configuration that is not there (S16). It asks nothing but the questions since the
+# 2026-12-18 redesign (decision 2): the file is written after the last answer.
+WRITE_NOTE = "write it from a few questions"
 
 
 class ConfigMissing(ConfigError):
@@ -1032,6 +1033,9 @@ def _both_names(given: Sequence[tuple[Path_, Origin, bool]], cfg: ReplicatorConf
 
 _SET_BY = "set by"
 _INCLUDES = "includes"
+# The one next: of a configuration that does not pass the model's checks: dfr config, which shows
+# each problem with its file and line and the edit that fixes it.
+SEE_EACH_PROBLEM = "see each problem with its line and the edit that fixes it"
 
 
 def _invalid(exc: ValidationError, main: Optional[Path], layers: Sequence[Layer], merged: _Merge,
@@ -1053,7 +1057,9 @@ def _invalid(exc: ValidationError, main: Optional[Path], layers: Sequence[Layer]
     how = {involved for _, involved, _ in problems}
     # Only a "set by" line is the override's fault. A section check that merely includes an
     # override may fail on the file's values: telling the operator to fix the override there
-    # would blame the wrong place again.
+    # would blame the wrong place again. The advice reads the problem lines, so it goes after
+    # them in the why (--verbose and the record): the default screen shows neither since the
+    # 2026-12-18 redesign, and its next: (dfr config) says for each problem where to fix it.
     named = []
     if _SET_BY in how:
         named.append(f'where a line says "{_SET_BY}", fix it there, not in the file')
@@ -1066,8 +1072,8 @@ def _invalid(exc: ValidationError, main: Optional[Path], layers: Sequence[Layer]
     shows = dfr("config") if main is None or str(main) == HOST_CONFIG else program_command(str(main), "config")
     return ConfigInvalid(
         f"the configuration{where} is invalid: {count(len(problems), 'problem')}",
-        why="\n".join(line for line, _, _ in problems),
-        action="; ".join([*named, "see each problem with its line and the edit that fixes it"]),
+        why="\n".join([*(line for line, _, _ in problems), *named]),
+        action=SEE_EACH_PROBLEM,
         commands=(shows,),
         problems=[problem for _, _, problem in problems],
     )

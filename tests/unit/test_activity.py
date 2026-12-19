@@ -63,9 +63,15 @@ def test_a_failed_command_says_why(tmp_path: Path, monkeypatch: Any, capsys: Any
     config.write_text(yaml.safe_dump(data))
     code = main([str(config), "admin", "dlq"])
     err = capsys.readouterr().err
-    [entry] = log.read_text().splitlines()
+    entry, *kept = log.read_text().splitlines()
     assert code != 0 and f"admin dlq  → exit {code} · " in entry, (entry, err)
     assert entry.endswith(" · error: " + err.splitlines()[0].removeprefix("error: ")), (entry, err)
+    # Line 1 is the error's own (``error: <what>``): said once, as the error part (said: only for
+    # another line 1). The record keeps the full rendering of a read-only command too (the
+    # 2026-12-18 redesign, decision 1), its why included.
+    assert " · said: " not in entry, entry
+    assert kept and all(row.startswith(activity.OUTPUT_PREFIX) for row in kept)
+    assert kept[0] == activity.OUTPUT_PREFIX + err.splitlines()[0]
 
 
 def test_the_verbose_log_keeps_the_screen_output_without_colors(tmp_path: Path, capsys: Any,
@@ -79,7 +85,11 @@ def test_the_verbose_log_keeps_the_screen_output_without_colors(tmp_path: Path, 
     lines = log.read_text().splitlines()
     assert " run --reset-crash-limit  → exit 0" in lines[0]
     kept = [row[len(activity.OUTPUT_PREFIX):] for row in lines[1:]]
-    assert kept == printed.splitlines() and kept
+    # The screen as printed, then what only the record holds (the 2026-12-18 redesign, decision 1):
+    # the sentinel's path, which line 1 no longer names.
+    assert printed.splitlines() == ["nothing to do: no restart stop is set"], printed
+    assert kept[:-1] == printed.splitlines() and kept[-1].startswith("no sentinel: ") \
+        and kept[-1].endswith(".sentinel"), kept
     assert all(row.startswith(activity.OUTPUT_PREFIX) for row in lines[1:])
     assert main([str(config), "setup", "sql"]) == 0
     assert capsys.readouterr().out
@@ -98,27 +108,35 @@ def test_the_verbose_log_keeps_the_screen_output_without_colors(tmp_path: Path, 
     (("admin", "mapping", "refresh"), True, True, False), (("admin", "state", "unfreeze"), True, True, False),
     (("admin", "state", "reset"), True, True, False), (("admin", "state", "drop"), True, True, False),
     (("admin", "transactions", "ack"), True, True, False),
-    (("configure",), False, True, False), (("config", "set"), False, True, False), (("verify",), False, True, False),
+    (("configure",), True, True, False), (("config", "set"), True, True, False), (("verify",), True, True, False),
+    ((), True, True, False), (("check",), True, True, False), (("config",), True, True, False),
+    (("admin", "dlq"), True, True, False), (("setup",), True, True, False),
     (("config", "set-password"), False, False, False), (("shell",), False, False, False),
-    (("run",), False, False, False),
+    (("run",), False, False, False), (("status",), False, False, False), (("logs",), False, False, False),
 ])
 def test_which_screens_the_log_keeps(path: tuple[str, ...], default: bool, every: bool, none: bool) -> None:
-    """activity_log_verbose null (the default) keeps the screens of the commands that make the
-    day's record; true every write's; false none; never set-password's, a shell's or run's own
-    (batch B's D20)."""
+    """The 2026-12-18 redesign (the user's decision 1): activity_log_verbose null (the default)
+    and true keep every command's full rendering, false none; never a view's (status, logs,
+    shell), set-password's or run's own (batch B's D20)."""
     for verbose, kept in ((None, default), (True, every), (False, none)):
         assert activity.keeps_output(path, settings=activity.Settings(verbose=verbose)) is kept, (path, verbose)
     assert activity.Settings().verbose is None and activity.current.verbose is None
-    # run --reset-crash-limit is a person's command, kept with true as before; run itself never.
+    # run --reset-crash-limit is a person's command, kept; run itself never.
     assert activity.keeps_output(("run",), settings=activity.Settings(verbose=True), reset_crash_limit=True)
-    assert not activity.keeps_output(("run",), settings=activity.Settings(verbose=None), reset_crash_limit=True)
+    assert activity.keeps_output(("run",), settings=activity.Settings(verbose=None), reset_crash_limit=True)
+    assert not activity.keeps_output(("run",), settings=activity.Settings(verbose=False), reset_crash_limit=True)
+    # So is run --check (its checks' screen); run --dry-run prints records' values: never.
+    assert activity.keeps_output(("run",), settings=activity.Settings(verbose=None), check=True)
+    assert not activity.keeps_output(("run",), settings=activity.Settings(verbose=None))
     assert set(activity.RECORDED).isdisjoint(activity.NEVER_KEPT)
+    assert set(activity.VIEWS) >= {("status",), ("logs",), ("shell",)}
 
 
-def test_by_default_a_rollback_keeps_its_screen_and_config_set_does_not(tmp_path: Path, capsys: Any,
-                                                                         monkeypatch: Any) -> None:
-    """The default (activity_log_verbose absent) through main: the record command's screen is under
-    its line, masked and without colors, the 256 KiB cap holds; a config set's line stands alone."""
+def test_by_default_a_rollback_keeps_its_screen_and_config_set_too(tmp_path: Path, capsys: Any,
+                                                                     monkeypatch: Any) -> None:
+    """The default (activity_log_verbose absent) through main: a command's screen is under its
+    line, masked and without colors, the 256 KiB cap holds; a config set's too (every command
+    keeps its rendering since the 2026-12-18 redesign)."""
     from dsql_fallback_replicator.cli import commands
 
     config, log = config_file(tmp_path)
@@ -142,11 +160,12 @@ def test_by_default_a_rollback_keeps_its_screen_and_config_set_does_not(tmp_path
     capsys.readouterr()
     lines = log.read_text().splitlines()
     assert " rollback --dry-run  → exit 1" in lines[0]
-    kept = [row for row in lines[1:] if row.startswith(activity.OUTPUT_PREFIX)]
+    at = next(n for n, row in enumerate(lines) if " config set target.port=5433  → exit 0" in row)
+    kept = [row for row in lines[1:at] if row.startswith(activity.OUTPUT_PREFIX)]
     assert kept[0] == f"{activity.OUTPUT_PREFIX}rollback would refuse: password=*** in the reason"
     assert "hunter2" not in log.read_text() and "\x1b" not in log.read_text()
     assert kept[-1].startswith(f"{activity.OUTPUT_PREFIX}… ") and kept[-1].endswith(" more characters not kept")
-    assert " config set target.port=5433  → exit 0" in lines[-1]        # its line, nothing under it
+    assert lines[at + 1:] == [f"{activity.OUTPUT_PREFIX}set target.port=5433 in config.d/90-local.yaml"]
     # false keeps none: the line alone.
     (tmp_path / "off").mkdir()
     config, log = config_file(tmp_path / "off", activity_log_verbose=False)
@@ -282,16 +301,23 @@ def test_dfr_activity_shows_the_latest(tmp_path: Path, capsys: Any) -> None:
                    + f"{activity.OUTPUT_PREFIX}-- dsql-fallback-replicator\n")
     assert main([str(config), "activity", "--last", "2"]) == 0
     out = capsys.readouterr().out.splitlines()
-    # S20 (the 2026-12-07 output review): it counts commands, keeps to 76 columns (the path on its
-    # own line here), and shows each time as a person reads it; the file keeps its own form.
-    assert out[:2] == ["Activity on this host: the last 2 of 6 commands", f"  ({log})"]
-    assert out[2] == "2026-11-30 09:04:00 UTC  ssm-user  status  → exit 0 · 0.5s"
-    assert out[3].startswith("2026-11-30 09:09:00 UTC  ssm-user  setup sql")
+    # G09 of the 2026-12-18 redesign: line 1 says what is shown, without a total or the path;
+    # one date line a UTC day; each row the time, who, the command and how it ended. The file
+    # keeps its own form. A view points nowhere: no More: line.
+    assert out == ["the last 2 commands run on this host", "",
+                   "2026-11-30 UTC",
+                   "  09:04:00  ssm-user  status     exit 0",
+                   "  09:09:00  ssm-user  setup sql  exit 0"]
     assert log.read_text().startswith("2026-11-30T09:00:00Z  ")
-    # The same view with --output: its -n kept (the review of re-test batch 1, UX-2).
-    assert out[-1] == "More: dfr logs --activity -n 2 --output (the screen output kept for some)"
+    # --output: the last command in full, its kept screen without the file's "    | ".
     assert main([str(config), "activity", "--last", "1", "--output"]) == 0
-    assert capsys.readouterr().out.splitlines()[-1] == f"{activity.OUTPUT_PREFIX}-- dsql-fallback-replicator"
+    assert capsys.readouterr().out.splitlines() == [
+        "the last command run on this host, in full", "",
+        "2026-11-30 UTC",
+        "  09:09:00  ssm-user  setup sql  exit 0 (0.1s)", "",
+        "-- dsql-fallback-replicator"]
+    assert main([str(config), "activity"]) == 0
+    assert capsys.readouterr().out.splitlines()[0] == "the 6 commands run on this host"
     assert len(log.read_text().splitlines()) == 7          # looking is not recorded
 
 
@@ -415,6 +441,27 @@ def test_a_command_with_line_breaks_keeps_to_one_line_of_the_file(tmp_path: Path
     assert activity.filtered(activity.entries(rows), since=since) == [rows]
 
 
+def test_the_details_pointer_finds_its_command_s_record_only() -> None:
+    """The details: line's --grep (output.log_pointer) names the command, anchored at a word's
+    end: run's rows that read started (systemd restarting run after a failed dfr start) are not
+    start's, and start's own row with its options is."""
+    import re
+    import shlex
+
+    from dsql_fallback_replicator.cli.output import log_pointer
+
+    rows = ["2026-12-18T03:06:13Z  ssm-user  start --force  → exit 1 · 14.0s · said: stopped at the check",
+            "    | stopped at the check: replication would not start",
+            "2026-12-18T03:06:20Z  systemd  run  → started",
+            "2026-12-18T03:06:21Z  ssm-user  status  → exit 1 · 0.4s · said: DEGRADED  replication is not running"]
+    words = shlex.split(log_pointer("start"))
+    pattern = words[words.index("--grep") + 1]
+    grep = re.compile(pattern, 0 if any(c.isupper() for c in pattern) else re.IGNORECASE)      # logs_cmd's
+    assert activity.filtered(activity.entries(rows), grep=grep) == [rows[:2]]
+    loose = re.compile("^start", re.IGNORECASE)
+    assert len(activity.filtered(activity.entries(rows), grep=loose)) == 2          # what it was: run's too
+
+
 def test_a_command_with_line_breaks_reads_back_in_bash_as_typed() -> None:
     """``$'…'`` is bash's own quoting (3.2 too, for these escapes): the words bash reads from the
     recorded text are the words typed, byte for byte."""
@@ -454,11 +501,11 @@ def test_dfr_alone_is_written_as_dfr(tmp_path: Path) -> None:
 
 
 def test_the_activity_screen_keeps_each_command_to_one_line_of_76_columns(tmp_path: Path, capsys: Any) -> None:
-    """Re-test batch 1, P-14: a record of 260 columns, and the user column as wide as each name,
-    on the screen. Each row fits 76 cells (cut with ``…``: the command keeps its first word and
-    the rest of the result its first, then the command has the room before the result), keeps
-    ``→ exit N · T``, and starts its command in one column; an old record of ``dfr`` alone shows
-    ``dfr``. ``--output`` shows them whole, the file keeps them whole."""
+    """Re-test batch 1, P-14, as G09 of the 2026-12-18 redesign has it: a record of 260 columns,
+    and the user column as wide as each name, on the screen. Each row fits 76 cells, its command
+    cut with ``...`` (ASCII, so the outcome column lines up on any terminal: walkthrough step 17),
+    and ends with one outcome word in one column; an old record of ``dfr`` alone shows ``dfr``.
+    ``--output`` shows them whole, the file keeps them whole."""
     from dsql_fallback_replicator.cli.output import cells
 
     config, log = config_file(tmp_path)
@@ -478,29 +525,35 @@ def test_the_activity_screen_keeps_each_command_to_one_line_of_76_columns(tmp_pa
     log.write_text("".join(row + "\n" for row in rows) + f"{activity.OUTPUT_PREFIX}the screen\n")
     assert main([str(config), "logs", "--activity"]) == 0
     out = capsys.readouterr().out.splitlines()
-    shown = [line for line in out if line.startswith("2026-")]
-    assert len(shown) == 5 and all(cells(line) <= 76 for line in shown), shown
-    assert all("  → exit " in line or line.endswith("  → started") for line in shown)
-    # The user padded to the widest shown (ssm-user): every command starts in column 35.
-    assert all(line[23:25] == "  " and line[33:35] == "  " and line[35] != " " for line in shown)
-    assert shown[0] == "2026-12-13 23:53:45 UTC  root      status  → exit 3 · 0.4s · error: can…"
-    assert shown[1] == "2026-12-13 23:54:00 UTC  root      config…  → exit 0 · 0.3s · changed…"
-    assert shown[2] == "2026-12-13 23:55:00 UTC  ssm-user  shell dsql --write -…  → exit 0 · 1.2s"
-    assert shown[3] == "2026-12-13 23:56:00 UTC  systemd   run  → started"
-    assert shown[4] == "2026-12-13 23:57:00 UTC  ssm-user  dfr  → exit 0 · 0.6s · next: cd ~/df…"
-    assert out[-1] == "More: dfr logs --activity --output (whole lines, and any screen output kept)"
-    assert main([str(config), "logs", "--activity", "--output"]) == 0
+    assert out == [
+        "the 5 commands run on this host", "",
+        "2026-12-13 UTC",
+        "  23:53:45  root      status                                         error",
+        "  23:54:00  root      config set --by setup-clone target.host=ap...  done",
+        '  23:55:00  ssm-user  shell dsql --write --yes -c "INSERT INTO a...  exit 0',
+        "  23:56:00  systemd   run                                            started",
+        "  23:57:00  ssm-user  dfr                                            exit 0"]
+    assert all(cells(line) <= 76 for line in out)
+    assert main([str(config), "logs", "--activity", "-n", "5", "--output"]) == 0
     whole = capsys.readouterr().out.splitlines()
-    assert f"2026-12-13 23:54:00 UTC  root  {long_set}  → exit 0 · 0.3s · changed" in "\n".join(whole)
-    assert whole[-1] == f"{activity.OUTPUT_PREFIX}the screen" and not whole[-1].startswith("More:")
+    assert whole[0] == "the 5 commands run on this host, in full"
+    # Each record whole: its command at the command column, broken at spaces only, how it ended,
+    # then what it said or the screen it kept (without the file's "    | ").
+    arn = "arn:aws:secretsmanager:us-east-1:111122223333:secret:dfr-target-AbCdEf"     # one word: alone, whole
+    assert whole[3:7] == ["  23:53:45  root      status  error (exit 3, 0.4s)",
+                          "                      error: cannot read secret", " " * 22 + arn, ""]
+    assert " ".join(line.strip() for line in whole[7:11]) == f"23:54:00  root      {long_set}"
+    assert whole[11] == "                      done (exit 0, 0.3s)"
+    assert whole[-3:] == ["  23:57:00  ssm-user  dfr  exit 0 (0.6s)", "", "the screen"]
     assert log.read_text().splitlines()[1] == rows[1]
 
 
 def test_a_cut_activity_row_keeps_what_its_result_says_first(tmp_path: Path, capsys: Any) -> None:
-    """The review of re-test batch 1: a declined prompt (exit 0) kept its ``declined`` (UX-1), a
-    user name of 33 characters takes 12 cells and pushes no command out (S3), a command whose
-    own text holds ``  → exit 0`` is shown as it is, never split there (UX-7), and the More line
-    keeps the view's -n and --grep (UX-2)."""
+    """The review of re-test batch 1, as G09 has it: a declined prompt (exit 0) reads
+    ``cancelled`` (UX-1), a user name of 33 characters takes 12 cells and pushes no command out
+    (S3), a command whose own text holds ``  → exit 0`` is shown as it is, never split there
+    (UX-7), and --grep matches the user, the command or the outcome word, never the result's
+    other words (``exit`` finds only the command that holds it)."""
     from dsql_fallback_replicator.cli.output import cells
 
     config, log = config_file(tmp_path)
@@ -512,25 +565,23 @@ def test_a_cut_activity_row_keeps_what_its_result_says_first(tmp_path: Path, cap
         "id = 1\"  → exit 1 · 0.2s · error: permission denied",
     ]
     log.write_text("".join(row + "\n" for row in rows))
+    assert main([str(config), "logs", "--activity", "-n", "3"]) == 0
+    out = capsys.readouterr().out.splitlines()
+    # The command column takes the room the widest outcome leaves: 76 cells to its end.
+    assert out[3:] == [
+        "  01:03:00  ssm-user      verify --tables ecommerce.orders         cancelled",
+        "  01:04:00  corp.exam...  rollback --apply --reason x              refused",
+        '  01:05:00  ssm-user      shell target --write -c "UPDATE t SE...  error']
+    assert cells(out[3]) == 76 and all(cells(line) <= 76 for line in out), out
     assert main([str(config), "logs", "--activity", "-n", "3", "--grep", "exit"]) == 0
-    out = capsys.readouterr().out.splitlines()
-    shown = [line for line in out if line.startswith("2026-")]
-    assert all(cells(line) <= 76 for line in shown), shown
-    assert shown[0] == "2026-12-13 01:03:00 UTC  ssm-user      verify…  → exit 0 · 9.1s · decl…"
-    assert shown[1] == "2026-12-13 01:04:00 UTC  corp.examp…  rollback…  → exit 1 · 2.0s · er…"
-    assert shown[2] == "2026-12-13 01:05:00 UTC  ssm-user  shell target --write -c \"UPDATE t SET n…"
-    assert out[-1] == "More: dfr logs --activity -n 3 --grep exit --output"
-    assert main([str(config), "logs", "--activity", "--grep", "declined"]) == 0
-    out = capsys.readouterr().out.splitlines()
-    assert out[-2] == "2026-12-13 01:03:00 UTC  ssm-user  verify…  → exit 0 · 9.1s · declined…"
-    assert out[-1] == "More: dfr logs --activity --grep declined --output"
-    from argparse import Namespace
-
-    from dsql_fallback_replicator.cli.commands import _activity_more
-
-    typed = Namespace(lines=None, since="-1h", until="2026-12-13 05:00", grep="exit [12]")
-    assert _activity_more(typed, "(x)") == ('More: dfr logs --activity --since=-1h --until "2026-12-13 05:00" '
-                                            '--grep "exit [12]" --output')
+    assert capsys.readouterr().out.splitlines() == [
+        'the 1 command matching "exit"', "", "2026-12-13 UTC",
+        '  01:05:00  ssm-user  shell target --write -c "UPDATE t SET note =...  error']
+    assert main([str(config), "logs", "--activity", "--grep", "cancelled"]) == 0
+    assert capsys.readouterr().out.splitlines()[-1] == (
+        "  01:03:00  ssm-user  verify --tables ecommerce.orders  cancelled")
+    assert main([str(config), "logs", "--activity", "--grep", "^corp"]) == 0
+    assert capsys.readouterr().out.splitlines()[-1].startswith("  01:04:00  corp.exam...  rollback")
 
 
 # ----------------------------------------------------------------------------- one line per command
@@ -845,9 +896,9 @@ FILTER_NOW = datetime(2026, 11, 30, 10, 0, tzinfo=timezone.utc)      # pinned: n
 
 @pytest.fixture
 def filtered_log(tmp_path: Path, monkeypatch: Any) -> Path:
-    from dsql_fallback_replicator.cli import commands
+    from dsql_fallback_replicator.cli import logs_cmd
 
-    monkeypatch.setattr(commands, "_utc_now", lambda: FILTER_NOW)
+    monkeypatch.setattr(logs_cmd, "_utc_now", lambda: FILTER_NOW)
     config, log = config_file(tmp_path)
     log.write_text("2026-11-29T09:45:00Z  ssm-user  check  → exit 0 · 0.5s\n"
                    "2026-11-30T08:00:00Z  ssm-user  status  → exit 0 · 0.5s\n"
@@ -858,31 +909,42 @@ def filtered_log(tmp_path: Path, monkeypatch: Any) -> Path:
 
 
 def _listed(capsys: Any) -> tuple[str, list[str]]:
-    """The header (its lines joined, the path left out) and the times of the commands listed."""
+    """Line 1 and the moments of the commands listed: each row's time on its date line's day."""
     out = capsys.readouterr().out.splitlines()
-    head = " ".join(line.strip() for line in out[:out.index(next(line for line in out if line.startswith("  (")))])
-    return head, [line[:23] for line in out if line[:4] == "2026"]
+    day, moments = "", []
+    for line in out[2:]:
+        if line.endswith(" UTC") and line[:4] == "2026":
+            day = line[:10]
+        elif line[:2] == "  " and line[4:5] == ":" and line[7:8] == ":":
+            moments.append(f"{day} {line[2:10]}")
+    return out[0], moments
 
 
 def test_since_until_and_grep_filter_the_activity_log_before_n(filtered_log: Path, capsys: Any) -> None:
     """``dfr logs --activity --since -1h`` was refused: only the journal took them. Now the same
-    forms as journalctl (resolved once against now, UTC), both ends included; -n counts after."""
+    forms as journalctl (resolved once against now, UTC), both ends included; -n counts after.
+    Line 1 says the times as moments in UTC, and the pattern in double quotes (G09)."""
     assert main([str(filtered_log), "logs", "--activity", "--since", "-1h"]) == 0
-    assert _listed(capsys) == ("Activity on this host: the last 2 of 2 commands since 09:00 UTC",
-                               ["2026-11-30 09:00:00 UTC", "2026-11-30 09:30:00 UTC"])
+    assert _listed(capsys) == ("the 2 commands since 2026-11-30 09:00 UTC",
+                               ["2026-11-30 09:00:00", "2026-11-30 09:30:00"])
     assert main([str(filtered_log), "logs", "--activity", "-S", "-1h", "-n", "1"]) == 0     # -S's -1h is its value
-    assert _listed(capsys)[1] == ["2026-11-30 09:30:00 UTC"]
+    assert _listed(capsys) == ("the last of 2 commands since 2026-11-30 09:00 UTC", ["2026-11-30 09:30:00"])
     assert main([str(filtered_log), "logs", "--activity", "--since", "yesterday", "--until", "08:00"]) == 0
-    head, rows = _listed(capsys)
-    assert rows == ["2026-11-29 09:45:00 UTC", "2026-11-30 08:00:00 UTC"] and " until 08:00 UTC" in head
-    # --grep: the command's line, its kept output too with --output; a capital makes it exact.
+    assert _listed(capsys) == ("the 2 commands since 2026-11-29 00:00 UTC until 2026-11-30 08:00 UTC",
+                               ["2026-11-29 09:45:00", "2026-11-30 08:00:00"])
+    # --grep: who, the command or the outcome word, never the kept output; a capital makes it exact.
     assert main([str(filtered_log), "logs", "--activity", "--grep", "STATUS"]) == 0
-    assert capsys.readouterr().out.startswith('no command matching STATUS in\n')
+    assert capsys.readouterr().out == 'no command matching "STATUS"\n'
     assert main([str(filtered_log), "logs", "--activity", "--grep", "status", "-n", "1"]) == 0
-    assert _listed(capsys) == ("Activity on this host: the last 1 of 2 commands matching status",
-                               ["2026-11-30 09:30:00 UTC"])
+    assert _listed(capsys) == ('the last of 2 commands matching "status"', ["2026-11-30 09:30:00"])
+    assert main([str(filtered_log), "logs", "--activity", "--grep", "error"]) == 0
+    assert _listed(capsys) == ('the 1 command matching "error"', ["2026-11-30 09:00:00"])
     assert main([str(filtered_log), "logs", "--activity", "--output", "--grep", "Teardown screen"]) == 0
-    assert _listed(capsys)[1] == ["2026-11-30 09:00:00 UTC"]
+    assert capsys.readouterr().out == 'no command matching "Teardown screen"\n'
+    assert main([str(filtered_log), "logs", "--activity", "--grep", "teardown", "--output"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        'the 1 command matching "teardown", in full', "", "2026-11-30 UTC",
+        "  09:00:00  ssm-user  teardown  error (exit 1, 0.5s)", "", "-- Teardown screen"]
 
 
 @pytest.mark.parametrize(("words", "said"), [
@@ -895,3 +957,156 @@ def test_a_filter_it_cannot_read_is_a_usage_error(filtered_log: Path, capsys: An
     assert main([str(filtered_log), "logs", "--activity", *words]) == 2
     captured = capsys.readouterr()
     assert captured.out == "" and captured.err.startswith(said), captured.err
+
+
+# --------------------------------------------------------------------------- the record's full rendering (2026-12-18)
+
+
+def test_line_1_is_recorded_before_the_error() -> None:
+    """``said``: the screen's line 1, the record line's last part before an error, plain, one
+    line, `` · `` said as ``, ``, the last call winning; masked when written."""
+    activity.reset()
+    activity.said("\x1b[32mdone:\x1b[0m clone dfr-handson-fallback is ready (10m 1s)\n  left  x")
+    assert activity.said_text() == "done: clone dfr-handson-fallback is ready (10m 1s)"
+    activity.said("READY  replication is current · verifying")
+    activity.note("running, pid 41234")
+    assert activity.result_text(1, 0.4, "the target does not answer") == (
+        "exit 1 · 0.4s · running, pid 41234 · said: READY  replication is current, verifying · error: the target "
+        "does not answer")
+    assert activity.said_text() is None                       # taken by the one line
+    activity.said("error: password=hunter2 refused")
+    assert "hunter2" not in activity.result_text(1, 0.1)
+    # An error's own line 1 is its error part: said once; another lead stays.
+    what = "the target does not answer"
+    activity.said(f"error: {what}")
+    assert activity.result_text(1, 0.1, what) == f"exit 1 · 0.1s · error: {what}"
+    activity.said(f"refused: {what}")
+    assert f" · said: refused: {what} · error: " in activity.result_text(1, 0.1, what)
+    activity.said("x" * 300)
+    assert len(activity.said_text() or "") == activity.SAID_MAX
+    activity.reset()
+    assert activity.said_text() is None
+
+
+def test_keep_and_show_put_the_full_rendering_in_the_record_only() -> None:
+    """``keep``: into the record only, at its place; ``show``: the screen out, the full rendering
+    kept in its place; ``full=""``: nothing kept (the details: line); the Tee's ``shown_only``
+    writes past the record."""
+    import sys
+
+    activity.reset()
+    screen = io.StringIO()
+    saved = sys.stdout
+    sys.stdout = screen
+    capture = activity.Capture()
+    capture.start()
+    try:
+        assert activity.capturing()
+        print("line 1")
+        activity.keep("  ✓ config  fine (the full rendering only)")
+        activity.show(sys.stdout, "short\n", full="full\nrendering\n")
+        activity.show(sys.stdout, "details: dfr logs --activity -n 1 --output\n", full="")
+        sys.stdout.shown_only("quoted \"y\"\n")  # type: ignore[attr-defined]
+        assert sys.stdout.screen_only is not None  # type: ignore[attr-defined]
+    finally:
+        kept = capture.stop()
+        sys.stdout = saved
+    assert not activity.capturing()
+    assert screen.getvalue() == "line 1\nshort\ndetails: dfr logs --activity -n 1 --output\nquoted \"y\"\n"
+    assert kept == "line 1\n  ✓ config  fine (the full rendering only)\nfull\nrendering\n"
+    # Without a capture (a library caller, a test): the screen as written, the rest waits for main.
+    other = io.StringIO()
+    activity.show(other, "short\n", full="full\n")
+    activity.keep("more")
+    assert other.getvalue() == "short\n" and activity.kept_text() == "full\nmore\n" and activity.kept_text() == ""
+
+
+def test_what_keep_adds_counts_toward_the_cap_with_the_screen(monkeypatch: Any) -> None:
+    """The record's share of one command stays capped (``MAX_OUTPUT`` twice, as the streams keep):
+    keep's text and the screen's count together, without adding every part up again."""
+    import sys
+
+    monkeypatch.setattr(activity, "MAX_OUTPUT", 10)
+    saved = sys.stdout
+    sys.stdout = io.StringIO()
+    capture = activity.Capture()
+    capture.start()
+    try:
+        print("x" * 12)                 # the screen: 13 of the 20 kept
+        activity.keep("y" * 6)          # 19: still under the cap
+        activity.keep("z")              # 26 with the line above: past it, not kept
+    finally:
+        kept = capture.stop()
+        sys.stdout = saved
+    assert kept == "x" * 12 + "\n" + "y" * 6 + "\n"
+
+
+def test_a_details_line_points_to_the_record_only_when_it_holds_it(tmp_path: Path, monkeypatch: Any) -> None:
+    import sys
+
+    from dsql_fallback_replicator.cli.output import details_lines, say_details
+
+    settings = activity.Settings(path=str(tmp_path / "activity.log"))
+    assert not activity.holds_detail(settings)                 # no capture: a view, a library caller
+    saved = sys.stdout
+    sys.stdout = io.StringIO()
+    capture = activity.Capture()
+    capture.start()
+    try:
+        assert activity.holds_detail(settings)
+        assert not activity.holds_detail(activity.Settings(path=str(tmp_path / "activity.log"), verbose=False))
+        assert not activity.holds_detail(activity.Settings(path=str(tmp_path / "no" / "activity.log")))
+        assert not activity.holds_detail(activity.Settings(path=None))
+        monkeypatch.setenv(activity.OFF_ENV, "off")
+        assert not activity.holds_detail(settings)
+        monkeypatch.delenv(activity.OFF_ENV)
+        monkeypatch.setattr(activity, "current", settings)
+        assert details_lines() == ["", "details: dfr logs --activity -n 1 --output"]
+        # Anchored at a word's end: run's "started" rows are not start's (activity.filtered).
+        assert details_lines("start") == ["", "details: dfr logs --activity --grep '^start\\b' -n 1 --output"]
+        assert details_lines("verify", anchored=False)[1] == "details: dfr logs --activity --grep verify -n 1 --output"
+        assert say_details(sys.stdout)
+    finally:
+        kept = capture.stop()
+        screen = sys.stdout.getvalue()  # type: ignore[attr-defined]
+        sys.stdout = saved
+    assert screen == "\ndetails: dfr logs --activity -n 1 --output\n" and kept == ""     # the terminal's only
+
+
+def test_a_watch_stopped_after_a_look_keeps_its_verdict_as_the_row_s_outcome(tmp_path: Path, monkeypatch: Any,
+                                                                             capsys: Any) -> None:
+    """A status --watch ends only with Ctrl-C (walkthrough 18, G09: ``03:10:37  status --watch
+    DEGRADED``). Its stop replaced the last look's verdict as line 1, so every watch the user
+    ended was a red ``stopped`` row, and ``--grep stopped`` listed it as a failure. The verdict
+    stays line 1 and the stop is a note; before any look the stop is line 1, as before."""
+    from datetime import timedelta
+
+    from dsql_fallback_replicator.cli import logs_cmd, prompt
+    from dsql_fallback_replicator.cli.output import status_line
+
+    monkeypatch.setattr(logs_cmd, "_utc_now", lambda: FILTER_NOW)
+    activity.reset()
+    prompt.reset()
+    status_line("DEGRADED", "5 tables differ from DSQL")
+    prompt.say_watch_stopped(io.StringIO(), replication_on=True)
+    result = activity.result_text(1, 300.0)
+    assert result == "exit 1 · 5m · stopped (Ctrl-C): replication goes on · said: DEGRADED  5 tables differ from DSQL"
+    row = activity.line(["status", "--watch"], result=result, now=FILTER_NOW - timedelta(minutes=10), user="ssm-user")
+    entry = activity.view_line(row)
+    assert entry is not None and entry.outcome == "DEGRADED"
+    assert entry.notes == ("stopped (Ctrl-C): replication goes on",)
+    config, log = config_file(tmp_path)
+    log.write_text(row + "\n")
+    assert main([str(config), "logs", "--activity"]) == 0
+    assert capsys.readouterr().out.splitlines()[-1] == "  09:50:00  ssm-user  status --watch  DEGRADED"
+    assert main([str(config), "logs", "--activity", "--grep", "stopped"]) == 0
+    assert capsys.readouterr().out == 'no command matching "stopped"\n'
+    # Stopped before its first look: the stop is how it ended.
+    prompt.reset()
+    activity.reset()
+    prompt.say_watch_stopped(io.StringIO(), replication_on=False)
+    alone = activity.view_line(activity.line(["status", "--watch"], result=activity.result_text(130, 2.0),
+                                             now=FILTER_NOW, user="ssm-user"))
+    assert alone is not None and alone.outcome == "stopped" and alone.said == "stopped (Ctrl-C): nothing changed"
+    prompt.reset()
+    activity.reset()

@@ -37,7 +37,7 @@ from dsql_fallback_replicator.exit_codes import ExitCode
 from .runnable_checks import rendered_problems
 from .setup_harness import CLUSTER, INSTANCE, KINESIS, SERVICE_CONFIG, clone_config, not_found
 from .test_setup_forms import ACCOUNT, ROLE, STREAM, cli_problems, deletes, flat, pastes, run
-from .test_teardown import CONFIG, Host, drop_words, teardown
+from .test_teardown import CONFIG, Host, _a_fresh_record, drop_words, kept, teardown  # noqa: F401
 
 EXISTING = "reporting-db"
 ENDPOINT = "reporting-db.cluster-c1a2b3c4d5e6.ap-northeast-2.rds.amazonaws.com"
@@ -192,9 +192,9 @@ def test_a_bound_rule_is_revoked_by_its_id_only_after_the_word(tmp_path: Path) -
     assert deletes(ran) == [] and revokes(ran) == []
     assert ran.out.startswith("dfr-teardown.sh: the fallback of exampleclusterid0123456789 into\nreporting-db "
                               "(ap-northeast-2); host part done\n2026-12-04 09:12 UTC by ssm-user\n")
-    assert (f"would revoke: ingress rule {RULE} on {DB_GROUP}\n  (tcp 3306 from {HOST_GROUP})\n") in ran.out
-    assert ("stays (not touched): the database reporting-db and its data, the DSQL\n"
-            "  cluster, the host") in ran.out
+    # A row of the preview, by its id, its group, port and source (G11-05).
+    assert (f"  ingress rule     {RULE} on {DB_GROUP}\n                   (tcp 3306 from {HOST_GROUP})\n"
+            "  stays            the database reporting-db and its data, the DSQL cluster\n") in ran.out
     pastes(ran)
     ran = run(script(), tmp_path / "go", [rule_is(facts()), *EXISTING_ACCOUNT], env={"TEARDOWN": "yes"})
     assert ran.code == 0, ran.err
@@ -202,9 +202,10 @@ def test_a_bound_rule_is_revoked_by_its_id_only_after_the_word(tmp_path: Path) -
                             f"{RULE} --region ap-northeast-2"]
     assert f"✓ the ingress rule {RULE} on {DB_GROUP} revoked" in ran.out
     assert not [c for c in ran.calls if NEVER.search(c) and "parameter-group" not in c]
-    assert "teardown done:" in flat(ran.out) and "the database reporting-db and its data" in flat(ran.out)
-    # The revoke counted apart from the deletes (F-UX-23).
-    assert "teardown done: 6 deleted, 2 not there, the access revoked; stays (not touched):" in flat(ran.out)
+    # The revoke counted apart from the deletes (F-UX-23); nothing is left to you.
+    assert ("this run: 6 of 6 deleted (6 calls), the access revoked; never there: the CloudFormation stack "
+            "dfr-setup-c3611d53, the parameter group dfr-c3611d53") in flat(ran.out)
+    assert ran.out.endswith("dfr-c3611d53\n\ndone: the fallback is taken down\n")
     pastes(ran)
     assert cli_problems(ran.calls) == []
 
@@ -220,9 +221,10 @@ def test_a_rule_that_is_not_bound_is_kept_and_never_revoked(tmp_path: Path, brok
     assert revokes(ran) == [] and ran.code == 0, ran.out + ran.err
     said = flat(ran.out + ran.err)
     assert f"! rule {RULE} on {DB_GROUP} is not the rule the access script recorded: kept" in said
-    assert "1 kept (above)" in said and "the access revoked" not in said and "stopped short" not in said
-    assert (f"then: [reporting-db's owner] revoke each rule kept above that nothing uses ({RULE}): dfr revokes only"
-            " the rule it recorded") in said
+    assert re.search(r"\nthis run: (\d+) of \1 deleted \(\d+ calls\), 1 kept; never there: ", ran.out), ran.out
+    assert "the access revoked" not in said and "stopped short" not in said
+    # Its owner's now: a left row (G11-09).
+    assert ran.out.endswith(f"done: the fallback is taken down\n  left  ingress rule {RULE} (not the one dfr recorded)\n")
 
 
 def test_other_rules_of_dfr_s_are_kept_and_named_for_the_owner(tmp_path: Path) -> None:
@@ -237,9 +239,11 @@ def test_other_rules_of_dfr_s_are_kept_and_named_for_the_owner(tmp_path: Path) -
     # The bound one only; the kept ones are an outcome, counted and named for the owner (F-UX-23).
     assert revokes(ran) == [f"ec2 revoke-security-group-ingress --group-id {DB_GROUP} --security-group-rule-ids "
                             f"{RULE} --region ap-northeast-2"] and ran.code == 0
-    assert "the access revoked, 2 kept (above)" in said and "stopped short" not in said
-    assert ("then: [reporting-db's owner] revoke each rule kept above that nothing uses (sgr-0aaaa1111bbbb2222, "
-            "sgr-0cccc3333dddd4444): dfr revokes only the rule it recorded") in said
+    assert "this run: 6 of 6 deleted (6 calls), 2 kept, the access revoked; never there: " in said
+    assert "stopped short" not in said
+    assert ran.out.endswith("done: the fallback is taken down\n"
+                            "  left  ingress rule sgr-0aaaa1111bbbb2222 (not the one dfr recorded)\n"
+                            "  left  ingress rule sgr-0cccc3333dddd4444 (not the one dfr recorded)\n")
     query = next(c for c in ran.calls if f"Values={DB_GROUP}" in c)
     assert f"Description=='dsql-fallback-replicator {H8}' && !Tags" in query
 
@@ -267,7 +271,7 @@ def test_something_newer_than_the_record_stops_the_revoke_too(tmp_path: Path) ->
     newer = "*CreationTimestamp*) echo 2026-12-05T01:00:00+00:00;;"
     ran = run(script(), tmp_path, [newer, rule_is(facts()), *EXISTING_ACCOUNT], env={"TEARDOWN": "yes"})
     assert ran.code == 1 and revokes(ran) == [] and deletes(ran) == []
-    assert "teardown not done: another preparation uses these names" in flat(ran.err)
+    assert "\n\nrefused: another preparation uses these names\n  ! kept: " in ran.out
 
 
 def test_a_fixed_value_changed_by_hand_stops_before_any_call(tmp_path: Path) -> None:
@@ -341,17 +345,33 @@ def test_the_preview_takes_the_replicator_off_the_database_and_keeps_all_of_it(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recorded: None) -> None:
     code, out, _ = teardown(tmp_path, existing_host(), cfg=existing_config(), monkeypatch=monkeypatch)
     assert code == ExitCode.CONFIG_ERROR
-    said = " ".join(out.split())
-    assert said.startswith("dry run: nothing changed; teardown would take the replicator off reporting-db on this "
-                           "host now: save the final "
+    # G11-02's existing-database form: its own subject in the same skeleton, the triggers created
+    # again before the drop, and all of the database under stays.
+    assert out == ("dry run: nothing changed (no terminal to ask in)\n"
+                   "  stop    replication, and keep it off at boot\n"
+                   "  create  the 2 saved triggers again, as their definers\n"
+                   "  drop    _dfr_meta on reporting-db\n"
+                   "  drop    the DSQL canary\n"
+                   "  stays   the database reporting-db and its data, the DSQL cluster\n"
+                   "  stays   the accounts made for dfr on reporting-db\n"
+                   "\n"
+                   "next: [host] take the host part down:\n"
+                   "    dfr teardown --yes\n"), out
+    assert "clone" not in out and rendered_problems(out, strict_width=True, tolerate=()) == []
+    # The plan of both parts: the record's (G11-02's code_changes: 'in AWS, after:' moves there).
+    said = " ".join(kept().split())
+    assert said.startswith("teardown would take the replicator off reporting-db on this host now: save the final "
                            "status and trust report, stop and disable run, create the 2 saved triggers again as "
-                           "their definers, drop _dfr_meta and the DSQL canary")
+                           "their definers, drop _dfr_meta and the DSQL canary"), said
     assert ("in AWS, after: the CDC and Kinesis streams, the CDC role, the host's policies, the ingress rule dfr "
             "added on reporting-db's security groups (ap-northeast-2, account 111122223333)") in said
     assert ("stays: the database reporting-db and its data, the DSQL cluster, this host, "
             "the accounts made for dfr on reporting-db (dfr setup sql)") in said
-    assert "clone" not in said.replace("--delete-clone", "")
-    assert rendered_problems(out, strict_width=True, tolerate=()) == []
+    assert "clone" not in said
+    # In a terminal: the header names the database.
+    code, out, _ = teardown(tmp_path / "asked", existing_host(), typed="\n", cfg=existing_config(),
+                            monkeypatch=monkeypatch)
+    assert code == 0 and out.startswith("would take the replicator off reporting-db (cannot be undone):\n"), out
 
 
 def test_the_host_part_creates_the_triggers_again_then_drops_meta_and_records_the_rule(
@@ -364,30 +384,36 @@ def test_the_host_part_creates_the_triggers_again_then_drops_meta_and_records_th
     drop = next(w for w in host.words() if teardown_cmd.MODULE in w and "drop" in w)
     # Its saved triggers go back as their definers: never --force, which drops them (re-test P-27).
     assert drop_words(drop) == ["drop", CONFIG, "--restore-triggers"] and "--force" not in drop
+    record_text = kept()
     assert ("  ✓ 1 saved trigger created again as its definer (app.orders_audit)\n"
             "  · app.orders_mail is on app.orders already, not as dfr saved it: taken as\n"
             "    reporting-db's owner's\n"
-            "  ✓ _dfr_meta dropped\n") in out
+            "  ✓ _dfr_meta dropped\n") in record_text
     record = teardown_cmd.read_record(tmp_path)
     assert record is not None and record.existing == EXISTING and record.clone is None and record.original is None
     assert (record.access_rule, record.access_group, record.access_source, record.access_port, record.port) == (
         RULE, DB_GROUP, HOST_GROUP, 3306, 3306)
     assert not host_state.existing_init_path(tmp_path, CONFIG).exists()
-    # The accounts stay: their owner's statements, printed, after the AWS part and before More:.
-    # then: right after the AWS part's block (no blank line), its statements for an SQL client (F-UX-18).
-    assert ("    cd ~/dfr-setup && ./dfr-run teardown\n"
-            "then: [reporting-db's owner] the replicator's accounts on reporting-db stay;\n"
+    # The accounts stay: a ! row on the end, their owner's statements in the record (an SQL client's,
+    # printed, not run; F-UX-18), which details: points at when the record holds them.
+    assert out == ("done: the host part is taken down\n"
+                   "  ! the replicator's accounts on reporting-db stay, for its owner to drop\n"
+                   "\n"
+                   "next: [admin shell] delete the AWS resources:\n"
+                   "    cd ~/dfr-setup && ./dfr-run teardown\n"), out
+    assert ("then: [reporting-db's owner] the replicator's accounts on reporting-db stay;\n"
             "once nothing else uses them, its owner drops them in an SQL client with\n"
             "these statements (printed, not run):\n"
-            "    DROP USER '<the user in secret dfr-run>'@'%';\n\nMore:") in out
-    assert out.index("./dfr-run teardown") < out.index("DROP USER")
-    # The owner fills in the user's name: the one placeholder, on purpose.
-    assert [p for p in rendered_problems(out, strict_width=True, tolerate=())
-            if "<the user in secret dfr-run> to fill in" not in p] == []
-    # A second run says it again, with the statements.
+            "    DROP USER '<the user in secret dfr-run>'@'%';\n") in record_text
+    assert rendered_problems(out, strict_width=True, tolerate=()) == []
+    # A second run says it again, the statements in its record too.
     again = Host(active=False)
+    monkeypatch.setattr(teardown_cmd.activity, "holds_detail", lambda settings=None: True)
     code, out, _ = teardown(tmp_path, again, typed="teardown\n", cfg=existing_config(), monkeypatch=monkeypatch)
-    assert code == 0 and again.calls == [] and "DROP USER '<the user in secret dfr-run>'@'%';" in out
+    assert code == 0 and again.calls == [] and "DROP USER '<the user in secret dfr-run>'@'%';" in kept()
+    assert out.startswith("nothing to do: the host part is already taken down\n"
+                          "  ! the replicator's accounts on reporting-db stay, for its owner to drop\n"), out
+    assert out.endswith("\n\ndetails: dfr logs --activity -n 1 --output\n"), out
 
 
 def test_without_meta_there_is_nothing_to_drop_on_the_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -407,7 +433,8 @@ def test_without_meta_there_is_nothing_to_drop_on_the_database(tmp_path: Path, m
     monkeypatch.setattr(Host, "__call__", lambda self, argv, **kwargs: runner(argv, **kwargs))
     code, out, _ = teardown(tmp_path, host, yes=True, cfg=existing_config(), monkeypatch=monkeypatch)
     assert code == 0, out
-    assert "  · no _dfr_meta on reporting-db: nothing to drop\n" in out
+    assert "  · no _dfr_meta on reporting-db: nothing to drop\n" in kept()
+    assert out.startswith("done: the host part is taken down\n"), out
 
 
 def test_triggers_it_could_not_create_stop_it_with_their_file_and_no_force(
@@ -417,16 +444,26 @@ def test_triggers_it_could_not_create_stop_it_with_their_file_and_no_force(
     host.drop_document = {"refused": {"pending": ["app.orders_mail"], "frozen": False, "file": file,
                                       "existing": EXISTING, "reasons": {
                                           "app.orders_mail": "Access denied; you need the SET_USER_ID privilege"}}}
-    code, out, _ = teardown(tmp_path, host, yes=True, cfg=existing_config(), monkeypatch=monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    file = "pending-triggers-config.sql"             # as short as the state directory's, on the host
+    host.drop_document["refused"]["file"] = file
+    code, out, _ = teardown(tmp_path / "state", host, yes=True, cfg=existing_config(), monkeypatch=monkeypatch)
     assert code == 1
-    said = " ".join(out.split())
+    # The section 6 form: the file once, in a ! row (F-UX-19: one number); the reasons, the record's.
+    assert out == ("stopped at the drop: 1 saved trigger could not be created as its definer\n"
+                   "  done   the final reports are saved, replication is off\n"
+                   "  to do  drop _dfr_meta and the DSQL canary\n"
+                   f"  ! its statement is in {file}\n"
+                   "\n"
+                   "next: [host] once reporting-db's owner has created it, run it again:\n"
+                   "    dfr teardown\n"), out
+    said = " ".join(kept().split())
     assert (f"✗ _dfr_meta not dropped: 1 saved trigger could not be created as its definer (app.orders_mail); "
             f"its statement is in {file}") in said
     assert "app.orders_mail: Access denied; you need the SET_USER_ID privilege" in said
-    # The file once, in the headline: one number (F-UX-19).
-    assert ("next: reporting-db's owner creates it as that account from that file, then take the host part down"
-            " again: dfr teardown") in said and said.count(file) == 1
-    assert "--force" not in out and "admin state drop" not in out and teardown_cmd.read_record(tmp_path) is None
+    assert "--force" not in out and "admin state drop" not in out
+    assert teardown_cmd.read_record(tmp_path / "state") is None
+    assert rendered_problems(out, strict_width=True, tolerate=()) == []
 
 
 def test_the_drop_child_s_flags_are_parsed_as_flags() -> None:

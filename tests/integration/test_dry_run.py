@@ -116,6 +116,18 @@ def test_shadow_converts_and_judges_without_writing(target: DbTarget) -> None:
         assert sum(orders["failed"].values()) == 1
         assert result["unparseable"] == 1 and result["unmapped"] == {"other.table": 1}
         assert all("not a number" not in json.dumps(s) for s in result["failure_samples"])
+        # The default screen: a row each and one next:, the first blocker's help (the 2026-12-18
+        # redesign); the notes that cite the guide and point to --verbose are the full rendering's.
+        out = io.StringIO()
+        run_shadow(cfg, services(target, schema, kinesis), seconds=20, records=1000, out=out)
+        lines = out.getvalue().splitlines()
+        rows = [line for line in lines if line.startswith(("  ✗ ", "  ! "))]
+        assert rows[0].startswith(f"  ✗ 1 record did not convert in {schema}.orders ("), lines   # its code's count
+        assert rows[1:] == ["  ✗ 1 record is not a CDC record run can read",
+                            "  ! records of 1 table the DSQL catalog cache does not know (other.table 1)"], lines
+        assert lines[-2:] == ["next: [host] read what to do:", "    dfr help conversion_failed"]
+        assert "runbook" not in out.getvalue() and "--verbose" not in out.getvalue()
+        assert snapshot() == before
         out = io.StringIO()
         run_shadow(cfg, services(target, schema, kinesis), seconds=20, records=2, out=out)
         text = " ".join(out.getvalue().split())
@@ -136,8 +148,10 @@ def test_nothing_new_to_read_passes_with_a_look_and_says_to_start(target: DbTarg
         text = out.getvalue()
         assert code == ExitCode.OK, text
         assert text.startswith("dry run passed: 1 item needs a look;\n0 records from 1 shard in "), text
-        assert "[no_records]" in text and "    dfr run --dry-run --duration 2m" in text
-        assert "next: start run:\n    dfr start\n" in text
+        # No [code] on the default screen (the 2026-12-18 redesign); the next: tagged.
+        assert "[no_records]" not in text and "  ! CDC records  no CDC record was read" in text
+        assert "    dfr run --dry-run --duration 2m" in text
+        assert text.endswith("\nnext: [host] start run:\n    dfr start\n"), text
     finally:
         drop(target, schema)
 

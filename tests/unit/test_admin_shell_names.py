@@ -68,12 +68,15 @@ RENAMED: dict[str, dict[str, tuple[str, ...]]] = {
     "clone rds": {"L": ("LATEST_EPOCH",)},
     "teardown": {"DONE_S": ("DONE_EPOCH",), "MAY": ("UNDATED",), "OC": ("TIME_AND_TAG",),
                  "CT": ("CLONE_CREATED", "CREATED"), "OF": ("FALLBACK_OF",), "KT": ("KINESIS_CREATED",),
-                 "W": ("TIME_NOTE",), "K": ("DATED",), "A": ("REASON",), "U": ("USES",), "t": ("SAID",)},
+                 "W": ("TIME_NOTE",), "K": ("DATED",), "A": ("REASON",), "U": ("USES",),
+                 # SAID went with the 2026-12-18 end (G11: the typed answer is ask_word's ANSWER).
+                 "t": ()},
 }
-# The helpers' and the forms' functions' own variables since batch E (each declared local).
+# The helpers' and the forms' functions' own variables since batch E (each declared local); the
+# 2026-12-18 end (G04) has no before (wait_for's WHERE) and no fail (end's old verdict) any more.
 LOCALS = ("parts", "left", "unit", "size", "code", "line", "pad", "more", "word", "filled", "words", "text",
           "label", "took", "color", "count", "name", "minutes", "wanted", "raw", "state", "tries", "began",
-          "before", "said", "fail", "temp", "shown", "policy", "digits", "whole")
+          "said", "temp", "shown", "policy", "digits", "whole")
 # What the pieces pass each other (the tools to a script, a block to the tools, a person before
 # ./dfr-run), and the helpers' globals a script sets for end and live (EMPTIED): never a new name.
 PROTOCOL = ("DFR_TTY", "DFR_COLOR", "DFR_RUN", "DFR_TOOLS_ONLY", "VERBOSE", "NO_COLOR", "TERM", "TEARDOWN",
@@ -336,20 +339,35 @@ def test_batch_f_s_new_names_are_no_value_protocol_name_or_the_shell_s() -> None
 # with a value that shows if it leaks in: AGAIN='teardown --yes' made a failed clone's run line
 # skip the teardown's typed word, KEEP put a command before ./dfr-run, VERDICT=1 hid the verdict
 # and its run line, STOPPED=1 said Ctrl-C.
+# The 2026-12-18 end's own (G04): LEAD, end's line 1 a script chose; CAUSE, why a step stopped;
+# KIND, DONE_KINDS and STEP_KINDS, the rows done and to do; LIVE_TEXT, the step's live line;
+# GOES_ON and GOING, what AWS goes on doing; WAITING, a stop that is a wait; ASKING=1, nothing
+# can have changed (a Ctrl-C at the question is a cancel); DONE and TODO, a script's own done and
+# to do rows (the teardown's, G11-07); MILESTONE, a line kept above the stop (G05); LOOK, the stop's
+# ! row a script chose (the teardown's clone without its protection, G11-07); ABOUT, the live line's
+# estimate.
 EMPTIED = {"NEXT": "x-dfr-probe next", "KEEP": "echo INJECTED;", "AGAIN": "teardown --yes",
-           "OTHER_WAY": "x-dfr-probe other way", "VERDICT": "1", "STOPPED": "1", "LIVE": "1"}
-EMPTYING = "NEXT='' KEEP=() AGAIN='' OTHER_WAY='' VERDICT='' STOPPED='' LIVE="
+           "OTHER_WAY": "x-dfr-probe other way", "VERDICT": "1", "STOPPED": "1", "LIVE": "1",
+           "LEAD": "x-dfr-probe lead", "CAUSE": "x-dfr-probe cause", "KIND": "x-dfr-probe kind",
+           "LIVE_TEXT": "x-dfr-probe live", "GOES_ON": "x-dfr-probe goes on", "GOING": "x-dfr-probe going",
+           "WAITING": "1", "DONE_KINDS": "x-dfr-probe done", "STEP_KINDS": "x-dfr-probe kinds", "ASKING": "1",
+           "DONE": "x-dfr-probe done row", "TODO": "x-dfr-probe to do", "MILESTONE": "1",
+           "LOOK": "x-dfr-probe look", "ABOUT": "7"}
+EMPTYING = ("NEXT='' KEEP=() AGAIN='' OTHER_WAY='' VERDICT='' STOPPED='' LEAD='' CAUSE='' KIND='' LIVE_TEXT=''"
+            " GOES_ON='' GOING='' WAITING='' DONE_KINDS='' STEP_KINDS='' ASKING='' DONE='' TODO='' MILESTONE=''"
+            " LOOK='' ABOUT=0 RUN_START=$SECONDS LIVE=")
 
 
 @pytest.mark.parametrize("key", sorted(FORMS))
 def test_the_helpers_empty_what_end_and_live_read_before_anything_runs(key: str) -> None:
-    """The line is the helpers' second, after DFR_TTY's and before any function (main, the
-    whole body, aside), trap or step: before it only the values are set."""
+    """The line is the helpers' third, after SCREEN's and DFR_TTY's and before any function (main,
+    the whole body, aside), trap or step: before it only the values are set."""
     script = FORMS[key]
     assert script.count(EMPTYING) == 1 and set(EMPTIED) <= set(IDENT.findall(EMPTYING))
     lines = script.split("\n")
     at = lines.index(EMPTYING)
-    assert lines[at - 1].startswith("DFR_TTY=1; ") and lines[at - 2] == "exec 3>&2", key
+    assert lines[at - 1].startswith("DFR_TTY=1; ") and lines[at - 2].startswith("SCREEN=; "), key
+    assert lines[at - 3] == "exec 3>&2", key
     before = [line for line in lines[:at] if line != "main() {"]
     assert not any(FUNCTION.match(line) or line.startswith("trap ") for line in before), key
 
@@ -381,7 +399,12 @@ def test_a_failure_s_verdict_and_run_line_ignore_what_the_person_s_shell_exporte
     every = (f"*) {refused()};;",)
     plain = run_script(script, tmp_path / "plain", every, defaults=(), name=f"dfr-{form}.sh")
     assert plain.code != 0 and f"    cd ~/dfr-setup && ./dfr-run {form}\n" in plain.err, plain.err
-    assert re.match(r"\S.* not (done|ready): stopped (before|at) ", plain.err.rsplit("\n\n", 1)[1]), plain.err
+    # The 2026-12-18 end: line 1 says where it stopped, then next: with the run line (G04); a
+    # script that checks the shell's account first cannot tell, refused there (no rows).
+    sections = plain.err.rstrip("\n").split("\n\n")
+    assert sections[-1].startswith("next: [admin shell] "), plain.err
+    assert re.match(r"(stopped (before|at) [^:\n]+: AWS refused a call|cannot tell: AWS refused the account check)"
+                    r" \(AccessDenied\)", sections[-2]), plain.err
     # And WHAT, which get names when AWS fails, in batch F's forms: the existing-mode teardown said
     # "could not ask AWS about" a person's exported WHAT (F-11). The clone-mode teardown's helper
     # reads it too; that form stays byte for byte (test_clone_mode_unchanged.py).
@@ -555,8 +578,11 @@ TOOLS_LOCALS = ("text", "lead", "word", "line", "count", "glyph", "next", "headl
                 "value", "color", "by_you", "answer", "summary", "cut", "esc", "off", "script", "fetcher", "pattern",
                 "stamp", "code")
 # What dfr-run sets in upper case: the commands' lines, and the prefixes and the export it hands
-# dfr-fetch and the script (STYLE rule 45: so ${!key-} reads a value's name only).
-RUN_SETS = {"BLOCK", "DFR_RUN", "DFR_COLOR", "AWS_DEFAULT_OUTPUT", "LC_ALL", "TEARDOWN", "IFS"}
+# dfr-fetch and the script (STYLE rule 45: so ${!key-} reads a value's name only); since tools 6
+# (G04) also what it hands a script with the asks mark: its tools, name, log, the person's own
+# values, --yes, --local, and DFR_SCREEN=1 (fd 5 is the screen).
+RUN_SETS = {"BLOCK", "DFR_RUN", "DFR_COLOR", "AWS_DEFAULT_OUTPUT", "LC_ALL", "TEARDOWN", "IFS", "DFR_TOOLS",
+            "DFR_NAME", "DFR_LOG", "DFR_OWN", "DFR_YES", "DFR_LOCAL", "DFR_SCREEN"}
 
 
 def _tool_texts() -> dict[str, str]:
@@ -679,9 +705,9 @@ def test_the_renamed_names_are_gone_from_the_tools() -> None:
 
 def test_dfr_run_assigns_no_uppercase_variable_but_block() -> None:
     """dfr-run's own variables are lowercase: in upper case it sets only BLOCK (the commands' lines)
-    and what it hands on (DFR_RUN=1 to dfr-fetch; DFR_COLOR, AWS_DEFAULT_OUTPUT and the exported
-    TEARDOWN to the script; LC_ALL=C to sed; IFS= to read), so its ${!key-} reads nothing of its
-    own: a value's name only."""
+    and what it hands on (DFR_RUN=1 to dfr-fetch; DFR_COLOR, AWS_DEFAULT_OUTPUT, the exported
+    TEARDOWN and tools 6's DFR_ names to the script; LC_ALL=C to sed; IFS= to read), so its
+    ${!key-} reads nothing of its own: a value's name only."""
     assigned = _assigned(_code(setup_cmd.run_script()))
     assert {name for name in assigned if not name.islower()} == RUN_SETS
 

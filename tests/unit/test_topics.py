@@ -102,6 +102,35 @@ def test_a_code_prints_its_rows_with_the_tables_header(docs: dict[str, topics.Do
     assert lines[-1] == 'More: dfr help "Why run does not start"'
 
 
+def test_a_code_with_a_paragraph_prints_the_paragraph(docs: dict[str, topics.Document],
+                                                      capsys: pytest.CaptureFixture[str]) -> None:
+    """Canonical 4 of the 2026-12-18 redesign: a screen's ``dfr help verify_mismatch`` gives what
+    to do, the runbook's paragraph the code opens (``**`verify_mismatch`** (DEGRADED): …``), not
+    the table rows that point to it; a code with no paragraph (no_clone) still shows its rows."""
+    found = topics.resolve("verify_mismatch", docs)
+    assert found is not None and found.code == "verify_mismatch" and found.paragraph is not None
+    # The runbook's own lines, from the paragraph the code opens: whatever the runbook says in it
+    # (its wording is the runbook's to change), under the title of the section it is in.
+    document, section, paragraph = found.paragraph
+    within, start, end = topics.paragraphs(docs[topics.RUNBOOK])["verify_mismatch"]
+    assert document.file == topics.RUNBOOK and within == section and paragraph == tuple(document.lines[start:end])
+    lines = topics.paragraph_text(found).splitlines()
+    assert lines[:3] == [f"runbook, {section.title}", f"({DOCS / topics.RUNBOOK})", ""] and lines[3:] == list(paragraph)
+    # Opened by the code: ``**`verify_mismatch`** (DEGRADED): …``.
+    assert re.match(r"(?:\*\*)?`verify_mismatch`(?:\*\*)? \(DEGRADED\)", lines[3]), lines[3]
+    # The paragraph only: it ends before the next code's paragraph, a table or a heading.
+    assert not any(line.startswith(("#", "|", "**`verify_")) for line in lines[4:]) and lines[-1].strip()
+    # The section the code table's row links to.
+    [row] = [row for _, rows in topics.tables(docs[topics.RUNBOOK]) for row in rows[2:]
+             if row.split(" | ")[0].strip("| ") == "`verify_mismatch`"]
+    anchor = re.sub(r"[^\w\- ]", "", section.title.lower()).replace(" ", "-")      # GitHub's anchor
+    assert f"(#{anchor})" in row, (row, section.title)
+    assert topics.resolve("no_clone", docs).paragraph is None  # type: ignore[union-attr]
+    with pytest.raises(SystemExit) as stop:
+        main(["help", "verify_mismatch"])
+    assert stop.value.code == 0 and capsys.readouterr().out == topics.paragraph_text(found)
+
+
 def test_the_codes_are_the_first_column_of_the_runbooks_code_tables(docs: dict[str, topics.Document]) -> None:
     codes = topics.codes(docs[topics.RUNBOOK])
     assert {"no_clone", "kinesis_unreachable", "kinesis_missing", "aws_missing"} <= codes

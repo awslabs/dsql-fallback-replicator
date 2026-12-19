@@ -38,9 +38,9 @@ from typing import TYPE_CHECKING, Optional, Sequence
 from .. import __version__
 from ..errors import ReplicatorError
 from ..exit_codes import ExitCode
-from ..runnable import aws, config_set, dfr, rebuild_after_stream_replaced_commands, run_command
+from ..runnable import Command, aws, config_set, dfr, rebuild_after_stream_replaced_commands, run_command
 from . import setup_names
-from .setup_cmd import (_CITE_GLUE, _ROLE_NOT_YET, CDC_STREAM_TRIES, CDC_STREAM_WAIT_SECONDS, FALLBACK_TAG, NOT_FOUND,
+from .setup_cmd import (_CITE_GLUE, _ROLE_NOT_YET, ASKS_MARK, CDC_STREAM_TRIES, CDC_STREAM_WAIT_SECONDS, FALLBACK_TAG, NOT_FOUND,
                         STREAM_NOT_FOUND, Names, _blk, _cmd, _comment, _helper_lines, _host_config_path, _in_quotes,
                         _fits, _glued, _long_values, _need_lines, _plain_path, _printed_at, _run_name,
                         _steps, _trap, _variable, _wrapped, paste_word)
@@ -279,72 +279,112 @@ def _row(label: str) -> str:
     return f"  {label:<{_ROW_LABEL}}"
 
 
-def _teardown_helpers() -> list[str]:
-    """``need`` (``setup_cmd._need_lines``: left to the operator, listed again at the end), ``row``
-    and ``gone`` (the plan), ``remove`` (a delete, then its wait; skipped when not there; a group a
-    database still uses is kept, with its command for later; a role with something still attached
-    is left to the operator, with the commands that show what; another error stops the script: a
-    ``✗`` step with AWS's answer folded under it once, and the verdict says to run it again, it
-    skips what is gone: the 2026-12-07 output review, F13, ADM-24).
+def _teardown_helpers(*, clone: bool = True) -> list[str]:
+    """The teardown's own helpers (the 2026-12-18 redesign, G11-06 to G11-11). ``clone``: a
+    fallback into a clone, whose delete makes the final snapshot (an existing database's has none).
 
-    ``waited``: a delete's wait, which for a clone takes many minutes. In a terminal it runs in
-    the background under a live line, as the setup scripts' waits (``◌ the clone app-fallback:
-    deleting, 4m 10s``), and Ctrl-C stops it too (F8, CRIT-02); without one, as it is."""
+    - ``need`` (``setup_cmd._need_lines``): left to the operator, listed again at the end.
+    - The plan: ``line`` (a row as the preview shows it, its text at column 19), ``aside`` (a row
+      that deletes nothing: the final snapshot), ``row LABEL NAME [NOTE]`` (a delete, kept as
+      ``LABEL|NAME`` in ``ROWS``: the state file's rows and a stop's to do row) and ``gone WHAT
+      [LABEL]`` (not there; never there when no run before planned a row of that LABEL, the state
+      file's ``OLD_ROWS``).
+    - A stop's rows (``end``): ``progress`` sets ``DONE`` (the planned rows deleted, and what AWS
+      goes on deleting) and ``TODO`` (the rows left, but the one in flight, ``GOING_KEY``);
+      ``at_row LABEL NAME [KIND]`` starts a row's deletes (``kind``: where a stop names, the live
+      line), ``done_row`` ends them. bash 3.2 has no associative arrays: an indexed list.
+    - ``remove``: a delete, then its wait; skipped when not there; a group a database still uses
+      is kept, with its command for later (in the log) and a ``left`` row at the end; a role with
+      something still attached is left to the operator, with the commands that show what; another
+      error stops the script: a ``✗`` step with AWS's answer folded under it once (the 2026-12-07
+      output review, F13, ADM-24). The delete that makes the final snapshot records its name in the
+      state file once AWS has accepted it (``TAKEN``; G11-07); one AWS is already doing (a run
+      again) is waited for.
+    - ``waited``: a delete's wait, which for a clone takes many minutes. In a terminal it runs in
+      the background under the live line (``◌ deleting the clone, 1m 2s · safe to Ctrl-C``), and
+      Ctrl-C stops it too (F8, CRIT-02); without one, as it is. AWS goes on deleting whatever stops
+      it: the done row says so (``GOES_ON``), and the log has AWS's answer under a ``✗`` step."""
     codes = [f'*"({code}"*' for code in NOT_FOUND]
     arms = ["|".join(codes[i:i + 4]) for i in range(0, len(codes), 4)]
     busy = "|".join(f'*"{code}"*' for code in IN_USE)
     conflict = "|".join(f'*"{code}"*' for code in CONFLICT)
     pad = " " * (2 + _ROW_LABEL)
     return [
-        'DELETED=0; ABSENT=0; KEPT_COUNT=0; PLAN=""; NAMES=""; WAITER=""',
+        'DELETED=0; ABSENT=0; KEPT_COUNT=0; PLAN=""; NAMES=""; WAITER=""; ROWS=(); TODO_ROWS=(); PLANNED=0',
+        # NEED_FIRST: the kind of the first item left to you (needs: canary, role, or the role a
+        # delete kept), which chooses how the run ends.
+        'KEY=""; ROW_KIND=""; GOING_KEY=""; TAKEN=""; IN_USE_LEFT=""; QUESTION=""; NEED_FIRST=""',
         *_need_lines(),
-        "# row LABEL TEXT: a line of the plan; gone NAME: not there.",
-        f'row() {{ PLAN="$PLAN$(say "  $(printf \'%-{_ROW_LABEL}s\' "$1")" "{pad}" "$2")"$\'\\n\'; }}',
-        'gone() { NAMES="${NAMES:+$NAMES, }$1"; ABSENT=$((ABSENT + 1)); }',
+        f'line() {{ say "  $(printf \'%-{_ROW_LABEL}s\' "$1")" "{pad}" "$2"; }}',
+        "aside() { PLAN+=\"$(line \"$1\" \"$2\")\"$'\\n'; }",
+        'row() { ROWS+=("$1|$2"); aside "$1" "$2${3:+ $3}"; }',
+        "gone() { ABSENT=$((ABSENT + 1)); [[ -n ${2-} && $'\\n'$OLD_ROWS == *$'\\n'\"$2|\"* ]] ||"
+        ' NAMES="${NAMES:+$NAMES, }$1"; }',
+        # Each to do item a line of its own (end: one "to do" row per row left, G11-07, conventions
+        # §2), one word to the wrap (_CITE_GLUE): never a kind at a line's end, its name below.
+        "progress() { local entry item left=0; TODO=''",
+        '  for entry in ${TODO_ROWS[@]+"${TODO_ROWS[@]}"}; do [[ $entry ]] || continue; left=$((left + 1))',
+        f'    item="${{entry%%|*}} ${{entry#*|}}"; [[ $entry == "$GOING_KEY" ]] || TODO+="${{TODO:+$\'\\n\'}}${{item// /{_CITE_GLUE}}}"',
+        "  done",
+        '  DONE="$((PLANNED - left)) of $PLANNED deleted"; ((left < PLANNED)) || DONE="nothing yet"'
+        '; DONE+=${GOES_ON:+; $GOES_ON}; }',
+        'kind() { begin "$1" "deleting the $1"; }',
+        'at_row() { KEY="$1|$2" ROW_KIND=${3:-$1}; kind "$ROW_KIND"; }',
+        'done_row() { local index; for ((index = 0; index < ${#TODO_ROWS[@]}; index++)); do'
+        ' [[ ${TODO_ROWS[index]} != "$KEY" ]] || TODO_ROWS[index]=""; done; progress; }',
         "waited() {   # WHAT WAIT-ARGS",
-        "  local what=$1 start=$SECONDS code=0 err",
+        "  local what=$1 code=0 err",
         "  shift",
-        # AWS goes on deleting it whatever stops the wait (Ctrl-C, expired credentials): the verdict
-        # says so, and to run it again once it is gone (the review of K5).
-        '  WHERE="at $what, which AWS goes on deleting"; NEXT="once AWS has deleted it, run it again"',
-        '  if [[ -z $DFR_TTY ]]; then aws "$@"',
+        # A run again waits for a clone AWS is deleting (its Status, in the plan), but would ask AWS to
+        # delete again a stream or a stack it is still deleting: for those, once it is gone.
+        '  [[ $KIND != "$ROW_KIND" ]] || GOING_KEY=$KEY; GOES_ON="AWS goes on deleting the $KIND"; progress',
+        '  [[ $1 == rds ]] || NEXT="once AWS has deleted it, run it again"',
+        "  [[ ${VERBOSE-} != yes ]] || printf '+ aws %s\\n' \"$*\" >&3",
+        '  if [[ -z $DFR_TTY ]]; then command aws "$@" 2>dfr-aws.err || code=$?',
         "  else",
-        '    [[ ${VERBOSE-} != yes ]] || printf \'+ aws %s\\n\' "$*" >&3',
         # The AWS CLI itself in the background (not the aws function in a subshell): the one
-        # process Ctrl-C's trap kills.
-        '    command aws "$@" 2> dfr-aws.err & WAITER=$!',
-        '    while kill -0 "$WAITER" 2>/dev/null; do',
-        # A second first, as wait_until: the step said before it is through tee by then.
-        '      sleep 1; live "$what: deleting, $(dur $((SECONDS - start)))"',
-        "    done",
-        '    wait "$WAITER" || code=$?',
-        '    WAITER=""; live ""',
-        '    if [[ $code != 0 ]]; then err=$(<dfr-aws.err); say "" "" "${err//$\'\\n\'/ }" >&2; exit "$code"; fi',
+        # process Ctrl-C's trap kills. A second first, as wait_until: the step before is said by then.
+        '    command aws "$@" 2>dfr-aws.err & WAITER=$!',
+        '    while kill -0 "$WAITER" 2>/dev/null; do sleep 1; tick; done',
+        '    wait "$WAITER" || code=$?; WAITER=""',
         "  fi",
-        '  WHERE="at $what"; NEXT=""',
+        # AWS's answer in the log under the step, its cause on line 1 (end: expired credentials, a
+        # wait that ran out).
+        "  if [[ $code != 0 ]]; then err=$(<dfr-aws.err)",
+        '    [[ -z ${snap-} ]] || step ✓ "$what: delete accepted, final snapshot $TAKEN"',
+        '    step ✗ "$what: its wait stopped; AWS goes on deleting it" >&2; say "    " "    " "${err//$\'\\n\'/ }" >&2',
+        '    [[ $err != *"Max attempts exceeded"* ]] || { NEXT="run it again to go on waiting"',
+        '      LEAD="waiting: AWS is still deleting the $KIND ($(dur $((SECONDS - STEP_BEGAN))))"; }',
+        '    exit "$code"',
+        "  fi",
+        '  GOING_KEY="" GOES_ON="" NEXT=""',
         "}",
         "remove() {   # WHAT AWS-ARGS [-- WAIT-ARGS]",
         # deleted one word with the name (V2-03), never alone on a line, unless the name alone
         # fills one: an IAM name has up to 64 characters, a Kinesis stream's or a policy's 128.
-        f"  local what=$1 err args=() after=() last=${{1##* }} glue='{_CITE_GLUE}'",
+        f"  local what=$1 err args=() after=() last=${{1##* }} glue='{_CITE_GLUE}' snap='' name",
         "  ((${#last} <= 64)) || glue=' '",
         "  shift",
         '  while [[ $# -gt 0 && $1 != "--" ]]; do args+=("$1"); shift; done',
         '  if [[ $# -gt 0 ]]; then shift; after=("$@"); fi',
-        '  WHERE="at $what"',
-        '  if err=$(aws "${args[@]}" 2>&1 >/dev/null); then',
+        '  if err=$(aws "${args[@]}" 2>&1 >/dev/null) || [[ $err == *"already being deleted"* ]]; then',
+        # Its final snapshot is made: named in the state file for a run again (G11-09), and the
+        # protection taken off is no longer a stop's to say (LOOK).
+        *(['    if [[ " ${args[*]} " == *" --final-db-snapshot-identifier "* ]]; then snap=1 TAKEN=$SNAPSHOT LOOK=""',
+           '      echo "SNAPSHOT=$TAKEN" 2>/dev/null >>"$STATE" || :; fi'] if clone else []),
         '    if [[ ${#after[@]} -gt 0 ]]; then waited "$what" "${after[@]}"; fi',
-        '    step ✓ "$what${glue}deleted"; DELETED=$((DELETED + 1)); return 0',
+        '    step ✓ "$what${glue}deleted${snap:+, final snapshot $TAKEN}"; DELETED=$((DELETED + 1)); return 0',
         "  fi",
         "  case $err in",
         *[f"    {arm}|\\" for arm in arms[:-1]],
         f'    {arms[-1]}) step · "$what: not there"; ABSENT=$((ABSENT + 1)); return 0;;',
-        f'    {busy})',
+        # Kept: its row is not done (KEY), and the end names it as left, its command in the log.
+        f'    {busy}) name=${{what#the }}; IN_USE_LEFT+="${{name% (sg-*}} (in use by a database)"$\'\\n\' KEY=""',
         '      step · "$what is in use by a database: kept; once nothing uses it:"',
         '      blk "$(cmd aws "${args[@]}")"; KEPT_COUNT=$((KEPT_COUNT + 1)); return 0;;',
         # A role: what is attached, then the delete (ADM-24).
         # dfr puts inline policies only, which role_policies deleted (the review of K5).
-        f'    {conflict})',
+        f'    {conflict}) KEY="" NEED_FIRST=${{NEED_FIRST:-${{what% *}}}}',
         '      need "$what is kept, since something dfr did not put there is still attached to it" \\',
         # The listings, then the delete once a person detached what they show (pasted as one
         # block, the delete ran at once and failed: DeleteConflict). The first listing without
@@ -359,16 +399,14 @@ def _teardown_helpers() -> list[str]:
         "  esac",
         '  failed "$what was not deleted:" "$err"',
         "}",
-        # Ctrl-C stops a wait in the background too (setup_cmd's trap, and the waiter), reaped here
-        # so that bash does not report it ("Terminated") between the ^C and the verdict.
-        # At the question (BLANK=q, ask_word), its line is ended, not cleared: the question and its
-        # ^C stay, and end's blank line follows, on the screen as in the log (the review of
-        # 2026-12-08, L2, PASTE-3). No live line is up then, and none comes: DFR_TTY= keeps end's say
-        # from clearing the question's line before tee has written that newline. BLANK stays q, which
-        # is not 1, so end's own blank line comes.
-        """trap '[[ $BLANK == q ]] && DFR_TTY= && echo >&2 || LIVE=1 live ""; [[ -z $WAITER ]] ||"""
-        """ { kill "$WAITER"; wait "$WAITER"; } 2>/dev/null || true"""
-        """; STOPPED=1 NEXT=${NEXT:-run it again}; exit 130' INT""",
+        # Ctrl-C stops a wait in the background too (and the waiter, reaped here so that bash does
+        # not report it, "Terminated", between the ^C and the end). At the question (BLANK=q,
+        # ask_word) its line is ended, not cleared: the question and its ^C stay, and the log gets
+        # the question (dfr-run's screen is fd 5 then); end says the cancel (G11-08). No live line
+        # is up then, and none comes: DFR_TTY= keeps end's say from clearing the question's line.
+        """trap '[[ $BLANK == q ]] && DFR_TTY= && { echo >&5; [[ -z $SCREEN ]] || echo "$ASKED:"; } ||"""
+        """ LIVE=1 live ""; [[ -z $WAITER ]] || { kill "$WAITER"; wait "$WAITER"; } 2>/dev/null || true"""
+        """; STOPPED=1; exit 130' INT""",
     ]
 
 
@@ -378,25 +416,29 @@ def _clone_kind(cfg: "ReplicatorConfig") -> str:
     return "instance" if cfg.target.platform == "rds" and ".cluster-" not in cfg.target.host else "cluster"
 
 
+
 def _read_tag(cfg: "ReplicatorConfig") -> tuple[str, str]:
-    """``get TIME_AND_TAG`` the clone's creation time and its ``dfr:fallback-of`` tag,
-    tab-separated, as two lines (the second to be indented): the describe call that also says
-    whether it is there (no other permission). The plan and the check right before the first
-    change on the clone read it the same way, then ``IFS=$'\\t' read -r CLONE_CREATED FALLBACK_OF
-    <<< "$TIME_AND_TAG"``: the time first, which is never empty, so that an empty tag cannot shift
-    it, and the tag the rest of the line, as it is (a tag value may hold a space). The time is the
-    cluster's ``ClusterCreateTime``, or the restored instance's ``InstanceCreateTime``, which an
-    instance still being created has not (``None``: kept, as a time that cannot be read is; the
-    benchmark review of 2026-12-09, rank 1 B)."""
+    """``get TIME_AND_TAG`` the clone's creation time, its status, its deletion protection and its
+    ``dfr:fallback-of`` tag, tab-separated, as two lines (the second to be indented): the describe
+    call that also says whether it is there (no other permission). The plan and the check right
+    before the first change on the clone read it the same way (``_TAG_AND_TIME``): the time first,
+    which is never empty, then the status and the protection, which AWS always gives, so that an
+    empty tag cannot shift them, and the tag the rest of the line, as it is (a tag value may hold a
+    space). The time is the cluster's ``ClusterCreateTime``, or the restored instance's
+    ``InstanceCreateTime``, which an instance still being created has not (``None``: kept, as a
+    time that cannot be read is; the benchmark review of 2026-12-09, rank 1 B). The status says
+    whether AWS is deleting it already (a run again only waits: G11-07), the protection whether
+    the run turns it off (the preview says so only then: G11-06)."""
     kind = _clone_kind(cfg)
-    plural, created = ("DBInstances", "InstanceCreateTime") if kind == "instance" else ("DBClusters",
-                                                                                      "ClusterCreateTime")
+    plural, created, status = (("DBInstances", "InstanceCreateTime", "DBInstanceStatus") if kind == "instance" else
+                               ("DBClusters", "ClusterCreateTime", "Status"))
     return (f'get TIME_AND_TAG rds describe-db-{kind}s --db-{kind}-identifier "$CLONE" --region "$REGION" \\',
-            f"--query \"{plural}[0].[{created},TagList[?Key=='{FALLBACK_TAG}'].Value | [0]]\" --output text")
+            f"--query \"{plural}[0].[{created},{status},DeletionProtection,TagList[?Key=='{FALLBACK_TAG}'].Value"
+            " | [0]]\" --output text")
 
 
-# The clone's creation time and its tag, as _read_tag's call gives them.
-_TAG_AND_TIME = """IFS=$'\\t' read -r CLONE_CREATED FALLBACK_OF <<< "$TIME_AND_TAG\""""
+# The clone's creation time, status, protection and tag, as _read_tag's call gives them.
+_TAG_AND_TIME = """IFS=$'\\t' read -r CLONE_CREATED CLONE_STATUS PROTECTED FALLBACK_OF <<< "$TIME_AND_TAG\""""
 
 
 def _later_lines() -> list[str]:
@@ -444,31 +486,32 @@ def _later_lines() -> list[str]:
     ]
 
 
-def _clone_lines(cfg: "ReplicatorConfig") -> list[str]:
-    """The clone, deleted only when the record says so: deletion protection off, its instances
-    (Aurora), then the cluster or instance with a final snapshot.
+
+def _clone_lines(cfg: "ReplicatorConfig", label: str, noun: str) -> list[str]:
+    """The clone, deleted only when the record says so: deletion protection off (only when it is
+    on), its instances (Aurora), then the cluster or instance with the final snapshot the preview
+    named (``SNAPSHOT``, set once before the plan); one AWS is already deleting is only waited for
+    (G11-07: a run again after a stop).
 
     And only when it is tagged as the fallback of the original (security review F2): the clone script tags
     it ``dfr:fallback-of=<original>``. The plan reads the tag (``_read_tag``): a clone without
-    it, or with another original's, is kept there already (``CLONE_WHY``), and the run says so
-    here. Right before the first change on it the tag and the creation time are read again: a
-    record that names no original, a clone made after this host part (another preparation's, or a
-    time that cannot be read: ``older``; the benchmark review of 2026-12-09, rank 1 B) or a tag
-    changed since the plan is kept the same way, in that order of reasons, and gets no command
-    that turns its protection off (``CLONE_WHY``). A kept clone has nothing changed on it, counts
-    as kept, and is left to you. One gone since the plan is not there, as ``remove`` says."""
+    it, or with another original's, is kept there already (``CLONE_WHY``), and the log says so.
+    Right before the first change on it the tag and the creation time are read again: a record
+    that names no original, a clone made after this host part (another preparation's, or a time
+    that cannot be read: ``older``; the benchmark review of 2026-12-09, rank 1 B) or a tag changed
+    since the plan is kept the same way, in that order of reasons, and gets no command that turns
+    its protection off (``CLONE_WHY``). A kept clone has nothing changed on it, counts as kept, and
+    is left to you. One gone since the plan is not there, as ``remove`` says. A stop after its
+    protection is off and before AWS accepted its delete says so (``LOOK``, G11-07)."""
     kind = _clone_kind(cfg)
     read, query = _read_tag(cfg)
-    snapshot = '"$CLONE-dfr-final-$(date -u +%Y%m%d)"'
+    wait = f'rds wait db-{kind}-deleted --db-{kind}-identifier "$CLONE" --region "$REGION"'
     lines = [
-        'if [[ -n $CLONE_WHY ]]; then',
-        '  step · "the clone $CLONE is kept: $CLONE_WHY"; KEPT_COUNT=$((KEPT_COUNT + 1))',
-        "fi",
         'if [[ $DELETE_CLONE == yes && -n $CLONE_FOUND ]]; then',
-        '  WHERE="at the clone $CLONE"',
+        f'  at_row {label} "$CLONE" {shlex.quote(noun)}',
         f"  if ! {read}",
         f"      {query}; then",
-        '    step · "the clone $CLONE: not there"; ABSENT=$((ABSENT + 1)); CLONE_FOUND=""',
+        f'    step · "the {noun} $CLONE: not there"; ABSENT=$((ABSENT + 1)); CLONE_FOUND=""',
         "  else",
         f"    {_TAG_AND_TIME}; WHY=\"\"",
         '    if [[ -z $ORIGINAL ]]; then WHY="the record names no original"',
@@ -477,33 +520,37 @@ def _clone_lines(cfg: "ReplicatorConfig") -> list[str]:
         '    elif ! given "$FALLBACK_OF" || [[ $FALLBACK_OF != "$ORIGINAL" ]]; then'
         f' WHY="it is not tagged {FALLBACK_TAG}=$ORIGINAL"; fi',
         '    if [[ -n $WHY ]]; then',
-        '      step · "the clone $CLONE is kept: $WHY"; CLONE_WHY=$WHY',
-        '      KEPT_COUNT=$((KEPT_COUNT + 1)); DELETE_CLONE=no; OWN="the clone $CLONE${OWN:+, $OWN}"',
-        "    fi",
-        "  fi",
-        "fi",
-        'if [[ $DELETE_CLONE == yes && -n $CLONE_FOUND ]]; then',
-        f"  SNAPSHOT={snapshot}",
-        f'  aws rds modify-db-{kind} --db-{kind}-identifier "$CLONE" --no-deletion-protection --apply-immediately \\',
-        '    --region "$REGION" >/dev/null',
-        '  step ✓ "deletion protection off on the clone $CLONE"',
+        f'      step · "the {noun} $CLONE is kept: $WHY"; CLONE_WHY=$WHY KEY=""',
+        f'      KEPT_COUNT=$((KEPT_COUNT + 1)); DELETE_CLONE=no; OWN="the {noun} $CLONE${{OWN:+, $OWN}}"',
+        "    elif [[ $CLONE_STATUS == deleting ]]; then",
+        f'      waited "the {noun} $CLONE" {wait}',
+        f'      step ✓ "the {noun} $CLONE deleted"; DELETED=$((DELETED + 1))',
+        "    else",
+        "      if [[ $PROTECTED != False ]]; then",
+        f'        aws rds modify-db-{kind} --db-{kind}-identifier "$CLONE" --no-deletion-protection --apply-immediately \\',
+        '          --region "$REGION" >/dev/null',
+        f'        step ✓ "deletion protection off on the {noun} $CLONE"; LOOK="the {noun} $CLONE has deletion protection'
+        ' off now"',
+        "      fi",
     ]
     if kind == "cluster" and cfg.target.platform == "aurora":
         lines += [
-            "  get MEMBERS rds describe-db-clusters --db-cluster-identifier \"$CLONE\" --region \"$REGION\" \\",
-            "    --query 'DBClusters[0].DBClusterMembers[].DBInstanceIdentifier' --output text || MEMBERS=\"\"",
-            "  for I in $MEMBERS; do",
-            '    if ! given "$I"; then continue; fi',
-            '    remove "the clone\'s instance $I" rds delete-db-instance --db-instance-identifier "$I" \\',
-            '      --region "$REGION" -- rds wait db-instance-deleted --db-instance-identifier "$I" --region "$REGION"',
-            "  done",
+            "      get MEMBERS rds describe-db-clusters --db-cluster-identifier \"$CLONE\" --region \"$REGION\" \\",
+            "        --query 'DBClusters[0].DBClusterMembers[].DBInstanceIdentifier' --output text || MEMBERS=\"\"",
+            "      for I in $MEMBERS; do",
+            '        if ! given "$I"; then continue; fi',
+            "        kind \"clone's instance\"",
+            '        remove "the clone\'s instance $I" rds delete-db-instance --db-instance-identifier "$I" \\',
+            '          --region "$REGION" -- rds wait db-instance-deleted --db-instance-identifier "$I" --region "$REGION"',
+            "      done",
+            f"      kind {shlex.quote(noun)}",
         ]
-    snapshot_option = "--final-db-snapshot-identifier"
     lines += [
-        f'  remove "the clone $CLONE" rds delete-db-{kind} --db-{kind}-identifier "$CLONE" \\',
-        f'    {snapshot_option} "$SNAPSHOT" --region "$REGION" \\',
-        f'    -- rds wait db-{kind}-deleted --db-{kind}-identifier "$CLONE" --region "$REGION"',
-        '  LEFT="the clone $CLONE is deleted, its final snapshot is $SNAPSHOT; stays (not touched):"',
+        f'      remove "the {noun} $CLONE" rds delete-db-{kind} --db-{kind}-identifier "$CLONE" \\',
+        f'        --final-db-snapshot-identifier "$SNAPSHOT" --region "$REGION" -- {wait}',
+        "    fi",
+        "  fi",
+        "  done_row",
         "fi",
     ]
     return lines
@@ -556,24 +603,26 @@ def _of_this_configuration(cfg: "ReplicatorConfig", record: "TeardownRecord", *,
                                   exit_code=ExitCode.CONFIG_ERROR)
 
 
+
 def _canary_left(record: "TeardownRecord") -> bool:
     """The host part did not drop the DSQL canary: its record says DSQL did not answer, or a
     statement failed (F2)."""
     return record.canary in ("unchecked", "failed")
 
 
-def _canary_first(record: "TeardownRecord") -> list[str]:
-    """A canary the host part did not drop: the host checks it again while it still has its
-    policies (R2-1), so only while they are there. A run after they were deleted (one that stopped
-    short, or policies removed by hand) sent the operator to a host part that can no longer reach
-    DSQL, whose record stays as it is, and this script reads the record (the review of 2026-12-08,
-    R2-1-SECOND-AWS-RUN). With the host's role not recorded, its policies are there as far as this
-    script knows (it cannot read them, and leaves them to a run with REPLICATOR_ROLE set)."""
-    why = "DSQL did not answer" if record.canary == "unchecked" else "a statement failed"
-    return ['if [[ -n $HOST_POLICIES || $REPLICATOR_ROLE == "<"* ]]; then',
-            f'  say "" "" "first, [host]: the host part did not drop the DSQL canary ({why}); check it'
-            ' again before this deletes the host\'s policies (it drops only what is left), then run this'
-            ' again:"', f"  {_cmd(dfr('teardown'))}; echo; BLANK=1", "fi"]
+
+def _canary_first() -> list[str]:
+    """``canary_first``: a canary the host part did not drop: the host checks it again while it
+    still has its policies (R2-1), so only while they are there, one ``!`` row of the preview (and
+    of the dry run), its last, that names where to run it: nothing else above the question
+    (conventions §4), and no second command beside the dry run's next:. A run after they were
+    deleted (one that stopped short, or policies removed by hand) sent the operator to a host part
+    that can no longer reach DSQL, whose record stays as it is, and this script reads the record
+    (the review of 2026-12-08, R2-1-SECOND-AWS-RUN). With the host's role not recorded, its
+    policies are there as far as this script knows (it cannot read them, and leaves them to a run
+    with REPLICATOR_ROLE set)."""
+    return ['canary_first() { if [[ -n $HOST_POLICIES || $REPLICATOR_ROLE == "<"* ]]; then'
+            ' step ! "the DSQL canary is not dropped: run dfr teardown on the host first"; fi; }']
 
 
 def _canary_need(cfg: "ReplicatorConfig") -> list[str]:
@@ -596,21 +645,23 @@ def _canary_need(cfg: "ReplicatorConfig") -> list[str]:
              for line in sql_lines(statement)]
     # The lines in one double-quoted word, a newline ($'\n') between each.
     statements = "\"$'\\n'\"".join(lines)
-    return [f'canary_left() {{ need "the DSQL canary {table} may be left: the host part did not drop it, and'
+    return [f'canary_left() {{ NEED_FIRST=${{NEED_FIRST:-canary}}; need "the DSQL canary {table} may be left: the host part did not drop it, and'
             f' the host\'s policies are gone" "as admin in DSQL, run the first statement twice, {window} apart:'
             ' if written_at changed, another replicator on this cluster writes it, so keep it; else run the'
             f' others, each on its own (the last only if nothing else is in {schema}):" "{statements}"; }}']
+
 
 
 def _named(what: str, value: Optional[str]) -> str:
     return f"the {what} {value}" if value else f"no {what}"
 
 
+
 def _own_plan(cfg: "ReplicatorConfig", record: "TeardownRecord", *, on: str) -> list[str]:
     """The plan's reads of what the preparation made, all named after the Kinesis stream: the CDC
     streams into it, the Kinesis stream, the setup stack, the CDC role (and an earlier version's
-    shared one), the host's policies. Not for a record that keeps what the service shares
-    (``kept_shared``): those are the service's.
+    shared one), the host's policies (one row each, G11-06). Not for a record that keeps what the
+    service shares (``kept_shared``): those are the service's.
 
     The CDC streams into the Kinesis stream and the Kinesis stream itself are read with their
     creation times, from the same list and describe calls (no other permission): one made after
@@ -636,28 +687,29 @@ def _own_plan(cfg: "ReplicatorConfig", record: "TeardownRecord", *, on: str) -> 
         "    fi",
         '  done <<< "$LISTED"',
         "fi",
-        'if [[ -n $STREAMS ]]; then row "DSQL CDC stream" "${STREAMS# }"; else gone "the CDC stream"; fi',
+        'if [[ -n $STREAMS ]]; then row "DSQL CDC stream" "${STREAMS# }"; else gone "the CDC stream" "DSQL CDC stream"; fi',
         'KINESIS_FOUND=""',
         f'if get KINESIS_CREATED kinesis describe-stream-summary --stream-name {n.stream} --region "$REGION" \\',
         "    --query StreamDescriptionSummary.StreamCreationTimestamp --output text; then",
         f'  KINESIS_FOUND=yes; row "Kinesis stream" "{n.stream}"; later "the Kinesis stream {n.stream}"'
         ' "$KINESIS_CREATED"',
-        f'else gone "the Kinesis stream {n.stream}"; fi',
+        f'else gone "the Kinesis stream {n.stream}" "Kinesis stream"; fi',
         'STACKS=""',
         f"for STACK in {names.cfn_stack} {LEGACY.cfn_stack}; do",
         '  if get OUT cloudformation describe-stacks --stack-name "$STACK" --region "$REGION" \\',
         "      --query \"Stacks[0].Outputs[?OutputKey=='KinesisStreamArn'].OutputValue | [0]\" --output text; then",
-        '    if [[ $OUT == "$KINESIS_ARN" ]]; then STACKS="$STACKS $STACK"; row "CloudFormation" "$STACK and what it'
+        '    if [[ $OUT == "$KINESIS_ARN" ]]; then STACKS="$STACKS $STACK"; row CloudFormation "$STACK" "and what it'
         ' made";',
         '    else KEPT="${KEPT:+$KEPT, }$STACK (CloudFormation, another stream\'s)"; fi',
         # A short name one word with its kind in not there: (the stack's, the CDC role's, the parameter
         # group's; the review of re-test batch 2, UX-4): never the kind at a line's end and the name
         # alone below it. Not the Kinesis stream's (up to 128) nor the security group's (79).
-        f'  elif [[ $STACK == {names.cfn_stack} ]]; then gone "the {_glued("CloudFormation stack ")}$STACK"; fi',
+        f'  elif [[ $STACK == {names.cfn_stack} ]]; then gone "the {_glued("CloudFormation stack ")}$STACK"'
+        ' CloudFormation; fi',
         "done",
         f'ROLE_NEW=""; if exists iam get-role --role-name {names.cdc_role}; then',
-        f'  ROLE_NEW=yes; row "CDC role" "{names.cdc_role} and its policy"; else gone'
-        f' "the {_glued(f"CDC role {names.cdc_role}")}"; fi',
+        f'  ROLE_NEW=yes; row "CDC role" "{names.cdc_role}"; else gone'
+        f' "the {_glued(f"CDC role {names.cdc_role}")}" "CDC role"; fi',
         'ROLE_OLD=""; OLD_POLICIES=""',
         f"if exists iam get-role --role-name {LEGACY.cdc_role}; then",
         "  ROLE_OLD=yes",
@@ -670,15 +722,14 @@ def _own_plan(cfg: "ReplicatorConfig", record: "TeardownRecord", *, on: str) -> 
         f'    OLD_POLICIES="${{OLD_POLICIES:+$OLD_POLICIES }}{LEGACY.cdc_policy}"',
         "  fi",
         '  if [[ ${DELETE_LEGACY_ROLE-} == yes ]]; then',
-        f'    row "shared role" "{LEGACY.cdc_role} and its policies (DELETE_LEGACY_ROLE=yes)"',
+        f'    row "shared role" "{LEGACY.cdc_role}" "and its policies (DELETE_LEGACY_ROLE=yes)"',
         '  elif [[ -n $OLD_POLICIES ]]; then',
-        f'    row "CDC policies" "$OLD_POLICIES of the shared role{_CITE_GLUE}{LEGACY.cdc_role} (the role stays)"',
+        f'    row "CDC policies" "$OLD_POLICIES" "of the shared role{_CITE_GLUE}{LEGACY.cdc_role} (the role stays)"',
         "  fi",
         "fi",
         'HOST_POLICIES=""',
         'if [[ $REPLICATOR_ROLE == "<"* ]]; then',
-        '  row "host policies" "left to you: the host\'s role was not recorded (REPLICATOR_ROLE=<role> on the run'
-        ' line)"',
+        '  aside "host policies" "not deleted: the host\'s role was not recorded"',
         "else",
         f"  for P in {names.host_policy} {names.target_policy}; do",
         '    if exists iam get-role-policy --role-name "$REPLICATOR_ROLE" --policy-name "$P"; then',
@@ -692,49 +743,57 @@ def _own_plan(cfg: "ReplicatorConfig", record: "TeardownRecord", *, on: str) -> 
         f'      HOST_POLICIES="${{HOST_POLICIES:+$HOST_POLICIES }}{LEGACY.host_policy}"',
         f'    else KEPT="${{KEPT:+$KEPT, }}{LEGACY.host_policy} (the host\'s, another stream\'s)"; fi',
         "  fi",
-        '  if [[ -n $HOST_POLICIES ]]; then row "host policies" "of $REPLICATOR_ROLE: $HOST_POLICIES"',
-        '  else gone "the host\'s policies"; fi',
+        '  for P in $HOST_POLICIES; do row "host policy" "$P"; done',
+        '  [[ -n $HOST_POLICIES ]] || gone "the host\'s policies" "host policy"',
         "fi",
     ]
 
 
-def _clone_plan(cfg: "ReplicatorConfig", group: str, kind: str, *, mysql: bool, group_kind: str) -> list[str]:
-    """The plan's reads of the clone (with its tag and its creation time) and its security group,
-    and, for MySQL, the parameter groups (``mysql`` False with ``kept_shared``: named after the
-    stream, the service's).
+def _clone_plan(cfg: "ReplicatorConfig", group: str, label: str, noun: str, *, mysql: bool,
+                group_kind: str) -> list[str]:
+    """The plan's reads of the clone (its creation time, status, protection and tag) and its
+    security group, and, for MySQL, the parameter groups (``mysql`` False with ``kept_shared``:
+    named after the stream, the service's).
 
     The clone is read whenever the record names one, deleted or kept: whether it is there
-    (``STAYING``, what the last line leaves to you; a teardown before the clone has none), and,
+    (``STAYING``, what the end leaves to you; a teardown before the clone has none), and,
     made after this host part, into ``NEWER`` (``later``; the benchmark review of 2026-12-09,
     rank 1 B), a rolled-back record's too: a clone under that name made later is another
-    preparation's, and so may the undated resources be. Its tag only when it is to be deleted."""
+    preparation's, and so may the undated resources be. Its tag only when it is to be deleted.
+    Its row names the protection the run turns off (only when it is on), or that AWS is deleting
+    it already; the final snapshot the delete makes, kept and billed, has a row of its own (R-06).
+    A group a clone that stays may use says so (``IF_USED``): once the clone is gone, nothing
+    of this deployment does (G11-06)."""
     tag_read, tag_query = _read_tag(cfg)
     return [
         # The clone with its tag (F2): one without it, or with another original's, stays (CLONE_WHY).
-        'CLONE_FOUND=""; CLONE_WHY=""; STAYING=""',
+        'CLONE_FOUND=""; CLONE_WHY=""; STAYING=""; CLONE_STATUS=""; PROTECTED=""; FALLBACK_OF=""',
         'if [[ -n $CLONE ]]; then',
         f"  if ! {tag_read}",
         f"      {tag_query}; then",
-        '    gone "the clone $CLONE"',
+        f'    gone "the {noun} $CLONE" {label}',
         "  else",
-        f'    STAYING=$CLONE; {_TAG_AND_TIME}; later "the clone $CLONE" "$CLONE_CREATED"',
+        f'    STAYING=$CLONE; {_TAG_AND_TIME}; later "the {noun} $CLONE" "$CLONE_CREATED"',
         '    if [[ $DELETE_CLONE != yes ]]; then :',
         '    elif [[ -n $ORIGINAL ]] && given "$FALLBACK_OF" && [[ $FALLBACK_OF == "$ORIGINAL" ]]; then',
-        '      CLONE_FOUND=yes; row "clone" "$CLONE, with a final snapshot (deletion protection off first)"',
+        f'      CLONE_FOUND=yes NOTE="{_glued("(deletion protection off first)")}"; [[ $PROTECTED != False ]] || NOTE=""',
+        f'      [[ $CLONE_STATUS != deleting ]] || NOTE="{_glued("(AWS is deleting it)")}"; row {label} "$CLONE" "$NOTE"',
+        f'      [[ $CLONE_STATUS == deleting ]] || aside "final snapshot" "$SNAPSHOT {_glued("(kept, billed)")}"',
         "    else",
         '      if [[ -z $ORIGINAL ]]; then CLONE_WHY="the record names no original"',
         f'      else CLONE_WHY="it is not tagged {FALLBACK_TAG}=$ORIGINAL"; fi',
-        "      DELETE_CLONE=no",
+        "      DELETE_CLONE=no; KEPT_COUNT=$((KEPT_COUNT + 1))",
         "    fi",
         "  fi",
         "fi",
+        f'IF_USED=""; [[ $DELETE_CLONE == yes || -z $STAYING ]] || IF_USED="{_glued("(if no database uses it)")}"',
         'GROUP_IDS=""',
         'if [[ -n $CLONE ]]; then',
         f'  WHAT="the security group {group}" get GROUP_IDS ec2 describe-security-groups --region "$REGION" \\',
         f'    --filters "Name=group-name,Values={group}" \\',
         "    --query 'SecurityGroups[].GroupId' --output text || GROUP_IDS=\"\"",
-        f'  if given "$GROUP_IDS"; then row "security group" "{group}, once no database uses it"',
-        f'  else GROUP_IDS=""; gone "the security group {group}"; fi',
+        f'  if given "$GROUP_IDS"; then row "security group" "{group}" "$IF_USED"',
+        f'  else GROUP_IDS=""; gone "the security group {group}" "security group"; fi',
         "fi",
         # The parameter groups: MySQL's only (GROUPS_FOUND is a MySQL target's).
         *(_parameter_group_lines(cfg, group_kind, legacy=True) if mysql else []),
@@ -742,25 +801,26 @@ def _clone_plan(cfg: "ReplicatorConfig", group: str, kind: str, *, mysql: bool, 
 
 
 def _parameter_group_lines(cfg: "ReplicatorConfig", group_kind: str, *, legacy: bool) -> list[str]:
-    """The plan's read of the MySQL parameter groups into ``GROUPS_FOUND``: ``dfr-<h8>``, and an
-    earlier version's shared one (``legacy``, the clone's). A database dfr did not make reads only
-    ``dfr-<h8>``, which an earlier clone-mode preparation of this configuration may have made: its
-    own groups are never read (D11)."""
+    """The plan's read of the MySQL parameter groups into ``GROUPS_FOUND``, a row each: ``dfr-<h8>``,
+    and an earlier version's shared one (``legacy``, the clone's, whose rows say when a clone that
+    stays may use them: ``IF_USED``). A database dfr did not make reads only ``dfr-<h8>``, which an
+    earlier clone-mode preparation of this configuration may have made: its own groups are never
+    read (D11); one it uses is kept, and the end says so."""
     names = setup_names.names(cfg)
     if not legacy:
         return ['GROUPS_FOUND=""',
                 f'if exists rds describe-{group_kind}s --{group_kind}-name {names.parameter_group} --region "$REGION"; then',
-                f'  GROUPS_FOUND={names.parameter_group}; row "parameter group" "{names.parameter_group}, once no'
-                ' database uses it"',
-                f'else gone "the {_glued(f"parameter group {names.parameter_group}")}"; fi']
+                f'  GROUPS_FOUND={names.parameter_group}; row "parameter group" "{names.parameter_group}"',
+                f'else gone "the {_glued(f"parameter group {names.parameter_group}")}" "parameter group"; fi']
     return ['GROUPS_FOUND=""',
             f"for G in {names.parameter_group} {LEGACY.parameter_group}; do",
             f'  if [[ $G == {LEGACY.parameter_group} && -n $GROUPS_FOUND ]]; then continue; fi',
             f'  if exists rds describe-{group_kind}s --{group_kind}-name "$G" --region "$REGION"; then',
             '    GROUPS_FOUND="${GROUPS_FOUND:+$GROUPS_FOUND }$G"',
-            f'  elif [[ $G == {names.parameter_group} ]]; then gone "the {_glued("parameter group ")}$G"; fi',
+            f'  elif [[ $G == {names.parameter_group} ]]; then gone "the {_glued("parameter group ")}$G"'
+            ' "parameter group"; fi',
             "done",
-            'if [[ -n $GROUPS_FOUND ]]; then row "parameter group" "$GROUPS_FOUND, once no database uses it"; fi']
+            'for G in $GROUPS_FOUND; do row "parameter group" "$G" "$IF_USED"; done']
 
 
 # The recorded rule's facts, as the access script reads them (setup_access._recorded_lines).
@@ -771,25 +831,27 @@ _RULE_QUERY = ("SecurityGroupRules[0].[GroupId,ReferencedGroupInfo.GroupId,IsEgr
 RULE_NOT_FOUND = "InvalidSecurityGroupRuleId.NotFound)"
 
 
+
 def _ingress_lines(record: "TeardownRecord", h8: str) -> list[str]:
     """The plan's read of the one ingress rule dfr added on a database it did not make (NC-42,
-    NC-46). The recorded rule, by its id, goes into ``RULE_FOUND`` only when it is bound: on its
-    group, from its source, ingress, tcp on its port alone, no CIDR or prefix list, and both
-    tags (``dfr:ingress-of=<h8>``, ``dfr:target=<id>``); otherwise it is kept, a need. Any other
-    rule tagged ``dfr:ingress-of=<h8>``, and a rule on the recorded group with dfr's description
-    and no tags, are kept too, never revoked: each a ``!`` step (``kept_rule``), counted as kept,
-    and the verdict's ``then:`` names them for the database's owner (F-UX-23: a rule kept is an
-    outcome, not a stop). Only ``RULE_FOUND`` is revoked, by its id, after the question."""
+    NC-46). The recorded rule, by its id, goes into ``RULE_FOUND`` (a row of the preview) only
+    when it is bound: on its group, from its source, ingress, tcp on its port alone, no CIDR or
+    prefix list, and both tags (``dfr:ingress-of=<h8>``, ``dfr:target=<id>``); otherwise it is
+    kept, a need. Any other rule tagged ``dfr:ingress-of=<h8>``, and a rule on the recorded group
+    with dfr's description and no tags, are kept too, never revoked: each a ``!`` step in the log
+    (``kept_rule``), counted as kept, and the end's ``left`` row names them for the database's
+    owner (F-UX-23: a rule kept is an outcome, not a stop). Only ``RULE_FOUND`` is revoked, by its
+    id, after the question."""
     existing = record.existing
     return [
         'RULE_FOUND=""; SEEN=""; RULES_LEFT=""',
-        'kept_rule() { step ! "$2"; KEPT_COUNT=$((KEPT_COUNT + 1)); RULES_LEFT+="${RULES_LEFT:+, }$1"; }',
+        'kept_rule() { step ! "$2"; KEPT_COUNT=$((KEPT_COUNT + 1)); RULES_LEFT+="$1"$\'\\n\'; }',
         "if [[ -n $ACCESS_RULE ]]; then",
         '  SEEN=yes; WHAT="the recorded rule $ACCESS_RULE"',
         '  if ! get RULE_FACTS ec2 describe-security-group-rules --region "$REGION" \\',
         f"      --security-group-rule-ids \"$ACCESS_RULE\" --query \"{_RULE_QUERY}\" --output text"
         ' || [[ $RULE_FACTS == None ]]; then',
-        '    gone "the ingress rule $ACCESS_RULE"',
+        '    gone "the ingress rule $ACCESS_RULE" "ingress rule"',
         "  elif [[ $RULE_FACTS == \"$(printf '%s\\t' \"$ACCESS_GROUP\" \"$ACCESS_SOURCE\" False tcp \"$ACCESS_PORT\""
         ' "$ACCESS_PORT" None None None "$TAG")$DATABASE" ]]; then',
         "    RULE_FOUND=yes",
@@ -822,6 +884,9 @@ def _ingress_lines(record: "TeardownRecord", h8: str) -> list[str]:
         "  fi",
         "fi",
         f'[[ -n $SEEN ]] || step · "no ingress rule dfr added on {existing}\'s security groups"',
+        # The rule's port and source one word to the wrap (_CITE_GLUE), under its group.
+        f'[[ -z $RULE_FOUND ]] || row "ingress rule" "$ACCESS_RULE" "on $ACCESS_GROUP (tcp{_CITE_GLUE}$ACCESS_PORT'
+        f'{_CITE_GLUE}from{_CITE_GLUE}$ACCESS_SOURCE)"',
     ]
 
 
@@ -832,7 +897,7 @@ def _revoke_lines() -> list[str]:
     return [
         'REVOKED=""',
         "if [[ -n $RULE_FOUND ]]; then",
-        '  WHERE="at the ingress rule $ACCESS_RULE"',
+        '  KEY="ingress rule|$ACCESS_RULE"; begin "ingress rule" "revoking the ingress rule"',
         '  if ERR=$(aws ec2 revoke-security-group-ingress --group-id "$ACCESS_GROUP" \\',
         '      --security-group-rule-ids "$ACCESS_RULE" --region "$REGION" 2>&1 >/dev/null); then',
         # Counted apart from the deletes: a rule revoked is the access taken back (F-UX-23).
@@ -840,13 +905,15 @@ def _revoke_lines() -> list[str]:
         f'  elif [[ $ERR == *"({RULE_NOT_FOUND}"* ]]; then',
         '    step · "the ingress rule $ACCESS_RULE: not there"; ABSENT=$((ABSENT + 1))',
         '  else failed "the ingress rule $ACCESS_RULE was not revoked:" "$ERR"; fi',
+        "  done_row",
         "fi",
     ]
 
 
 def _own_deletes(cfg: "ReplicatorConfig", *, on: str, left: bool) -> list[str]:
-    """The deletes of what ``_own_plan`` read, in order, each waited for: the CDC streams, the
-    setup stacks, the Kinesis stream, the CDC role (an earlier version's shared one only with
+    """The deletes of what ``_own_plan`` read, in order, each waited for, each row's under its kind
+    (``at_row``: where a stop names, the live line): the CDC streams, the setup stacks, the
+    Kinesis stream, the CDC role (an earlier version's shared one only with
     ``DELETE_LEGACY_ROLE=yes``), the host's policies; then the canary left (``left``) for the
     DSQL admin role. The Kinesis stream without ``--enforce-consumer-deletion``: dfr registers no
     consumer on it, so one that is there is someone else's, and the delete stops at it, as AWS
@@ -854,25 +921,28 @@ def _own_deletes(cfg: "ReplicatorConfig", *, on: str, left: bool) -> list[str]:
     n = Names(cfg)
     names = setup_names.names(cfg)
     return [
-        "for S in $STREAMS; do",
-        f'  remove "the CDC stream $S" dsql delete-stream {on} --stream-identifier "$S" \\',
-        f'    -- dsql wait stream-not-exists {on} --stream-identifier "$S"',
-        "done",
-        "for STACK in $STACKS; do",
+        'if [[ -n $STREAMS ]]; then at_row "DSQL CDC stream" "${STREAMS# }" "CDC stream"',
+        "  for S in $STREAMS; do",
+        f'    remove "the CDC stream $S" dsql delete-stream {on} --stream-identifier "$S" \\',
+        f'      -- dsql wait stream-not-exists {on} --stream-identifier "$S"',
+        "  done; done_row",
+        "fi",
+        'for STACK in $STACKS; do at_row CloudFormation "$STACK" "CloudFormation stack"',
         '  remove "the CloudFormation stack $STACK" cloudformation delete-stack --stack-name "$STACK" \\',
         '    --region "$REGION" \\',
-        '    -- cloudformation wait stack-delete-complete --stack-name "$STACK" --region "$REGION"',
+        '    -- cloudformation wait stack-delete-complete --stack-name "$STACK" --region "$REGION"; done_row',
         "done",
         'if [[ -n $KINESIS_FOUND ]]; then',
+        f'  at_row "Kinesis stream" "{n.stream}"',
         f'  remove "the Kinesis stream {n.stream}" kinesis delete-stream --stream-name {n.stream} \\',
-        f'    --region "$REGION" -- kinesis wait stream-not-exists --stream-name {n.stream} --region "$REGION"',
+        f'    --region "$REGION" -- kinesis wait stream-not-exists --stream-name {n.stream} --region "$REGION"; done_row',
         "fi",
         # WHOSE names the role in each policy's step, and in the verdict if one fails (re-test Q-08):
         # first, so deleted is glued to the policy's name, never "<role> deleted" on a line of its own.
         "# role_policies ROLE WHOSE: delete each inline policy of ROLE (it is this deployment's, or"
         " DELETE_LEGACY_ROLE=yes).",
         "role_policies() {",
-        '  local policy; WHERE="at the role $1"',
+        "  local policy",
         "  get POLICIES iam list-role-policies --role-name \"$1\" --query 'PolicyNames' --output text || return 0",
         '  for policy in $POLICIES; do',
         '    if given "$policy"; then',
@@ -881,29 +951,93 @@ def _own_deletes(cfg: "ReplicatorConfig", *, on: str, left: bool) -> list[str]:
         "  done",
         "}",
         'if [[ -n $ROLE_NEW ]]; then',
-        f"  role_policies {names.cdc_role} \"CDC role's\"",
-        f'  remove "the CDC role {names.cdc_role}" iam delete-role --role-name {names.cdc_role}',
+        f"  at_row \"CDC role\" {names.cdc_role}; role_policies {names.cdc_role} \"CDC role's\"",
+        f'  remove "the CDC role {names.cdc_role}" iam delete-role --role-name {names.cdc_role}; done_row',
         "fi",
         'if [[ -n $ROLE_OLD && ${DELETE_LEGACY_ROLE-} == yes ]]; then',
-        f"  role_policies {LEGACY.cdc_role} \"shared role's\"",
-        f'  remove "the shared role {LEGACY.cdc_role}" iam delete-role --role-name {LEGACY.cdc_role}',
-        'elif [[ -n $ROLE_OLD ]]; then',
+        f"  at_row \"shared role\" {LEGACY.cdc_role}; role_policies {LEGACY.cdc_role} \"shared role's\"",
+        f'  remove "the shared role {LEGACY.cdc_role}" iam delete-role --role-name {LEGACY.cdc_role}; done_row',
+        'elif [[ -n $ROLE_OLD && -n $OLD_POLICIES ]]; then',
+        '  at_row "CDC policies" "$OLD_POLICIES"',
         "  for P in $OLD_POLICIES; do",
         f'    remove "the shared role\'s policy $P" iam delete-role-policy --role-name {LEGACY.cdc_role} \\',
         '      --policy-name "$P"',
-        "  done",
+        "  done; done_row",
         "fi",
-        'if [[ $REPLICATOR_ROLE == "<"* ]]; then',
+        'if [[ $REPLICATOR_ROLE == "<"* ]]; then NEED_FIRST=${NEED_FIRST:-role}',
         '  need "the host\'s policies are not deleted: the host\'s role was not recorded; set'
-        ' REPLICATOR_ROLE=<role> before ./dfr-run, then run it again (it skips what is gone)"',
+        ' REPLICATOR_ROLE=<role> before ./dfr-run, then run it again"',
         "fi",
-        "for P in $HOST_POLICIES; do",
+        'for P in $HOST_POLICIES; do at_row "host policy" "$P"',
         '  remove "the host\'s policy $P" iam delete-role-policy --role-name "$REPLICATOR_ROLE" \\',
-        '    --policy-name "$P"',
+        '    --policy-name "$P"; done_row',
         "done",
         # Gone now, deleted above or not there before (a run again): unless the role is not recorded.
         *(['if [[ $REPLICATOR_ROLE != "<"* ]]; then canary_left; fi'] if left else []),
     ]
+
+
+def _finish_lines(cfg: "ReplicatorConfig", record: "TeardownRecord", *, noun: str, unprotect: Command,
+                  cloned: bool) -> list[str]:
+    """``finish LINE [ROW]``: the end of a teardown that is done (G11-09, G11-10): line 1
+    (``done:``, with the run's total from a minute on, or ``nothing to do:``), ROW under it as a
+    ``!`` row (a canary the host part did not drop: ``needs``), then one ``left`` row for each
+    thing that is now yours, and no next: (decision 3): the final snapshot, by its name (this
+    run's, or the state file's when an earlier run deleted the clone; from another shell, "the
+    final snapshot of <clone>", which it cannot name: decision 4), a kept clone with its state and
+    its protection (with its unprotect command in the log: ADM-07; only for one tagged as the
+    original's fallback, and never after a rollback, when the clone is the database the
+    application uses: the review of K5),
+    a group a database still uses, the rules a database dfr did not make keeps, the host it was
+    fetched from (not with --local), the SNS topic. Then the state file goes: the teardown is
+    done (decision 4)."""
+    existing = record.existing
+    topic = cfg.observability.sns_topic_arn
+    ours = '[[ $PROTECTED == True && -z $CLONE_WHY && -n $ORIGINAL && $FALLBACK_OF == "$ORIGINAL" ]]'
+    lines = [
+        'left() { show say "  left  " "        " "$1"; }',
+        # The clone kept, ours and protected: the command for the day it goes, in the log, before
+        # the end and before the items that need you (ADM-07).
+        "kept_note() {",
+        *([f'  if [[ $DELETE_CLONE != yes && -n $STAYING ]] && {ours}; then',
+           f'    step · "the {noun} $CLONE stays, with its deletion protection on; to delete it one day, turn'
+           ' that off first:"',
+           f"    {_blk(unprotect)}",
+           "  fi"] if existing is None and not record.rolled_back else []),
+        "  :",
+        "}",
+        "finish() {   # LINE",
+        f"  local total=''{' kept=' + repr('') if existing is None else ''} text",
+        '  [[ $1 != done:* ]] || ((SECONDS - RUN_START < 60)) || total=" ($(dur $((SECONDS - RUN_START))))"',
+    ]
+    if existing is None:
+        lines += [
+            '  if [[ $DELETE_CLONE != yes && -n $STAYING ]]; then kept=${CLONE_STATUS/#available/running}',
+            *([f'    ! {ours} || kept+=", deletion protection on"'] if not record.rolled_back else []),
+            "  fi",
+        ]
+    lines.append('  LIVE_TEXT=""; live ""; echo; show lead "$1$total"; [[ -z ${2-} ]] || show step ! "$2"')
+    if existing is None:
+        lines += [
+            '  if [[ $TAKEN$OLD_SNAPSHOT ]]; then left "final snapshot ${TAKEN:-$OLD_SNAPSHOT} (billed)"',
+            *(['  elif [[ $DELETE_CLONE == yes && -n $CLONE ]]; then left "the final snapshot of $CLONE, if AWS made'
+               ' one (billed)"'] if cloned else []),
+            "  fi",
+            f'  [[ -z $kept ]] || left "the {noun} $STAYING ($kept)"',
+        ]
+    lines += [
+        '  while IFS= read -r text; do [[ -z $text ]] || left "$text"; done <<<"$IN_USE_LEFT"',
+        # One row each, read as lines (an answer of AWS is never split or globbed).
+        *(['  while IFS= read -r text; do [[ -z $text ]] || left "ingress rule $text (not the one dfr recorded)"'
+           '; done <<<"$RULES_LEFT"']
+          if existing is not None and not record.kept_shared else []),
+        *([f'  [[ ${{DFR_TOOLS-}} != 6 || -n ${{DFR_LOCAL-}} ]] || left "the host {_in_quotes(record.instance_id)}'
+           ' (running)"'] if record.instance_id else []),
+        *([f'  left "SNS topic {_in_quotes(topic.rsplit(":", 1)[-1])}"'] if topic else []),
+        '  rm -f "$STATE"',
+        "}",
+    ]
+    return lines
 
 
 def render_teardown(cfg: "ReplicatorConfig", config_label: str, *, record: Optional["TeardownRecord"],
@@ -912,32 +1046,44 @@ def render_teardown(cfg: "ReplicatorConfig", config_label: str, *, record: Optio
     refused: the host part comes first (exit 2), and ``dfr-fetch`` shows why; so is a record of
     another configuration (``_of_this_configuration``). The script is printed only on the host,
     from its own record, so its re-run lines name this configuration's script
-    (``setup_cmd._host_config_path``), as the host part's own command does (``teardown_cmd._then``),
-    whether or not IMDS gave the host part an instance id.
+    (``setup_cmd._host_config_path``), as the host part's own command does (``teardown_cmd._end``'s
+    ``next_block`` with ``run_command("teardown", ...)`` under ``AWS_PART_NOTE``), whether or not
+    IMDS gave the host part an instance id.
+
+    Its screens (the 2026-12-18 redesign, G11-05 to G11-11): it previews and asks itself
+    (``ASKS_MARK``), so under dfr-run 6 its steps go to ``~/dfr-setup/teardown.log`` and the
+    screen gets only the preview, the question and the end (``show``). First it checks that this
+    shell's AWS credentials are for the record's account (its Kinesis stream's: decision 1), then
+    it reads what is there under one live line. The preview names every delete by its kind and
+    exact name (``would delete in <Region>, account <id> (cannot be undone):``), the clone's
+    deletion protection when the run turns it off, the final snapshot it keeps (billed, R-06), and
+    what stays (the original, the DSQL cluster); what is not there is in the log. One word,
+    teardown, deletes; anything else cancels (exit 0), and without a terminal it is a dry run
+    (exit 2) whose run line has ``TEARDOWN=yes``. A stop names where and why on line 1, with the
+    planned rows done and to do. The end, ``done: the fallback is taken down``, has a ``left``
+    row for each thing that is now yours (``_finish_lines``).
+
+    The state file (decision 4), ``~/dfr-setup/dfr-teardown.state``, is written once the word is
+    typed: the record's ``DONE_AT``, the start, the planned rows (``ROW=label|name``), then the
+    final snapshot's name once AWS has accepted the delete that makes it. A run again with it
+    previews ``would finish the teardown started <time> (n of m done):`` with the rows left, and
+    its end names that snapshot; done removes it. It is read, never run: only lines it knows.
 
     The CDC streams it deletes are the ones into the Kinesis stream, and the recorded one only
     when DSQL names no Kinesis stream for it: one into another Kinesis stream is another
     deployment's on the same DSQL cluster (a rehearsal's and production's), kept and said so.
 
     A record of a teardown before the clone (D38) names the clone the configuration plans, which is
-    not there: the plan says so, and the last line leaves no clone to you. What the preparation
-    made goes as after a clone (the parameter group ``dfr-<h8>`` of a MySQL target included); the
-    clone's security group is not there either.
-
-    The plan and the last line name what stays the same way, ``stays (not touched):``: "left to
-    you: ... the original" read as an order to delete it (ADM-25). The last line names all of it,
-    the DSQL cluster (re-test Q-02), the host and ~/dfr-setup too, and the guide's part that says
-    what to do with each (F25). A clone kept with its deletion protection on gets the command
-    that turns it off, for the day it is deleted (ADM-07: the clone script's screen no longer
-    prints it); only one tagged as the original's fallback, and never after a rollback, when the
-    clone is the database the application uses (the review of K5). On RDS the clone is the
-    restored instance, as the clone script names it. ``now``: the print time.
+    not there: the plan says so, and the end leaves no clone to you. What the preparation made goes
+    as after a clone (the parameter group ``dfr-<h8>`` of a MySQL target included); the clone's
+    security group is not there either. On RDS the clone is the restored instance, as the clone
+    script names it. ``now``: the print time.
 
     A record that keeps what the service shares (``kept_shared``: another file, a rehearsal's, on
     the service's Kinesis stream, whose AWS names are all the service's too) has the script read
     and delete only the clone (when the record says so, tagged) and its security group, as the
     runbook's rehearsal step 7 does by hand: no CDC stream, Kinesis stream, setup stack, CDC role,
-    host policy or parameter group is read or deleted, and the plan lists them under ``kept:``
+    host policy or parameter group is read or deleted, and the log lists them under ``kept:``
     (the benchmark review of 2026-12-09, rank 1, A). The Kinesis stream goes without
     ``--enforce-consumer-deletion``: dfr registers no consumer, so a stream with one is someone
     else's, and the delete stops there (C).
@@ -949,12 +1095,11 @@ def render_teardown(cfg: "ReplicatorConfig", config_label: str, *, record: Optio
     (STYLE rule 11) would delete that deployment: everything the preparation makes is named after
     the Kinesis stream, and the role, the stack, the policies and the groups carry no date it
     reads. So one dated resource made after the host part, or whose time cannot be read, stops
-    every delete before the question (``TEARDOWN=yes`` too): the dated ones listed under
-    ``! kept:`` with their creation times, the verdict ``teardown not done: another preparation
-    uses these names; …``, exit 1, and no run line, since running it again refuses again. The
-    clone is checked again right before its first change (``_clone_lines``). A host clock that
-    runs ahead of AWS's could miss what was made in that window; one behind keeps more than
-    needed."""
+    every delete before the question (``TEARDOWN=yes`` too): ``refused: another preparation uses
+    these names``, the dated ones under ``! kept:`` with their creation times, exit 1, and no run
+    line, since running it again refuses again. The clone is checked again right before its first
+    change (``_clone_lines``). A host clock that runs ahead of AWS's could miss what was made in
+    that window; one behind keeps more than needed."""
     from .teardown_cmd import _service_path, own_command, shared_text
 
     # Refused before anything is printed (F1), and before a refusal names this file's command.
@@ -977,6 +1122,9 @@ def render_teardown(cfg: "ReplicatorConfig", config_label: str, *, record: Optio
     left = _canary_left(record) and not shared
     mysql = cfg.target.engine == "aurora-mysql"
     rds = cfg.target.platform == "rds"
+    # The clone script's noun for it (ADM-08, ADM-13): RDS restores, it does not clone (the
+    # review of K5); its row's label.
+    label, noun = ("instance", "restored instance") if rds else ("clone", "clone")
     group_kind = "db-parameter-group" if rds else "db-cluster-parameter-group"
     on = '--cluster-identifier "$DSQL_CLUSTER" --region "$REGION"'
     done = record.host_done_at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
@@ -985,22 +1133,17 @@ def render_teardown(cfg: "ReplicatorConfig", config_label: str, *, record: Optio
     # the date with its time only (a name of up to 64 characters).
     by = _in_quotes(record.by)
     when = (_glued(f"{done} by {by}") if len(f"{done} by {record.by}") <= 76 else f"{_glued(done)} by {by}")
-    # The DSQL cluster, the application's database, stays too (re-test Q-02); without its id, which
-    # the first line and DSQL_CLUSTER= give: no line more on the plan or the verdict.
-    stays = ["the DSQL cluster", f"the host {record.instance_id}" if record.instance_id else "the host"]
-    plural = "DBInstances" if kind == "instance" else "DBClusters"
+    # The account the record's resources are in: its Kinesis stream's (decision 1).
+    account = record.kinesis_stream_arn.split(":")[4]
     unprotect = aws("rds", f"modify-db-{kind}", f"--db-{kind}-identifier", "@CLONE@", "--no-deletion-protection",
                     "--apply-immediately", region="@REGION@")
-    if cfg.observability.sns_topic_arn:
-        stays.append("the SNS topic")
-    # The plan's "stays (not touched):" names ~/dfr-setup as the last line does (V6a of 2026-12-08).
-    stays.append("~/dfr-setup")
     # The host part writes final reports and the canary's state only after a clone (teardown_cmd's
     # _no_clone_done records neither): a record without either is of a teardown before the clone,
-    # whose AWS part takes the preparation down (V6b of 2026-12-08).
+    # whose AWS part takes the preparation down (V6b of 2026-12-08), and made no final snapshot.
     cloned = bool(record.final_reports) or record.canary is not None
     legacy_again = run_command("teardown", path, env=["DELETE_LEGACY_ROLE=yes"])
-    confirmed = run_command("teardown", path, env=["TEARDOWN=yes"])
+    # The preview's rows, the dry run's too: the plan's, what stays, the canary's ! row (F3).
+    rows = "$PLAN$STAYS_ROWS" + ("${CANARY_ROW:+$'\\n'$CANARY_ROW}" if left else "")
     header = [
         "#!/usr/bin/env bash",
         f"# dsql-fallback-replicator {__version__}: the AWS part of the teardown for {config_label}",
@@ -1016,6 +1159,8 @@ def render_teardown(cfg: "ReplicatorConfig", config_label: str, *, record: Optio
           ["# It asks first in a terminal; TEARDOWN=yes without one. DELETE_LEGACY_ROLE=yes also deletes the",
            "# shared role dfr-dsql-cdc. VERBOSE=yes shows each aws call. Safe to run again: it skips what is gone."]),
         "# Without its last line (dfr-end) the script was cut short, and runs nothing.",
+        # dfr-run 6 shows no view of its own for a script that previews and asks itself (G11-05).
+        ASKS_MARK,
     ]
     body = [
         *_variable("REGION", record.region),
@@ -1040,18 +1185,18 @@ def render_teardown(cfg: "ReplicatorConfig", config_label: str, *, record: Optio
            _fixed("ACCESS_GROUP", record.access_group or ""), _fixed("ACCESS_SOURCE", record.access_source or ""),
            _fixed("ACCESS_PORT", str(record.access_port or "")), _fixed("TAG", setup_names.names(cfg).h8)]),
         *_helper_lines(ask=True, int_trap=False),
-        # Once end is defined, before any check or AWS call: every stop ends with the verdict.
+        # Once end is defined, before any check or AWS call: every stop ends with its screen.
         _trap("teardown not done", "teardown", path, "it skips what is gone"),
         *(_get_lines() if existing is None else _get_lines((*NOT_FOUND, RULE_NOT_FOUND))),
-        *_teardown_helpers(),
+        *_teardown_helpers(clone=existing is None),
         'WHERE="before any delete"',
         *(['if [[ -n $CLONE && $CLONE == "$ORIGINAL" ]]; then',
-           '  say "" "" "CLONE is the original: nothing was deleted" >&2; exit 1',
+           '  say "" "" "CLONE is the original: nothing was deleted" >&2; LEAD="refused: CLONE is the original"; exit 1',
            "fi"] if existing is None else
           # Fixed for a database dfr did not make: one changed by hand stops before any call.
           ['if [[ -n $CLONE$ORIGINAL || $DELETE_CLONE != no ]]; then',
            f'  say "" "" "{existing} is no clone: CLONE, ORIGINAL and DELETE_CLONE stay as printed; nothing was'
-           ' deleted" >&2; exit 1',
+           f' deleted" >&2; LEAD="refused: {_in_quotes(existing)} is no clone"; exit 1',
            # What get names when AWS fails is the script's own, never one the person's shell
            # exported (F-11 of batch F's review: "could not ask AWS about <theirs>").
            "fi", 'WHAT=""']),
@@ -1060,109 +1205,154 @@ def render_teardown(cfg: "ReplicatorConfig", config_label: str, *, record: Optio
         f'export TZ=UTC; DONE_EPOCH={int(record.host_done_at.timestamp())}; NEWER=""; UNDATED=""',
         *_later_lines(),
         "",
+        # In the log (with SCREEN): the preview's header names the Region and the account, its rows
+        # the clone (G11-05).
         _first_line((f"the fallback of $DSQL_CLUSTER into {_in_quotes(clone or existing or 'the target')} ($REGION)"
                      if cloned
                      else "the preparation for $DSQL_CLUSTER in $REGION (no clone was made)")
                     + f"; host part done {when}"),
-        # Its sections apart (R-B): the first line, the plan, the question with what its answer does,
-        # the verdict. BLANK=1 after each blank line a wait can follow: a Ctrl-C there gets
-        # no second one (setup_cmd's end; the review of 2026-12-08, L1).
-        "echo; BLANK=1",
+        # This shell's credentials are for the record's account, or nothing is read (decision 1):
+        # another account's reads everything as not there, and would end with a false done.
+        f"ASKING=1; account {account} \"the record's\"; doing \"reading what is there in AWS\"",
+        # The state file of a run that stopped after the word (decision 4): its lines read, never
+        # run, and only when it is of this record (DONE_AT). STARTED without its date on the day.
+        'STATE=${0%.sh}.state; RESUMED=""; STARTED=""; OLD_ROWS=""; OLD_SNAPSHOT=""',
+        'if [[ -f $STATE ]] && grep -qxF "DONE_AT=$DONE_AT" "$STATE"; then',
+        "  RESUMED=1; STARTED=$(sed -n 's/^STARTED=//p' \"$STATE\" | head -n 1); OLD_ROWS=$(sed -n 's/^ROW=//p' \"$STATE\")",
+        "  OLD_SNAPSHOT=$(sed -n 's/^SNAPSHOT=//p' \"$STATE\" | tail -n 1); PLANNED=$(grep -c '^ROW=' \"$STATE\") || :",
+        '  [[ ${STARTED%% *} != "$(date -u +%F)" ]] || STARTED=${STARTED#* }',
+        "fi",
+        # Its name set once: the preview's row and the delete give the same, past 00:00 UTC too.
+        *(['SNAPSHOT="$CLONE-dfr-final-$(date -u +%Y%m%d)"'] if existing is None else []),
         "#    The plan: what is there, read only.",
         *([f'KEPT="{_in_quotes(shared_text(mysql))}"'] if shared else _own_plan(cfg, record, on=on)),
-        *(_clone_plan(cfg, group, kind, mysql=mysql and not shared, group_kind=group_kind) if existing is None else
+        *(_clone_plan(cfg, group, label, noun, mysql=mysql and not shared, group_kind=group_kind)
+          if existing is None else
           [*(_parameter_group_lines(cfg, group_kind, legacy=False) if mysql and not shared else []),
            *(['RULE_FOUND=""; step · "the ingress rule stays: the service\'s configuration reads the same stream"']
              if shared else _ingress_lines(record, setup_names.names(cfg).h8))]),
+        'LIVE_TEXT=""; live ""',
         # Something made after this host part: a later preparation under the same names (rule 11)
         # whose undated resources may be these too. Nothing is deleted, nor asked, TEARDOWN=yes
         # or not; no run line, since running it again refuses again (rank 1 B, D1 and D7).
         # A time it cannot read (UNDATED) is kept the same way, said as found, not as proven (batch
-        # C's review, C-UX-5). REASON and USES say which; SAID is the verdict before it is painted.
+        # C's review, C-UX-5). REASON and USES say which.
         'if [[ -n $NEWER ]]; then',
         "  VERDICT=1; REASON=\"made after this host part, so another preparation's\"; USES=uses",
         "  [[ -z $UNDATED ]] || { REASON=\"not known to be older than this host part, so maybe another preparation's\";"
         " USES=\"may use\"; }",
-        '  { step ! "kept: $NEWER: $REASON"',
-        '    echo; SAID=$(say "" "" "teardown not done: another preparation $USES these names; this script, from the'
-        f' host part\'s record {_glued(f"({done})")}, deletes nothing (getting started, Taking the fallback down)")',
-        '    echo "${SAID/not done/${ESC:+${ESC}1;31m}not done${ESC:+${ESC}m}}"; } >&2',
+        '  echo; show lead "refused: another preparation $USES these names"; show step ! "kept: $NEWER: $REASON"',
         "  exit 1",
         "fi",
-        # A clone kept is left to you only when it is there (_clone_plan; a teardown before the clone:
-        # none).
-        *(['if [[ $DELETE_CLONE == yes ]]; then OWN=""; else OWN="${STAYING:+the clone $STAYING}"; fi',
-           'if [[ -n $ORIGINAL ]]; then OWN="${OWN:+$OWN, }the original $ORIGINAL"; fi'] if existing is None else
-          [f'OWN="{_in_quotes(f"the database {existing} and its data")}"']),
-        f'ALSO="{_in_quotes(", ".join(stays))}"; STAYS="${{OWN:+$OWN, }}$ALSO"',
-        *(['if [[ -n $CLONE_WHY ]]; then STAYS="${STAYS/the clone $CLONE/the clone $CLONE ($CLONE_WHY)}"; fi']
-          if existing is None else []),
+        # What stays (STAYS_ROWS): a clone kept (when it is there; a teardown before the clone:
+        # none), with why when it is not this fallback's, on a row of its own (conventions §2, as the
+        # host part's G11-02b), then the original and the DSQL cluster, the application's database
+        # (re-test Q-02). The host and the SNS topic are the end's left rows.
+        *(['STAYS_ROWS=""; if [[ $DELETE_CLONE != yes && -n $STAYING ]]; then WHY_SHORT=""',
+           f'  [[ -z $CLONE_WHY ]] || WHY_SHORT=" (${{CLONE_WHY/#it is not tagged*/not tagged {FALLBACK_TAG}}})"',
+           '  STAYS_ROWS="$(line stays "the clone $STAYING$WHY_SHORT")"$\'\\n\'; fi',
+           f'STAYS_ROWS+="$(line stays "${{ORIGINAL:+the original $ORIGINAL, }}{_glued("the DSQL cluster")}")"']
+          if existing is None else
+          [f'STAYS_ROWS="$(line stays "{_in_quotes(f"the database {existing} and its data")},'
+           f' {_glued("the DSQL cluster")}")"']),
         *(_canary_need(cfg) if left else []),
-        "",
-        # A database dfr did not make: the rule is no row, and a need found in the plan is said.
-        *(['if [[ -z $PLAN ]]; then', "  VERDICT=1",
-           '  if [[ -n $CLONE_WHY ]]; then step · "the clone $CLONE is kept: $CLONE_WHY"; fi'] if existing is None
-          else ['if [[ -z $PLAN$RULE_FOUND ]]; then', "  VERDICT=1"]),
-        # The last line names what stays after it too, and the guide's part that says what to do
-        # with each (getting started, Taking the fallback down, step 3).
-        # What is not there as a step, the plan's words: the verdict's parenthesis held a list (the
-        # review of K5).
-        *(['  if [[ -n $NAMES ]]; then step · "not there: $NAMES"; fi', '  step · "kept: $KEPT"'] if shared else
-          ['  step · "not there: $NAMES"']),
-        # A plan with nothing in it has no host's policies (their row is in it while the role is not
-        # recorded): the canary is the DSQL admin role's, the one item (R2-1-SECOND-AWS-RUN).
-        *(['  canary_left; echo; echo "teardown stopped short; 1 item needs you:"; printf \'%s\' "$NEEDS"; exit 1']
-          if left and existing is None else
-          [*(['  canary_left'] if left else []),
-           '  if [[ $NEED_COUNT != 0 ]]; then echo; echo "teardown stopped short; $NEED_COUNT left to you:";'
-           " printf '%s' \"$NEEDS\"; exit 1; fi"] if existing is not None else
-          ['  echo; say "" "" "teardown done: nothing of this deployment is left to delete; stays (not touched): $STAYS'
-           ' (getting started, Taking the fallback down)"',
-           "  exit 0"]),
-        *(['  echo; say "" "" "teardown done: nothing of this deployment is left to delete; stays (not touched): $STAYS'
-           ' (getting started, Taking the fallback down)"',
-           "  exit 0"] if existing is not None else []),
+        *(_canary_first() if left else []),
+        # The preview: a run again after a stop finishes the one its state file names, the rows
+        # left only (G11-08); one with more rows than it planned is a new one.
+        'THEM=them; ((${#ROWS[@]} != 1)) || THEM=it; QUESTION="Type teardown to delete $THEM (Enter cancels)"',
+        f'HEAD="would delete in $REGION, account {account} (cannot be undone):"',
+        'if [[ $RESUMED ]] && ((${#ROWS[@]} <= PLANNED)); then',
+        '  HEAD="would finish the teardown started $STARTED ($((PLANNED - ${#ROWS[@]})) of $PLANNED done):"',
+        'else RESUMED=""; fi',
+        # notes: what the preview leaves to the log: what is not there (a run again's: its rows, then
+        # the ones never there), kept, and the clone's tag.
+        "notes() {",
+        '  if [[ $RESUMED ]]; then say "" "  " "not there now: $((PLANNED - ${#ROWS[@]})) of the $STARTED run\'s rows'
+        ' (deleted by it, or by AWS after it)${NAMES:+; never there: $NAMES}"',
+        '  elif [[ $NAMES ]]; then say "" "  " "not there: $NAMES"; fi',
+        '  [[ -z $KEPT ]] || say "" "  " "kept: $KEPT"',
+        *([f'  if [[ $CLONE_FOUND ]]; then say "" "  " "the {noun} $CLONE: tagged {FALLBACK_TAG}=$ORIGINAL,'
+           f' {_glued("made before the host part")}"',
+           f'  elif [[ $CLONE_WHY ]]; then step · "the {noun} $CLONE is kept: $CLONE_WHY"; fi'] if existing is None
+          else []),
+        "}",
+        # needs LINE: what is left to you, exit 1; each item with its commands in the log only. The
+        # first one's kind (NEED_FIRST) chooses the end: a canary the host part did not drop, once
+        # everything else is deleted, ends as done (finish LINE, its ! row and the left rows; the
+        # state file goes), with one next: on the host, the runbook's entry (m); a role not
+        # recorded, or a role a delete kept (DeleteConflict), is a stop in end's form (conventions
+        # §6: the done and to do rows, next: with the run line, details:), the state file kept for
+        # the run again (G11-09). A placeholder on the run line quoted, as guard's.
+        "needs() { live \"\"; printf '%s' \"$NEEDS\"",
+        *(['  if [[ $NEED_FIRST == canary ]]; then finish "$1" "the host part did not drop the DSQL canary"',
+           '    show echo; show say "" "" "next: [host] read what to do with the DSQL canary:"; show blk "$(cmd dfr help m)"',
+           '    [[ -z ${DFR_LOG-} ]] || { show echo; show echo "${ESC:+${ESC}2m}details: ~/dfr-setup/$DFR_LOG${ESC:+${ESC}m}"; }']
+          if left else []),
+        '  ' + ('el' if left else '') + 'if [[ $NEED_FIRST == role ]]; then VERDICT=\'\' LEAD="stopped at the host policies:'
+        ' the host\'s role was not recorded"',
+        "    TODO+=\"${TODO:+$'\\n'}host policies of the host's role\" NEXT=\"fill in REPLICATOR_ROLE, then run it again\"",
+        '    KEEP=("REPLICATOR_ROLE=\'$REPLICATOR_ROLE\'")',
+        '  else VERDICT=\'\' LEAD="stopped at $NEED_FIRST: something dfr did not put there is attached to it"',
+        '    ((${#LEAD} < 77)) || LEAD=${LEAD% to it}; NEXT="detach what is attached to it, then run it again"; fi; exit 1; }',
+        *_finish_lines(cfg, record, noun=noun, unprotect=unprotect, cloned=cloned),
+        # Nothing to delete: done when a run before deleted the rest (its state file), else nothing
+        # to do (ENDING); a need found in the plan (the canary) ends it with its ! row (needs).
+        'if [[ -z $PLAN ]]; then',
+        '  VERDICT=1 ENDING="nothing to do: nothing of this fallback is left in AWS"; notes',
+        *(["  canary_left"] if left else []),
+        '  if [[ $RESUMED ]]; then ENDING="done: the fallback is taken down"',
+        *(['  elif [[ -n $STAYING && $DELETE_CLONE != yes ]]; then ENDING="nothing to do: nothing of this fallback is'
+           ' left to delete"'] if existing is None else []),
+        '  fi; kept_note; [[ $NEED_COUNT == 0 ]] || needs "$ENDING"; finish "$ENDING"; exit 0',
         "fi",
-        *(['echo "would delete:"', "printf '%s' \"$PLAN\""] if existing is None else
-          ['if [[ -n $PLAN ]]; then echo "would delete:"; printf \'%s\' "$PLAN"; fi',
-           *([] if shared else
-             ['if [[ -n $RULE_FOUND ]]; then say "" "  " "would revoke: ingress rule $ACCESS_RULE on $ACCESS_GROUP (tcp'
-              ' $ACCESS_PORT from $ACCESS_SOURCE)"; fi'])]),
-        'if [[ -n $NAMES ]]; then say "" "  " "not there: $NAMES"; fi',
-        'if [[ -n $KEPT ]]; then say "" "  " "kept: $KEPT"; fi',
-        # A heading with its list on its line, continued at 2 as not there: and kept: (V2-05).
-        'say "" "  " "stays (not touched): $STAYS"; echo; BLANK=1',
-        *(_canary_first(record) if left else []),
-        'if [[ ${TEARDOWN-} != yes ]]; then',
+        # The preview's rows: the plan's, what stays, and a canary the host part did not drop, last.
+        *(["CANARY_ROW=$(canary_first)"] if left else []),
+        f'PREVIEW="$HEAD"$\'\\n\'"{rows}"',
         # Without a terminal: the plan only, exit 2 as dfr-run's and the host's previews (the
         # benchmark review of 2026-12-09, rank 10: SSM showed 0 as Success; VERDICT=1 keeps end quiet).
-        "  if [[ ! -t 0 ]]; then",
-        "    VERDICT=1",
-        '    say "" "" "nothing was deleted: without a terminal it asks nothing; to delete them:"',
-        f"    {_blk(confirmed)}",
-        "    exit 2",
-        "  fi",
+        'if [[ ${TEARDOWN-} != yes && -z ${DFR_YES-} && ! -t 0 ]]; then',
+        "  VERDICT=1; if [[ $SCREEN ]]; then printf '\\n%s\\n' \"$PREVIEW\"; notes; else echo; fi",
+        f'  show lead "dry run: nothing changed (no terminal to ask in)"; show printf \'%s\' "{rows}"',
+        "  [[ $SCREEN ]] || notes; show echo",
+        f'  KEEP=(TEARDOWN=yes) AGAIN="$RUN_NAME${{DFR_LOCAL:+ --local}}"; show say "" "" "next: [admin{_CITE_GLUE}shell]'
+        f' delete $THEM in $REGION, account {account}:"',
+        '  show blk "$(again)"; exit 2',
+        "fi",
+        # The log keeps the preview with its notes; dfr-run's screen gets the preview (with SCREEN;
+        # else it is one).
+        "printf '\\n%s\\n' \"$PREVIEW\"; notes; echo",
+        "[[ -z $SCREEN ]] || printf '%s\\n\\n' \"$PREVIEW\" >&5",
         # The word to type bold on a terminal, the question plain (V2-13): the one destructive
         # question of the admin shell. Painted where it is printed: a filter on dfr-run's screen
         # copy would show a line without its newline only after Enter (V2-18).
-        '  if ! ask_word teardown "Type ${ESC:+${ESC}1m}teardown${ESC:+${ESC}m} to delete them"; then',
-        '    VERDICT=1; echo "nothing changed: teardown was not typed"; exit 0',
-        "  fi",
+        'if [[ ${TEARDOWN-} == yes || -n ${DFR_YES-} ]]; then [[ -z $SCREEN ]] || echo "$QUESTION: teardown (--yes)"',
+        'elif ! ask_word teardown "${QUESTION/teardown/${ESC:+${ESC}1m}teardown${ESC:+${ESC}m}}"; then',
+        '  VERDICT=1; declined "" "$(got teardown)"; exit 0',
         "fi",
-        "",
+        # The state file, once the word is typed (decision 4); a run again keeps the first run's.
+        'ASKING=""; RUN_START=$SECONDS; TODO_ROWS=(${ROWS[@]+"${ROWS[@]}"}); [[ $RESUMED ]] || PLANNED=${#ROWS[@]}',
+        "if [[ -z $RESUMED ]]; then",
+        '  { echo "# $0: what the teardown planned, for a run again (removed once it is done)"; echo "DONE_AT=$DONE_AT"',
+        "    echo \"STARTED=$(date -u +'%F %H:%M UTC')\"; for R in ${ROWS[@]+\"${ROWS[@]}\"}; do echo \"ROW=$R\"; done",
+        '    [[ -z $OLD_SNAPSHOT ]] || echo "SNAPSHOT=$OLD_SNAPSHOT"; } 2>/dev/null >"$STATE" || :',
+        "fi",
+        "progress",
         "#    In order, each waited for: what the host read from first.",
         *([] if shared else _own_deletes(cfg, on=on, left=left)),
-        'LEFT="stays (not touched):"',
-        *([*_clone_lines(cfg),
-           "for G in $GROUP_IDS; do",
-           '  if given "$G"; then',
-           f'    remove "the security group {group} ($G)" ec2 delete-security-group --group-id "$G" \\',
-           '      --region "$REGION"',
-           "  fi",
-           "done"] if existing is None else [] if shared else _revoke_lines()),
-        *([f'for G in $GROUPS_FOUND; do remove "the parameter group $G" rds delete-{group_kind} \\',
-           f'  --{group_kind}-name "$G" --region "$REGION"; done'] if mysql and not shared else []),
-        # A step that is no remove says where it is, as remove does (the verdict's "stopped at").
+        *([*_clone_lines(cfg, label, noun),
+           'if [[ -n $GROUP_IDS ]]; then',
+           f'  at_row "security group" "{group}"',
+           "  for G in $GROUP_IDS; do",
+           '    if given "$G"; then',
+           f'      remove "the security group {group} ($G)" ec2 delete-security-group --group-id "$G" \\',
+           '        --region "$REGION"',
+           "    fi",
+           "  done; done_row",
+           "fi"] if existing is None else [] if shared else _revoke_lines()),
+        *([f'for G in $GROUPS_FOUND; do at_row "parameter group" "$G"; remove "the parameter group $G" \\',
+           f'  rds delete-{group_kind} --{group_kind}-name "$G" --region "$REGION"; done_row; done']
+          if mysql and not shared else []),
+        # A step that is no remove says where it is, as remove does (a stop's "stopped at").
         *([] if shared else
           [f'WHERE="at the shared role {LEGACY.cdc_role}"',
            'if [[ -n $ROLE_OLD && ${DELETE_LEGACY_ROLE-} != yes ]] && \\',
@@ -1170,42 +1360,24 @@ def render_teardown(cfg: "ReplicatorConfig", config_label: str, *, record: Optio
            f'  step · "the shared role {LEGACY.cdc_role} stays: other deployments may use it; to delete it too:"',
            f"  {_blk(legacy_again)}",
            "fi"]),
-        # A clone of ours that stays protected: the command for the day it is deleted (ADM-07). Never
-        # after a rollback, when it is the database the application uses, nor for one not tagged as
-        # the original's fallback: its tag is read with its protection (the review of K5).
-        *(['if [[ $DELETE_CLONE != yes && -n $STAYING && -z $CLONE_WHY && -n $ORIGINAL ]]; then',
-           '  WHERE="at the clone $CLONE"',
-           f'  if get P rds describe-db-{kind}s --db-{kind}-identifier "$CLONE" --region "$REGION" --output text \\',
-           f"      --query \"{plural}[0].[DeletionProtection,TagList[?Key=='{FALLBACK_TAG}'].Value | [0]]\" &&",
-           "      [[ $P == True$'\\t'\"$ORIGINAL\" ]]; then",
-           '    OWN="${OWN/the clone $CLONE/the clone $CLONE (deletion protection on)}"',
-           '    step · "the clone $CLONE stays, with its deletion protection on; to delete it one day, turn that'
-           ' off first:"',
-           f"    {_blk(unprotect)}",
-           "  fi",
-           "fi"] if not record.rolled_back and existing is None else []),
         "",
-        "VERDICT=1; echo",
-        'if [[ $NEED_COUNT != 0 ]]; then',
-        '  if [[ $NEED_COUNT == 1 ]]; then echo "teardown stopped short; 1 item needs you:"',
-        '  else echo "teardown stopped short; $NEED_COUNT items need you:"; fi',
-        "  printf '%s' \"$NEEDS\"",
-        "  exit 1",
-        "fi",
-        'if [[ $KEPT_COUNT != 0 ]]; then KEPT_TEXT=", $KEPT_COUNT kept (above)"; else KEPT_TEXT=""; fi',
-        *(['say "" "" "teardown done: $DELETED deleted, $ABSENT not there$KEPT_TEXT; $LEFT ${OWN:+$OWN, }$ALSO'
-           ' (getting started, Taking the fallback down)"'] if existing is None else
-          ['say "" "" "teardown done: $DELETED deleted, $ABSENT not there${REVOKED:-}$KEPT_TEXT; $LEFT'
-           ' ${OWN:+$OWN, }$ALSO (getting started, Taking the fallback down)"',
-           # The rules kept are the database's owner's to look at, no command (never one dfr did
-           # not record): an outcome, exit 0 (F-UX-23).
-           *([] if shared else
-             ['[[ -z $RULES_LEFT ]] || say "" "" "then: [$DATABASE\'s owner] revoke each rule kept above that'
-              ' nothing uses ($RULES_LEFT): dfr revokes only the rule it recorded"'])]),
+        # The counts in the log (R-06: the screen counts the whole job, done:): the preview's rows
+        # deleted of those planned, with the calls that took (a role's policies, a clone's
+        # instance), or, for a run again, split by who deleted what; what was never there last, so
+        # that ", 1 kept" is never read as one of its names.
+        'VERDICT=1; ROWS_LEFT=0; for R in ${TODO_ROWS[@]+"${TODO_ROWS[@]}"}; do [[ -z $R ]] || ROWS_LEFT=$((ROWS_LEFT + 1)); done',
+        'T="this run: $((PLANNED - ROWS_LEFT)) of $PLANNED deleted ($DELETED calls)"; ((DELETED != 1)) || T=${T/calls/call}',
+        '[[ -z $RESUMED ]] || T="this run: $DELETED deleted; $((PLANNED - ${#ROWS[@]})) by the run of $STARTED or by'
+        ' AWS after it${NAMES:+; never there: $NAMES}"',
+        '((KEPT_COUNT == 0)) || T+=", $KEPT_COUNT kept"',
+        *(['T+=$REVOKED'] if existing is not None and not shared else []),
+        '[[ $RESUMED || -z $NAMES ]] || T+="; never there: $NAMES"',
+        'say "" "  " "$T"',
+        'kept_note; [[ $NEED_COUNT == 0 ]] || needs "done: the fallback is taken down"',
+        'finish "done: the fallback is taken down"',
     ]
     if rds:
         # The clone script's noun for it (ADM-08, ADM-13): RDS restores, it does not clone (the
         # review of K5).
-        body = [line.replace("the clone $", "the restored instance $").replace('row "clone"', 'row "instance"')
-                for line in body]
+        body = [line.replace("the clone $", "the restored instance $") for line in body]
     return _fits(_wrapped(header, body), "teardown", _long_values(cfg, path, record.role))

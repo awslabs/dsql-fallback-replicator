@@ -221,7 +221,7 @@ def test_a_value_on_the_run_line_stays_one_word(tmp_path: Path) -> None:
     from .setup_harness import run_script
 
     ran = run_script(_clone_script(), tmp_path / "placeholder", env={"FALLBACK_CLUSTER": "<clone>"})
-    assert ran.code == 1 and ran.calls == [] and "next: fill in FALLBACK_CLUSTER on the run line" in ran.err
+    assert ran.code == 1 and ran.calls == [] and "next: [admin shell] fill in FALLBACK_CLUSTER, then run it again:" in ran.err
     assert "    cd ~/dfr-setup && FALLBACK_CLUSTER='<clone>' ./dfr-run clone\n" in ran.err
     ran = run_script(_clone_script(), tmp_path / "code", env={"SOURCE_CLUSTER": "app; touch pwned"})
     assert not (tmp_path / "code" / "pwned").exists()

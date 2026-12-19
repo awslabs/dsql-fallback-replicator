@@ -94,14 +94,14 @@ def test_checkpoint_reset_previews_which_shards_skip_changes_and_exits_2(monkeyp
     done = _reset(monkeypatch, PROGRESS, yes=False, to_timestamp=at)
     assert done.code == 2 and done.resets == [] and done.notes == []        # nothing changed
     lines = done.text.splitlines()
-    assert lines[0] == "dry run: nothing changed; checkpoint reset would move 3 shards"
-    assert lines[1].startswith("  ! shards   3 shards move to ")
-    assert lines[2:4] == ["  ! skipped  shard-0 (20m) moves forward: the changes that arrived in",
+    # Line 1 the dry run and why (the 2026-12-18 skeleton), the preview's verdict under it; no
+    # More: line (no screen points to --verbose).
+    assert lines[:2] == ["dry run: nothing changed (no terminal to ask in)", "checkpoint reset would move 3 shards"]
+    assert lines[2].startswith("  ! shards   3 shards move to ")
+    assert lines[3:5] == ["  ! skipped  shard-0 (20m) moves forward: the changes that arrived in",
                           "             between are never applied"]
-    assert lines[-4:] == ["next: reset them, confirmed:",
-                          f"    dfr admin checkpoint reset --all --to {at} --yes",
-                          "",                                       # after a command, before More: (V2-04)
-                          f"More: dfr admin checkpoint reset --all --to {at} --verbose"]
+    assert lines[-3:] == ["", "next: [host] reset them:",           # the offer alone: a dry run (G06)
+                          f"    dfr admin checkpoint reset --all --to {at} --yes"]
 
 
 def test_checkpoint_reset_shows_each_shard_with_verbose(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -123,7 +123,7 @@ def test_checkpoint_reset_to_the_trim_horizon_only_reads_again(monkeypatch: pyte
     done = _reset(monkeypatch, progress, yes=False, to="trim-horizon")
     after = datetime.now(timezone.utc)
     assert done.resets == [] and "skipped" not in done.text
-    assert " ".join(line.strip() for line in done.text.splitlines()[1:3]) in {
+    assert " ".join(line.strip() for line in done.text.splitlines()[2:4]) in {
         f"! shards  1 shard moves to the oldest record Kinesis holds (about {oldest:%Y-%m-%d %H:%M} UTC)"
         for oldest in (before - timedelta(hours=168), after - timedelta(hours=168))}
     verbose = _reset(monkeypatch, progress, yes=False, to="trim-horizon", verbose=True)
@@ -136,22 +136,26 @@ def test_checkpoint_reset_to_the_trim_horizon_only_reads_again(monkeypatch: pyte
 def test_in_a_terminal_it_resets_only_when_yes_is_typed(monkeypatch: pytest.MonkeyPatch) -> None:
     done = _reset(monkeypatch, PROGRESS, yes=False, answers="yes\n", to="trim-horizon")
     assert done.code == 0 and done.resets == ["shard-0", "shard-1", "shard-2"]
-    assert "Type yes to reset them: " in done.text and "next: reset them, confirmed" not in done.text
+    assert "Type yes to reset them (Enter cancels): " in done.text and "reset them, confirmed" not in done.text
     assert done.notes == [{"started_before": True, "at": NOW}]               # P0 still-open #21
     for typed in ("y\n", "\n", ""):
         declined = _reset(monkeypatch, PROGRESS, yes=False, answers=typed, to="trim-horizon")
         assert (declined.code, declined.resets, declined.notes) == (0, [], [])
-        assert declined.text.endswith("Type yes to reset them: " + ("\n" if not typed else "")
-                                      + "nothing changed: yes was not typed\n")
+        # The cancel says what it got, then how to go ahead after all (the 2026-12-18 skeleton).
+        got = "got no answer" if not typed else "got an empty line" if typed == "\n" else 'got "y"'
+        assert declined.text.endswith("Type yes to reset them (Enter cancels): " + ("\n" if not typed else "")
+                                      + f"cancelled: nothing changed ({got}, not yes)\n\n"
+                                      "next: [host] to go ahead after all, run it again:\n"
+                                      "    dfr admin checkpoint reset --all --to oldest\n")
 
 
 def test_a_pipe_into_a_terminal_or_dfr_no_prompt_previews_instead_of_asking(monkeypatch: pytest.MonkeyPatch) -> None:
     """``echo yes | dfr admin checkpoint reset …`` and the transient units never answer the question."""
     piped = _reset(monkeypatch, PROGRESS, yes=False, to="trim-horizon", stdin=io.StringIO("yes\n"))
     assert (piped.code, piped.resets, piped.notes) == (2, [], [])
-    assert piped.text.startswith("dry run: nothing changed; ") and "Type yes" not in piped.text
+    assert piped.text.startswith("dry run: nothing changed (") and "Type yes" not in piped.text
     unit = _reset(monkeypatch, PROGRESS, yes=False, answers="yes\n", to="trim-horizon", no_prompt=True)
-    assert (unit.code, unit.resets) == (2, []) and unit.text.startswith("dry run: nothing changed; ")
+    assert (unit.code, unit.resets) == (2, []) and unit.text.startswith("dry run: nothing changed (")
 
 
 def test_with_yes_it_asks_nothing_and_notes_the_reset(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -159,22 +163,22 @@ def test_with_yes_it_asks_nothing_and_notes_the_reset(monkeypatch: pytest.Monkey
     assert done.resets == ["shard-0", "shard-1", "shard-2"] and "Type yes" not in done.text
     assert done.notes == [{"started_before": False, "at": NOW}]
     assert done.text.splitlines() == [
-        "reset 3 shards: they start at the oldest record Kinesis holds",
+        "done: 3 shards reset; they start at the oldest record Kinesis holds",
         "  ! changes  changes that left Kinesis before its oldest record are not",
         "             read again",
         "             → if any may be missing, make every table equal to DSQL once",
         "               run is started:",
         "    dfr admin resync --all",
         "",                                             # one blank line before next: (R-D)
-        "next: start run:",
+        "next: [host] start run:",
         "    dfr start"]
 
 
 def test_a_reset_to_a_time_names_only_the_start(monkeypatch: pytest.MonkeyPatch) -> None:
     at = (NOW - timedelta(minutes=10)).isoformat()
     done = _reset(monkeypatch, PROGRESS, yes=True, to_timestamp=at)
-    assert done.text.splitlines()[0].startswith("reset 3 shards: they start at ")
-    assert done.text.splitlines()[-2:] == ["next: start run:", "    dfr start"]
+    assert done.text.splitlines()[0].startswith("done: 3 shards reset; they start at ")
+    assert done.text.splitlines()[-2:] == ["next: [host] start run:", "    dfr start"]
     assert "admin resync" not in done.text
 
 
@@ -213,10 +217,22 @@ def test_after_a_stream_replacement_run_starts_then_every_table_is_reloaded_and_
         "start run, then make every table equal to DSQL (changes between the two streams never arrived)",
         ["dfr start", "dfr admin resync --all"])
     text = render_text(report)
-    # dfr start asks, so the resync is a block of its own under then: with what it does (the
-    # asking-last rule), and that block is the screen's last.
-    assert text.endswith("    dfr start\nthen: load every table from DSQL:\n    dfr admin resync --all"), text
-    assert text.count("then:") == 1 and "alarm" not in text.lower() and "More:" not in text
+    # One next:, its first step (the 2026-12-18 skeleton); the reload after it is a row to see,
+    # with its command, as after a reset to the oldest record.
+    assert text.splitlines() == [
+        "done: 4 shards reset; they start at the oldest record Kinesis holds",
+        "  ! changes  changes between the two streams never arrived",
+        "             → make every table equal to DSQL once run is started:",
+        "    dfr admin resync --all",
+        "",
+        "next: [host] start run:",
+        "    dfr start"]
+    assert "then:" not in text and "alarm" not in text.lower() and "More:" not in text
+    # dfr start asks, so in the full rendering the resync is a block of its own under then: with
+    # what it does (the asking-last rule), and that block is the last.
+    full = render_text(report, verbose=True)
+    assert full.endswith("    dfr start\nthen: load every table from DSQL:\n    dfr admin resync --all"), full
+    assert full.count("then:") == 1 and "alarm" not in full.lower()
     assert "removed" in render_text(report, verbose=True)        # the old shards' checkpoints, with --verbose
 
 
@@ -281,9 +297,9 @@ def test_a_time_with_no_timezone_is_refused_with_the_same_command_in_utc(
         monkeypatch, capsys, ["admin", "checkpoint", "reset", "--all", "--to", "2026-12-03 04:59", "--yes"])
     assert code == 2
     assert err == ('error: --to "2026-12-03 04:59" has no timezone\n\n'
-                   # What it takes the time for (D-UX-7): dfr added UTC to it, and converted nothing.
-                   "  next: if it is a time from the screens (they are in UTC), the same\n"
-                   "        command; for another zone, its offset in place of UTC:\n"
+                   # What it takes the time for (D-UX-7): dfr added UTC to it, and converted nothing;
+                   # one line under its tag (the 2026-12-18 skeleton).
+                   "next: [host] if it is UTC as on dfr's screens (else give its offset):\n"
                    '    dfr admin checkpoint reset --all --to "2026-12-03 04:59 UTC"\n')
     # --to=VALUE, its other options kept, in their order.
     code, err = _refused_on_the_command_line(
@@ -304,7 +320,7 @@ def test_a_time_reset_cannot_read_names_oldest_and_the_example(
     code, err = _refused_on_the_command_line(monkeypatch, capsys,
                                              ["admin", "checkpoint", "reset", "--all", "--to", given])
     assert code == 2
-    assert err == f"{says}\n\n  next: give oldest, or a date and a time, e.g. 2026-12-03 04:59 UTC\n"
+    assert err == f"{says}\n\nnext: give oldest, or a date and a time, e.g. 2026-12-03 04:59 UTC\n"
 
 
 def test_an_in_process_reset_refuses_a_time_with_no_timezone_before_any_aws_call() -> None:

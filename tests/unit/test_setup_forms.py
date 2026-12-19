@@ -30,6 +30,7 @@ from dsql_fallback_replicator.config.model import ReplicatorConfig
 from dsql_fallback_replicator.errors import ReplicatorError
 from dsql_fallback_replicator.runnable import SCRIPT_END, fetch_command, run_command
 
+from . import setup_harness
 from .runnable_checks import printed_problems, problems, rendered_problems
 from .setup_harness import CREATED as MADE_AT
 from .setup_harness import INSTANCE, KINESIS, SERVICE_CONFIG, Ran, bash_or_skip, clone_config, created_in_tz, \
@@ -46,7 +47,8 @@ NOT_A_STACK = ("echo 'An error occurred (ValidationError) when calling the Descr
 
 @contextlib.contextmanager
 def stdin_of(typed: Optional[str]) -> Iterator[None]:
-    """The scripts' standard input: a terminal that has ``typed`` waiting (None: /dev/null, no
+    """The scripts' standard input: a terminal on which ``typed`` is typed, a line at each question
+    as a person types it (G04: what was typed before it is drained; None: /dev/null, no
     terminal). The harness runs bash with this process's standard input."""
     saved = os.dup(0)
     if typed is None:
@@ -54,12 +56,14 @@ def stdin_of(typed: Optional[str]) -> Iterator[None]:
         closing = [fd]
     else:
         master, fd = pty.openpty()
-        os.write(master, typed.encode())
+        setup_harness.TYPING.append((master, typed))
         closing = [fd, master]
     os.dup2(fd, 0)
     try:
         yield
     finally:
+        if typed is not None:
+            setup_harness.TYPING.pop()
         os.dup2(saved, 0)
         os.close(saved)
         for number in closing:
@@ -195,12 +199,14 @@ def test_delete_failed_deletes_the_failed_streams_and_waits_for_each(tmp_path: P
 
 
 def test_delete_failed_takes_only_yes(tmp_path: Path) -> None:
-    """The rule, not the value given (ADM-21), then the verdict with the run line."""
+    """The rule, not the value given (ADM-21), then the stop and next: with the run line."""
     ran = run(stream_script(), tmp_path, env={"DELETE_FAILED": "1"}, name="dfr-stream.sh")
-    # next: and the verdict, each a section of its own, one blank line apart (R-B).
-    assert ran.code == 1 and ran.err.startswith("DELETE_FAILED takes only yes (or leave it out)\n\nnext: ")
+    # The stop and next:, each a section of its own, one blank line apart (R-B), next: last.
+    assert ran.code == 1 and ran.err.startswith("DELETE_FAILED takes only yes (or leave it out)\n\n"
+                                                "stopped before anything was created")
     assert ran.out.startswith("dfr-stream.sh: a CDC stream of ")
-    assert "    cd ~/dfr-setup && ./dfr-run stream\n\nCDC stream not ready: stopped before anything" in ran.err
+    assert ran.err.endswith("\n\nnext: [admin shell] fix the error above, then run it again:\n"
+                            "    cd ~/dfr-setup && ./dfr-run stream\n")
     assert ran.calls == []
     pastes(ran)
 
@@ -322,11 +328,11 @@ def test_without_a_role_or_a_kinesis_stream_nothing_is_created(tmp_path: Path) -
     ran = run(stream_script(), tmp_path, no_role, name="dfr-stream.sh")
     assert ran.code == 1 and f"the CDC role {NAMES.cdc_role} is not there" in flat(ran.err)
     # The preparation's run line, not this script's, which would stop the same way (NS10).
-    assert "next: run the preparation first, then this script again" in flat(ran.err)
-    # The verdict ends at where it stopped; the note in parentheses goes down whole (V2-03).
-    assert ran.err.endswith("this step changed nothing\n\nnext: run the preparation first, then this script again\n"
-                            "(it continues from there):\n    cd ~/dfr-setup && ./dfr-run prepare\n\n"
-                            "CDC stream not ready: stopped at the CDC role\n")
+    assert "next: [admin shell] run the preparation first, then this script again:" in flat(ran.err)
+    # The stop names where it stopped, then next: last (the 2026-12-18 end).
+    assert ran.err.endswith("this step changed nothing\n\nstopped at the CDC role: a step failed\n\n"
+                            "next: [admin shell] run the preparation first, then this script again:\n"
+                            "    cd ~/dfr-setup && ./dfr-run prepare\n")
     assert deletes(ran) == []
     pastes(ran)
     no_stream = f"*describe-stream-summary*) {not_found('ResourceNotFoundException')};;"
@@ -343,23 +349,26 @@ def test_an_error_that_is_no_answer_stops_the_stream_script(tmp_path: Path) -> N
     # AWS's answer once, under the step that names what was asked about (ADM-04, F13).
     assert ran.err.startswith("  ✗ could not ask AWS about exampleclusterid0123456789 (this step changed\n"
                               "    nothing):\n    An error occurred (AccessDenied)")
-    assert ran.err.count("AccessDenied") == 1
-    assert ran.err.endswith("\n\nnext: fix the error above, then run it again (it continues from there):\n"
-                            "    cd ~/dfr-setup && ./dfr-run stream\n\n"
-                            "CDC stream not ready: stopped before anything was created\n")
+    # AWS's answer once; the stop's cause names its code (G04: "AWS refused a call (<code>)").
+    assert ran.err.count("An error occurred (AccessDenied)") == 1 and ran.err.count("AccessDenied") == 2
+    assert ran.err.endswith("\n\nstopped before anything was created: AWS refused a call (AccessDenied)\n\n"
+                            "next: [admin shell] fix the error above, then run it again:\n"
+                            "    cd ~/dfr-setup && ./dfr-run stream\n")
     # The screen, stdout then stderr from the ✗ on: one blank line between sections, never two (R-B).
     assert "\n\n\n" not in ran.out + ran.err
     pastes(ran)
 
 
 def test_expired_credentials_are_named_in_the_verdict(tmp_path: Path) -> None:
-    """The admin shell's credentials expired (the 2026-12-07 hands-on test): the verdict says to
-    renew them first (STYLE rule 9; NS8)."""
+    """The admin shell's credentials expired (the 2026-12-07 hands-on test): the stop says so, and
+    next: to renew them first (STYLE rule 9; NS8)."""
     expired = ("*\"dsql list-streams\"*) echo 'An error occurred (ExpiredTokenException) when calling the "
                "ListStreams operation: The security token included in the request is expired' >&2; exit 254;;")
     ran = run(stream_script(), tmp_path, [expired], name="dfr-stream.sh")
     assert ran.code == 1
-    assert "next: renew this shell's AWS credentials, then run it again (it continues from there):" in flat(ran.err)
+    assert ran.err.endswith("\n\nstopped before anything was created: this shell's AWS credentials expired\n\n"
+                            "next: [admin shell] renew this shell's AWS credentials, then run it again:\n"
+                            "    cd ~/dfr-setup && ./dfr-run stream\n")
     pastes(ran)
 
 
@@ -383,10 +392,11 @@ def test_a_create_stream_aws_refuses_is_the_step_s_cross_with_its_answer_under_i
     ran = run(stream_script(), tmp_path, cases, name="dfr-stream.sh")
     assert ran.code == 1
     assert "  ✗ the CDC stream was not created:\n    An error occurred (ValidationException)" in ran.err, ran.err
-    assert ran.err.count("ValidationException") == 1
-    assert ran.err.endswith("\n\nnext: fix the error above, then run it again (it continues from there):\n"
-                            "    cd ~/dfr-setup && ./dfr-run stream\n\n"
-                            "CDC stream not ready: stopped at the CDC stream\n")
+    # AWS's answer once; the stop's cause names its code (G04: "AWS refused a call (<code>)").
+    assert ran.err.count("An error occurred (ValidationException)") == 1 and ran.err.count("ValidationException") == 2
+    assert ran.err.endswith("\n\nstopped at the CDC stream: AWS refused a call (ValidationException)\n\n"
+                            "next: [admin shell] fix the error above, then run it again:\n"
+                            "    cd ~/dfr-setup && ./dfr-run stream\n")
     assert "\n\n\n" not in ran.out + ran.err
     pastes(ran)
 
@@ -424,9 +434,10 @@ def streams_listed(*rows: tuple[str, str], at: Optional[str] = None) -> str:
     return f"*\"dsql list-streams\"*) {time}; printf '{lines}' {times};;"
 
 
-def tag_and_time(tag: str = "app", at: str = MADE_AT) -> str:
-    """The clone's creation time and its tag dfr:fallback-of, as _read_tag's describe call answers."""
-    return f"*TagList*) printf '%s\\t%s\\n' '{at}' '{tag}';;"
+def tag_and_time(tag: str = "app", at: str = MADE_AT, status: str = "available", protected: str = "True") -> str:
+    """The clone's creation time, its status, its deletion protection and its tag dfr:fallback-of,
+    as _read_tag's describe call answers."""
+    return f"*TagList*) printf '%s\\t%s\\t%s\\t%s\\n' '{at}' '{status}' '{protected}' '{tag}';;"
 
 
 # An account where every deployment's resource is there, the legacy ones not; each made before the
@@ -440,7 +451,6 @@ ACCOUNT = (
     f"*list-role-policies*) echo {NAMES.cdc_policy};;",
     "*DBClusterMembers*) echo app-fallback-1;;",
     "*group-name,Values*) echo sg-0abc1234;;",
-    "*DeletionProtection*) printf 'True\\tapp\\n';;",       # with its tag (the review of K5)
     tag_and_time(),                             # the clone script's tag dfr:fallback-of=app (security review F2)
     f"*\"describe-db-cluster-parameter-groups --db-cluster-parameter-group-name dfr-fallback-target\"*) "
     f"{not_found('DBParameterGroupNotFound')};;",
@@ -507,35 +517,43 @@ def test_the_plan_makes_no_delete_call_and_without_a_terminal_needs_teardown_yes
     assert ran.code == 2, ran.err
     assert deletes(ran) == []
     out = ran.out
-    # The title wraps at column 0: at indent 2 its next line read as a step (ADM-22). The plan is a
-    # section of its own, one blank line down (R-B). The record's time goes down whole with who
-    # took the host part down: "by" never ends a line with the name alone below it (V2-03).
-    assert out.startswith("dfr-teardown.sh: the fallback of exampleclusterid0123456789 into\napp-fallback "
-                          "(ap-northeast-2); host part done\n2026-12-04 09:12 UTC by ssm-user\n\nwould delete:\n")
-    assert f"  DSQL CDC stream  {STREAM}\n" in out and "  Kinesis stream   dfr-cdc\n" in out
-    assert f"  CDC role         {NAMES.cdc_role} and its policy\n" in out
-    assert "  security group   dfr-fallback-db-app-fallback, once no database uses it\n" in out
-    assert f"  parameter group  {NAMES.parameter_group}, once no database uses it\n" in out
-    assert f"not there: the CloudFormation stack {NAMES.cfn_stack}\n" in out             # its kind (re-test Q-07)
-    # ~/dfr-setup among what stays, as the last line names it (V6a of 2026-12-08); continued at 2,
-    # as not there: and kept: (V2-05); the DSQL cluster too (re-test Q-02).
-    assert ("stays (not touched): the clone app-fallback, the original app, the DSQL\n  cluster, "
-            f"the host {INSTANCE}, ~/dfr-setup\n") in out
-    assert "nothing was deleted: without a terminal it asks nothing; to delete them:" in out
-    assert "    cd ~/dfr-setup && TEARDOWN=yes ./dfr-run teardown\n" in out
+    # The title wraps at column 0: at indent 2 its next line read as a step (ADM-22). The record's
+    # time goes down whole with who took the host part down: "by" never ends a line with the name
+    # alone below it (V2-03). Then the account checked (decision 1), and the dry run, a section of
+    # its own (R-B): every delete by its kind and exact name (G11-06), what stays (a clone kept on a
+    # row of its own, then the original with the DSQL cluster: re-test Q-02), the groups a clone
+    # that stays may use said so; what is not
+    # there after them (in the log under dfr-run 6); the run line with TEARDOWN=yes.
+    assert out == ("dfr-teardown.sh: the fallback of exampleclusterid0123456789 into\napp-fallback "
+                   "(ap-northeast-2); host part done\n2026-12-04 09:12 UTC by ssm-user\n"
+                   "this shell's AWS account: 111122223333 (the record's)\n\n"
+                   "dry run: nothing changed (no terminal to ask in)\n"
+                   f"  DSQL CDC stream  {STREAM}\n  Kinesis stream   dfr-cdc\n  CDC role         {NAMES.cdc_role}\n"
+                   f"  host policy      {NAMES.host_policy}\n  host policy      {NAMES.target_policy}\n"
+                   "  security group   dfr-fallback-db-app-fallback (if no database uses it)\n"
+                   f"  parameter group  {NAMES.parameter_group} (if no database uses it)\n"
+                   "  stays            the clone app-fallback\n"            # a row of its own (conventions §2)
+                   "  stays            the original app, the DSQL cluster\n"
+                   f"not there: the CloudFormation stack {NAMES.cfn_stack}\n\n"      # its kind (re-test Q-07)
+                   "next: [admin shell] delete them in ap-northeast-2, account 111122223333:\n"
+                   "    cd ~/dfr-setup && TEARDOWN=yes ./dfr-run teardown\n")
     pastes(ran)
     assert cli_problems(ran.calls) == []
 
 
 def test_a_terminal_asks_for_the_word(tmp_path: Path) -> None:
+    """The one word, asked in a terminal (G11-06); anything else cancels, said with what came,
+    and gives the run line (G11-11)."""
     ran = run(teardown_script(), tmp_path / "no", ACCOUNT, typed="yes\n")
     assert ran.code == 0, ran.err
-    assert "Type teardown to delete them: " in ran.err
-    assert ran.out.endswith("nothing changed: teardown was not typed\n") and deletes(ran) == []
+    assert "Type teardown to delete them (Enter cancels): " in ran.err
+    assert ran.out.endswith('cancelled: nothing changed (got "yes", not teardown)\n\n'
+                            "next: [admin shell] to go ahead after all, run it again:\n"
+                            "    cd ~/dfr-setup && ./dfr-run teardown\n") and deletes(ran) == []
     ran = run(teardown_script(), tmp_path / "go", ACCOUNT, typed="teardown\n")
     assert ran.code == 0, ran.err
-    assert "Type teardown to delete them: " in ran.err
-    assert deletes(ran) and "teardown done: 8 deleted, 1 not there;" in flat(ran.out)
+    assert "Type teardown to delete them (Enter cancels): " in ran.err
+    assert deletes(ran) and "this run: 7 of 7 deleted (8 calls); never there: the CloudFormation stack" in flat(ran.out)
     assert "stopped" not in ran.out + ran.err
     pastes(ran)
 
@@ -554,15 +572,18 @@ def test_teardown_yes_deletes_in_order_and_waits_for_each(tmp_path: Path) -> Non
     assert not [c for c in ran.calls if re.search(r"cloudwatch|alarm", c, re.I)]
     assert not [c for c in ran.calls if " app " in c + " " or c.endswith(" app")]      # the original: never
     assert not [c for c in ran.calls if "db-cluster --db-cluster-identifier app-fallback" in c and "delete" in c]
-    last = flat(ran.out).split("teardown done:")[1]
-    # One word for what stays, plan and end, and all of it (ADM-25, F25).
-    assert last == (" 8 deleted, 1 not there; stays (not touched): the clone app-fallback (deletion protection "
-                    f"on), the original app, the DSQL cluster, the host {INSTANCE}"
-                    ", ~/dfr-setup (getting started, Taking the fallback down)")
+    # The end (G11-10): line 1, then what is now yours: the clone that stays, running, with its
+    # protection on (what stays was in the preview: ADM-25, F25); the counts in the log.
+    assert ran.out.splitlines()[-2:] == ["done: the fallback is taken down",
+                                         "  left  the clone app-fallback (running, deletion protection on)"]
+    # The preview's rows deleted of those planned, the calls they took, what was never there (G11-10).
+    assert (f"this run: 7 of 7 deleted (8 calls); never there: the\n  CloudFormation stack {NAMES.cfn_stack}\n"
+            in ran.out), ran.out
     # The clone stays protected: the command for the day it goes (ADM-07).
     assert ("· the clone app-fallback stays, with its deletion protection on; to delete it one day, turn that off "
             "first: aws rds modify-db-cluster --db-cluster-identifier app-fallback --no-deletion-protection "
-            "--apply-immediately --region ap-northeast-2 teardown done:") in flat(ran.out).replace(" \\ ", " ")
+            "--apply-immediately --region ap-northeast-2 done: the fallback is taken down") in \
+        flat(ran.out).replace(" \\ ", " ")
     pastes(ran)
     assert cli_problems(ran.calls) == []
 
@@ -585,10 +606,12 @@ def test_nothing_left_ends_at_once(tmp_path: Path) -> None:
              f"*parameter-groups*) {not_found('DBParameterGroupNotFound')};;", tag_and_time()]
     ran = run(teardown_script(), tmp_path, empty)
     assert ran.code == 0, ran.err
-    # What is not there as a step, then a verdict that is one sentence (the review of K5).
-    assert "  · not there: the CDC stream, the Kinesis stream dfr-cdc, " in ran.out
-    assert ("teardown done: nothing of this deployment is left to delete; stays (not touched): the clone "
-            "app-fallback, the original app") in flat(ran.out) and deletes(ran) == []
+    # What is not there (in the log under dfr-run 6), then line 1 and what is left to you: the clone
+    # the record keeps (G11-09; with a state file it is done:, test_teardown_screens).
+    assert "\nnot there: the CDC stream, the Kinesis stream dfr-cdc, " in ran.out
+    assert ran.out.splitlines()[-2:] == ["nothing to do: nothing of this fallback is left to delete",
+                                         "  left  the clone app-fallback (running, deletion protection on)"]
+    assert deletes(ran) == [] and "would delete" not in ran.out
     pastes(ran)
 
 
@@ -596,9 +619,10 @@ def test_an_error_that_is_no_answer_deletes_nothing(tmp_path: Path) -> None:
     ran = run(teardown_script(), tmp_path, [f"*\"iam get-role\"*) {refused()};;", *ACCOUNT], env={"TEARDOWN": "yes"})
     assert ran.code == 1 and "AccessDenied" in ran.err and deletes(ran) == []
     assert f"✗ could not ask AWS about {NAMES.cdc_role} (this step changed nothing):" in flat(ran.err)
-    assert ran.err.endswith("\n\nnext: fix the error above, then run it again (it skips what is gone):\n"
-                            "    cd ~/dfr-setup && ./dfr-run teardown\n\n"
-                            "teardown not done: stopped before any delete\n")
+    # The stop and why, then next: last (the 2026-12-18 end).
+    assert ran.err.endswith("\n\nstopped before any delete: AWS refused a call (AccessDenied)\n\n"
+                            "next: [admin shell] fix the error above, then run it again:\n"
+                            "    cd ~/dfr-setup && ./dfr-run teardown\n")
     assert "\n\n\n" not in ran.out + ran.err
     pastes(ran)
 
@@ -610,7 +634,8 @@ def test_a_failed_lookup_of_the_security_group_names_it(tmp_path: Path) -> None:
     assert ran.code == 1 and deletes(ran) == []
     assert ("✗ could not ask AWS about the security group dfr-fallback-db-app-fallback (this step changed "
             "nothing):") in flat(ran.err), ran.err
-    assert flat(ran.err).endswith("teardown not done: stopped before any delete")
+    assert flat(ran.err).endswith(" stopped before any delete: AWS refused a call (AccessDenied) next: [admin shell]"
+                                  " fix the error above, then run it again: cd ~/dfr-setup && ./dfr-run teardown")
     pastes(ran)
 
 
@@ -620,10 +645,19 @@ def test_a_failed_delete_stops_and_says_to_run_again(tmp_path: Path) -> None:
     assert ran.code == 1
     # AWS's answer once, folded under the step; the verdict says the rest once (F13).
     assert ran.err.startswith("  ✗ the Kinesis stream dfr-cdc was not deleted:\n    An error occurred (AccessDenied)")
-    assert ran.err.count("AccessDenied") == 1
-    assert ran.err.endswith("\n\nnext: fix the error above, then run it again (it skips what is gone):\n"
-                            "    cd ~/dfr-setup && ./dfr-run teardown\n\n"
-                            "teardown not done: stopped at the Kinesis stream dfr-cdc\n")
+    # AWS's answer once; the stop's cause names its code (G04: "AWS refused a call (<code>)").
+    assert ran.err.count("An error occurred (AccessDenied)") == 1 and ran.err.count("AccessDenied") == 2
+    # Line 1 names the kind (G11-07), then the planned rows deleted and the rest, each by name.
+    assert ran.err.endswith("\n\nstopped at the Kinesis stream: AWS refused a call (AccessDenied)\n"
+                            "  done   1 of 7 deleted\n"
+                            "  to do  Kinesis stream dfr-cdc\n"                 # one row each (G11-07)
+                            f"  to do  CDC role {NAMES.cdc_role}\n"
+                            f"  to do  host policy {NAMES.host_policy}\n"
+                            f"  to do  host policy {NAMES.target_policy}\n"
+                            "  to do  security group dfr-fallback-db-app-fallback\n"
+                            f"  to do  parameter group {NAMES.parameter_group}\n\n"
+                            "next: [admin shell] fix the error above, then run it again:\n"
+                            "    cd ~/dfr-setup && ./dfr-run teardown\n")
     assert "\n\n\n" not in ran.out + ran.err
     assert "iam delete-role" not in "\n".join(ran.calls)
     pastes(ran)
@@ -647,12 +681,14 @@ def test_after_a_rollback_the_groups_the_clone_uses_are_kept_and_the_teardown_is
     assert (f"· the parameter group {NAMES.parameter_group} is in use by a database: kept; once nothing uses it: "
             f"aws rds delete-db-cluster-parameter-group --db-cluster-parameter-group-name {NAMES.parameter_group} "
             "--region ap-northeast-2") in out
-    # After a rollback the clone is the database the application uses: nothing about its
-    # protection, no command that turns it off (the review of K5).
-    assert ran.out.splitlines()[-3:] == [
-        "teardown done: 6 deleted, 1 not there, 2 kept (above); stays (not touched):",
-        "the clone app-fallback, the original app, the DSQL cluster, the host",
-        f"{INSTANCE}, ~/dfr-setup (getting started, Taking the fallback down)"]
+    # After a rollback the clone is the database the application uses: no command that turns its
+    # protection off (the review of K5). The groups it uses are left rows (G11-09).
+    assert ran.out.splitlines()[-4:] == [
+        "done: the fallback is taken down", "  left  the clone app-fallback (running)",
+        "  left  security group dfr-fallback-db-app-fallback (in use by a database)",
+        f"  left  parameter group {NAMES.parameter_group} (in use by a database)"]
+    # The kept ones before what was never there, so that ", 2 kept" is no name of it.
+    assert "this run: 5 of 7 deleted (6 calls), 2 kept; never there: the\n" in ran.out, ran.out
     assert "needs you" not in ran.out and "stopped short" not in ran.out
     assert index(ran, "ec2 delete-security-group") < index(ran, "rds delete-db-cluster-parameter-group")
     pastes(ran)
@@ -676,13 +712,15 @@ def test_a_clone_not_tagged_as_ours_gets_no_command_that_unprotects_it(tmp_path:
     """A clone tagged as another original's fallback is not this deployment's: kept, and no
     command to turn its protection off, whether the record kept it (its tag is read with the
     protection) or asked to delete it (the plan read the tag: CLONE_WHY)."""
-    other = ["*DeletionProtection*) printf 'True\\tother\\n';;", tag_and_time("other")]
-    ran = run(teardown_script(delete_clone=delete_clone), tmp_path, [*other, *ACCOUNT], env={"TEARDOWN": "yes"})
+    ran = run(teardown_script(delete_clone=delete_clone), tmp_path, [tag_and_time("other"), *ACCOUNT],
+              env={"TEARDOWN": "yes"})
     assert ran.code == 0, ran.err
     assert "no-deletion-protection" not in ran.out + ran.err
     assert "deletion protection on" not in ran.out + ran.err
     assert not [c for c in ran.calls if "modify-db" in c or "delete-db-cluster " in c]
     assert ("is kept: it is not tagged dfr:fallback-of=app" in flat(ran.out)) is delete_clone
+    # Left to you as it is, running: nothing about its protection (G11-09).
+    assert "  left  the clone app-fallback (running)\n" in ran.out
     pastes(ran)
 
 
@@ -698,11 +736,12 @@ def test_a_role_with_something_still_attached_is_left_to_the_operator(tmp_path: 
     # own; each command names the Region, as every other the scripts print (the review of K5).
     assert (f"! the CDC role {NAMES.cdc_role} is kept, since something dfr did not put there is still attached "
             "to it: item 1 at the end") in out
-    assert "teardown stopped short; 1 item needs you:" in out
-    # The two listings one block to copy, between copy markers (the packed transport's extra 5), the
-    # first with --no-cli-pager, so that it does not wait in less for keys and take the second as
-    # them (the asking-last rule); the delete a block of its own under then:, once the person
-    # detached what they show (pasted with them, it ran at once: DeleteConflict).
+    # The item in the log, at its end: the two listings one block to copy, between copy markers
+    # (the packed transport's extra 5), the first with --no-cli-pager, so that it does not wait in
+    # less for keys and take the second as them (the asking-last rule); the delete a block of its
+    # own under then:, once the person detached what they show (pasted with them, it ran at once:
+    # DeleteConflict).
+    assert "stopped short" not in ran.out + ran.err
     assert ran.out.endswith(
         f"  1. the CDC role {NAMES.cdc_role} is kept, since something dfr did not\n"
         "     put there is still attached to it\n"
@@ -719,6 +758,13 @@ def test_a_role_with_something_still_attached_is_left_to_the_operator(tmp_path: 
         "      ap-northeast-2\n"
         f"{output.copy_marker(None, indent=2)}\n")
     assert index(ran, "ec2 delete-security-group") > index(ran, "iam delete-role --role-name")   # the rest goes on
+    # The end, a stop in end's form (conventions §6, G11-07): where and why on line 1, the rows
+    # deleted and the role to do, one next: with the run line (the commands are in the log).
+    assert ran.err.endswith("\nstopped at the CDC role: something dfr did not put there is attached to it\n"
+                            "  done   6 of 7 deleted\n"
+                            f"  to do  CDC role {NAMES.cdc_role}\n\n"
+                            "next: [admin shell] detach what is attached to it, then run it again:\n"
+                            "    cd ~/dfr-setup && ./dfr-run teardown\n"), ran.err
     pastes(ran)
 
 
@@ -744,8 +790,10 @@ def test_the_clone_goes_only_when_the_record_says_so(tmp_path: Path) -> None:
     assert not [c for c in after.calls if "modify-db" in c or "delete-db-cluster " in c]
     ran = run(teardown_script(delete_clone=True), tmp_path / "gone", ACCOUNT, env={"TEARDOWN": "yes"})
     assert ran.code == 0, ran.err
-    assert "clone app-fallback, with a final snapshot (deletion protection off first)" in flat(ran.out)
-    assert "stays (not touched): the original app" in ran.out
+    # The preview's rows (G11-05): the clone with what the run does first, its final snapshot.
+    assert "  clone            app-fallback (deletion protection off first)\n" in ran.out
+    assert "  final snapshot   app-fallback-dfr-final-" in ran.out
+    assert "  stays            the original app, the DSQL cluster\n" in ran.out
     order = [index(ran, start) for start in (
         "rds modify-db-cluster --db-cluster-identifier app-fallback --no-deletion-protection",
         "rds delete-db-instance --db-instance-identifier app-fallback-1", "rds wait db-instance-deleted",
@@ -755,8 +803,10 @@ def test_the_clone_goes_only_when_the_record_says_so(tmp_path: Path) -> None:
     snapshot = re.search(r"--final-db-snapshot-identifier (app-fallback-dfr-final-\d{8}) ",
                          ran.calls[index(ran, "rds delete-db-cluster ")])
     assert snapshot is not None
-    assert f"the clone app-fallback is deleted, its final snapshot is {snapshot[1]}; stays (not touched): the " \
-        "original app" in flat(ran.out)
+    # The snapshot it keeps by the name the delete gave it: in the preview, the step and the end.
+    assert f"  final snapshot   {snapshot[1]} (kept, billed)\n" in ran.out
+    assert f"✓ the clone app-fallback deleted, final snapshot {snapshot[1]}" in flat(ran.out)
+    assert ran.out.endswith(f"done: the fallback is taken down\n  left  final snapshot {snapshot[1]} (billed)\n")
     pastes(ran)
     assert cli_problems(ran.calls) == []
 
@@ -776,11 +826,11 @@ def test_a_teardown_before_the_clone_takes_the_preparation_down(tmp_path: Path) 
     plan = run(script, tmp_path / "plan", [*NO_CLONE, *ACCOUNT])
     assert plan.code == 2, plan.err
     assert deletes(plan) == []
-    assert f"  parameter group  {NAMES.parameter_group}, once no database uses it\n" in plan.out
+    # No clone stays, so the group goes without a condition (G11-05); what is not there is named.
+    assert f"  parameter group  {NAMES.parameter_group}\n  stays            the original app, the DSQL cluster\n" \
+        in plan.out
     assert "security group" not in plan.out.split("not there:")[0]
-    assert "the clone app-fallback" in flat(plan.out).split("not there:")[1].split("stays (not touched):")[0]
-    assert "stays (not touched): the original app, the DSQL cluster, the host" \
-        in flat(plan.out)
+    assert "the clone app-fallback" in flat(plan.out).split("not there:")[1].split("next:")[0]
     pastes(plan)
     ran = run(script, tmp_path / "go", [*NO_CLONE, *ACCOUNT], env={"TEARDOWN": "yes"})
     assert ran.code == 0, ran.out + ran.err
@@ -788,10 +838,14 @@ def test_a_teardown_before_the_clone_takes_the_preparation_down(tmp_path: Path) 
     assert f"dsql delete-stream --cluster-identifier exampleclusterid0123456789 --region ap-northeast-2 " \
            f"--stream-identifier {STREAM}" in calls
     assert f"rds delete-db-cluster-parameter-group --db-cluster-parameter-group-name {NAMES.parameter_group}" in calls
-    assert "ec2 delete-security-group" not in calls and "DeletionProtection" not in calls
+    # The clone is read once, its protection with its tag and its time; nothing changes it.
+    assert "ec2 delete-security-group" not in calls
+    assert len([c for c in ran.calls if "describe-db-clusters --db-cluster-identifier app-fallback " in c]) == 1
     assert not [c for c in ran.calls if "modify-db" in c or "delete-db-cluster " in c or "delete-db-instance" in c]
-    assert flat(ran.out).endswith(f"; stays (not touched): the original app, the DSQL cluster, the host {INSTANCE}"
-                                  ", ~/dfr-setup (getting started, Taking the fallback down)")
+    # No clone is left to you, and no final snapshot (G11-09).
+    assert ran.out.endswith(f"this run: 6 of 6 deleted (7 calls); never there: the\n  CloudFormation stack"
+                            f" {NAMES.cfn_stack}, the clone app-fallback, the\n"
+                            "  security group dfr-fallback-db-app-fallback\n\ndone: the fallback is taken down\n")
     pastes(ran)
     assert cli_problems(ran.calls) == []
 
@@ -839,12 +893,15 @@ def test_the_shared_legacy_role_goes_only_with_its_flag(tmp_path: Path) -> None:
     assert index(ran, "iam delete-role-policy --role-name dfr-dsql-cdc --policy-name other") < \
         ran.calls.index("iam delete-role --role-name dfr-dsql-cdc")
     pastes(ran)
-    # One that fails: the verdict names the role it stopped on, and the role is not deleted.
+    # One that fails: the step names the policy it stopped on, line 1 the kind (G11-07), the to-do
+    # row the role, which is not deleted.
     denied = ["*\"delete-role-policy --role-name dfr-dsql-cdc --policy-name other\"*) echo 'An error occurred "
               "(AccessDenied) when calling the DeleteRolePolicy operation: no' >&2; exit 254;;", *legacy]
     ran = run(teardown_script(), tmp_path / "denied", denied, env={"TEARDOWN": "yes", "DELETE_LEGACY_ROLE": "yes"})
     assert ran.code == 1, ran.err
-    assert flat(ran.err).endswith("teardown not done: stopped at the shared role's policy other")
+    assert "  ✗ the shared role's policy other was not deleted:\n" in ran.err
+    assert ("\n\nstopped at the shared role: AWS refused a call (AccessDenied)\n  done   3 of 8 deleted\n"
+            f"  to do  shared role dfr-dsql-cdc\n  to do  host policy {NAMES.host_policy}\n") in ran.err
     assert "iam delete-role --role-name dfr-dsql-cdc" not in ran.calls
 
 
@@ -863,12 +920,30 @@ def test_a_stack_of_this_fallback_is_deleted_and_another_one_kept(tmp_path: Path
 
 
 def test_a_host_role_not_recorded_is_left_to_the_operator(tmp_path: Path) -> None:
+    """The host's role not recorded: its policies are a preview row of one line (G11-06), the rest
+    is deleted, and the end is a stop in end's form (conventions §6): line 1 says where and why,
+    the rows deleted and the host's policies to do, next: with the run line, whose placeholder is
+    quoted as guard's (pasted as it is, it is refused again, no redirection). The state file stays,
+    so that the run again finishes this teardown and names its snapshot (G11-09)."""
     ran = run(teardown_script(role=None), tmp_path, ACCOUNT, env={"TEARDOWN": "yes"})
     assert ran.code == 1
-    assert "host policies    left to you: the host's role was not recorded" in ran.out
+    assert "\n  host policies    not deleted: the host's role was not recorded\n" in ran.out
     assert ("! the host's policies are not deleted: the host's role was not recorded; set REPLICATOR_ROLE=<role> "
-            "before ./dfr-run, then run it again (it skips what is gone)") in flat(ran.out)
+            "before ./dfr-run, then run it again") in flat(ran.out)
+    assert "it skips what is gone" not in ran.out + ran.err and "stopped short" not in ran.out
+    assert ran.err.endswith("\nstopped at the host policies: the host's role was not recorded\n"
+                            "  done   5 of 5 deleted\n  to do  host policies of the host's role\n\n"
+                            "next: [admin shell] fill in REPLICATOR_ROLE, then run it again:\n"
+                            f"{output.copy_marker(2, indent=2)}\n"
+                            f"    cd ~/dfr-setup && REPLICATOR_ROLE='{setup_forms.ROLE_NAME_PLACEHOLDER}' \\\n"
+                            "      ./dfr-run teardown\n"
+                            f"{output.copy_marker(None, indent=2)}\n"), ran.err
+    assert "done: the fallback is taken down" not in ran.out and (tmp_path / "dfr-teardown.state").exists()
     assert not [c for c in ran.calls if "<" in c]
+    # pastes, but for the run line's placeholder, to fill in as its next: says (guard's).
+    assert printed_problems(ran.out + ran.err) == [] and leaked_aws_lines(ran) == [], ran.out + ran.err
+    assert [problem for problem in rendered_problems(ran.out + ran.err, here="admin shell")
+            if not problem.endswith(f" leaves {setup_forms.ROLE_NAME_PLACEHOLDER} to fill in")] == [], ran.err
     ran = run(teardown_script(role=None), tmp_path / "given", ACCOUNT, env={"TEARDOWN": "yes", "REPLICATOR_ROLE": ROLE})
     assert ran.code == 0 and f"iam delete-role-policy --role-name {ROLE} --policy-name {NAMES.host_policy}" in ran.calls
 
@@ -906,26 +981,34 @@ def test_the_form_s_commands_are_fetchable() -> None:
         assert problems([fetch_command(form), run_command(form)], here="admin shell") == []
 
 
-@pytest.mark.parametrize("canary, why", [("unchecked", "DSQL did not answer"), ("failed", "a statement failed")])
+@pytest.mark.parametrize("canary", ["unchecked", "failed"])
 def test_a_canary_the_host_part_did_not_drop_is_named_before_the_host_s_policies_go(
-        tmp_path: Path, canary: str, why: str) -> None:
+        tmp_path: Path, canary: str) -> None:
     """The host part finished without dropping the DSQL canary (F2), and the host's policies, which
-    the AWS part deletes, are what it drops it with (the review of 2026-12-08, R2-1): before the
-    question the script says so with dfr teardown (the host part again, which rewrites the
-    record); run anyway, it lists the canary as left, for the DSQL admin role."""
+    the AWS part deletes, are what it drops it with (the review of 2026-12-08, R2-1): the preview
+    says so in one ! row, its last, that names where to run it (dfr teardown on the host, which
+    rewrites the record): nothing else above the question, and no second command beside the dry
+    run's next: (conventions §4). Run anyway, everything else goes, and the end is done with the
+    canary's ! row and the left rows, then one next: on the host, the runbook's entry (m); the
+    statements and the check-twice rule are in the log only (G11-12), exit 1."""
     script = teardown_script(canary=canary)
     asked = run(script, tmp_path, ACCOUNT)
-    text = flat(asked.out)
-    assert f"first, [host]: the host part did not drop the DSQL canary ({why})" in text, asked.out
-    assert "\n    dfr teardown\n" in asked.out
-    assert asked.out.index("first, [host]") < asked.out.index("nothing was deleted") and deletes(asked) == []
+    assert CANARY_ROW in asked.out.splitlines(), asked.out
+    assert "\n    dfr teardown\n" not in asked.out and "first, [host]" not in asked.out
+    # After line 1 and the rows, before next: (G11-05's dry run).
+    assert asked.out.index("dry run: nothing changed") < asked.out.index(CANARY_ROW) < asked.out.index("next:")
+    assert asked.out.index("  stays            the original app") < asked.out.index(CANARY_ROW)
+    assert deletes(asked) == []
     assert rendered_problems(asked.out, strict_width=True, tolerate=(), script=True) == [], asked.out
     ran = run(script, tmp_path, ACCOUNT, env={"TEARDOWN": "yes"})
     assert ran.code == 1, ran.out
-    assert ran.out.endswith(CANARY_ITEM), ran.out
+    assert ran.out.endswith(CANARY_ITEM + CANARY_END), ran.out
+    assert "stopped" not in ran.out + ran.err
     assert "! the DSQL canary dfr._dfr_canary may be left" in ran.out
-    assert ran.out.index("✓ the host's policy dsql-fallback-replicator-target-c3611d53 deleted") < \
-        ran.out.index("! the DSQL canary")
+    # The preview's row first, then the deletes, then the canary's step once the policies are gone.
+    assert ran.out.index(CANARY_ROW) < \
+        ran.out.index("✓ the host's policy dsql-fallback-replicator-target-c3611d53 deleted") < \
+        ran.out.index("! the DSQL canary dfr._dfr_canary may be left")
     assert rendered_problems(ran.out, strict_width=True, tolerate=(), script=True) == [], ran.out
     for dropped in ("dropped", None):
         assert "canary" not in teardown_script(canary=dropped).split("\nWHERE=\"before any delete\"", 1)[1]
@@ -937,7 +1020,6 @@ def test_a_canary_the_host_part_did_not_drop_is_named_before_the_host_s_policies
 # (admin_meta._watch_canary), and so does the DSQL admin role (the review of 2026-12-08,
 # R2-1-SHARED-CANARY-DROP). Twice, the canary interval (10s) and the watch's margin apart.
 CANARY_ITEM = """\
-teardown stopped short; 1 item needs you:
   1. the DSQL canary dfr._dfr_canary may be left: the host part did not drop
      it, and the host's policies are gone
      → as admin in DSQL, run the first statement twice, 15s apart: if
@@ -948,6 +1030,13 @@ teardown stopped short; 1 item needs you:
     DROP TABLE dfr._dfr_canary;
     DROP SCHEMA dfr;
 """
+# The preview's ! row of a canary the host part did not drop, while the host's policies are there.
+CANARY_ROW = "  ! the DSQL canary is not dropped: run dfr teardown on the host first"
+# The end once everything else is deleted (the record keeps the clone): done, the canary's ! row,
+# the left rows, then next: on the host with the runbook's entry (m) (G11-12's variant).
+CANARY_NEXT = "\nnext: [host] read what to do with the DSQL canary:\n    dfr help m\n"
+CANARY_END = ("\ndone: the fallback is taken down\n  ! the host part did not drop the DSQL canary\n"
+              "  left  the clone app-fallback (running, deletion protection on)\n" + CANARY_NEXT)
 # The host's policies deleted by a run before this one (or by hand): the rest is still there.
 POLICIES_GONE = (f"*\"get-role-policy --role-name {ROLE} --policy-name dsql-fallback-replicator-\"*) "
                  f"{not_found('NoSuchEntity')};;", *ACCOUNT)
@@ -965,12 +1054,12 @@ def test_a_run_after_the_host_s_policies_went_leaves_the_canary_to_the_dsql_admi
     script = teardown_script(canary=canary)
     asked = run(script, tmp_path / "asked", POLICIES_GONE)
     assert asked.code == 2 and deletes(asked) == [], asked.out
-    assert "the host's policies" in flat(asked.out.split("stays (not touched)")[0])           # not there
-    assert "first, [host]" not in asked.out and "dfr teardown\n" not in asked.out, asked.out
+    assert "\nnot there: the CloudFormation stack dfr-setup-c3611d53, the host's policies\n" in asked.out
+    assert CANARY_ROW not in asked.out and "dfr teardown\n" not in asked.out, asked.out
     ran = run(script, tmp_path / "ran", POLICIES_GONE, env={"TEARDOWN": "yes"})
-    assert ran.code == 1 and ran.out.endswith(CANARY_ITEM), ran.out
+    assert ran.code == 1 and ran.out.endswith(CANARY_ITEM + CANARY_END), ran.out
     assert not any("delete-role-policy --role-name ecommerce-host-role" in c for c in ran.calls)
-    assert "first, [host]" not in ran.out and "teardown done" not in ran.out
+    assert CANARY_ROW not in ran.out
     assert rendered_problems(asked.out + ran.out, strict_width=True, tolerate=(), script=True) == [], ran.out
     nothing = ("*\"dsql list-streams\"*) printf 'old\\tDELETED\\n';;", f"*describe-stacks*) {NOT_A_STACK};;",
                f"*describe-stream-summary*) {not_found('ResourceNotFoundException')};;",
@@ -979,10 +1068,12 @@ def test_a_run_after_the_host_s_policies_went_leaves_the_canary_to_the_dsql_admi
                f"*describe-db-clusters*) {not_found('DBClusterNotFoundFault')};;")
     empty = run(script, tmp_path / "empty", nothing)
     assert empty.code == 1 and deletes(empty) == [], empty.out
-    assert "  · not there: the CDC stream, the Kinesis stream dfr-cdc" in empty.out and empty.out.endswith(CANARY_ITEM)
+    assert "\nnot there: the CDC stream, the Kinesis stream dfr-cdc" in empty.out
+    assert empty.out.endswith(CANARY_ITEM + "\nnothing to do: nothing of this fallback is left in AWS\n"
+                              "  ! the host part did not drop the DSQL canary\n" + CANARY_NEXT), empty.out
     assert rendered_problems(empty.out, strict_width=True, tolerate=(), script=True) == [], empty.out
     done = run(teardown_script(canary="dropped"), tmp_path / "done", nothing)
-    assert done.code == 0 and "teardown done: nothing of this deployment is left to delete" in flat(done.out)
+    assert done.code == 0 and done.out.endswith("\n\nnothing to do: nothing of this fallback is left in AWS\n")
 
 
 def test_the_canary_s_item_waits_for_the_host_s_role_and_reads_the_canary_interval(tmp_path: Path) -> None:
@@ -991,10 +1082,10 @@ def test_the_canary_s_item_waits_for_the_host_s_role_and_reads_the_canary_interv
     part comes first, as before the fix of R2-1-SECOND-AWS-RUN. The two reads are as far apart as
     the host part's watch: the configured canary interval and its margin."""
     ran = run(teardown_script(canary="unchecked", role=None), tmp_path, ACCOUNT, env={"TEARDOWN": "yes"})
-    assert ran.code == 1 and "teardown stopped short; 1 item needs you:" in ran.out, ran.out
+    assert ran.code == 1 and "\nstopped at the host policies: the host's role was not recorded\n" in ran.err, ran.err
     assert "the host's policies are not deleted" in flat(ran.out) and "_dfr_canary" not in ran.out
-    assert "first, [host]: the host part did not drop the DSQL canary (DSQL did not answer)" in flat(ran.out)
-    assert ran.out.index("first, [host]") < ran.out.index("✓ the CDC stream"), ran.out
+    assert CANARY_ROW in ran.out.splitlines() and "dfr help m" not in ran.out + ran.err
+    assert ran.out.index(CANARY_ROW) < ran.out.index("✓ the CDC stream"), ran.out
     assert rendered_problems(ran.out, strict_width=True, tolerate=(), script=True) == [], ran.out
     cfg = clone_config()
     slow = cfg.model_copy(update={"evidence": cfg.evidence.model_copy(update={"canary_interval_seconds": 60})})

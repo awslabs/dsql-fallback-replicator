@@ -39,8 +39,7 @@ from ..exit_codes import ExitCode
 from ..mapping.pk import canonical_pk
 from ..meta import checkpoint, init_record, lease, schema, stream_identity
 from ..record.envelope import ChangeRecord, EnvelopeError, parse_record
-from ..runnable import (Command, checkpoint_show_command, dfr, dlq_list_command, rebuild_after_stream_replaced_commands,
-                        shown)
+from ..runnable import Command, checkpoint_show_command, dfr, dlq_list_command, rebuild_after_stream_replaced_commands
 from ..services import Services
 from ..source import scan
 from ..source.aws import find_cdc_stream
@@ -48,14 +47,14 @@ from ..source.kinesis import IteratorPosition, KinesisRecord
 from ..source.retention import CLOCK_MARGIN, ShardProgress
 from ..target.db import TargetDb
 from . import prompt, surface
-from .output import GLUE, Check, count, format_duration, listed, prose_lines, when
-from .prompt import GO, Gate
-from .report import Fact, Report, render_json, render_text
+from .output import GLUE, Check, count, format_duration, listed, look_row, next_block, prose_lines, state_line, when
+from .prompt import GO, Gate, confirm_question
+from .report import Fact, Report, print_report, render_json
 from .side_writer import SideWriter, Totals, side_writer
 
-# A frozen target's closing sentence: nothing to start, and where the way back is (V2-10 a).
-_FROZEN_CLOSING = ("nothing to start while replication is frozen by rollback (runbook, Returning to DSQL after "
-                   "a rollback)")
+# A frozen target's closing sentence: nothing to start (V2-10 a). No guide citation on a screen
+# (the 2026-12-18 redesign, conventions §9 Rule 50); the document's next.note keeps it.
+_FROZEN_CLOSING = "nothing to start while replication is frozen by rollback"
 
 BATCH_ROWS = 500
 WIDTH = 76                              # every line of the screens (S27)
@@ -100,9 +99,12 @@ def run_show(cfg: ReplicatorConfig, services: Services, *, out: TextIO, as_json:
         } for r in rows]}, indent=2, default=lambda v: v.isoformat() if isinstance(v, datetime) else str(v)) + "\n")
         return ExitCode.OK
     if not rows:
-        out.write("no checkpoints yet: run has not listed the shards\n")
+        out.write(state_line("not yet", "run has not listed the shards") + "\n")
         return ExitCode.OK
-    out.write("\n".join(show_lines(rows, now, verbose=verbose)) + "\n")
+    shown = "\n".join(show_lines(rows, now, verbose=verbose)) + "\n"
+    # The record keeps the full rendering (the 2026-12-18 redesign, decision 1): the sequence
+    # numbers and lease owners --verbose adds.
+    activity.show(out, shown, full=None if verbose else "\n".join(show_lines(rows, now, verbose=True)) + "\n")
     return ExitCode.OK
 
 
@@ -121,8 +123,11 @@ def _ago(moment: Optional[datetime], now: datetime) -> str:
 
 def show_lines(rows: Sequence[checkpoint.CheckpointRow], now: datetime, *, verbose: bool = False) -> list[str]:
     """A summary, then one line per shard: open ones first, where each stands. Sequence numbers,
-    parents and lease owners with ``verbose`` (C17; --json has them too). The summary wraps at
-    column 0, never at the shards' indent, where its second line read as a shard (CRIT-08)."""
+    parents and lease owners with ``verbose`` (C17; --json has them too), which the record keeps
+    (no ``More:`` line: the 2026-12-18 redesign). Line 1 is the counts alone, one line (the
+    2026-12-18 skeleton); with ``verbose`` the newest change and the last commit follow them, the
+    summary wrapped at column 0, never at the shards' indent, where its second line read as a
+    shard (CRIT-08)."""
     open_rows = [r for r in rows if not r.closed]
     behind = [r for r in open_rows if r.sequence_number and not _caught_up(r)]
     newest = max((r.last_ts_ns for r in rows if r.last_ts_ns is not None), default=None)
@@ -137,7 +142,8 @@ def show_lines(rows: Sequence[checkpoint.CheckpointRow], now: datetime, *, verbo
         times.append(f"last commit {_ago(committed, now)}")
     summary = " · ".join(part.replace(" ", GLUE) for part in head) + (
         "; " + " · ".join(part.replace(" ", GLUE) for part in times) if times else "")
-    lines = prose_lines(f"shards: {summary}", indent=0, hang=0, width=WIDTH)
+    lines = (prose_lines(f"shards: {summary}", indent=0, hang=0, width=WIDTH) if verbose else
+             ["shards: " + " · ".join(head)])
     width = max(len(r.shard_id) for r in rows)
     room = WIDTH - width - 4
     for r in sorted(rows, key=lambda r: (r.closed, r.shard_id)):
@@ -150,8 +156,6 @@ def show_lines(rows: Sequence[checkpoint.CheckpointRow], now: datetime, *, verbo
             lines += [f"    sequence {r.sequence_number or '-'}",
                       *prose_lines(f"parents {', '.join(r.parent_shard_ids) or 'none'} · lease owner "
                                    f"{r.lease_owner or 'none'}", indent=4, hang=6, width=WIDTH)]
-    if not verbose:
-        lines.append(f"More: {shown(checkpoint_show_command().text + ' --verbose')} (sequence numbers, lease owners)")
     return lines
 
 
@@ -260,9 +264,11 @@ def run_reset(cfg: ReplicatorConfig, services: Services, *, shards: Sequence[str
                                      retention_hours=info.retention_hours, now=now, config=config)
             preview.more_command = reset_command(shards, all_shards, to_timestamp,
                                                  accept=acknowledge_stream_replaced, yes=False, more=("--verbose",))
-            ask = prompt.Ask("yes", "Type yes to reset them",
+            ask = prompt.Ask("yes", confirm_question("yes", "reset them"),
                              (reset_command(shards, all_shards, to_timestamp, accept=acknowledge_stream_replaced,
-                                            yes=True),))
+                                            yes=True),),
+                             again=(reset_command(shards, all_shards, to_timestamp, accept=acknowledge_stream_replaced,
+                                                  yes=False),))
             if as_json:
                 document = render_json(dataclasses.replace(
                     preview, verdict=f"{prompt.DRY_RUN}; {preview.verdict_line}",
@@ -303,7 +309,7 @@ def run_reset(cfg: ReplicatorConfig, services: Services, *, shards: Sequence[str
                             "replication_started_before": started_before}
         out.write(json.dumps(document, indent=2, default=str) + "\n")
     else:
-        out.write(render_text(report, verbose=verbose, title=verbose and bool(config), color=color) + "\n")
+        print_report(report, out, verbose=verbose, color=color, title=verbose and bool(config))
     return ExitCode.OK
 
 
@@ -399,10 +405,15 @@ def done_report(targets: Sequence[Any], start: Optional[datetime], *, removed: i
         checks.append(Check("ok", "stream", f"recorded the current streams: CDC {streams.cdc_stream_id}, Kinesis "
                             f"{streams.kinesis_arn} (created {when(streams.kinesis_created_at, now, ago=False)})"))
     verdict = f"reset {_count(n, 'shard', 'shards')}: {'it starts' if n == 1 else 'they start'} at {where}"
+    # Line 1 on the screen (the 2026-12-18 redesign: a lead, no command name); the verdict is the JSON's.
+    starts = f"{_count(n, 'shard', 'shards')} reset; {'it starts' if n == 1 else 'they start'} at {where}"
+    state = state_line("done", [f"{starts}; the current streams are recorded", starts] if streams is not None
+                       else starts, record=False)
     if streams is not None:
         verdict += "; the current streams are recorded"
     following: tuple[Command, ...] = ()
     closing: Optional[str] = None
+    label: Optional[str] = None
     if frozen:
         # The way back to replicating, reloads included, is the runbook's, not a next step here:
         # a closing sentence and no next: (V2-10 a); the document's next.note is as it was.
@@ -411,6 +422,11 @@ def done_report(targets: Sequence[Any], start: Optional[datetime], *, removed: i
     elif streams is not None:
         note = "start run, then make every table equal to DSQL (changes between the two streams never arrived)"
         following = rebuild_after_stream_replaced_commands()[1:]
+        # The screen's next: is one line, its first step (the 2026-12-18 skeleton); the reload
+        # after it is a row to see, with its command, as after a reset to the oldest record.
+        label = "start run"
+        checks.append(Check("warn", "changes", "changes between the two streams never arrived",
+                            "make every table equal to DSQL once run is started", following[1:]))
     else:
         if start is None:
             checks.append(Check("warn", "changes", "changes that left Kinesis before its oldest record are not read "
@@ -419,7 +435,7 @@ def done_report(targets: Sequence[Any], start: Optional[datetime], *, removed: i
         note, following = "start run", (dfr("start"),)
     # No More line: the command again would reset again (it previews first); --verbose still works.
     return Report(command="admin checkpoint reset", config=config, checks=checks, verdict=verdict, next_note=note,
-                  next=following, verbose_option=False, closing=closing)
+                  next=following, verbose_option=False, closing=closing, state=state, next_label=label)
 
 
 def _position(progress: Optional[ShardProgress]) -> tuple[Optional[datetime], str]:
@@ -532,9 +548,11 @@ def run_replay(cfg: ReplicatorConfig, services: Services, *, shard: Optional[str
             if not counted["would_apply"]:
                 return _nothing_to_replay(counted, scope=scope, out=out, as_json=as_json)
             preview = replay_preview(counted, scope=scope, by_key=by_key, keyed=bool(pk))
-            ask = prompt.Ask("yes", "Type yes to apply them again",
+            ask = prompt.Ask("yes", confirm_question("yes", "apply them again"),
                              (replay_command(shard=shard, from_seq=from_seq, to_seq=to_seq, table=table, pk=pk,
-                                             since=since, yes=True),))
+                                             since=since, yes=True),),
+                             again=(replay_command(shard=shard, from_seq=from_seq, to_seq=to_seq, table=table, pk=pk,
+                                                   since=since),))
             if as_json:
                 flagged = tuple(dataclasses.replace(command, confirmed=True) for command in ask.with_flag)
                 document = render_json(dataclasses.replace(
@@ -571,10 +589,27 @@ def run_replay(cfg: ReplicatorConfig, services: Services, *, shard: Optional[str
                                         "the shard range instead)"))
     if totals.ledger_completed:
         rows.append(("transactions now complete", f"{totals.ledger_completed:,}"))
-    lines = prose_lines(f"replayed {scope}; checkpoints unchanged", indent=0, hang=2, width=WIDTH)
+    # The 2026-12-18 skeleton: line 1 the result, a ! row only for what needs a look, one next:;
+    # the scope and every count are the record's (the full rendering).
+    applied = count(totals.applied, "record")
+    first = state_line("done", [f"{applied} applied again of {report['read']:,} read; checkpoints unchanged",
+                                f"{applied} applied again; checkpoints unchanged"])
+    full = [first, *prose_lines(scope, indent=2, hang=4, width=WIDTH)]
     for label, value in rows:
-        lines += prose_lines(value, indent=0, hang=21, width=WIDTH, lead=f"  {label:<18} ")
-    out.write("\n".join(lines) + "\n")
+        full += prose_lines(value, indent=0, hang=21, width=WIDTH, lead=f"  {label:<18} ")
+    looks, step = [], None
+    letters = totals.dead_letters + report["already_dead_lettered"]
+    if totals.held:
+        looks.append(f"{count(totals.held, 'record')} held (a UNIQUE value is still taken; run retries them)")
+        step = ("see them", (dfr("status", "--verbose"),))
+    if letters:
+        looks.append(f"{count(letters, 'record')} in the dead-letter queue")
+        step = step or ("see the dead letters", (dlq_list_command(),))
+    if report["chunked_skipped"]:
+        looks.append(f"{count(report['chunked_skipped'], 'chunked record')} skipped: replay the shard range instead")
+    screen = [first, *(look_row(text) for text in looks)]
+    tail = ["", *next_block(step[0], step[1])] if step else []
+    activity.show(out, "\n".join(screen + tail) + "\n", full="\n".join(full + tail) + "\n")
     return ExitCode.OK
 
 
@@ -584,9 +619,8 @@ def _nothing_to_replay(counted: dict[str, Any], *, scope: str, out: TextIO, as_j
         out.write(json.dumps({"schema_version": 1, "previewed": False, **counted}, indent=2) + "\n")
         return ExitCode.OK
     read = counted["read"]
-    text = (f"checkpoint replay: no record to apply again ({scope}; {read:,} record{'s' if read != 1 else ''} "
-            "read); nothing changed")
-    lines = prose_lines(text, indent=0, hang=2, width=WIDTH)
+    lines = [state_line("nothing to do", f"no record to apply again ({read:,} record{'s' if read != 1 else ''} read)"),
+             *prose_lines(scope, indent=2, hang=4, width=WIDTH)]
     # What was left out, and where it is replayed from instead: otherwise "no record" hides it.
     if counted["already_dead_lettered"]:
         lines += prose_lines(f"{counted['already_dead_lettered']:,} already dead-lettered: they are replayed from "

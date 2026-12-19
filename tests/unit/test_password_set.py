@@ -75,12 +75,12 @@ def set_password(env: Path, typed: Typed, *, state: Optional[UnitState] = None, 
     return code, out.getvalue(), err.getvalue()
 
 
-# CFG-SET-3 (the 2026-12-07 output review): what dfr start does, in plain words.
+# CFG-SET-3 (the 2026-12-07 output review), in the words of the 2026-12-18 redesign
+# (G02-running-config-changed, G03-configure-edit-change-written): what to do, tagged; dfr start's
+# own screen says what it checks.
 @pytest.mark.parametrize(("state", "follow"), [
-    (unit("active"), ["next: apply it: this restarts replication with it (it checks, shows what it",
-                      "changes, then asks):", "    dfr start"]),
-    (unit("inactive"), ["next: apply it: this starts replication with it (it checks, then asks):",
-                        "    dfr start"]),
+    (unit("active"), ["next: [host] restart replication to apply it:", "    dfr start"]),
+    (unit("inactive"), ["next: [host] start replication to apply it:", "    dfr start"]),
     (unit("inactive", enabled="disabled"), ["next: replication uses it when it starts, on the cut over day"]),
     (None, ["next: replication uses it when it starts, on the cut over day"]),
 ], ids=["active", "stopped", "never", "no-systemd"])
@@ -165,12 +165,16 @@ def test_a_name_the_configuration_does_not_use_needs_a_look(tmp_path: Path) -> N
     assert lines[:3] == [f"would change {env}: DFR_OTHER_PASSWORD (not a password_env of the",
                          "configuration; a new variable there)", ""]
     assert lines[3:5] == [f"password written: DFR_OTHER_PASSWORD in {env}", f"({password_cmd._owner(env)})"]
-    assert lines[5:11] == ["  ! configuration  the configuration does not read DFR_OTHER_PASSWORD (its",
-                           "                   password_env: DFR_TARGET_PASSWORD) [password_unused]",
+    # The item's code ([password_unused]) is --verbose's since the 2026-12-18 redesign: the
+    # default screen has the row, its remedy and one next:.
+    assert lines[5:12] == ["  ! configuration  the configuration does not read DFR_OTHER_PASSWORD (its",
+                           "                   password_env: DFR_TARGET_PASSWORD)",
                            "                   → to have the run account use it:",
                            "    dfr config set target.credentials.password_env=DFR_OTHER_PASSWORD",
                            "",
-                           "next: apply it: this restarts replication with it (it checks, shows what it"]
+                           "next: [host] restart replication to apply it:",
+                           "    dfr start"]
+    assert "[password_unused]" not in screen
     assert rendered_problems(screen, strict_width=True) == []
 
 

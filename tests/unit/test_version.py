@@ -30,6 +30,7 @@ from dsql_fallback_replicator import __version__, version
 
 ROOT = Path(__file__).resolve().parents[2]
 COMMIT = "7f3e2a1c9b04"
+SHORT = COMMIT[:7]              # the commit as dfr --version names it (git log's form)
 
 
 def _load_hook() -> ModuleType:
@@ -82,19 +83,26 @@ def test_an_installed_build_reads_its_build_file() -> None:
     info = version.read_build(root=None, recorded=_recorded())
     assert info == version.BuildInfo(version=__version__, commit=COMMIT, dirty=False, built="2026-12-02")
     assert version.build_id(info) == COMMIT
-    assert version.text(info) == f"dsql-fallback-replicator {__version__} (build {COMMIT}, 2026-12-02)"
+    # The 7 digits git log and GitHub show; the day is the detail's built row (decision 1 of the
+    # 2026-12-18 redesign), the 12 digits the id the records and install.sh compare.
+    assert version.text(info) == f"dsql-fallback-replicator {__version__} (commit {SHORT})"
+    assert version.report_text(info) == f"dsql-fallback-replicator {__version__} (build {COMMIT}, built 2026-12-02)"
 
 
 def test_a_dirty_build_says_so() -> None:
     info = version.read_build(root=None, recorded=_recorded(dirty=True))
     assert version.build_id(info) == f"{COMMIT}+dirty"
-    assert version.text(info) == f"dsql-fallback-replicator {__version__} (build {COMMIT}+dirty, 2026-12-02)"
+    assert version.text(info) == f"dsql-fallback-replicator {__version__} (commit {SHORT}+dirty)"
+    assert version.report_text(info) == (f"dsql-fallback-replicator {__version__} (build {COMMIT}+dirty, built "
+                                         "2026-12-02)")
 
 
 def test_without_a_build_file_or_a_checkout_the_build_is_unknown() -> None:
+    """Said as a fact, not a fault: (commit not recorded), 52 columns, where (build unknown) was."""
     info = version.read_build(root=None, recorded=None)
     assert info.commit is None and version.build_id(info) is None
-    assert version.text(info) == f"dsql-fallback-replicator {__version__} (build unknown)"
+    assert version.text(info) == f"dsql-fallback-replicator {__version__} (commit not recorded)"
+    assert version.report_text(info) == f"dsql-fallback-replicator {__version__} (build not recorded)"
     nothing = version.read_build(root=None, recorded=_recorded(commit=None, dirty=True))
     assert version.build_id(nothing) is None and not nothing.dirty         # a build git did not answer
 
@@ -104,7 +112,8 @@ def test_a_checkout_asks_git_when_called(tmp_path: Path) -> None:
     git = FakeGit()
     info = version.read_build(root=tmp_path, recorded=None, git=git)
     assert info == version.BuildInfo(version=__version__, commit=COMMIT, dirty=False, built=None)
-    assert version.text(info) == f"dsql-fallback-replicator {__version__} (build {COMMIT})"
+    assert version.text(info) == f"dsql-fallback-replicator {__version__} (commit {SHORT})"
+    assert version.report_text(info) == f"dsql-fallback-replicator {__version__} (build {COMMIT})"
     assert git.calls == [["git", "-c", f"safe.directory={tmp_path}", "rev-parse", "--short=12", "HEAD"],
                          ["git", "-c", f"safe.directory={tmp_path}", "status", "--porcelain", "--untracked-files=no"]]
     dirty = version.read_build(root=tmp_path, recorded=None, git=FakeGit(status=" M src/x.py\n"))
@@ -114,7 +123,7 @@ def test_a_checkout_asks_git_when_called(tmp_path: Path) -> None:
 def test_a_checkout_without_git_is_unknown(tmp_path: Path) -> None:
     for git in (FakeGit(missing=True), FakeGit(commit=None)):
         info = version.read_build(root=tmp_path, recorded=None, git=git)
-        assert version.text(info) == f"dsql-fallback-replicator {__version__} (build unknown)"
+        assert version.text(info) == f"dsql-fallback-replicator {__version__} (commit not recorded)"
 
 
 def test_git_refusing_another_users_tree_is_answered_with_safe_directory(tmp_path: Path) -> None:
@@ -163,7 +172,7 @@ def test_this_checkouts_build_is_its_head() -> None:
         info = version.build()
         assert info.commit == head.stdout.strip() and info.built is None
         assert version.build() is info                                  # cached: git runs once
-        assert version.text().startswith(f"dsql-fallback-replicator {__version__} (build {info.commit}")
+        assert version.text().startswith(f"dsql-fallback-replicator {__version__} (commit {info.commit[:7]}")
         assert version.build_id() in (info.commit, f"{info.commit}+dirty")
     finally:
         version.build.cache_clear()
@@ -174,7 +183,7 @@ def test_build_reads_the_packaged_build_file(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setitem(sys.modules, "dsql_fallback_replicator._build", _recorded())
     version.build.cache_clear()
     try:
-        assert version.text() == f"dsql-fallback-replicator {__version__} (build {COMMIT}, 2026-12-02)"
+        assert version.text() == f"dsql-fallback-replicator {__version__} (commit {SHORT})"
         assert version.build_id() == COMMIT
     finally:
         version.build.cache_clear()
@@ -452,11 +461,15 @@ def test_detail_names_the_parts_a_bug_report_needs(tmp_path: Path, local: list[t
     info = version.BuildInfo(version="0.1.0", commit=COMMIT, dirty=False, built="2026-12-02")
     text = version.detail(info, record=str(record), docs=str(docs), now=NOW)
     lines = text.splitlines()
-    assert lines[0] == f"dsql-fallback-replicator 0.1.0 (build {COMMIT}, 2026-12-02)"
+    # The build's day on a row of its own: the build's, not the commit's (decision 1 of the
+    # 2026-12-18 redesign).
+    assert lines[:2] == [f"dsql-fallback-replicator 0.1.0 (commit {SHORT})", "  built     2026-12-02"]
     rows = _rows(text)
-    assert list(rows) == ["python", "platform", "psql", "mysql", "tools", "docs", "wrapper", "unit"]
+    assert list(rows) == ["built", "python", "platform", "psql", "mysql", "tools", "docs", "wrapper", "unit"]
     assert rows["psql"] == "16.4" and rows["mysql"] == "mariadb 10.11.9" and local == [("psql",), ("mysql", "mariadb")]
-    assert rows["tools"] == "this host's 5; none for the admin shell yet"
+    from dsql_fallback_replicator.cli.surface import TOOLS_VERSION
+
+    assert rows["tools"] == f"this host's {TOOLS_VERSION}; none for the admin shell yet"
     assert rows["docs"] == str(docs)
     assert rows["wrapper"] == f"{wrapper}: as installed"
     assert rows["unit"] == "dsql-fallback-replicator.service: as installed"
@@ -477,6 +490,27 @@ def test_detail_names_the_parts_a_bug_report_needs(tmp_path: Path, local: list[t
     rows = _rows(text)
     assert rows["wrapper"] == f"{version.WRAPPER}: not recorded (installed before this version)"
     assert rows["unit"] == "dsql-fallback-replicator.service: not recorded (installed before this version)"
+
+
+def test_a_build_without_its_day_has_no_built_row(tmp_path: Path, local: list[tuple[str, ...]]) -> None:
+    """A source checkout's build records no day: no built row, and the line keeps +dirty."""
+    info = version.BuildInfo(version="0.1.0", commit=COMMIT, dirty=True, built=None)
+    text = version.detail(info, record=str(tmp_path / "none.sha256"), docs=str(tmp_path), now=NOW)
+    assert text.splitlines()[0] == f"dsql-fallback-replicator 0.1.0 (commit {SHORT}+dirty)"
+    assert list(_rows(text))[:2] == ["python", "platform"] and "built" not in _rows(text)
+
+
+def test_a_crash_file_names_the_whole_id_and_the_day(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The crash file's version: line keeps the 12 digits a bug report needs, and the build's day
+    (G01-version-verbose-after: the 7 digits are the screen's)."""
+    from dsql_fallback_replicator import crash
+
+    monkeypatch.setattr(version, "build", lambda: version.BuildInfo("0.1.0", COMMIT, False, "2026-12-02"))
+    text = crash.report_text(ValueError("x"), now=NOW, config=None, command="dfr status")
+    assert text.splitlines()[2] == f"version: dsql-fallback-replicator 0.1.0 (build {COMMIT}, built 2026-12-02)"
+    monkeypatch.setattr(version, "build", lambda: version.BuildInfo("0.1.0", None, False, None))
+    text = crash.report_text(ValueError("x"), now=NOW, config=None, command="dfr status")
+    assert text.splitlines()[2] == "version: dsql-fallback-replicator 0.1.0 (build not recorded)"
 
 
 def test_detail_says_which_tools_the_admin_shell_wrote(monkeypatch: pytest.MonkeyPatch,

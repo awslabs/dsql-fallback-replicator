@@ -67,10 +67,18 @@ def test_no_printed_text_says_ctrl_plus_c() -> None:
 
 
 def test_no_mark_is_the_square() -> None:
-    """V2-06/V2-16: ■ was a sixth mark, of ambiguous width and never in MARK_COLORS. FROZEN's items
-    take ✗ (a rollback not finished) and · (the frozen note), each with its fixed color."""
+    """V2-06/V2-16: ■ was a sixth mark, of ambiguous width and never in MARK_COLORS. Status's rows
+    take ✗ (what blocks) and ! (what to see: what a freeze left, a command in progress), the
+    foundation's rows (output.blocker_row, output.look_row) with their fixed colors."""
+    from .test_status import FROZEN_AT, report
+
     assert [text for text in _printed() if "■" in text] == []
-    assert set(status_cmd._MARK.values()) | set(status_cmd._FROZEN_MARKS.values()) <= set(MARK_COLORS)
+    screens = [status_cmd.render(report(frozen=True, holds=1)),
+               status_cmd.render(report(frozen=True, applied=(FROZEN_AT, None))), status_cmd.render(report(holds=3,
+                                                                                                         dlq_pending=1))]
+    marks = {line[2] for screen in screens for line in screen.splitlines() if line.startswith("  ") and line[3:4] == " "
+             and line[2] in "✗!·■✓"}
+    assert marks == {"✗", "!"} and marks <= set(MARK_COLORS)
 
 
 # --------------------------------------------------------------------------- V2-01: one wording per state
@@ -97,22 +105,22 @@ def _context(tmp_path: Path) -> Any:
                                      f"no CDC stream of cluster {CLUSTER} delivers to the Kinesis stream dfr-cdc"])
 def test_row_7_reads_as_status_check_and_init_say_it(tmp_path: Path, missing: str) -> None:
     """dfr alone's row 7 is rule 1's "not yet", not "configured; the AWS resources are not … yet"
-    (V2-01; STYLE rule 11's row 7): the same text as the error status, check and init build
-    (host_state.preparation_missing)."""
-    answer = next_cmd._aws_missing(_context(tmp_path), missing)
+    (V2-01; STYLE rule 11's row 7): the same line 1 as the error status, check and init build
+    (host_state.preparation_missing); the read that decided it is --verbose's (G02-aws-missing)."""
+    answer = next_cmd._aws_missing(_context(tmp_path), missing, missing)
     base = host_state.NoClone(host_state.NO_TARGET, why=host_state.NO_CLONE_WHY, action=host_state.NO_CLONE_ACTION,
                               commands=(run_command("clone"),))
     err = host_state.preparation_missing(base, code="aws_missing", missing=missing, item=answer.item or "",
                                          why=host_state.AWS_NOT_DONE_WHY, note=host_state.AWS_RUN_NOTE)
-    assert answer.headline == err.state == err.what == f"not yet: the AWS preparation is not done ({missing})"
-    assert "configured;" not in answer.headline and "(the preparation grants it)" not in answer.headline
+    assert answer.headline == err.state == err.what == f"not yet: {host_state.AWS_NOT_DONE}"
+    assert missing not in answer.headline and answer.missing == missing
 
 
 def test_a_cdc_stream_s_id_is_an_aside(tmp_path: Path) -> None:
     """The 26-character stream id is --verbose's (V2-01): dfr's why line, never its headline or
     the "not yet" state status gives."""
     stream = CdcStreamInfo(CLUSTER, "a1b2c3d4e5f6g7h8i9j0k1l2m3", "FAILED", kinesis_arn=KINESIS)
-    answer = next_cmd._cdc_not_active(_context(tmp_path), stream, None)
+    answer = next_cmd._cdc_not_active(_context(tmp_path), stream)
     assert stream.stream_id not in answer.headline and stream.stream_id not in (answer.missing or "")
     assert answer.missing == "the CDC stream is FAILED" and stream.stream_id in (answer.aside or "")
 
@@ -132,25 +140,26 @@ def _dfr(answer: next_cmd.Next, *, verbose: bool = False, color: bool = False) -
 
 
 def test_nothing_to_run_is_a_closing_sentence_without_next() -> None:
-    taken = next_cmd.Next("taken_down", f"{next_cmd.TAKEN_DOWN}; {next_cmd.NOTHING_LEFT}",
-                          note="nothing is left for the tool to do (getting started, Taking the fallback down)",
-                          closed=True)
-    # The service's taken_down: the closing sentence, then the More line of a new fallback (re-test P-3).
-    assert _dfr(taken).splitlines() == ["taken down: both parts are done; nothing is left to do", "",
-                                        next_cmd.NEW_FALLBACK_MORE]
-    frozen = next_cmd.Next("frozen", "the target is frozen; nothing to run", note="nothing to run: the target is frozen",
-                           closed=True)
+    """A screen with nothing to run is its line 1 alone (the 2026-12-18 redesign: a rehearsal
+    taken down); no More line and no citation."""
+    taken = next_cmd.Next("taken_down", next_cmd.TAKEN_DOWN, note="nothing is left for the tool to do", closed=True)
+    assert _dfr(taken).splitlines() == ["done: the fallback is taken down"]
+    assert _dfr(taken, verbose=True).splitlines()[0] == "done: the fallback is taken down"
+    frozen = next_cmd.Next("frozen", "done: the target is the application's database since the rollback",
+                           note="nothing to run: the target is frozen", closed=True)
     assert "next:" not in _dfr(frozen) and "next:" not in _dfr(frozen, verbose=True)
 
 
 def test_a_leftover_is_a_look_item_within_76_columns() -> None:
-    left = next_cmd.Next("taken_down", next_cmd.TAKEN_DOWN, note="", closed=True,
-                         look=("canary", next_cmd.CANARY_LEFT))
+    """A leftover that needs a person is a ! row under line 1, then the step that says what to
+    do with it (the canary the host part did not drop)."""
+    left = next_cmd.Next("taken_down", next_cmd.TAKEN_DOWN, note=next_cmd.CANARY_NOTE, look=next_cmd.CANARY_LEFT,
+                         commands=(next_cmd.CANARY_HELP,))
     text = _dfr(left)
     lines = text.splitlines()
-    assert lines[0] == "taken down: both parts are done" and lines[1].startswith("  ! canary  the host part did not")
-    assert "next:" not in text and all(len(line) <= WIDTH for line in lines)
-    assert all(line.startswith(" " * 12) for line in lines[2:])      # hangs under its text
+    assert lines[:2] == ["done: the fallback is taken down", "  ! the host part did not drop the DSQL canary"]
+    assert lines[2:] == ["", f"next: [host] {next_cmd.CANARY_NOTE}:", f"    {next_cmd.CANARY_HELP.text}"]
+    assert all(len(line) <= WIDTH for line in lines)
     assert plain(_dfr(left, color=True)) == text
 
 
@@ -176,9 +185,8 @@ def test_a_lone_not_yet_item_s_step_is_the_screen_s_next(code: str) -> None:
     text = render_text(report, title=False)
     lines = text.splitlines()
     assert "→" not in text
-    at = lines.index("next: [admin shell] create the clone once the migration's replication has")
-    assert lines[at - 1] == "" and lines[at + 1:at + 3] == ["stopped (getting started, Create the clone):",
-                                                           "    cd ~/dfr-setup && ./dfr-run clone"]
+    at = lines.index(f"next: [admin shell] {host_state.NO_CLONE_ACTION}:")
+    assert lines[at - 1] == "" and lines[at + 1:] == ["    cd ~/dfr-setup && ./dfr-run clone"]
     assert rendered_problems(text, strict_width=True) == []
     # The document is as before: the item keeps its step, and the report has no next of its own.
     document = render_json(report)

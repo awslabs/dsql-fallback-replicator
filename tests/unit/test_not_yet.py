@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 from pathlib import Path
 from typing import Any, Optional
 
@@ -93,18 +94,17 @@ def test_before_the_preparation_check_and_init_name_it_not_the_clone(tmp_path: P
     report = check_cmd.full_check_report(cfg, services, config_label=str(path))
     text = render_text(report, title=False)
     assert report.exit_code == 1 and services.aws.calls == 1  # type: ignore[attr-defined]
-    assert text.startswith(
-        "check: run would not start yet: the AWS preparation is not done\n"
-        "  ✗ prepared  not yet: the host has no access to the Kinesis stream dfr-cdc\n"
-        "              [aws_missing]\n"     # the code wraps alone (V2-06)
-        "\n"                                # one blank line before next: (R-D)
-        "next: [admin shell] create the AWS resources, with admin AWS credentials, on\n"  # CONF-1, CRIT-10
-        "your PC or in CloudShell (getting started, Create the AWS resources):\n"        # 2 lines (V2-10 c)
-        "  -- copy from here: 28 lines ----------------------------------------------\n"   # R-A (the host's arm: 3 lines; the CLI probe's: 4, other34)
-        "    mkdir -p ~/dfr-setup && cd ~/dfr-setup && rm -f dfr-prepare.sh\n"
-        "    I=i-0abc1234def567890 R=ap-northeast-2"), text
-    assert text.endswith("\n  -- to here ---------------------------------------------------------------\n"
-                         "More: dfr check --verbose") and "dfr-run clone" not in text
+    # check's own layout is its owner's: here dfr's words (G02-aws-missing-bootstrap) and the block.
+    lines = text.splitlines()
+    assert lines[0] == f"not yet: {host_state.AWS_NOT_DONE}", text
+    assert "  ✗ prepared  not yet: the host has no access to the Kinesis stream dfr-cdc" in lines, text
+    at = lines.index(f"next: [admin shell] {host_state.AWS_BLOCK_NOTE}:")
+    assert lines[at - 1] == "" and lines[at + 1] == "  -- copy from here: 26 lines " + "-" * 46, text
+    assert lines[at + 2] == "    mkdir -p ~/dfr-setup && cd ~/dfr-setup && rm -f dfr-prepare.sh", text
+    assert lines[at + 3].startswith("    I=i-0abc1234def567890 R=ap-northeast-2"), text
+    assert lines[-1] == "  -- to here " + "-" * 63 and "dfr-run clone" not in text   # no More: line
+    # The [code] is --verbose's (the 2026-12-18 redesign).
+    assert "[aws_missing]" not in text and "[aws_missing]" in render_text(report, title=False, verbose=True)
     assert rendered_problems(text, strict_width=True) == [], text
     # The documents keep their schema: the item's code and the verdict say it.
     out = io.StringIO()
@@ -112,15 +112,15 @@ def test_before_the_preparation_check_and_init_name_it_not_the_clone(tmp_path: P
                                as_json=True) == 1
     run_check = json.loads(out.getvalue())
     assert [item["code"] for item in run_check["items"]] == ["aws_missing"]
-    assert run_check["verdict"] == "run would not start yet: the AWS preparation is not done"
+    assert run_check["verdict"] == f"run would not start yet: {host_state.AWS_NOT_DONE}"
     # init says it as it cannot run yet, with the same item and step.
     out = io.StringIO()
     assert init_cmd.run_init(cfg, Unopened(tmp_path / "state", aws=Aws(DENIED)), config_label=str(path),
                              out=out) == 1
     screen = out.getvalue()
-    assert "\ninit cannot run yet: the AWS preparation is not done\n  ✗ prepared  not yet: the host" in screen
-    assert "[aws_missing]\n\nnext: [admin shell] create the AWS resources, with admin" in screen
-    assert screen.endswith("\nMore: dfr init --verbose\n") and "dfr-run clone" not in screen
+    assert f"\nnot yet: {host_state.AWS_NOT_DONE}\n  ✗ prepared  not yet: the host" in screen, screen
+    assert f"dfr-cdc\n\nnext: [admin shell] {host_state.AWS_BLOCK_NOTE}:\n" in screen and "dfr-run clone" not in screen
+    assert screen.endswith("  -- to here ---------------------------------------------------------------\n"), screen
     assert rendered_problems(screen, strict_width=True) == [], screen
 
 
@@ -135,15 +135,16 @@ def test_once_a_preparation_was_printed_the_step_is_the_script_again(tmp_path: P
                                  user="ssm-user") + "\n")
     activity.current = activity.Settings(path=str(log))
     report = check_cmd.full_check_report(cfg, Unopened(tmp_path / "state", aws=Aws(DENIED)), config_label=str(path))
-    text = render_text(report, title=False)
-    # The lone "not yet" item's step is the screen's next: (V2-10 b); the document keeps it on the item.
-    assert ("              AccessDenied [aws_missing]\n"
-            "\n"
-            "next: [admin shell] create the AWS resources\n"
-            "(getting started, Create the AWS resources):\n"
-            "    cd ~/dfr-setup && ./dfr-run prepare\n"
-            "\n"
-            "More: dfr check --verbose") in text, text
+    text = render_text(check_cmd.text_reports(report)[0], title=False)        # the screen dfr check prints
+    # The lone "not yet" item's step is the screen's next: (V2-10 b), in dfr's words after a
+    # preparation (G02-aws-missing-rerun): line 1, the fact as its ✗ row, no citation; the
+    # document keeps the step on the item.
+    assert text == (f"not yet: {host_state.AWS_NOT_COMPLETE}\n"
+                    "  ✗ this host may not read the Kinesis stream dfr-cdc\n"
+                    "\n"
+                    f"next: [admin shell] {host_state.AWS_AGAIN_NOTE}:\n"
+                    "    cd ~/dfr-setup && ./dfr-run prepare"), text
+    assert "AccessDenied" not in text and "[aws_missing]" in render_text(report, title=False, verbose=True)
     document = render_json(report)
     assert [c["text"] for c in document["items"][0]["commands"]] == ["cd ~/dfr-setup && ./dfr-run prepare"]
     assert document["next"] == {"note": None, "commands": []}
@@ -154,13 +155,17 @@ def test_a_cdc_stream_that_does_not_deliver_is_row_8(tmp_path: Path, service: tu
     cfg, path = service
     failed = CdcStreamInfo(CLUSTER, "s-0123", "FAILED", error="the Kinesis stream was deleted", kinesis_arn=KINESIS)
     report = check_cmd.full_check_report(cfg, Unopened(tmp_path / "state", aws=Cdc(failed)), config_label=str(path))
-    text = render_text(report, title=False)
+    text = render_text(check_cmd.text_reports(report)[0], title=False)        # the screen dfr check prints
     assert report.exit_code == 1 and [c.code for c in report.checks if c.state == "fail"] == ["cdc_not_active"]
-    assert text.startswith("check: run would not start yet: the AWS preparation is not done\n"
-                           "  ✗ prepared  the CDC stream is FAILED (the Kinesis stream was deleted): no\n"
-                           "              change reaches Kinesis [cdc_not_active]\n"
-                           "\n"
-                           "next: [admin shell] create a new CDC stream:\n"), text
+    # dfr's words (G02-aws-missing-rerun's form): the fact a ✗ row, the item's own step as next: (a
+    # new CDC stream, not the preparation); why no change reaches Kinesis is --verbose's.
+    assert text == (f"not yet: {host_state.AWS_NOT_COMPLETE}\n"
+                    "  ✗ the CDC stream is FAILED\n"
+                    "\n"
+                    "next: [admin shell] create a new CDC stream:\n"
+                    "    cd ~/dfr-setup && ./dfr-run stream"), text
+    verbose = render_text(check_cmd.text_reports(report)[1], title=False, verbose=True)
+    assert "the CDC stream s-0123 is FAILED" in verbose and "no change reaches Kinesis" in " ".join(verbose.split())
     # The stream's id is --verbose's (V2-01).
     assert "s-0123" not in text and "the CDC stream s-0123 is FAILED" in render_text(report, title=False, verbose=True)
     assert "./dfr-run stream" in text and "dfr-run clone" not in text
@@ -184,9 +189,11 @@ def test_a_teardown_s_record_or_a_read_that_cannot_tell_sends_to_dfr(tmp_path: P
     unreachable.counts_as_crash = False
     report = check_cmd.full_check_report(cfg, Unopened(tmp_path / "state", aws=Aws(unreachable)),
                                          config_label=str(path))
-    text = render_text(report, title=False)
-    assert ("[no_clone]\n\nnext: see the next step (it checks the AWS preparation first):\n"
-            "    dfr\n") in text, text
+    text = render_text(check_cmd.text_reports(report)[0], title=False)        # the screen dfr check prints
+    assert text == (f"{host_state.NO_CLONE_STATE}\n"
+                    "\n"
+                    f"next: [host] {host_state.NEXT_STEP_NOTE}:\n"
+                    "    dfr"), text
     assert [c.code for c in report.checks if c.state == "fail"] == ["no_clone"]
     # A record that stands, on a host configured before its host part (after it, once its AWS
     # part is done: the preparation again, test_reprepare_after_teardown).
@@ -201,21 +208,19 @@ def test_a_teardown_s_record_or_a_read_that_cannot_tell_sends_to_dfr(tmp_path: P
     monkeypatch.setattr(host_state, "current_teardown", lambda *a, **k: record)
     aws = Aws()
     report = check_cmd.full_check_report(cfg, Unopened(tmp_path / "state", aws=aws), config_label=str(path))
-    assert aws.calls == 0 and render_text(report, title=False) == (
+    # check's and status's layouts are their owners'; the state's words and dfr as the step are host_state's.
+    text = render_text(report, title=False)
+    assert aws.calls == 0 and text == (
         "check: run would not start: a teardown is recorded on this host\n"
-        "  ✗ prepared  no clone: a teardown is recorded on this host [no_clone]\n"
+        "  ✗ prepared  no clone: a teardown is recorded on this host\n"
         "\n"
-        "next: see what is left of the teardown:\n"
-        "    dfr\n"
-        "\n"
-        "More: dfr check --verbose")
+        "next: [host] see what is left of the teardown:\n"
+        "    dfr"), text
+    assert render_text(check_cmd.text_reports(report)[0], title=False) == text
     out = io.StringIO()
     status_cmd.run_status(cfg, Unopened(tmp_path / "state", aws=Aws()), config_label=str(path), out=out)
-    assert out.getvalue() == ("UNAVAILABLE  no clone: a teardown is recorded on this host\n"
-                              "  its record is in the state directory; dfr reads it\n"
-                              "\n"
-                              "next: see what is left of the teardown:\n"
-                              "    dfr\n")
+    assert out.getvalue().startswith("UNAVAILABLE  no clone: a teardown is recorded on this host\n"), out.getvalue()
+    assert out.getvalue().endswith("\n\nnext: [host] see what is left of the teardown:\n    dfr\n"), out.getvalue()
     out = io.StringIO()
     init_cmd.run_init(cfg, Unopened(tmp_path / "state", aws=Aws()), config_label=str(path), out=out)
     assert "\ninit cannot run: a teardown is recorded on this host\n" in out.getvalue()
@@ -242,11 +247,11 @@ class Unprepared(Services):
         raise schema.StateStoreVersionError(self.what)
 
 
+# G07-status-before-start (without the deadline: these fakes have no Kinesis stream to read).
 NOT_STARTED_SCREEN = """\
-UNAVAILABLE  not yet: the clone is configured; replication has not started
+UNAVAILABLE  not yet: replication has not started
 
-next: prepare it and start replication; it asks first
-(getting started, Start replication):
+next: [host] start replication:
     dfr start"""
 
 
@@ -271,32 +276,50 @@ def test_status_after_the_clone_says_not_started_yet_with_the_start(tmp_path: Pa
     assert rendered_problems(out.getvalue(), strict_width=True) == []
     out = io.StringIO()
     status_cmd.run_status(cfg, Unprepared(tmp_path, MISSING), config_label=str(path), out=out, verbose=True)
-    assert f"\nUNAVAILABLE  not yet: the clone is configured; replication has not started\n  {MISSING}\n\nnext:" \
-        in out.getvalue()
+    assert f"UNAVAILABLE  {host_state.NOT_STARTED}\n  {MISSING}\n\nnext:" in out.getvalue(), out.getvalue()
     # After an upgrade that needs _dfr_meta migrated: an older version, dfr start too.
     out = io.StringIO()
     status_cmd.run_status(cfg, Unprepared(tmp_path, OLDER), config_label=str(path), out=out)
-    # The start migrates _dfr_meta, one way: said before its question does (rank 14 (1), batch C).
-    assert out.getvalue() == ("UNAVAILABLE  the target was prepared by an older version\n"
+    # The start migrates _dfr_meta, one way: start's preview and question say it, where the
+    # decision is made (G07-status-before-start).
+    assert out.getvalue() == ("UNAVAILABLE  not yet: _dfr_meta is not migrated to this version\n"
                               "\n"
-                              "next: migrate _dfr_meta and start replication, one way: an older version\n"
-                              "cannot read it after; it asks first:\n"
-                              "    dfr start\n")
+                              "next: [host] start replication:\n"
+                              "    dfr start\n"), out.getvalue()
     assert rendered_problems(out.getvalue(), strict_width=True) == []
+    # --verbose after the clone: no title either (G07-status-before-start), the schema numbers.
+    out = io.StringIO()
+    status_cmd.run_status(cfg, Unprepared(tmp_path, OLDER), config_label=str(path), out=out, verbose=True)
+    assert out.getvalue().startswith("UNAVAILABLE  not yet: _dfr_meta is not migrated to this version\n"
+                                     f"  {OLDER}\n"
+                                     "\n"
+                                     "next: [host] start replication:"), out.getvalue()
     out = io.StringIO()
     status_cmd.run_status(cfg, Unprepared(tmp_path, MISSING), config_label=str(path), out=out, as_json=True)
     document = json.loads(out.getvalue())
     assert document["exit_code"] == 3 and document["error"]["commands"][0]["text"] == "dfr start"
     assert document["error"]["what"] == host_state.NOT_STARTED and document["error"]["why"] == MISSING
     out = io.StringIO()
+    activity.reset()
     status_cmd.run_status(cfg, Unprepared(tmp_path, OLDER), config_label=str(path), out=out, as_json=True)
     assert json.loads(out.getvalue())["error"]["why"] == OLDER
+    # --json prints no line 1, and records it (G09): the activity list says UNAVAILABLE.
+    assert activity.said_text() == "UNAVAILABLE  not yet: _dfr_meta is not migrated to this version"
+    activity.reset()
 
 
 def test_the_runbook_quotes_the_not_started_screen() -> None:
     from .test_deploy import _quoted_blocks
 
-    assert ["$ dfr status", *NOT_STARTED_SCREEN.splitlines()] in _quoted_blocks()
+    # The runbook's quote: line 1 and the step as status prints them; its label may carry the
+    # start's deadline (G07-status-before-start).
+    first, blank, _, command = NOT_STARTED_SCREEN.splitlines()
+    quoted = [block for block in _quoted_blocks() if block[:2] == ["$ dfr status", first]]
+    assert quoted, "the runbook quotes no dfr status screen that starts with " + first
+    for block in quoted:
+        assert len(block) == 5 and block[2] == blank and block[4] == command, block
+        assert re.fullmatch(r"next: \[host\] start replication( before \d{4}-\d\d-\d\d \d\d:\d\d UTC)?:",
+                            block[3]), block
 
 
 def test_not_started_keeps_the_error_s_code_and_leaves_the_rest(tmp_path: Path,
@@ -323,8 +346,10 @@ def test_a_rehearsal_s_next_step_is_its_own_init(tmp_path: Path, monkeypatch: py
     # After an upgrade its init migrates _dfr_meta: one way, said before init's question.
     older = host_state.not_started(schema.StateStoreVersionError(OLDER))
     assert older is not None and older.action == host_state.REHEARSAL_OLDER_ACTION
-    assert older.action.startswith("migrate _dfr_meta with its init, one way: an older version cannot read it after")
-    assert host_state.OLDER_ACTION.startswith("migrate _dfr_meta and start replication, one way: ")
+    assert older.what == host_state.OLDER_VERSION == "not yet: _dfr_meta is not migrated to this version"
+    # That it is one way is said where the decision is made, init's and start's preview and
+    # question (G02-clone-made-not-prepared), not in the step's label.
+    assert host_state.REHEARSAL_OLDER_ACTION == "prepare the target" and host_state.OLDER_ACTION == "start replication"
 
 
 def _raising_after_the_load(path: Path, error: BaseException) -> Any:
@@ -346,11 +371,10 @@ def test_rollback_dry_run_before_the_start_is_not_yet(verbose: bool, why: Option
     err = capsys.readouterr().err
     assert code == int(error.exit_code)
     # A "not yet" is no error: no "error:" (FOUND, the 2026-12-07 output review).
-    assert err == ("not yet: the clone is configured; replication has not started\n"
+    assert err == ("not yet: replication has not started\n"
                    + (f"  why: {why}\n" if why else "")
                    + "\n"                  # one blank line before next: (R-D)
-                   "  next: prepare it and start replication; it asks first\n"
-                   "        (getting started, Start replication):\n"
+                   "next: [host] start replication:\n"
                    "    dfr start\n"), err
     assert "dfr init" not in err and rendered_problems(err, strict_width=True) == []
 
@@ -362,10 +386,9 @@ def test_an_admin_verb_after_an_upgrade_says_an_older_version(tmp_path: Path, mo
                         _raising_after_the_load(path, schema.StateStoreVersionError(OLDER)))
     main([str(path), "admin", "transactions"])
     err = capsys.readouterr().err
-    assert err == ("the target was prepared by an older version\n"
+    assert err == ("not yet: _dfr_meta is not migrated to this version\n"
                    "\n"
-                   "  next: migrate _dfr_meta and start replication, one way: an older version\n"
-                   "        cannot read it after; it asks first:\n"
+                   "next: [host] start replication:\n"
                    "    dfr start\n"), err
     assert rendered_problems(err, strict_width=True) == []
     assert "schema version" not in err
@@ -381,7 +404,7 @@ def test_the_words_are_host_state_s(tmp_path: Path) -> None:
     assert host_state.cannot_run_yet("init", host_state.NO_CLONE) == "init cannot run yet: no clone yet"
     assert host_state.would_not_yet("run", host_state.NO_CLONE, "start") == "run would not start yet: no clone yet"
     assert host_state.would_not_yet("init", host_state.AWS_NOT_DONE) == (
-        "init would not run yet: the AWS preparation is not done")
+        "init would not run yet: the AWS resources are not created")
     assert format_error(host_state.not_started(schema.StateStoreVersionError(MISSING)) or ReplicatorError("x"))
 
 
@@ -428,7 +451,8 @@ def test_the_json_note_names_no_block_it_does_not_hold(tmp_path: Path, service: 
     assert (error["note"], error["commands"]) == (host_state.AWS_RUN_NOTE, [])
     missing = host_state.before_clone(cfg, str(path), aws=Aws(DENIED), state_dir=tmp_path / "state")
     assert missing is not None and missing.block and missing.block_note == host_state.AWS_BLOCK_NOTE
-    assert missing.action == host_state.AWS_RUN_NOTE and "with admin AWS credentials" in "\n".join(missing.next_lines())
+    assert missing.action == host_state.AWS_RUN_NOTE
+    assert missing.next_lines()[0] == f"next: [admin shell] {host_state.AWS_BLOCK_NOTE}:"      # G02-aws-missing-bootstrap
     assert "paste this block" not in "\n".join(missing.next_lines())          # the markers say it (V2-10 c)
 
 
@@ -438,13 +462,22 @@ def test_a_failed_cdc_stream_has_its_own_why(tmp_path: Path, service: tuple[Repl
     failed = CdcStreamInfo(CLUSTER, "s-0123abcd", "FAILED", error="the Kinesis stream was deleted", kinesis_arn=KINESIS)
     out = io.StringIO()
     status_cmd.run_status(cfg, Unopened(tmp_path / "state", aws=Cdc(failed)), config_label=str(path), out=out)
-    assert out.getvalue() == (
-        "UNAVAILABLE  not yet: the AWS preparation is not done (the CDC stream\n"
-        "             is FAILED)\n"
-        "  no change reaches Kinesis until a CDC stream delivers to it\n"
-        "\n"
-        "next: [admin shell] create a new CDC stream:\n"
-        "    cd ~/dfr-setup && ./dfr-run stream\n"), out.getvalue()
+    # status's own layout (its owner's): line 1 dfr's state, its why, then the step.
+    shown = out.getvalue()
+    lines = shown.splitlines()
+    assert lines[0] == f"UNAVAILABLE  not yet: {host_state.AWS_NOT_COMPLETE}", shown
+    assert lines[-2:] == ["next: [admin shell] create a new CDC stream:", "    cd ~/dfr-setup && ./dfr-run stream"]
+    # Its own why, not the preparation's: --verbose's (the screen shows only the essential).
+    assert "no change reaches Kinesis" not in shown and host_state.AWS_NOT_DONE_WHY not in shown, shown
+    out = io.StringIO()
+    status_cmd.run_status(cfg, Unopened(tmp_path / "state", aws=Cdc(failed)), config_label=str(path), out=out,
+                          verbose=True)
+    verbose = out.getvalue()
+    assert f"\n  {host_state.CDC_NOT_ACTIVE_WHY}\n" in verbose and host_state.AWS_NOT_DONE_WHY not in verbose, verbose
+    # The fact is the error's ✗ row (G02-aws-missing-rerun's form), for the screens that print it.
+    missing = host_state.before_clone(cfg, str(path), aws=Cdc(failed), state_dir=tmp_path / "state")
+    assert missing is not None and missing.code == "cdc_not_active" and missing.rows[0] == "the CDC stream is FAILED"
+    assert (missing.why or "").startswith(host_state.CDC_NOT_ACTIVE_WHY), missing.why
 
 
 def test_old_tools_with_the_aws_side_there_come_first_as_dfr_says(tmp_path: Path,
@@ -461,21 +494,24 @@ def test_old_tools_with_the_aws_side_there_come_first_as_dfr_says(tmp_path: Path
     out = io.StringIO()
     status_cmd.run_status(cfg, Unopened(tmp_path / "state"), config_label=str(path), out=out)
     screen = out.getvalue()
-    assert ("\n\nnext: [admin shell] the tools in ~/dfr-setup are older than this\n"   # V4
-            "host's: write them again:\n"
-            "  -- copy from here: 24 lines ----------------------------------------------\n"     # R-A (the host's arm)
-            "    mkdir -p ~/dfr-setup && cd ~/dfr-setup && rm -f dfr-prepare.sh\n") in screen, screen
-    assert screen.endswith("      DFR_TOOLS_ONLY=yes bash dfr-prepare.sh\n"
-                           '    else echo "nothing ran: no whole script came from the host"; false; fi\n'
-                           "  -- to here ---------------------------------------------------------------\n"
-                           "then: [admin shell] create the clone once the migration's replication has\n"
-                           "stopped (getting started, Create the clone):\n"
-                           "    cd ~/dfr-setup && ./dfr-run clone\n"), screen
+    # One block that writes the tools and runs the clone's script, under the clone's own label
+    # (G02-no-clone-old-tools); no then:. The ✗ row of the fact is the error's (rows), for the
+    # screens that print it.
+    lines = screen.splitlines()
+    assert lines[0] == f"UNAVAILABLE  {host_state.NO_CLONE_STATE}", screen
+    at = lines.index(f"next: [admin shell] {host_state.NO_CLONE_ACTION}:")
+    assert lines[at - 1] == "" and lines[at + 1].startswith("  -- copy from here: "), screen
+    assert "      DFR_TOOLS_ONLY=yes bash dfr-prepare.sh && ./dfr-run clone" in lines, screen
+    assert lines[-1].startswith("  -- to here ") and "then:" not in screen, screen
     assert rendered_problems(screen, strict_width=True) == [], screen
     report = check_cmd.full_check_report(cfg, Unopened(tmp_path / "state"), config_label=str(path))
     text = render_text(report, title=False)
-    assert "the target's checks wait for it [no_clone]\n\nnext: [admin shell] the tools in" in text, text
-    assert "\nthen: [admin shell] create the clone once the migration's replication has\n" in text
+    screen_text = render_text(check_cmd.text_reports(report)[0], title=False)   # the screen dfr check prints
+    for shown in (text, screen_text):
+        assert f"next: [admin shell] {host_state.NO_CLONE_ACTION}:" in shown.splitlines(), shown
+        assert "      DFR_TOOLS_ONLY=yes bash dfr-prepare.sh && ./dfr-run clone" in shown.splitlines(), shown
+        assert "then:" not in shown, shown
+    assert screen_text.startswith(f"{host_state.NO_CLONE_STATE}\n  ✗ {host_state.TOOLS_FACT}\n\nnext: "), screen_text
     out = io.StringIO()
     status_cmd.run_status(cfg, Unopened(tmp_path / "state"), config_label=str(path), out=out, as_json=True)
     error = json.loads(out.getvalue())["error"]
@@ -493,11 +529,10 @@ def test_the_dry_run_before_the_preparation_names_it(tmp_path: Path, service: tu
                                  out=out, config_label=str(path))
     screen = out.getvalue()
     assert code == 1
-    assert ("\ndry run cannot run yet: the AWS preparation is not done;\nnothing was read or written\n"   # V2-03
-            "  ✗ prepared  not yet: the host has no access to the Kinesis stream dfr-cdc\n"
-            "              [aws_missing]\n"
-            "\n"
-            "next: [admin shell] create the AWS resources, with admin AWS credentials, on\n") in screen, screen
+    # The dry run's layout is its owner's: dfr's words for the state and the bootstrap block's label.
+    assert f"dry run cannot run yet: {host_state.AWS_NOT_DONE}" in " ".join(screen.split()), screen   # V2-03
+    assert "  ✗ prepared  not yet: the host has no access to the Kinesis stream dfr-cdc" in screen.splitlines()
+    assert f"\n\nnext: [admin shell] {host_state.AWS_BLOCK_NOTE}:\n  -- copy from here: " in screen, screen
     assert "dfr-run clone" not in screen and rendered_problems(screen, strict_width=True) == [], screen
     out = io.StringIO()
     shadow_cmd.run_shadow(cfg, Unopened(tmp_path / "state"), seconds=1.0, records=1, out=out,
@@ -538,7 +573,7 @@ def _drop(cfg: ReplicatorConfig, state: Path) -> None:
 RECORDED_SCREEN = """\
 UNAVAILABLE  no replication state: a state drop or a teardown is recorded
 
-next: see the next step (it reads the record):
+next: [host] see what to do next:
     dfr
 """
 
@@ -554,6 +589,10 @@ def test_a_drop_after_the_clone_is_no_first_start(tmp_path: Path, monkeypatch: p
     code = status_cmd.run_status(cfg, Unprepared(state, MISSING), config_label=str(path), out=out)
     assert code == StatusExitCode.UNAVAILABLE and out.getvalue() == RECORDED_SCREEN, out.getvalue()
     assert rendered_problems(out.getvalue(), strict_width=True) == []
+    out = io.StringIO()                                      # --verbose: no title after the clone (G07)
+    status_cmd.run_status(cfg, Unprepared(state, MISSING), config_label=str(path), out=out, verbose=True)
+    assert out.getvalue().startswith(
+        "UNAVAILABLE  no replication state: a state drop or a teardown is recorded\n"), out.getvalue()
     # main() reads the host's state directory (DFR_STATE_DIR here).
     _drop(cfg, tmp_path / "host-state")
     monkeypatch.setattr(commands, "cmd_rollback",
@@ -562,7 +601,7 @@ def test_a_drop_after_the_clone_is_no_first_start(tmp_path: Path, monkeypatch: p
     err = capsys.readouterr().err
     assert err == ("no replication state: a state drop or a teardown is recorded\n"
                    "\n"
-                   "  next: see the next step (it reads the record):\n"
+                   "next: [host] see what to do next:\n"
                    "    dfr\n"), err
     # A marker that cannot be read counts as standing; an older _dfr_meta is still an older one.
     (state / host_state.DROP_MARKER).write_text("{")

@@ -171,9 +171,12 @@ def test_it_shows_the_file_asks_yes_and_writes_it_0640_with_its_drop_in_director
     text = screen.replace(str(service.parent), ETC)
     assert f"would write {ETC}/rehearsal.yaml (a new file;" in " ".join(text.split())
     assert "observability.sns_topic_arn         (empty: no notices from a rehearsal)" in text
-    assert "Type yes to write rehearsal.yaml (nothing changes in AWS): " in text
-    assert f"✓ rehearsal configuration written:\n  {ETC}/rehearsal.yaml and rehearsal.d/" in text
-    assert text.endswith("next: what to do next for it (it changes nothing):\n    dfr --config rehearsal\n"), text
+    # The one question form (conventions §4), then the skeleton: line 1, one next: (bare dfr for it).
+    assert "Type yes to write rehearsal.yaml (Enter cancels): " in text
+    assert text.endswith("(Enter cancels): done: the rehearsal's configuration is written: rehearsal.yaml\n"
+                         "\n"
+                         "next: [host] see what is left to do:\n"
+                         "    dfr --config rehearsal\n"), text
     assert rendered_problems(screen, tolerate=()) == [], screen
     # config.d's values never reach it; config.yaml is as it was.
     written = path.read_text()
@@ -189,6 +192,10 @@ def test_no_writes_nothing(service: Path) -> None:
     code, screen = run(service, typed="no\n")
     assert code == 0
     assert not service.with_name("rehearsal.yaml").exists() and not service.with_name("rehearsal.d").exists()
+    # The conventions' cancel, with the command to run it again.
+    assert screen.endswith('cancelled: nothing changed (got "no", not yes)\n\n'
+                           "next: [host] to go ahead after all, run it again:\n"
+                           "    dfr configure --rehearsal rehearsal\n"), screen
 
 
 def test_without_a_terminal_it_shows_the_file_and_exits_2(service: Path) -> None:
@@ -196,8 +203,9 @@ def test_without_a_terminal_it_shows_the_file_and_exits_2(service: Path) -> None
     code, screen = run(service, mode="preview")
     assert code == 2
     text = " ".join(screen.split())
-    assert text.startswith(f"dfr 0.1.0 configure: {service} dry run: nothing changed; dfr configure would write")
-    assert text.endswith("next: it asks in a terminal: dfr configure --rehearsal rehearsal")
+    assert text.startswith(f"dfr 0.1.0 configure: {service} dry run: nothing changed (no terminal to ask in) "
+                           "dfr configure would write")
+    assert text.endswith("next: [host] run it in a terminal: dfr configure --rehearsal rehearsal")
     assert not service.with_name("rehearsal.yaml").exists() and not service.with_name("rehearsal.d").exists()
     assert rendered_problems(screen, tolerate=()) == [], screen
 
@@ -298,14 +306,12 @@ def test_its_screens_name_its_own_variables_and_the_command_that_writes_each(etc
     assert "target.admin_credentials.password_env DFR_ADMIN_PASSWORD_REHEARSAL (its own:" in folded
     assert ("the clone orders-rehearsal must be new in this account and Region: the rehearsal clone's script "
             "stops at one there already that is not tagged as the fallback of orders") in folded
-    # Each command asks, so each ends its block (STYLE rule 2): the second under then:.
+    # One next: (conventions §3), the first variable's command alone: a block of two would paste the
+    # second command as the first one's password. The preview's rows name the command of each.
     assert text.endswith(
-        "next: write the password of each of its own variables (the original's; asked\n"
-        "twice, not shown):\n"
-        "    dfr --config rehearsal config set-password DFR_TARGET_PASSWORD_REHEARSAL\n"
-        "then:\n"
-        "    dfr --config rehearsal config set-password DFR_ADMIN_PASSWORD_REHEARSAL\n"
-        "then: what to do next for it (it changes nothing):\n"
-        "    dfr --config rehearsal\n"), text
+        "done: the rehearsal's configuration is written: rehearsal.yaml\n"
+        "\n"
+        "next: [host] write the password it logs in with:\n"
+        "    dfr --config rehearsal config set-password DFR_TARGET_PASSWORD_REHEARSAL\n"), text
     written = yaml.safe_load(etc.joinpath("rehearsal.yaml").read_text())
     assert written["target"]["credentials"]["password_env"] == "DFR_TARGET_PASSWORD_REHEARSAL"

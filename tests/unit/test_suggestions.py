@@ -3,7 +3,8 @@
 
 """A word that is no command, a mistyped option, the hidden words help and version, and --set
 where a command refuses it (the benchmark review of 2026-12-09, items 11 and 13): one offer
-under next:, the other close words in why:, nothing ever run in its place."""
+under next:, the other close words in why: (with --verbose since the 2026-12-18 skeleton: the
+default screen has no why:), nothing ever run in its place."""
 
 from __future__ import annotations
 
@@ -39,8 +40,8 @@ def _error(argv: list[str], capsys: pytest.CaptureFixture[str], *, code: int = E
 
 
 def _commands(err: str) -> list[str]:
-    """The commands under next: (at indent 4)."""
-    after = err[err.index("  next: "):]
+    """The commands under next: (at column 0 since the 2026-12-18 skeleton; at indent 4)."""
+    after = err[err.index("\nnext: [host] ") + 1:]
     return [line.strip() for line in after.splitlines() if line.startswith("    ") and line[4] != " "]
 
 
@@ -76,6 +77,8 @@ def test_the_offer_is_ranked_so(typed: str, pick: tuple[str, ...]) -> None:
 def test_a_close_word_that_changes_something_is_named_in_why(wrapper: None,
                                                              capsys: pytest.CaptureFixture[str]) -> None:
     err = _error([CONFIG, "strat"], capsys)
+    assert err.startswith("error: unknown command strat\n\nnext: [host] did you mean:\n") and "why:" not in err
+    err = _error([CONFIG, "strat", "--verbose"], capsys)
     assert err.startswith("error: unknown command strat\n  why: also close: start (changes something)")
     assert _commands(err) == ["dfr status"]
     assert rendered_problems(err) == []
@@ -83,9 +86,9 @@ def test_a_close_word_that_changes_something_is_named_in_why(wrapper: None,
 
 def test_a_pick_that_changes_something_says_so(wrapper: None, capsys: pytest.CaptureFixture[str]) -> None:
     assert _error([CONFIG, "restrat"], capsys) == ("error: unknown command restrat\n\n"
-                                                    "  next: did you mean (it changes something; it asks first):\n"
+                                                    "next: [host] did you mean (it changes something; it asks first):\n"
                                                     "    dfr start\n")
-    assert _error([CONFIG, "stastus"], capsys) == "error: unknown command stastus\n\n  next: did you mean:\n" \
+    assert _error([CONFIG, "stastus"], capsys) == "error: unknown command stastus\n\nnext: [host] did you mean:\n" \
                                                   "    dfr status\n"
 
 
@@ -94,7 +97,7 @@ def test_with_nothing_close_the_commands_are_offered(typed: str, wrapper: None,
                                                      capsys: pytest.CaptureFixture[str]) -> None:
     """D106: snapshot and cutback stay unmapped."""
     assert surface.closest(typed, surface.OFFERS) is None
-    assert _error([CONFIG, typed], capsys) == (f"error: unknown command {typed}\n\n  next: see the commands:\n"
+    assert _error([CONFIG, typed], capsys) == (f"error: unknown command {typed}\n\nnext: [host] see the commands:\n"
                                                "    dfr --help\n")
 
 
@@ -116,36 +119,39 @@ def test_every_write_under_admin_is_offered_through_its_help() -> None:
 
 
 def test_a_word_of_two_groups_names_both(wrapper: None, capsys: pytest.CaptureFixture[str]) -> None:
-    err = _error([CONFIG, "reset"], capsys)
+    next_ = "next: [host] see the runbook's commands before you run one:\n    dfr admin --help\n"
+    assert _error([CONFIG, "reset"], capsys) == f"error: unknown command reset\n\n{next_}"
+    err = _error([CONFIG, "reset", "--verbose"], capsys)
     assert err == ("error: unknown command reset\n"
                    "  why: reset is an action of 2 admin groups:\n"
                    "       admin checkpoint reset: move the shards' checkpoints\n"
                    "       admin state reset: delete all replication state\n\n"
-                   "  next: see the runbook's commands before you run one:\n"
-                   "    dfr admin --help\n")
+                   f"{next_}")
     assert rendered_problems(err) == []
 
 
 @pytest.mark.parametrize("argv", [["unfreeze"], ["admin", "unfreeze"]])
 def test_an_action_without_its_group_gets_its_group(argv: list[str], wrapper: None,
                                                     capsys: pytest.CaptureFixture[str]) -> None:
-    err = _error([CONFIG, *argv], capsys)
+    next_ = "next: [host] see what it changes before you run it:\n    dfr admin state unfreeze --help\n"
+    assert _error([CONFIG, *argv], capsys) == f"error: unknown command {' '.join(argv)}\n\n{next_}"
+    err = _error([CONFIG, *argv, "--verbose"], capsys)
     assert err == (f"error: unknown command {' '.join(argv)}\n"
                    "  why: unfreeze is under admin state: lift the rollback freeze\n\n"
-                   "  next: see what it changes before you run it:\n"
-                   "    dfr admin state unfreeze --help\n")
+                   f"{next_}")
 
 
 @pytest.mark.parametrize("typed", ["freeze", "unfrez"])
 def test_a_close_word_is_said_as_the_closest(typed: str, wrapper: None, capsys: pytest.CaptureFixture[str]) -> None:
     """``dfr freeze`` read as a fact about the opposite action, worded as for the exact word (the
     review of the safety batch, W7): a word that is no exact one is the closest, said so."""
-    err = _error([CONFIG, typed], capsys)
+    next_ = "next: [host] see what it changes before you run it:\n    dfr admin state unfreeze --help\n"
+    assert _error([CONFIG, typed], capsys) == f"error: unknown command {typed}\n\n{next_}"
+    err = _error([CONFIG, typed, "--verbose"], capsys)
     assert err == (f"error: unknown command {typed}\n"
                    "  why: the closest word is unfreeze, which is under admin state: lift the\n"
                    "       rollback freeze\n\n"
-                   "  next: see what it changes before you run it:\n"
-                   "    dfr admin state unfreeze --help\n")
+                   f"{next_}")
     assert rendered_problems(err) == []
 
 
@@ -156,7 +162,7 @@ def test_a_close_word_is_said_as_the_closest(typed: str, wrapper: None, capsys: 
 ])
 def test_a_top_level_word_under_admin_is_not_under_admin(word: str, offered: str, note: str, wrapper: None,
                                                          capsys: pytest.CaptureFixture[str]) -> None:
-    assert _error([CONFIG, "admin", word], capsys) == f"error: {word} is not under admin\n\n  next: {note}:\n" \
+    assert _error([CONFIG, "admin", word], capsys) == f"error: {word} is not under admin\n\nnext: [host] {note}:\n" \
                                                       f"    {offered}\n"
 
 
@@ -185,9 +191,11 @@ def test_a_mistyped_group_or_action_keeps_the_usage_error(wrapper: None,
 def test_a_bare_group_lists_its_actions(argv: list[str], what: str, lines: list[str], note: str, wrapper: None,
                                         capsys: pytest.CaptureFixture[str]) -> None:
     err = _error([CONFIG, *argv], capsys)
+    assert f"\nerror: {what}\n\nnext: [host] {note}:\n    dfr {' '.join(argv)} --help\n" in err
+    err = _error([CONFIG, *argv, "--verbose"], capsys)
     assert f"\nerror: {what}\n  why: " in err
     assert all(f" {line}\n" in err for line in lines), err
-    assert f"  next: {note}:\n    dfr {' '.join(argv)} --help\n" in err
+    assert f"\nnext: [host] {note}:\n    dfr {' '.join(argv)} --help\n" in err
     assert rendered_problems(err) == []
 
 
@@ -196,12 +204,14 @@ def test_a_bare_group_lists_its_actions(argv: list[str], what: str, lines: list[
 
 def test_dryrun_names_both_dry_runs(wrapper: None, capsys: pytest.CaptureFixture[str]) -> None:
     for argv in (["dryrun"], ["dry_run"]):
-        err = _error([CONFIG, *argv], capsys)
+        assert _error([CONFIG, *argv], capsys) == (f"error: unknown command {argv[0]}\n\n"
+                                                   "next: [host] did you mean:\n    dfr rollback --dry-run\n")
+        err = _error([CONFIG, *argv, "--verbose"], capsys)
         assert err == (f"error: unknown command {argv[0]}\n"
                        "  why: also: dfr run --dry-run reads real CDC records and writes nothing\n\n"
-                       "  next: did you mean:\n    dfr rollback --dry-run\n")
+                       "next: [host] did you mean:\n    dfr rollback --dry-run\n")
     # As an option at the root: the usage error, with the intent's offer.
-    err = _error([CONFIG, "--dry-run"], capsys)
+    err = _error([CONFIG, "--dry-run", "--verbose"], capsys)
     assert "error: unrecognized arguments: --dry-run\n  why: also: dfr run --dry-run" in err
     assert _commands(err) == ["dfr rollback --dry-run"]
 
@@ -220,7 +230,8 @@ def test_dryrun_names_both_dry_runs(wrapper: None, capsys: pytest.CaptureFixture
 ])
 def test_a_mistyped_option_is_named_never_rebuilt(argv: list[str], option: str, code: int, wrapper: None,
                                                   capsys: pytest.CaptureFixture[str]) -> None:
-    err = _error([CONFIG, *argv], capsys, code=code)
+    assert "why:" not in _error([CONFIG, *argv], capsys, code=code)
+    err = _error([CONFIG, *argv, "--verbose"], capsys, code=code)
     assert f"  why: a similar option exists: {option}\n" in err
     words = [word for word in argv if not word.startswith("-")]
     if words[-1] == "list":
@@ -285,13 +296,13 @@ def test_off_the_host_an_offer_is_the_program_s_own_command(monkeypatch: pytest.
     assert _commands(_error(["prod.yaml", "stastus"], capsys)) == ["dsql-fallback-replicator prod.yaml status"]
     assert _commands(_error(["prod.yaml", "admin", "unfreeze"], capsys)) == [
         "dsql-fallback-replicator prod.yaml admin state unfreeze --help"]
-    err = _error(["dryrun"], capsys)
+    err = _error(["dryrun", "--verbose"], capsys)
     assert "also: dsql-fallback-replicator run --dry-run" in err
     assert _commands(err) == ["dsql-fallback-replicator rollback --dry-run"]
     # The intent's other command is built as the offer is, after the file typed (the review of the
     # safety batch, W12), with the root's usage error too.
     for typed in (["prod.yaml", "dryrun"], ["prod.yaml", "--dry-run"]):
-        err = _error(typed, capsys)
+        err = _error([*typed, "--verbose"], capsys)
         flat = " ".join(err.split())
         assert "also: dsql-fallback-replicator prod.yaml run --dry-run reads real CDC records" in flat, err
         assert _commands(err) == ["dsql-fallback-replicator prod.yaml rollback --dry-run"], err

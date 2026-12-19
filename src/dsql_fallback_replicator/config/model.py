@@ -971,16 +971,17 @@ class ObservabilityConfig(_Section):
     )
     activity_log: Optional[str] = Field(
         default="/var/log/dsql-fallback-replicator/activity.log",
-        description="One line per command run on this host: the time (UTC), who ran it, the command (secrets "
-        "masked), its exit code and how long it took. dfr logs --activity shows the latest. null: no log. A "
-        "directory that does not exist is skipped (a workstation); past 10 MiB the file moves to .1.",
+        description="One record per command run on this host: the time (UTC), who ran it, the command (secrets "
+        "masked), its exit code, how long it took and its screen's first line. dfr logs --activity shows the "
+        "latest. null: no log. A directory that does not exist is skipped (a workstation); past 10 MiB the file "
+        "moves to .1.",
     )
     activity_log_verbose: Optional[bool] = Field(
         default=None,
-        description="The screen output under each command's line. null (the default): the commands that make "
-        "the day's record (start, stop, init, rollback, teardown and the admin commands that change something); "
-        "true: every command that changes something (also configure, config set and verify); false: none. Never "
-        "run's (the journal has it), status --watch's, a shell's or a read-only command's.",
+        description="The full rendering (what --verbose prints) under each command's line. null (the default) "
+        "or true: every command's but the views' (status, logs, a shell, --version and help); false: the lines "
+        "only. Never run's (the journal has it) or config set-password's. dfr logs --activity -n 1 --output "
+        "shows the last one.",
     )
 
     @field_validator("log_level", mode="before")

@@ -47,11 +47,10 @@ __all__ = ["ENV_PREFIX", "EXAMPLE_COMMAND", "EXAMPLE_NOTE", "ConfigInvalid", "Lo
 
 def write_hint(path: Path | str) -> str:
     """A missing file, in prose, for a channel that cannot hold commands (a log field): write it
-    from a few questions where it was looked for (S16: it shows the file and installs it after a
-    typed word). Screens use ``write_commands(path)``, one command per line."""
+    from a few questions where it was looked for (S16: it writes the file after the last answer).
+    Screens use ``write_commands(path)``, one command per line."""
     command = " ".join(command.text for command in write_commands(path))
-    return (f"To write it from a few questions (it shows the file, then asks): {command}. Every setting, "
-            "explained: dfr configure --example.")
+    return f"To write it from a few questions: {command}. Every setting, explained: dfr configure --example."
 
 
 def load_config(

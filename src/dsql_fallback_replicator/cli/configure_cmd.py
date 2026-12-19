@@ -8,19 +8,21 @@ already knows. Here the Region and the account come from the instance metadata s
 clone's endpoint is derived from the original cluster's (a clone shares its ``cluster-<id>``),
 the CDC stream id is left out (init finds it by the Kinesis stream) and the default setup is
 the DSQL ``admin`` role and the target's admin user secret, so nothing is to create on either
-database. The questions go to stderr.
+database. The questions go to stderr; each accepted answer goes into the activity record too
+(``(Enter)`` for a default taken), never a password.
 
 Where it writes (§6.1, ``ConfigTarget``): through the wrapper, as root, the service's file
 (root:dfr 0640); the program with FILE (a workstation, a rehearsal), FILE as the caller. With no
-configuration installed (§6.2) it shows the file it would write, value by value (the env file's
-password too, asked twice), asks ``Type yes to write config.yaml (nothing changes in AWS), or
-no to stop``, then writes it without ever writing over a file
-(``config_write.install_main``) and prints the admin shell's next block. Its question is asked
-again until yes or no is typed: an empty line, ``y`` or a typo is refused, not taken for no,
-so that one slip does not lose every answer (2026-12-07 hands-on test). With one
+configuration installed (§6.2) it writes the file right after the last answer (the env file's
+password too, asked twice), without ever writing over one (``config_write.install_main``), and
+prints ``done: the configuration is written, for …`` and the admin shell's block: writing it
+changes nothing in AWS and ``dfr configure`` or ``dfr config set`` undo it, so nothing is asked
+(the 2026-12-18 redesign, decision 2). The values it wrote are in the activity record. With one
 installed (§6.3) the questions take their defaults from it, the keys dfr setup clone's drop-in sets
-are kept, and the answers that differ become edits of ``<stem>.d/90-local.yaml``, shown and asked
-like ``dfr config set``'s: the operator's ``config.yaml`` is never rewritten.
+are kept, and the answers that differ become edits of ``<stem>.d/90-local.yaml``, written after
+the last answer: the operator's ``config.yaml`` is never rewritten. The end's ``next:`` is bare
+dfr's for the state the write leaves. On a host whose fallback is taken down (or between the
+teardown's two parts) it refuses before the first question, with bare dfr's next step (R-01).
 
 ``configure --rehearsal NAME`` (batch D, other3: D13): a rehearsal's file,
 /etc/dsql-fallback-replicator/NAME.yaml, from the service's ``config.yaml`` (its own values, never
@@ -31,9 +33,10 @@ values and asks ``yes`` (without a terminal, the preview only: exit 2). ``dfr --
 then runs with it (deploy/dfr).
 
 Standard output a regular file (``dfr configure > config.yaml``, the older form): the file is
-printed there as before, nothing is installed, and a note says configure installs it itself now.
-A pipe: refused (exit 2), so that nothing is asked behind ``| tee``. ``configure --example``
-prints every setting with its explanation.
+printed there as before, nothing is installed, and the end (on stderr) says it is written, not
+installed yet, with the one block that checks and installs it. A pipe: refused (exit 2), so that
+nothing is asked behind ``| tee``. ``configure --example`` prints every setting with its
+explanation.
 """
 
 from __future__ import annotations
@@ -51,7 +54,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional, TextIO
+from typing import Any, Optional, TextIO, Union
 
 import yaml
 
@@ -72,7 +75,6 @@ from ..config.layers import (
 from ..config.model import SECRET_NAME, SECRET_PREFIX, BaselineConfig, ReplicatorConfig, rds_endpoint
 from ..errors import ConfigError, ReplicatorError
 from ..exit_codes import ExitCode
-from ..host_state import AWS_BLOCK_NOTE
 from ..runnable import (
     BINARY,
     HOST_CONFIG,
@@ -84,49 +86,58 @@ from ..runnable import (
     install_config_command,
     plain_path,
     quote,
-    set_password_command,
-    wrap_command,
 )
 from . import surface
 from .output import (
-    TAG_COLORS,
-    Check,
-    apart,
+    NO_TERMINAL,
+    blocker_row,
     cells,
-    cited,
-    command_lines,
     copy_block,
-    count,
     glued,
-    labelled,
-    lead,
-    marked,
-    own_lead,
-    paint,
+    look_row,
+    next_block,
     prose_lines,
+    skeleton,
+    state_line,
     unglued,
     wrap,
 )
-from .prompt import DRY_RUN, GO, Gate, declined, drop_pending_input, going, through
+from .prompt import DRY_RUN, GO, Gate, confirm_question, drop_pending_input, going, through
 from .prompt import Ask as Question
-from .report import Report, question_lines, render_text
+from .report import Report, print_report
 
 # Every printed line, the questions too (S27).
 WIDTH = 76
+# A line of the activity record, which dfr logs --activity --output prints after "    | ".
+RECORD_WIDTH = WIDTH - 6
 # The wrapper sets it: dfr configure writes the service's file, as root.
 WRAPPER_ENV = "DFR_WRAPPER"
+# The rehearsal's question (dfr configure --rehearsal NAME), in the one question form (conventions
+# §4). The first install and the edits ask nothing since the 2026-12-18 redesign (decision 2:
+# writing the file changes nothing in AWS, and dfr configure or dfr config set undo it).
 INSTALL_WORD = "yes"
-# The other word configure's question takes: it stops, nothing written. Any other answer is asked
-# again (_ask_yes_or_no).
-STOP_WORD = "no"
-# What the questions say the answer does, beside the file: the question alone told one operator
-# that yes might create AWS resources (2026-12-07 hands-on test).
-NOTHING_IN_AWS = "(nothing changes in AWS)"
-# The first install's next step: where the block goes, what it needs and what it does, in the words
-# dfr alone and the "not yet" screens give the same block (host_state.AWS_BLOCK_NOTE): admin AWS
-# credentials, and its last line shows what it creates, then asks (the 2026-12-07 output review,
-# findings CONF-1 and CRIT-10).
-NEXT_SETUP = f"next: [admin shell] {AWS_BLOCK_NOTE}:"
+# The rehearsal's end (line 1), longest form first.
+REHEARSAL_WRITTEN = "the rehearsal's configuration is written"
+# The interview's first line names its mode (R-01: a new configuration and a change of the installed
+# one could pass for each other).
+INTRO_NEW = "a new configuration: Enter takes the answer in [brackets]"
+INTRO_EDIT = "changing the configuration: Enter keeps the value in [brackets]"
+# The first install's next step: the admin shell's block, in the one wording every screen that gives
+# it uses (canonical 2, CRIT-10: host_state.AWS_BLOCK_NOTE's words since the 2026-12-18 redesign).
+SETUP_LABEL = "create the AWS resources"
+NEXT_SETUP = f"next: [admin shell] {SETUP_LABEL}:"
+# Line 1 after the first install names the kind of target it was written for: what the removed
+# preview's rows let a person catch (a wrong answer 2).
+WRITTEN = "the configuration is written"
+FOR_CLONE = f"{WRITTEN}, for a clone made on the cut over day"
+# The R-01 refusals before the first question (canonical 1): bare dfr's state, configure's lead.
+# Between the two parts line 1 is bare dfr's own after "refused:" (its "not yet:" taken off).
+TAKEN_DOWN = "this host's fallback is taken down"
+HALFWAY = "a teardown stopped halfway on this host"
+AWS_PART_LABEL = "delete the AWS resources"
+FINISH_HOST_PART = "finish the teardown on this host"
+# The live line while bare dfr's reads choose the edit's next: (erased after them).
+READING = "reading where the host stands"
 
 _REGION = re.compile(r"^[a-z]{2}(-[a-z]+)+-\d+$")
 _ACCOUNT = re.compile(r"^\d{12}$")
@@ -151,13 +162,20 @@ _ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 _SCHEMA = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*$")
 # The answer that takes a value away (the SNS topic): Enter keeps what is there.
 NONE = "none"
-# What the topic is told, in the words of the root help's status ("Is it safe to roll back now?"),
-# not "run's notices" and "verdict changes" (the 2026-12-07 output review, finding CONF-4).
-SNS_QUESTION = ("SNS topic for alerts: when it stops (or starts) being safe to roll back, and when replication "
-                "stops (an ARN; empty: none, and nobody is told)")
+# One line each (the 2026-12-18 redesign): what the alerts say is the runbook's and getting
+# started's, and the prepare preview names the stream it creates.
+SNS_QUESTION = "SNS topic ARN for alerts (empty: no alerts)"
 # With a topic installed, Enter keeps it: the word none takes it away.
-SNS_QUESTION_KEEP = ("SNS topic for alerts: when it stops (or starts) being safe to roll back, and when "
-                     "replication stops (an ARN; none: no topic, and nobody is told)")
+SNS_QUESTION_KEEP = "SNS topic ARN for alerts (none: no alerts)"
+KINESIS_QUESTION = "Kinesis stream for the CDC records"
+CLONE_QUESTION = "Name for the clone"
+SCHEMAS_QUESTION = "DSQL schemas to replicate, comma-separated"
+# Without an installed list Enter takes every schema; with one Enter keeps it (no parenthesis then).
+SCHEMAS_ALL = " (empty: all)"
+# What the record says for a question answered with Enter (its default taken).
+ENTER_TAKEN = "(Enter)"
+# The mark of a shortened default (``[…:secret:<name>]``); an answer that starts with it is a copy.
+ELIDED = "…"
 # The keys the questions set: with a configuration installed, only these are compared.
 CREDENTIAL_KEYS = ("target.credentials.secret_arn", "target.credentials.username", "target.credentials.password_env",
                    "target.credentials.iam_auth")
@@ -283,15 +301,21 @@ def interview(ask: Ask, place: Optional[tuple[str, str]], *, installed: Optional
         return lambda answer: None if pattern.match(answer) else what
 
     def kept(title: str, *keys: str) -> bool:
-        """With a configuration installed: the keys the clone's drop-in sets are kept, and said so."""
+        """With a configuration installed: the keys the clone's drop-in sets are kept, and said so in
+        one line (``Fallback target: the clone app-fallback (kept, not asked)``); who set them and
+        the whole value go to the record."""
         if installed is None:
             return False
         by = [(key, installed.kept_by(key)) for key in keys]
         if not any(writer for _, writer in by):
             return False
         for key, writer in by:
-            if writer and installed.text(key) is not None:
-                tell(f"{title}: {installed.text(key)}  (set by {writer}: kept)")
+            text = installed.text(key)
+            if writer and text is not None:
+                tell(kept_line(title, key, text))
+                # The value alone on its line (a host or an ARN is one word): the record's lines
+                # fit 76 cells under the log's prefix.
+                activity.keep(f"  {key} (set by {writer})\n    {text}")
         return True
 
     def default(key: str, fallback: Optional[str]) -> Optional[str]:
@@ -329,8 +353,7 @@ def interview(ask: Ask, place: Optional[tuple[str, str]], *, installed: Optional
         stream_region = found_stream["region"] if found_stream else None
     else:
         stream_region = region
-        stream = ask("Kinesis stream for the CDC records (the preparation script creates it if it does not exist)",
-                     parts["stream"] if parts else "dfr-cdc",
+        stream = ask(KINESIS_QUESTION, parts["stream"] if parts else "dfr-cdc",
                      matching(_STREAM, "a stream name: letters, digits, _ . -"))
         kinesis = f"arn:aws:kinesis:{region}:{account}:stream/{stream}"
     target: dict[str, Any] = {"engine": engine}
@@ -360,8 +383,8 @@ def interview(ask: Ask, place: Optional[tuple[str, str]], *, installed: Optional
     if kept("DSQL schemas", "mapping.include_schemas"):
         schemas = default("mapping.include_schemas", "") or ""
     else:
-        schemas = ask("DSQL schemas to replicate, comma-separated (empty: every schema)",
-                      default("mapping.include_schemas", ""),
+        listed = default("mapping.include_schemas", "")
+        schemas = ask(SCHEMAS_QUESTION + ("" if listed else SCHEMAS_ALL), listed,
                       lambda answer: None if all(_SCHEMA.match(s.strip()) for s in answer.split(",") if s.strip())
                       else "schema names separated by commas")
     if kept("SNS topic", "observability.sns_topic_arn"):
@@ -514,8 +537,7 @@ def _target_answers(ask: Ask, installed: Optional[Installed],
     found = _ENDPOINT.match(original)
     assert found is not None
     identifier = matching(_IDENTIFIER, "a cluster identifier: letters, digits, -")
-    clone = ask("Name for the clone that becomes the fallback target",
-                clone_default or f"{found['name']}-fallback",
+    clone = ask(CLONE_QUESTION, clone_default or f"{found['name']}-fallback",
                 lambda answer: (f"a name other than the original's ({found['name']}): the replicator writes only to "
                                 "the clone") if answer.lower() == found["name"].lower() else identifier(answer))
     return {"host": f"{clone}.cluster-{found['id']}.{found['region']}.rds.amazonaws.com", "clone_of": found["name"]}
@@ -531,8 +553,8 @@ def _credentials(ask: Ask, engine: str, installed: Optional[Installed],
     if existing is not None:
         return _existing_credentials(ask, engine, installed, matching, existing)
     how = ask("Where should the replicator read the target's password?\n"
-              "  1) the admin user's Secrets Manager secret: its ARN is the next question\n"
-              f"  2) the env file {ENV_FILE}: the user name and the variable's name come next\n"
+              "  1) the admin user's Secrets Manager secret: its ARN comes next\n"
+              f"  2) the env file {ENV_FILE}\n"
               "Type 1 or 2", "2" if now("target.credentials.password_env") else "1", _password_source)
     if how == "1":
         # The original cluster's secret: the clone inherits its admin user. The clone's script gives the
@@ -572,9 +594,10 @@ def _existing_credentials(ask: Ask, engine: str, installed: Optional[Installed],
     if how == "1":
         # What the access script accepts (F-UX-08): it refuses the master user's secret unless
         # MASTER_SECRET=yes.
+        # No guide citation (the 2026-12-18 redesign: none on a default screen).
         secret = ask(f"ARN of the secret of a dedicated account for the replicator on {existing} (dfr setup sql "
-                     f"prints its statements for {existing}'s owner; runbook, Database accounts); the access "
-                     "script refuses the master user's secret unless MASTER_SECRET=yes",
+                     f"prints its statements for {existing}'s owner); the access script refuses the master "
+                     "user's secret unless MASTER_SECRET=yes",
                      now("target.credentials.secret_arn"), _secret_arn)
         return {"secret_arn": secret}
     user = ask(f"User name of the account the replicator uses on {existing}", now("target.credentials.username"),
@@ -593,22 +616,32 @@ def _password_source(answer: str, *, iam: bool = False) -> Optional[str]:
     if answer in choices:
         return None
     if answer.startswith("arn:"):
-        return f"{said} here: the ARN is the next question (after 1)"
+        return f"{said} here: the ARN comes next (after 1)"
     if "/" in answer:
         return f"{said} here: with 2 the variable's name is asked next, not a path"
     return said
 
 
+# What the secret's question expects, named by the mistake (the 2026-12-18 redesign: R-01 had an
+# endpoint typed there, and the 72-column form alone on its line told nobody which).
+SECRET_EXPECTED = "a secret's ARN, arn:aws:secretsmanager:…"
+
+
 def _secret_arn(answer: str) -> Optional[str]:
     if _SECRET_FULL.fullmatch(answer):
         return None
+    if answer.startswith(ELIDED):
+        # A copy of the shortened default in brackets: Enter keeps the whole one.
+        return "the whole ARN: Enter keeps the one in [brackets]"
     if _SECRET.fullmatch(answer):
         return ("the whole ARN, which ends in - and six characters (a pasted ARN broken over two lines "
                 "loses its end)")
     if _SECRET_START.match(answer):
         return ("a secret name of letters, digits and / _ + = . @ ! - only (no spaces, and no … from a shortened "
                 "display)")
-    return "arn:aws:secretsmanager:<region>:<account>:secret:<name>-<six characters>"
+    if _EXISTING_ENDPOINT.match(answer) or answer.lower().rstrip(".").endswith(".rds.amazonaws.com"):
+        return f"{SECRET_EXPECTED}, not an endpoint"
+    return SECRET_EXPECTED
 
 
 def _env_variable(answer: str) -> Optional[str]:
@@ -645,11 +678,46 @@ def render(data: dict[str, Any], *, now: Optional[datetime] = None, user: Option
     return "\n".join(header) + "\n" + yaml.safe_dump(data, sort_keys=False, default_flow_style=False)
 
 
+def shortened(value: str, room: int) -> str:
+    """``value`` within ``room`` cells for a screen: as it is when it fits; an ARN from its resource
+    part (``…:secret:<name>``, ``…:stream/<name>``, ``…:<topic>``); anything else, or a resource
+    part still too long, cut at its end with ``…``. Only the display: the whole value stays the
+    answer Enter takes."""
+    from .live_line import fitted
+
+    if cells(value) <= room:
+        return value
+    parts = value.split(":", 5)
+    if value.startswith("arn:") and len(parts) == 6 and parts[5]:
+        value = f"{ELIDED}:{parts[5]}"
+        if cells(value) <= room:
+            return value
+    return fitted(value, room)
+
+
+def _bracketed(default: str) -> str:
+    """The default as its brackets show it: whole when ``[<default>]:`` fits the question's last
+    line (75 cells), else ``shortened`` to fit it (the 2026-12-18 redesign: a 95-column secret ARN
+    was printed twice, once with each refusal)."""
+    return shortened(default, WIDTH - 1 - cells("[]:"))
+
+
+def kept_line(title: str, key: str, text: str) -> str:
+    """A value the clone's drop-in sets, told instead of asked: ``Fallback target: the clone
+    app-fallback (kept, not asked)``; the target's host as ``the clone <its first label>``, any
+    other value shortened to the line."""
+    tail = " (kept, not asked)"
+    if key == "target.host":
+        text = f"the clone {text.split('.', 1)[0]}"
+    return f"{title}: {shortened(text, WIDTH - cells(f'{title}: ') - cells(tail))}{tail}"
+
+
 def _question(prompt: str, default: Optional[str]) -> str:
     """A question at column 0, wrapped at 76 (S27), the default in brackets, ending in ``: ``: the
     last paragraph, which carries the colon, wraps at 75, so that the space is the 76th column at
-    most (re-test Q-18: ``[ecommerce]: `` ran to 78)."""
-    text = prompt + (f" [{default}]" if default is not None and default != "" else "") + ":"
+    most (re-test Q-18: ``[ecommerce]: `` ran to 78). A default too long for that line is shown
+    shortened (``_bracketed``); Enter still takes the whole one."""
+    text = prompt + (f" [{_bracketed(default)}]" if default is not None and default != "" else "") + ":"
     paragraphs = text.splitlines()
     lines = []
     for number, paragraph in enumerate(paragraphs):
@@ -659,18 +727,36 @@ def _question(prompt: str, default: Optional[str]) -> str:
     return "\n".join(lines) + " "
 
 
+def _record_answer(question: str, word: str) -> str:
+    """The accepted answer as the record keeps it after ``question``: on the question's last line
+    while the two fit ``RECORD_WIDTH`` (the record's lines, under the log's prefix), else alone on
+    the next line at indent 2."""
+    last = question.rsplit("\n", 1)[-1]
+    return word if cells(last) + cells(word) <= RECORD_WIDTH else f"\n  {word}"
+
+
 def terminal_ask(stdin: TextIO, stderr: TextIO) -> Ask:
+    """The questions on ``stderr``, each asked again until its check passes. The activity record
+    keeps each accepted answer after its question as typed (``(Enter)`` for the default taken), the
+    terminal having echoed it itself: config.yaml holds the values anyway (canonical 3). A refused
+    answer is not kept, only its ``expected …`` line; a password is never asked here (getpass)."""
     def ask(prompt: str, default: Optional[str], check: Callable[[str], Optional[str]]) -> str:
         while True:
-            stderr.write(_question(prompt, default))
+            question = _question(prompt, default)
+            stderr.write(question)
             stderr.flush()
             line = stdin.readline()
             if not line:
-                raise ConfigError("configure stopped: no more input", action="run it again in a terminal")
-            answer = line.strip() or (default or "")
+                activity.typed(stderr, None)
+                raise ConfigError("the input ended before the last answer", why="nothing was written",
+                                  action="run it again in a terminal")
+            typed = line.strip()
+            answer = typed or (default or "")
             problem = check(answer)
             if problem is None:
+                activity.typed(stderr, _record_answer(question, typed or ENTER_TAKEN))
                 return answer
+            activity.typed(stderr, None)
             said = problem if isinstance(problem, Said) else f"expected {problem}"
             stderr.write("\n".join(prose_lines(said, indent=2, hang=4, width=WIDTH)) + "\n")
             # After a refused answer only: what was pasted after it (the rest of a value broken over
@@ -789,42 +875,20 @@ def written_to(out: TextIO, environ: Optional[Mapping[str, str]] = None) -> str:
     return str(_home(environ) / "config.yaml")
 
 
-def _block(commands: list[str]) -> list[str]:
-    return [line for text in commands for line in wrap_command(text)]
+# The older form's line 1 (the file went to stdout): the commands of its next: name the file.
+OLDER_WRITTEN = f"{WRITTEN}, not installed yet"
 
 
-def next_steps(region: Optional[str], instance_id: Optional[str], engine: Optional[str] = None, *,
-               source: str = "/home/ssm-user/config.yaml", password_env: Optional[str] = None,
-               config: str = HOST_CONFIG, color: bool = False) -> str:
-    """The older form's steps (the file went to stdout): check it and install it on this host,
-    put the password in the env file when it is read from there, then get the preparation script
-    into the admin shell and run it there (getting started, Create the AWS resources). A MySQL
-    target also gets the mysql client for dfr shell target: install.sh installs only psql by
-    default. ``color``: the decision for the stream they go to (stderr): bold commands, dim
-    markers, ``next:`` and the ``[admin shell]`` tag painted (R-A, R-D), each after the wrapping."""
-    from .shell_cmd import PACKAGE
-
-    mysql = engine == "aurora-mysql"
-    also = ", and install the mysql client (for dfr shell target)" if mysql else ""
-    steps: list[tuple[str, list[str]]] = []
-    install = [dfr("config", "--file", source).text, install_config_command(source, config).text]
-    if mysql:
-        install.append(Command(f"sudo dnf install -y {PACKAGE['mysql']}").text)
-    steps.append((f"on this host: check it, then install it{also}:", _block(install)))
-    if password_env:
-        steps.append(("put the password in the env file (asked twice, not shown):",
-                      _block([set_password_command(password_env).text])))
-    # The block's last if runs ./dfr-run prepare --local, which shows the script and asks (S24): no
-    # run line after it. The block's words are dfr alone's and the first install's (CRIT-10).
-    steps.append((f"[admin shell] {AWS_BLOCK_NOTE}:", _indented(admin_shell_setup(instance_id, region))))
-    lines = [f"written to {source}; {paint('next:', 'bold cyan', enabled=color)}"]
-    shell = paint("[admin shell]", TAG_COLORS["admin shell"], enabled=color)
-    for number, (text, block) in enumerate(steps, start=1):
-        lead = f"  {number}. "
-        lines += [line.replace("[admin shell]", shell, 1) for line in _wrapped(text, lead)]
-        # A block to copy: between copy markers from 2 lines on, bold on a terminal (R-A).
-        lines += copy_block(block, color=color)
-    return "\n".join(lines) + "\n"
+def next_steps(*, source: str = "/home/ssm-user/config.yaml", config: str = HOST_CONFIG, color: bool = False) -> str:
+    """The older form's end (the file went to stdout, on stderr): ``done: the configuration is
+    written, not installed yet``, then one ``next:``, the block that checks it and installs it on
+    this host. Once it is installed, bare dfr gives the AWS step, and dfr check and dfr start name a
+    password still to set (as G03-configure-end-no-mysql-client: no optional tool is asked for
+    here). ``color``: the decision for the stream it goes to (stderr)."""
+    return skeleton(state_line("done", OLDER_WRITTEN, color=color), (),
+                    next_block("check it, then install it",
+                               (dfr("config", "--file", source), install_config_command(source, config)),
+                               color=color)) + "\n"
 
 
 def _indented(lines: Sequence[str]) -> list[str]:
@@ -842,24 +906,18 @@ def _wrapped(text: str, lead: str, width: int = WIDTH) -> list[str]:
                                            subsequent_indent=" " * cells(lead), orphans=False)]
 
 
-OLDER_FORM_NOTE = "note: dfr configure installs the configuration itself now (no > FILE)"
-
-
 def _older_form(out: TextIO, *, stdin: TextIO, err: TextIO, place: Optional[tuple[str, str]],
-                instance_id: Optional[str], environ: Mapping[str, str], color: bool = False) -> int:
-    """``dfr configure > config.yaml``: the file printed into it, the steps on stderr, nothing
-    installed. ``color``: stderr's own decision (stdout is the file: the gate's is always off)."""
-    err.write("Answers in [brackets] are the defaults: press Enter to take them.\n")
+                environ: Mapping[str, str], color: bool = False) -> int:
+    """``dfr configure > config.yaml``: the file printed into it, its end on stderr (``next_steps``),
+    nothing installed. ``color``: stderr's own decision (stdout is the file: the gate's is always
+    off)."""
+    err.write(INTRO_NEW + "\n")
     data = interview(terminal_ask(stdin, err), place)
     # The questions end (re-test Q-21): what follows is a section of its own.
     err.write("\n")
     out.write(render(data, user=environ.get("SUDO_USER")))
     out.flush()
-    credentials = data["target"]["credentials"]
-    source = written_to(out, environ)
-    err.write(OLDER_FORM_NOTE + "\n")
-    err.write(next_steps(data["source"]["kinesis_stream_arn"].split(":")[3], instance_id, data["target"]["engine"],
-                         source=source, password_env=credentials.get("password_env"), color=color))
+    err.write(next_steps(source=written_to(out, environ), color=color))
     return ExitCode.OK
 
 
@@ -875,10 +933,10 @@ class Password:
     writable: bool
     replaces: bool
 
-    def lines(self, width: int) -> list[str]:
-        """``  NAME  in FILE, replaced``, the name in the preview's key column, wrapped at 76: what
-        happens to it on a line of its own after the file's comma when the two do not fit, never a
-        parenthesis cut in two (the 2026-12-07 output review, finding CONF-2)."""
+    def lines(self, width: int, *, total: int = WIDTH) -> list[str]:
+        """``  NAME  in FILE, replaced``, the name in the record's key column, wrapped at ``total``:
+        what happens to it on a line of its own after the file's comma when the two do not fit,
+        never a parenthesis cut in two (the 2026-12-07 output review, finding CONF-2)."""
         if not self.writable:
             how = "not written: this user cannot write the file"
         elif self.value is None:
@@ -887,9 +945,12 @@ class Password:
             how = "replaced" if self.replaces else "a new variable"
         lead = f"  {self.name:<{width}}  "
         text = f"in {self.env}, {how}"
-        if len(lead) + len(text) > WIDTH:
-            text = f"in {self.env},\n{how}"
-        return prose_lines(text, indent=0, hang=len(lead), width=WIDTH, lead=lead)
+        if len(lead) + len(text) <= total:
+            return [lead + text]
+        if len(lead) + len(f"in {self.env},") <= total:
+            return prose_lines(f"in {self.env},\n{how}", indent=0, hang=len(lead), width=total, lead=lead)
+        # The file's path past the column: the name alone, then the rest at indent 4, as a long value.
+        return [lead.rstrip(), *prose_lines(text, indent=4, hang=4, width=total)]
 
     @property
     def writes(self) -> bool:
@@ -916,101 +977,34 @@ def _password(data: Mapping[str, Any], environ: Mapping[str, str], *, getpass: C
     return Password(name, env, value, True, replaces)
 
 
-def _write_password(password: Password, *, mark: bool = False) -> list[str]:
-    """The env file's line, written: ``password written: NAME in FILE`` and its owner and mode on a
-    line of their own, as dfr config set-password says it. ``mark``: the first install's, under
-    ``✓ configuration written:``, with a ``✓`` of its own and the owner at indent 2: one yes wrote
-    two files, and the bare ``written:`` line read as an error (the 2026-12-07 output review,
-    findings X12 and CONF-2). Its owner stays: the preview does not name the env file's, and it
-    holds the password."""
+def _write_password(password: Password) -> Optional[str]:
+    """The env file's line, written: ``password written: NAME in FILE (root:dfr 0640)``, as dfr
+    config set-password says it, for the activity record (the screen's line 1 says the write); None
+    when nothing was written."""
     from .password_cmd import owner_text
 
     if not password.writes:
-        return []
+        return None
     assert password.value is not None
     path = envfile.set_value(password.env, password.name, password.value)
     activity.note(f"set {password.name} in {path}")
-    text = f"password written: {password.name} in {path}\n({owner_text(path)})"
-    if mark:
-        return prose_lines(f"✓ {text}", indent=0, hang=2, width=WIDTH)
-    return prose_lines(text, indent=0, hang=0, width=WIDTH)
+    return "\n".join(prose_lines(f"password written: {password.name} in {path} ({owner_text(path)})", indent=0,
+                                 hang=2, width=RECORD_WIDTH))
 
 
-def _password_items(password: Optional[Password]) -> list[Check]:
-    if password is None or password.writes:
-        return []
-    note = "set it with" if password.writable else "set it as root"
-    return [Check("info", "password", f"{password.name} is not in {password.env} yet: the target's password is "
-                  "read from there", f"{note} (asked twice, not shown)", (set_password_command(password.name),))]
-
-
-def _stopped(target: ConfigTarget) -> str:
-    """configure's answer no (or the end of input): what it means, every answer gone (the
-    2026-12-07 output review, finding CONF-5; the other commands keep prompt.declined's
-    ``nothing changed: yes was not typed``, where a stop loses a command line only). For a file
-    other than the service's, the command that asks them again, the program with the file, at
-    indent 4 ("configure asks" was no command: the review of 2026-12-08, R3-errors-config)."""
-    if target.service:
-        return "stopped: nothing was written; dfr configure asks every question again"
-    return f"stopped: nothing was written; to ask every question again:\n{target.configure().text}"
-
-
-def _asked(gate: Gate, report: Report, question: Question, target: ConfigTarget) -> str:
-    """The preview and its question through ``gate``. configure has no ``--yes``: the gate
-    previews only in a terminal with DFR_NO_PROMPT=1, so its ``next:`` names the command to run
-    where it may ask, not a confirmed one (S5: the preview, nothing changed). In a terminal the
-    question is asked until yes or no (``_ask_yes_or_no``)."""
-    if gate.mode == "ask":
-        return _ask_yes_or_no(gate, report, question, _stopped(target))
-    if gate.mode != "preview":
-        return through(gate, report, question)
-    shown = dataclasses.replace(report, verdict=f"{DRY_RUN}; {report.verdict_line}",
-                                next_note="it asks in a terminal where DFR_NO_PROMPT is not 1",
-                                next=(target.configure(),))
-    gate.output.write(render_text(shown, width=WIDTH, color=gate.color) + "\n")
-    return "previewed"
-
-
-def _ask_yes_or_no(gate: Gate, report: Report, question: Question, stopped: Optional[str] = None) -> str:
-    """In a terminal: the preview, then its question until ``yes`` or ``no``. Only yes goes on
-    (S3: a stray Enter or a ``y`` from habit writes nothing); no, or the end of input, changes
-    nothing and says ``stopped`` (``_stopped``: every answer is gone). Any other answer (an empty
-    line, ``y``, a typo) is refused, what was pasted after it dropped, and asked again: the other
-    commands end there, but here that would lose every answer of the interview (2026-12-07
-    hands-on test)."""
-    out, stdin = gate.output, gate.input
-    said, _, command = (stopped or declined(question)).partition("\n")     # a command at indent 4
-    told = prose_lines(said, indent=0, hang=0, width=WIDTH)
-    # The decline's lead bold (a plan kept, V2-02: stopped: or nothing changed:), the rest plain.
-    told[0] = own_lead(told[0], "stopped:", "planned", color=gate.color) if said.startswith("stopped:") \
-        else lead(told[0], color=gate.color, phrases=False)
-    said = "\n".join([*told, *(copy_block(wrap_command(command), color=gate.color) if command else [])])
-    # One blank line before the question (V2-13): a section of its own under the preview.
-    out.write(render_text(report, show_next=False, more=False, width=WIDTH, color=gate.color, preview=True) + "\n\n")
-    while True:
-        out.write(question_lines(question.question, width=WIDTH, color=gate.color))
-        out.flush()
-        line = stdin.readline()
-        if not line:                    # end of input: the cursor is still after the question
-            out.write("\n" + said + "\n")
-            return "declined"
-        answer = line.strip()
-        if answer == question.word:
-            going()             # a Ctrl-C from here on may have written (CRIT-01, the review of K1)
-            return "go"
-        if answer == STOP_WORD:
-            out.write(said + "\n")
-            return "declined"
-        out.write("\n".join(prose_lines(f"expected {question.word} or {STOP_WORD}", indent=2, hang=4,
-                                         width=WIDTH)) + "\n")
-        drop_pending_input(stdin)
+def _setup_lines(instance_id: Optional[str], region: str, config: Optional[str], *, color: bool) -> list[str]:
+    """``next: [admin shell] create the AWS resources:`` and the admin shell's block to copy
+    (canonical 2), at indent 4 while that keeps it within 76 columns, else at column 0 (H15)."""
+    lines = next_block(SETUP_LABEL, where="admin shell", color=color)
+    return lines + copy_block(_indented(admin_shell_setup(instance_id, region, "prepare", config)), color=color)
 
 
 # --------------------------------------------------------------------------- the first install (§6.2)
 
-def _preview_lines(data: Mapping[str, Any], password: Optional[Password]) -> list[str]:
-    """One line per value set (``key  value``; a long value alone on the next line at indent 4,
-    whole), the SNS topic when there is none, then the env file's password."""
+def _preview_lines(data: Mapping[str, Any], password: Optional[Password], *, total: int = RECORD_WIDTH) -> list[str]:
+    """The record's lines for the values written: one per value set (``key  value``; a long value
+    alone on the next line at indent 4, whole), the SNS topic when there is none, then the env
+    file's password; within ``total`` cells (the record's, under the log's prefix)."""
     values: list[tuple[str, str]] = []
 
     def leaves(node: Any, prefix: str) -> None:
@@ -1030,9 +1024,9 @@ def _preview_lines(data: Mapping[str, Any], password: Optional[Password]) -> lis
     lines = []
     for key, text in values:
         line = f"  {key:<{width}}  {text}"
-        lines += [line] if len(line) <= WIDTH else [f"  {key}", f"    {text}"]
+        lines += [line] if len(line) <= total else [f"  {key}", f"    {text}"]
     if password is not None:
-        lines += password.lines(width)
+        lines += password.lines(width, total=total)
     return lines
 
 
@@ -1057,7 +1051,13 @@ def _keys_text(keys: Sequence[str]) -> str:
 def _drop_in_row(layer: Layer) -> str:
     """``50-clone.yaml (written by dfr setup clone on 2026-11-20 05:02 UTC) sets target.host and
     baseline.cutover_at``; an operator's file says when it last changed (its mtime: it has no
-    header). One wording for the refusal's rows and the preview's (config show's ``written by``)."""
+    header). One wording for the refusal's why and the record's (config show's ``written by``)."""
+    return f"{layer.path.name} ({_drop_in_who(layer)}) sets {_keys_text(layer.keys())}"
+
+
+def _drop_in_who(layer: Layer) -> str:
+    """Who wrote the drop-in and when (``written by dfr setup clone on 2026-11-20 05:02 UTC``), or
+    ``not written by dfr; changed on <its mtime>``."""
     from .config_cmd import _when, _written
 
     who = _written(layer)
@@ -1067,7 +1067,7 @@ def _drop_in_row(layer: Layer) -> str:
         except OSError:
             changed = None
         who = "not written by dfr" + (f"; changed {changed}" if changed else "")
-    return f"{layer.path.name} ({who}) sets {_keys_text(layer.keys())}"
+    return who
 
 
 def _left_over(layers: Sequence[Layer]) -> list[Layer]:
@@ -1078,17 +1078,20 @@ def _left_over(layers: Sequence[Layer]) -> list[Layer]:
     return [layer for layer in layers if layer.tool_written and layer.keys()]
 
 
-def _leftover_refusal(target: ConfigTarget, left: Sequence[Layer]) -> ConfigError:
+def _leftover_refusal(target: ConfigTarget, left: Sequence[Layer], *, recorded: bool = True) -> ConfigError:
     """A first install over a ``<stem>.d`` with drop-ins the tool wrote (rank 8 of the 2026-12-09
     CLI benchmark): they would apply over the new file without a word, the earlier clone's
-    ``target.host`` and ``baseline.cutover_at`` over the answers. Refused before the questions;
-    the commands move those files aside (the ``D=`` form, ``sudo`` for the service's), then
-    configure again, which asks and so is the last line.
+    ``target.host`` and ``baseline.cutover_at`` over the answers. Refused before the questions,
+    so that no answer is lost: line 1 says what is there, one ``✗`` row per file (the file and who
+    wrote it), and the commands move those files aside (the ``D=`` form, ``sudo`` for the
+    service's), then configure again, which asks and so is the last line.
 
-    Only the tool's files move (UX-3 of batch A's review): the operator's own stay and apply, and
-    the next preview lists them under "stays and applies over it". The words say what the files
-    are, not whose fallback they were: the file this host runs on may have been moved or deleted
-    by mistake, and the other way says to put it back (A-S6), which keeps its values."""
+    Only the tool's files move (UX-3 of batch A's review): the operator's own stay and apply (the
+    done screen names them). The file this host runs on may have been moved or deleted by mistake,
+    and putting it back keeps its values (A-S6): when no teardown is recorded for this file
+    (``recorded`` False), the likely case, a ``!`` row says so; after a real teardown the screen
+    keeps one action. When each file was written and what it sets, and the other way, are the full
+    rendering's (the activity record)."""
     directory = drop_in_dir(target.path)
     name = directory.name
     sudo = "sudo " if target.service else ""
@@ -1097,25 +1100,69 @@ def _leftover_refusal(target: ConfigTarget, left: Sequence[Layer]) -> ConfigErro
                 Command(f'{sudo}mkdir "$D"'),
                 Command(f'{sudo}mv {files} "$D"/'),
                 target.configure())
-    # The heading does not name the directory again (the error did): a rehearsal's long name wrapped
-    # it (UX-13), its end then read as a row's continuation.
-    heading = "this file applies" if len(left) == 1 else "these files apply"
-    why = [f"{heading} over a new {target.path.name}:", *(_drop_in_row(layer) for layer in left)]
-    moved = "that file" if len(left) == 1 else f"those {count(len(left), 'file')}"
-    return ConfigError(f"configure cannot write yet: {name} holds values dfr wrote before",
-                       why="\n".join(why), action=f"move {moved} aside, then configure again", commands=commands,
-                       alternative_note=f"or, if {target.path} was moved or deleted by mistake, put it back: "
-                                        f"{name} goes with it")
+    rows = [f"✗ {layer.path.name}, written by {layer.written_by or 'dfr'}" for layer in left]
+    if not recorded:
+        # One line at indent 2, as every row (a rehearsal's longer name takes the shorter form).
+        rows.append(_fitting([f"! no teardown recorded: if {target.path.name} was moved by mistake, put it back",
+                              f"! no teardown recorded: if {target.path.name} was moved, put it back",
+                              "! no teardown recorded: if the file was moved, put it back"], indent=2))
+    # Line 1 never wraps: the earlier file named while it fits after "refused: ".
+    what = _fitting([f"{name} still has values dfr wrote for an earlier {target.path.name}",
+                     f"{name} still has values dfr wrote before"], indent=cells("refused: "))
+    refusal = ConfigError(what,
+                          why="\n".join(_drop_in_row(layer) for layer in left),
+                          action=f"move {'it' if len(left) == 1 else 'them'} aside, then configure again",
+                          commands=commands, kind="refused",
+                          alternative_note=f"or, if {target.path} was moved or deleted by mistake, put it back: "
+                                           f"{name} goes with it")
+    refusal.rows = rows             # type: ignore[attr-defined]  # output.format_error's rows
+    return refusal
 
 
-def _stays_section(path: Path, layers: Sequence[Layer]) -> list[tuple[str, list[str]]]:
-    """The preview's section for the drop-ins that stay over the new file (the operator's own):
-    none without one."""
+def _fitting(forms: Sequence[str], *, indent: int = 0) -> str:
+    """The first of ``forms`` (longest first) whose line fits 76 cells after ``indent``; else the
+    last."""
+    return next((form for form in forms if indent + cells(form) <= WIDTH), forms[-1])
+
+
+def _teardown_recorded(state: Optional[Path], path: Path) -> bool:
+    """A teardown's record or its kept facts stand for ``path`` in ``state``: the drop-ins left over
+    are a taken-down fallback's. One that cannot be read counts as none (the refusal then shows
+    the way back, which only moves a file)."""
+    if state is None:
+        return False
+    from ..host_state import current_teardown, kept_facts_stand
+
+    try:
+        return current_teardown(state, config_path=path) is not None or kept_facts_stand(state, config_path=path)
+    except (ReplicatorError, OSError):
+        return False
+
+
+def _over_rows(layers: Sequence[Layer], *, color: bool = False) -> list[str]:
+    """The operator's drop-ins that set a value and so apply over the new file: one ``!`` row each
+    on the done screen (``20-tuning.yaml still applies over it (sets policy.batch_size)``), on one
+    line (the keys counted when named they would not fit; every key is in the record)."""
+    def row(layer: Layer) -> str:
+        keys = layer.keys()
+        head = f"{layer.path.name} still applies over it"
+        return _fitting([f"{head} (sets {_keys_text(keys)})",
+                         *([f"{head} (sets {keys[0]} and {len(keys) - 1} more)"] if len(keys) > 1 else []),
+                         f"{head} (sets {len(keys)} {'value' if len(keys) == 1 else 'values'})", head], indent=4)
+
+    return [look_row(row(layer), color=color) for layer in layers if layer.keys()]
+
+
+def _stays_lines(path: Path, layers: Sequence[Layer]) -> list[str]:
+    """The record's section for the drop-ins that stay over the new file (the operator's own),
+    with who wrote each and when: none without one."""
     if not layers:
         return []
-    rows = [line for layer in layers
-            for line in prose_lines(_drop_in_row(layer), indent=2, hang=4, width=WIDTH, lead="  · ")]
-    return [(f"{drop_in_dir(path).name} stays and applies over it:", rows)]
+    return [f"{drop_in_dir(path).name} stays and applies over it:",
+            *(line for layer in layers
+              for line in [*prose_lines(f"{layer.path.name} ({_drop_in_who(layer)})", indent=2, hang=4,
+                                        width=RECORD_WIDTH, lead="  · "),
+                           *prose_lines(f"sets {_keys_text(layer.keys())}", indent=4, hang=4, width=RECORD_WIDTH)])]
 
 
 def _first_lock(state: Optional[Path], path: Path, existing: Optional[str]) -> Optional[ReplicatorError]:
@@ -1139,8 +1186,6 @@ def _first_install(target: ConfigTarget, out: TextIO, *, stdin: TextIO, err: Tex
                    place: Optional[tuple[str, str]], instance_id: Optional[str], environ: Mapping[str, str],
                    gate: Gate, getpass: Callable[..., str], has_mysql: Callable[[Mapping[str, str]], bool],
                    target_host: Optional[str] = None, state: Optional[Path] = None) -> int:
-    from .config_cmd import candidate_report
-
     path = target.path
     if target.config is not None:
         # The last lines are the admin shell's block, which names this file as it is: a name a shell
@@ -1154,11 +1199,11 @@ def _first_install(target: ConfigTarget, out: TextIO, *, stdin: TextIO, err: Tex
         raise ConfigError(f"cannot write {path}: {why}", why="nothing was asked or written",
                           action="write it elsewhere and install it (runbook, Rehearsal before the cut over)")
     # A <stem>.d an earlier configuration left: refused before the questions when the tool's drop-ins
-    # there set values (they would apply over the answers), the operator's own listed in the preview.
+    # there set values (they would apply over the answers); the operator's own are named at the end.
     drop_ins = drop_in_layers(path)
     left = _left_over(drop_ins)
     if left:
-        raise _leftover_refusal(target, left)
+        raise _leftover_refusal(target, left, recorded=_teardown_recorded(state, path))
     env = dict(environ)
     envfile.load(env)
     if target_host is not None:
@@ -1166,7 +1211,7 @@ def _first_install(target: ConfigTarget, out: TextIO, *, stdin: TextIO, err: Tex
         locked = _first_lock(state, path, found["name"] if found else None)
         if locked is not None:
             raise locked
-    err.write("Answers in [brackets] are the defaults: press Enter to take them.\n")
+    err.write(INTRO_NEW + "\n")
     data = interview(terminal_ask(stdin, err), place, say=lambda text: err.write(text + "\n"),
                      target_host=target_host)
     locked = _first_lock(state, path, data["target"].get("existing"))
@@ -1177,23 +1222,16 @@ def _first_install(target: ConfigTarget, out: TextIO, *, stdin: TextIO, err: Tex
     # The questions end (re-test Q-21): what follows is a section of its own.
     err.write("\n")
     text = render(data, user=environ.get("SUDO_USER"))
-    checked = candidate_report(str(path), text, environ=env)
-    if checked.exit_code != 0:
-        # The installed drop-ins over the answers make an invalid configuration: nothing is asked.
-        out.write(render_text(checked, width=WIDTH, more=False, color=gate.color) + "\n")
-        return ExitCode.CONFIG_ERROR
+    color = gate.color
+    try:
+        # The installed drop-ins over the answers, as run would read them, before anything is written.
+        load_layers(path, environ=env, main_text=text, main_label=path)
+    except ConfigInvalid as exc:
+        raise _invalid_first(target, exc) from None
+    # Nothing is asked (decision 2 of the 2026-12-18 redesign): the file changes nothing in AWS, and
+    # dfr configure or dfr config set change it again. A Ctrl-C from here may have written it.
+    going()
     owner = _owner()
-    report = Report(command="configure", config=str(path), checks=[],
-                    verdict=f"dfr configure would write {path} (a new file; {_owner_words(owner)}):",
-                    sections=[("", _preview_lines(data, password)), *_stays_section(path, drop_ins)],
-                    verbose_option=False, json_option=False)
-    # The file's whole name is in the verdict above: its own name keeps the question on one line.
-    question = f"Type yes to write {path.name} {NOTHING_IN_AWS}, or no to stop"
-    outcome = _asked(gate, report, Question(INSTALL_WORD, question, ()), target)
-    if outcome == "declined":
-        return ExitCode.OK
-    if outcome == "previewed":
-        return surface.find(("configure",)).previewed_exit
     try:
         loaded = config_write.install_main(path, text, mode=0o640, owner=owner, environ=env)
     except OSError as exc:
@@ -1202,32 +1240,55 @@ def _first_install(target: ConfigTarget, out: TextIO, *, stdin: TextIO, err: Tex
                               exit_code=ExitCode.RUNTIME_ERROR) from None
     activity.configure(loaded.config.observability.activity_log, loaded.config.observability.activity_log_verbose)
     activity.note(f"wrote {path}")
-    # The verdict says it is done, on one line (V2-12 of the 2026-12-09 visual style v2): the bare
-    # "written:" line, then the admin shell's block, read as an error to one operator (2026-12-07
-    # hands-on test), so the ✓. The owner and mode are the preview's, before the question, and
-    # that AWS is untouched the question's (V2-15: no aside that repeats); configure has no
-    # --verbose to put them in.
-    lines = prose_lines(f"✓ configuration written: {path}", indent=0, hang=2, width=WIDTH)
-    lines += _write_password(password, mark=True) if password is not None else []
-    color = gate.color
-    lines = [marked(line, color=color) for line in lines]          # the ✓ green (R-C)
-    items = _password_items(password)
-    if data["target"]["engine"] == "aurora-mysql" and not has_mysql(environ):
-        from .shell_cmd import install_command
-
-        items.append(Check("info", "mysql", "dfr shell target uses the mysql client, which is not installed",
-                           "install it", (install_command("mysql"),)))
-    if items:
-        lines.append(render_text(Report(command="configure", config=str(path), checks=items, verdict=""),
-                                 title=False, more=False, width=WIDTH, color=color).lstrip("\n"))
-    region = data["source"]["kinesis_stream_arn"].split(":")[3]
-    # Its own line after a blank one; worded so that no line breaks inside the citation. The block
-    # is one to copy: between copy markers, bold with color (R-A of the 2026-12-08 output batch).
-    head = prose_lines(NEXT_SETUP, indent=0, hang=0, width=WIDTH)
-    lines += ["", *(cited(line, color=color) for line in (labelled(head[0], color=color), *head[1:]))]
-    lines += copy_block(_indented(admin_shell_setup(instance_id, region, "prepare", target.config)), color=color)
-    out.write("\n".join(apart(lines)) + "\n")
+    written = _write_password(password) if password is not None else None
+    # What the removed preview showed, for the record only (dfr config shows the values at any
+    # time): the file, its owner and mode, every value, the drop-ins that stay over it, the password.
+    # The record's lines fit 76 cells under the log's "    | " (6 cells).
+    activity.keep("\n".join([*prose_lines(f"wrote {path} (a new file; {_owner_words(owner)}):", indent=0, hang=0,
+                                          width=RECORD_WIDTH),
+                             *_preview_lines(data, password), *_stays_lines(path, drop_ins),
+                             *([written] if written else []), "", ""]))
+    out.write(first_install_screen(data, instance_id=instance_id, config=target.config, drop_ins=drop_ins,
+                                   color=color) + "\n")
     return ExitCode.OK
+
+
+def _invalid_first(target: ConfigTarget, exc: ConfigInvalid) -> ConfigError:
+    """The first install's answers with the installed drop-ins over them do not validate: nothing
+    is written (exit 2). One ``✗`` row per problem (the model's line, with the file that sets it);
+    the next step is that file's edit when a drop-in sets the value (its one command, an editor:
+    paste-safe as the block's only line), else configure again with other answers."""
+    from .config_cmd import problem_rows
+
+    path = target.path
+    why = exc.problems_text(leave_out=path, base=path.parent)
+    files = [origin.file for problem in exc.problems for origin in problem.origins
+             if origin.kind == "file" and origin.file is not None and origin.file != path]
+    if files:
+        file = files[0]
+        editor = f"sudoedit {quote(str(file))}" if target.service else f"${{EDITOR:-vi}} {quote(str(file))}"
+        invalid = ConfigError(f"{file.parent.name}/{file.name} makes the configuration invalid",
+                              why=f"{why}\nnothing was written", action="change it, then configure again",
+                              commands=(Command(editor),))
+    else:
+        invalid = ConfigError("the answers would make the configuration invalid; nothing was written", why=why,
+                              action="run it again with other answers", commands=(target.configure(),))
+    invalid.rows = problem_rows(why)              # type: ignore[attr-defined]  # output.format_error's rows
+    return invalid
+
+
+def first_install_screen(data: Mapping[str, Any], *, instance_id: Optional[str], config: Optional[str],
+                         drop_ins: Sequence[Layer] = (), color: bool = False) -> str:
+    """The first install's end (G03-configure-end): ``done: the configuration is written, for a
+    clone made on the cut over day`` (or ``for <id> as it is (no clone)``), a ``!`` row for each of
+    the operator's drop-ins that applies over the new file, then the admin shell's block under
+    ``next: [admin shell] create the AWS resources:``. Line 1 is recorded."""
+    existing = (data.get("target") or {}).get("existing")
+    reason: Union[str, list[str]] = FOR_CLONE if not existing else [
+        f"{WRITTEN}, for {existing} as it is (no clone)", f"{WRITTEN}, for a database as it is (no clone)"]
+    region = data["source"]["kinesis_stream_arn"].split(":")[3]
+    return skeleton(state_line("done", reason, color=color), _over_rows(drop_ins, color=color),
+                    _setup_lines(instance_id, region, config, color=color))
 
 
 # --------------------------------------------------------------------------- with a configuration installed (§6.3)
@@ -1314,29 +1375,36 @@ def _installed_flow(target: ConfigTarget, out: TextIO, *, stdin: TextIO, err: Te
                     getpass: Callable[..., str], target_host: Optional[str] = None,
                     state: Optional[Path] = None) -> int:
     from ..host_state import target_lock
-    from .config_cmd import _may_write, change_lines, change_rows, refuse_locked
-    from .password_cmd import next_step
+    from .config_cmd import _may_write, change_lines, problem_rows, refuse_locked
 
     path = target.path
+    color = gate.color
     env = dict(environ)
     try:
         envfile.load(env)
         loaded = load_layers(path, environ=env)
     except ConfigInvalid as exc:
-        # The problems are the why: not "the configuration in <path> is invalid" after the path once
-        # more (the 2026-12-07 output review, finding CONF-3).
-        raise ConfigError(f"dfr configure cannot start: {path} does not load", why=exc.why,
+        # Line 1 the state, never the command's name or a path (conventions §1); the problems and
+        # why they must load first are the why, the record's (finding CONF-3).
+        raise ConfigError("the configuration does not load",
+                          why=f"{exc.why}\n{INSTALLED_WHY}" if exc.why else INSTALLED_WHY,
                           action=INSTALLED_FIRST, commands=(target.view(),)) from None
     except ConfigError as exc:
-        found = (exc.action, exc.commands) if exc.action else (INSTALLED_FIRST, (target.view(),))
-        raise ConfigError(f"dfr configure cannot start: {exc.what}", why=exc.why, action=found[0],
-                          commands=found[1]) from None
+        raise ConfigError(exc.what, why=exc.why, action=exc.action or INSTALLED_FIRST,
+                          commands=exc.commands if exc.action else (target.view(),)) from None
     if not _may_write(path):
         raise ReplicatorError(f"dfr configure changes files under {path.parent}: run it through dfr",
                               why="the configuration's files belong to root", action="the dfr wrapper runs it as root",
                               commands=(dfr("configure"),) if target.service else (),
                               exit_code=ExitCode.CONFIG_ERROR, kind="refused")
     activity.configure(loaded.config.observability.activity_log, loaded.config.observability.activity_log_verbose)
+    if target.service and state is not None:
+        # R-01: a taken-down fallback's values (or a teardown between its parts) are never asked
+        # again as the installed ones: refused before the first question, with bare dfr's next step.
+        refused = teardown_screen(path, state, color=color)
+        if refused is not None:
+            activity.show(out, refused[0] + "\n", full=refused[1] + "\n")
+            return ExitCode.CONFIG_ERROR
     if target_host is not None:
         # --target-host (NC-09): refused before the first question while a clone is configured or
         # what dfr added on a database that exists now is recorded (the target lock, NC-50).
@@ -1348,10 +1416,9 @@ def _installed_flow(target: ConfigTarget, out: TextIO, *, stdin: TextIO, err: Te
             locked = target_lock(loaded.config, loaded, path, state)
             if locked is not None:
                 raise locked
-    err.write("\n".join(_wrapped(
-        f"A configuration is installed ({path}). Answers in [brackets] are its values: press Enter to keep them. "
-        f"What you change goes into {drop_in_dir(path).name}/{LOCAL_DROP_IN} ({path.name} stays as it is), "
-        "shown before it is written.", "")) + "\n")
+    err.write(INTRO_EDIT + "\n")
+    # Where the changed answers go, for the record (the screen says the change at the end).
+    activity.keep(f"the changed answers go into {drop_in_dir(path).name}/{LOCAL_DROP_IN}")
     current = Installed(loaded)
     data = interview(terminal_ask(stdin, err), place, installed=current, say=lambda text: err.write(text + "\n"),
                      target_host=target_host)
@@ -1365,68 +1432,209 @@ def _installed_flow(target: ConfigTarget, out: TextIO, *, stdin: TextIO, err: Te
     except ConfigInvalid as exc:
         # The model's line for each problem, not a line of the drop-in, which was not written
         # (CFG-SET-1, as dfr config set says it).
-        raise ConfigError("the answers would make the configuration invalid; nothing was written",
-                          why=exc.problems_text(leave_out=drop_in_dir(path) / LOCAL_DROP_IN, base=loaded.base),
-                          action="run it again with other answers", commands=(target.configure(),)) from None
+        invalid = ConfigError("the answers would make the configuration invalid; nothing was written",
+                              why=exc.problems_text(leave_out=drop_in_dir(path) / LOCAL_DROP_IN, base=loaded.base),
+                              action="run it again with other answers", commands=(target.configure(),))
+        invalid.rows = problem_rows(invalid.why)          # each problem a ✗ row on the screen
+        raise invalid from None
     except ConfigError as exc:
         raise ConfigError(f"the answers cannot be written: {exc.what}; nothing was written", why=exc.why,
                           action="run it again with other answers", commands=(target.configure(),)) from None
     if shown is not None:
-        # The answers point the target elsewhere while it is locked (NC-50): nothing is asked or written.
+        # The answers point the target elsewhere while it is locked (NC-50): nothing is written.
         refuse_locked(shown.changes, loaded, str(path), state)
     writes = shown is not None and shown.writes
     if not writes and (password is None or not password.writes):
-        out.write("nothing to change: every answer is the installed value\n")
+        first = state_line("nothing to do", "every answer is the installed value", color=color)
+        out.write(skeleton(first, (), _host_next(target, (), loaded, err=err, color=color)) + "\n")
         return ExitCode.OK
-    name = f"{drop_in_dir(path).name}/{LOCAL_DROP_IN}"
-    what = [f"{name} ({path.name} stays as it is)"] if writes else []
-    what += ["the env file"] if password is not None and password.writes else []
-    verdict = f"dfr configure would change {' and '.join(what)}:"
-    width = min(40, max([len(change.dotted) for change in (shown.changes if shown else ())] +
-                        ([len(password.name)] if password is not None and password.writes else [])))
-    rows = change_rows(shown.changes, shown.file, loaded.base, width=width) if writes and shown else []
-    if password is not None and password.writes:
-        rows += password.lines(width)
-    report = Report(command="configure", config=str(path), checks=[], verdict=verdict,
-                    sections=[("", rows + (list(shown.notes) if shown else []))], verbose_option=False,
-                    json_option=False)
-    # One per value and one for the password, whatever lines they take on the screen.
-    count = (len(shown.changes) if writes and shown else 0) + (1 if password is not None and password.writes else 0)
-    question = f"Type yes to write {'it' if count == 1 else 'them'} {NOTHING_IN_AWS}, or no to stop"
-    outcome = _asked(gate, report, Question(INSTALL_WORD, question, ()), target)
-    if outcome == "declined":
-        return ExitCode.OK
-    if outcome == "previewed":
-        return surface.find(("configure",)).previewed_exit
-    written = _write_password(password) if password is not None else []
-    if not writes:
-        note, commands = next_step(_phase())
-        lines = written + command_lines(note, commands, here="host", label="next:", label_indent=0,
-                                        color=gate.color)
-        out.write("\n".join(apart(lines)) + "\n")
-        return ExitCode.OK
-    result = config_write.write(loaded, drop_in=LOCAL_DROP_IN, edits=edits, written_by="dfr configure",
-                                user=environ.get("SUDO_USER"))
-    file = f"{drop_in_dir(path).name}/{LOCAL_DROP_IN}"
-    if result.written:
-        activity.note(f"changed {file}: {', '.join(dict.fromkeys(c.dotted for c in result.changes))}")
-        lines = change_lines(result, environ=env, undo_label="to undo the configuration change:", written=written,
-                             color=gate.color)
-    else:
-        lines = [*result.notes, *written]
-    out.write("\n".join(lines) + "\n")
+    # Nothing is asked (decision 2 of the 2026-12-18 redesign; dfr config set and configure change
+    # it back). A Ctrl-C from here may have written.
+    going()
+    written = _write_password(password) if password is not None else None
+    changes: tuple[config_write.Change, ...] = ()
+    if writes:
+        result = config_write.write(loaded, drop_in=LOCAL_DROP_IN, edits=edits, written_by="dfr configure",
+                                    user=environ.get("SUDO_USER"))
+        changes = result.changes
+        if result.written:
+            file = f"{drop_in_dir(path).name}/{LOCAL_DROP_IN}"
+            activity.note(f"changed {file}: {', '.join(dict.fromkeys(c.dotted for c in result.changes))}")
+            # What changed, before and after, and its undo: the record's (the line above the state
+            # line is the typed answer itself).
+            activity.keep("\n".join(_record_lines(change_lines(result, environ=env,
+                                                               undo_label="to undo the configuration change:",
+                                                               written=[written] if written else []))))
+        elif result.notes:
+            activity.keep("\n".join(result.notes))
+        loaded = result.loaded
+    elif written:
+        activity.keep(written)
+    first = state_line("done", _changed_reason(changes, password_set=written is not None), color=color)
+    out.write(skeleton(first, (), _host_next(target, changes, loaded, err=err, color=color)) + "\n")
     return ExitCode.OK
 
 
-# Why configure needs the installed configuration to load (CONF-3).
-INSTALLED_FIRST = ("see every problem and where it is (configure asks with the installed values, so they must "
-                   "load first)")
+def _record_lines(lines: Sequence[str]) -> list[str]:
+    """``change_lines``' rows, notes and undo for the record: up to its ``next:``, which the screen
+    gives from bare dfr's decider instead."""
+    kept: list[str] = []
+    for line in (row for item in lines for row in item.split("\n")):
+        if line.startswith(("next:", "then:")):
+            break
+        kept.append(line)
+    while kept and not kept[-1].strip():
+        kept.pop()
+    return kept
 
 
-def _phase() -> Any:
-    from .config_cmd import unit_phase
+def _changed_reason(changes: Sequence[config_write.Change], *, password_set: bool) -> list[str]:
+    """Line 1's reason after an edit, longest first: one key, ``<key> is now <value>`` (else
+    ``changed <key>``); two, ``changed <k1> and <k2>``; more, ``changed <n> values``; only the
+    password, ``the password is set in the env file``."""
+    from .config_cmd import value_text
 
-    return unit_phase()
+    keys = list(dict.fromkeys(change.dotted for change in changes))
+    if not keys:
+        return ["the password is set in the env file"] if password_set else ["nothing was changed"]
+    if len(keys) == 1:
+        after = [change.after for change in changes if change.dotted == keys[0]][-1]
+        return [f"{keys[0]} is now {value_text(after)}", f"changed {keys[0]}"]
+    if len(keys) == 2:
+        return [f"changed {keys[0]} and {keys[1]}", "changed 2 values"]
+    return [f"changed {len(keys)} values"]
+
+
+def host_answer(path: Path, *, service: bool, teardown: bool = False) -> tuple[Optional[Any], Mapping[str, str]]:
+    """Bare dfr's answer for this host as it stands (``next_cmd``'s decider; ``teardown``: its
+    teardown rows only, R-01) and what it read, for the record. Tests give their own."""
+    from . import next_cmd
+
+    ctx = next_cmd._Context(config_path=str(path), service=service, now=datetime.now(timezone.utc),
+                            probes=next_cmd.default_probes())
+    answer = next_cmd.teardown_answer(ctx) if teardown else next_cmd.decide(ctx)
+    return answer, dict(ctx.reads)
+
+
+def _read_rows(reads: Mapping[str, str]) -> list[str]:
+    """What bare dfr's decider read, one row each (``  <label>: <value>``), wrapped at the record's
+    width with a hang of 4 (a path or an ARN alone on its line when it does not fit)."""
+    return [line for label, value in reads.items()
+            for line in prose_lines(f"{label}: {value}", indent=2, hang=4, width=RECORD_WIDTH)]
+
+
+def _reads_lines(heading: str, reads: Mapping[str, str]) -> list[str]:
+    """What bare dfr's decider read, under ``heading``, for the record."""
+    return [heading, *_read_rows(reads)] if reads else []
+
+
+def _host_next(target: ConfigTarget, changes: Sequence[config_write.Change], loaded: LoadedConfig, *,
+               err: TextIO, color: bool = False) -> list[str]:
+    """The edit's one ``next:``: running the preparation again (a key the host's policy was written
+    from) or granting the access again (existing mode) first; otherwise bare dfr's next step for the
+    state the write leaves (its decider, read under a live line that is erased after it), so that
+    the two screens never disagree. A file other than the service's: bare dfr for it."""
+    from ..host_state import alone
+    from . import next_cmd
+    from .config_cmd import access_block, preparation_block
+    from .live_line import LiveLine
+
+    main = str(loaded.inputs.path if loaded.inputs is not None else loaded.path)
+    preparation = preparation_block(changes, main, loaded.config)
+    if preparation is not None and preparation[1]:
+        return next_block("run the preparation again", preparation[1][:1], color=color)
+    access = access_block(changes, main, loaded.config)
+    if access is not None and access[1]:
+        return next_block("grant the access again", access[1][:1], color=color)
+    fallback = next_block("see what is left to do", alone(None if target.service else str(target.path)),
+                          color=color)
+    if not target.service:
+        return fallback
+    try:
+        with LiveLine(err, READING):
+            answer, reads = host_answer(target.path, service=True)
+    except Exception:  # noqa: BLE001 - the write is done; bare dfr says what is next (Ctrl-C goes through)
+        return fallback
+    activity.keep("\n".join(_reads_lines("next chosen from:", reads)))
+    if answer is None or answer.closed:
+        return []
+    if not answer.block and not answer.commands:
+        return fallback
+    # Bare dfr's own renderer: its label (let_it_finish's short one) over its commands or its block.
+    return next_cmd.next_of(answer, color=color)
+
+
+# A citation at a text's end (no default screen cites, the 2026-12-18 redesign).
+_CITED = re.compile(r" \((?:getting started|runbook), [^()]*\)$")
+
+
+def teardown_screen(path: Path, state: Path, *, color: bool = False) -> Optional[tuple[str, str]]:
+    """R-01 (the 2026-12-18 live test): the service's configuration on a host whose fallback is
+    taken down, or between the teardown's two parts, or with a host part stopped halfway. The
+    refusal before the first question, as (the screen, the record's rendering), or None. Bare dfr's
+    teardown rows decide it (its Kinesis read, 5 s at most), read only when a teardown record that
+    the configuration was not written after, or the kept facts, stand."""
+    from .. import host_state
+
+    try:
+        facts = host_state.kept_facts_stand(state, config_path=path)
+        record = None if facts else host_state.current_teardown(state, config_path=path)
+    except (ReplicatorError, OSError):
+        return None
+    if not facts and (record is None or host_state.configured_again(path, record.host_done_at) is not None):
+        return None
+    answer, found = host_answer(path, service=True, teardown=True)
+    if answer is None:
+        return None
+    reads = dict(found)
+    reason: Union[str, list[str]]
+    look: Optional[str] = None
+    blocks: tuple[str, ...] = ()
+    block: Sequence[str] = ()
+    where: Optional[str] = None
+    commands: tuple[Command, ...] = ()
+    if answer.state == "taken_down":
+        # Bare dfr's next: (canonical 1): the move-away block, or, with the DSQL canary left, the
+        # person's step (its ! row, no block), its label and its commands as bare dfr gives them.
+        reason = TAKEN_DOWN
+        label = (answer.label or answer.note or host_state.NEW_FALLBACK_NOTE).removesuffix(":")
+        commands = tuple(answer.commands) or host_state.move_away_commands(path)
+        # A leftover that needs a person, without a citation (none on a default screen).
+        look = _CITED.sub("", answer.look) if answer.look else None
+        reads.setdefault("configuration", f"{path.name} not written since the teardown")
+    elif answer.state == "teardown_aws_next":
+        # Bare dfr's state with configure's lead (its line 1 and its shorter forms), its ✗ rows (a
+        # configuration changed since the host part: set back first), its label and one command,
+        # or its tools-older block first (S35).
+        reason = [text.removeprefix(f"{host_state.NOT_YET}: ") for text in (answer.headline, *answer.short)]
+        blocks = tuple(answer.blocks)
+        look = _CITED.sub("", answer.look) if answer.look else None
+        label = (answer.label or answer.note or AWS_PART_LABEL).removesuffix(":")
+        if answer.block:
+            block, where = answer.block, "admin shell"
+        else:
+            commands = tuple(answer.commands)[:1]
+    elif answer.state == "teardown_unfinished" and answer.commands:
+        reason, label, commands = HALFWAY, FINISH_HOST_PART, tuple(answer.commands)[:1]
+    else:
+        return None
+
+    def rows(painted: bool) -> list[str]:
+        # Bare dfr's order: the ✗ rows, then the ! row.
+        return [*(blocker_row(text, color=painted) for text in blocks),
+                *([look_row(look, color=painted)] if look else [])]
+
+    screen = skeleton(state_line("refused", reason, color=color), rows(color),
+                      next_block(label, commands, where=where, block=block, color=color))
+    # The record keeps what decided it too: bare dfr's reads, within the record's width.
+    full = skeleton(state_line("refused", reason, record=False), [*rows(False), *_read_rows(reads)],
+                    next_block(label, commands, where=where, block=block))
+    return screen, full
+
+
+# The next step when the installed configuration does not load, and why (CONF-3: the record's).
+INSTALLED_FIRST = "see every problem and where it is"
+INSTALLED_WHY = "configure asks with the installed values, so they must load first"
 
 
 # --------------------------------------------------------------------------- the command
@@ -1460,16 +1668,17 @@ def run_configure(out: TextIO, *, stdin: TextIO = sys.stdin, err: Optional[TextI
         target = ConfigTarget(Path(installed) if installed is not None else Path(HOST_CONFIG),
                               environ.get(WRAPPER_ENV) == "1")
     if not stdin.isatty():
-        # Two ways, each a block of its own (configure asks: pasted with the --example line after
-        # it in one block, that line was its first answer).
-        raise ConfigError("configure asks questions and needs a terminal", action="run it in a terminal",
+        # A refusal before anything was asked (no details: line). Two ways, each a block of its own
+        # (configure asks: pasted with the --example line after it in one block, that line was its
+        # first answer); the other way is the record's.
+        raise ConfigError("the questions need a terminal", kind="refused", action="run it in a terminal",
                           commands=(target.configure(),),
                           alternative_note="or print every setting, explained, into a file to edit",
                           alternative=(Command("cd ~ && dfr configure --example > config.yaml"),))
     kind = _kind(out)
     if kind == "other":
-        raise ConfigError("dfr configure asks in a terminal: run it without a pipe",
-                          why="its preview and its question go to standard output", action="run it so",
+        raise ConfigError("standard output is a pipe, not a terminal", kind="refused",
+                          why="its screen goes to standard output", action="run it without the pipe",
                           commands=(target.configure(),))
     if target.wrapper and not _is_root():
         raise ConfigError("dfr configure writes the configuration as root: run it through dfr",
@@ -1477,16 +1686,15 @@ def run_configure(out: TextIO, *, stdin: TextIO = sys.stdin, err: Optional[TextI
     if target.installed:
         if kind == "file":
             raise ConfigError(f"a configuration is installed ({target.path}): dfr configure changes it in a "
-                              "terminal, without > FILE", action="run it so (it shows the change, then asks)",
+                              "terminal, without > FILE", action="run it so",
                               commands=(target.configure(),))
         return _installed_flow(target, out, stdin=stdin, err=err, place=place, environ=environ, gate=gate,
                                getpass=getpass, target_host=target_host, state=state)
     if kind == "file":
         if target_host is not None:
             raise ConfigError("--target-host is for dfr configure in a terminal, without > FILE",
-                              action="run it so (it shows the file, then asks)", commands=(target.configure(),))
-        return _older_form(out, stdin=stdin, err=err, place=place, instance_id=instance_id, environ=environ,
-                           color=err_color)
+                              action="run it so", commands=(target.configure(),))
+        return _older_form(out, stdin=stdin, err=err, place=place, environ=environ, color=err_color)
     return _first_install(target, out, stdin=stdin, err=err, place=place, instance_id=instance_id, environ=environ,
                           gate=gate, getpass=getpass, has_mysql=has_mysql, target_host=target_host, state=state)
 
@@ -1674,18 +1882,21 @@ def run_rehearsal(name: str, out: TextIO, *, config: Optional[str] = None, servi
 
     checked = candidate_report(str(path), text, environ=environ)
     if checked.exit_code != 0:
-        out.write(render_text(checked, width=WIDTH, more=False, color=gate.color) + "\n")
+        print_report(checked, out, color=gate.color, width=WIDTH)
         return ExitCode.CONFIG_ERROR
     owner = _owner()
     report = Report(command="configure", config=str(service), checks=[],
                     verdict=f"dfr configure would write {path} (a new file; {_owner_words(owner)}), a "
                             f"rehearsal's configuration from {service.name}:",
                     sections=[("", _rehearsal_rows(data, name))], verbose_option=False, json_option=False)
-    question = Question(INSTALL_WORD, f"Type yes to write {path.name} {NOTHING_IN_AWS}", ())
+    question = Question(INSTALL_WORD, confirm_question(INSTALL_WORD, f"write {path.name}"), (), again=(command,))
     if gate.mode == "preview":
-        shown = dataclasses.replace(report, verdict=f"{DRY_RUN}; {report.verdict_line}",
-                                    next_note="it asks in a terminal", next=(command,))
-        gate.output.write(render_text(shown, width=WIDTH, color=gate.color) + "\n")
+        # Without a terminal (DFR_NO_PROMPT=1): the preview under the no-terminal line 1, and the
+        # command to run where it asks (configure has no --yes).
+        shown = dataclasses.replace(report, state=f"{NO_TERMINAL}\n{report.verdict_line}",
+                                    verdict=f"{DRY_RUN}; {report.verdict_line}",
+                                    next_note="run it in a terminal", next=(command,))
+        print_report(shown, gate.output, color=gate.color, width=WIDTH)
         return surface.find(("configure",)).previewed_exit
     if through(gate, report, question) != "go":
         return ExitCode.OK
@@ -1698,25 +1909,21 @@ def run_rehearsal(name: str, out: TextIO, *, config: Optional[str] = None, servi
                               exit_code=ExitCode.RUNTIME_ERROR) from None
     activity.note(f"wrote {path}")
     color = gate.color
-    lines = [marked(line, color=color) for line in
-             prose_lines(f"✓ rehearsal configuration written: {path} and {drop_ins.name}/", indent=0, hang=2,
-                         width=WIDTH)]
     variables = [credentials["password_env"] for key in ("credentials", "admin_credentials")
                  if isinstance(credentials := data["target"].get(key), dict) and credentials.get("password_env")]
+    activity.keep(f"wrote {path} and {drop_ins.name}/" + (
+        f"; its own password variables: {', '.join(variables)}" if variables else ""))
+    first = state_line("done", [f"{REHEARSAL_WRITTEN} ({path.name} and {drop_ins.name}/)",
+                                f"{REHEARSAL_WRITTEN}: {path.name}", REHEARSAL_WRITTEN], color=color)
     if variables:
-        # Its own password variables (D-SAFE-1), each asked twice and never shown: before anything
-        # else, since its commands log in with them.
-        lines += ["", *command_lines("write the password of each of its own variables (the original's; asked twice, "
-                                     "not shown)",
-                                     tuple(Command(f"dfr --config {name} config set-password {variable}")
-                                           for variable in variables),
-                                     here="host", label="next:", label_indent=0, width=WIDTH, color=color)]
-    # then: right under the block before it (STYLE rule 2), next: after one blank line.
-    lines += [*([] if variables else [""]),
-              *command_lines("what to do next for it (it changes nothing)", (Command(f"dfr --config {name}"),),
-                             here="host", label="then:" if variables else "next:", label_indent=0, width=WIDTH,
-                             color=color)]
-    out.write("\n".join(lines) + "\n")
+        # Its own password variables (D-SAFE-1), each asked twice and never shown: the first one
+        # before anything else, since its commands log in with it (a block of two would paste the
+        # second command as the first one's password); bare dfr names the next one.
+        following = next_block("write the password it logs in with",
+                               Command(f"dfr --config {name} config set-password {variables[0]}"), color=color)
+    else:
+        following = next_block("see what is left to do", Command(f"dfr --config {name}"), color=color)
+    out.write(skeleton(first, (), following) + "\n")
     return ExitCode.OK
 
 

@@ -55,10 +55,16 @@ def test_a_purge_since_the_match_fails_the_verified_check_with_the_purge_named(
     assert document["trust"]["summary"]["purge"] == {"at": PURGED_AT.isoformat(), "by": "alice",
                                                      "tables": ["app.orders"]}
     _, text = cutback(monkeypatch, purged(ALICES))
-    assert (f"✗ verified 1 table is not verified since the dead-letter purge at {at(PURGED_AT)} by alice (3 "
-            "changes never applied): app.orders → verify it: dfr verify --tables app.orders") in " ".join(text.split())
+    # On the screen (G10-01): one row with the tables not verified yet; the purge in the log.
+    assert text == ("dry run: a rollback now would be refused (1 of 4 tables not proven equal)\n"
+                    "  ✗ 1 table is not verified yet (verification is running)\n"
+                    "\n"
+                    "next: [host] wait until every table is verified:\n"
+                    "    dfr status --wait\n")
     assert screen_problems(text) == []
     _, verbose = cutback(monkeypatch, purged(ALICES), verbose=True)
+    assert (f"✗ verified 1 table is not verified since the dead-letter purge at {at(PURGED_AT)} by alice (3 "
+            "changes never applied): app.orders") in " ".join(verbose.split())
     assert f"✓ dead letters none pending; 3 purged unapplied {at(PURGED_AT)} by alice" in flat(verbose)
     # The trust table's cell, wrapped at its pieces: "08:19 UTC, before the" / "dead-letter purge".
     lines = verbose.splitlines()
@@ -134,8 +140,8 @@ def test_a_purge_between_the_look_and_the_freeze_refuses(monkeypatch: pytest.Mon
     s = scenario()
     code, text = cutback(monkeypatch, s, "apply", force=force, reason=REASON_TEXT)
     assert code == 1 and s.freezes == 0
-    assert text.splitlines()[0] == "rollback refused: 1 check got worse during the checks; nothing changed"
-    assert "now: 3 dead letters purged unapplied since the checks" in flat(text)
+    assert text.splitlines()[:2] == ["refused: 1 check got worse during the checks",
+                                     "  ✗ 3 dead letters purged unapplied since the checks"]
     assert screen_problems(text) == []
 
 

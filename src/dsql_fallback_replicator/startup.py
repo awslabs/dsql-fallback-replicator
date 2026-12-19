@@ -238,6 +238,27 @@ def deadline_note(start_before: datetime, now: datetime) -> str:
     return f"start replication before {_utc(start_before, seconds=False)} (in {_left(start_before - now)})"
 
 
+def first_start_deadline(cutover_at: Optional[datetime], stream_created_at: Optional[datetime],
+                         retention_hours: Optional[int]) -> Optional[datetime]:
+    """When the records the first start has to read begin to expire from Kinesis: the stream's
+    floor (its creation, or the cut over time's margin, ``stream_floor``) plus its retention, less
+    the clock margin; None without the stream's answer. One rule for every screen that gives the
+    first start's deadline (dfr, dfr check, init, start, status: G06-check-before-init,
+    G02-prepared-not-started): ``host_state.start_deadline``, which bare dfr uses."""
+    from .host_state import start_deadline         # lazy: host_state's own imports stay free of this module
+
+    return start_deadline(cutover_at, stream_created_at, retention_hours)
+
+
+def deadline_label(start_before: Optional[datetime]) -> str:
+    """next:'s label before the first start: ``start replication before 2026-12-25 02:47 UTC``
+    (the deadline closes the label, conventions §3), or ``start replication`` without one: bare
+    dfr's words (``host_state.start_label``)."""
+    from .host_state import start_label
+
+    return start_label(start_before)
+
+
 def tables_text(tables: Mapping[str, int]) -> str:
     """``14 replicated (5 with warnings) · 17 excluded`` (and infeasible, new when there are any):
     the tables with warnings are some of the replicated, in init's mapping item's and status's
@@ -798,5 +819,5 @@ def _start_ok(plan: _Plan, retention: str) -> str:
 
 
 __all__ = ["APPLICATION_WRITES", "EVERY_SHARD", "START_SOON", "START_WOULD", "ShardStart", "StartupItem",
-           "StartupPlan", "Stored", "deadline_note", "first_reads_from", "read_stored", "startup_plan",
-           "tables_text"]
+           "StartupPlan", "Stored", "deadline_label", "deadline_note", "first_reads_from", "first_start_deadline",
+           "read_stored", "startup_plan", "tables_text"]

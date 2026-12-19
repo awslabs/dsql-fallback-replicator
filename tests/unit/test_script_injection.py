@@ -36,8 +36,8 @@ from dsql_fallback_replicator.exit_codes import ExitCode
 from dsql_fallback_replicator.meta import stream_identity
 from dsql_fallback_replicator.runnable import fetch_command, run_command
 
-from .setup_harness import CLUSTER, HOST, INSTANCE, KINESIS, PREPARE, SERVICE_CONFIG, bash_or_skip, clone_config, \
-    run_script
+from .setup_harness import CLUSTER, DEFAULTS, HOST, INSTANCE, KINESIS, PREPARE, SERVICE_CONFIG, bash_or_skip, \
+    clone_config, run_script
 from .test_fetch_scripts import install, shell_line, shown_values
 from .test_setup_forms import ACCOUNT, CREATED, STREAM, flat, listed, record
 from .test_setup_forms import run as run_in
@@ -131,8 +131,9 @@ def test_text_inside_double_quotes_round_trips_and_the_script_s_own_variables_st
 @pytest.mark.parametrize("shell_name", ["bash", "zsh"])
 def test_dfr_run_shows_escaped_values_as_they_are_and_runs_nothing(tmp_path: Path, shell_name: str) -> None:
     """dfr-run's values view takes the escapes off and shows each value as a line that pastes in
-    front of ./dfr-run (V2 of 2026-12-08): one the shell would read, in single quotes; without a
-    terminal it is a dry run."""
+    front of ./dfr-run (V2 of 2026-12-08): one the shell would read, in single quotes, in the log
+    of a script that previews and asks itself (G05); without a terminal the script's own dry run
+    runs nothing either."""
     from .test_fetch_scripts import shell_or_skip
 
     shell = shell_or_skip(shell_name)
@@ -140,11 +141,12 @@ def test_dfr_run_shows_escaped_values_as_they_are_and_runs_nothing(tmp_path: Pat
     script = setup_cmd.render_clone(clone_config(), SERVICE_CONFIG, role=PWNED, instance_id="`touch pwned`",
                                     host_groups=['"quote"', "sg-0aaa1111bbbb2222c"])
     (home / "dfr-setup" / "dfr-clone.sh").write_text(script)
-    done = shell_line(shell, tmp_path, home, run_command("clone", local=True).text)
-    assert done.returncode == 2, done.stderr
-    assert "dry run: nothing ran" in done.stdout
-    assert shown_values(done.stdout)[1:4] == [f"REPLICATOR_ROLE='{PWNED}'", "HOST_INSTANCE='`touch pwned`'",
-                                              'HOST_GROUPS=\'"quote" sg-0aaa1111bbbb2222c\'']
+    done = shell_line(shell, tmp_path, home, run_command("clone", local=True).text, DEFAULTS)
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert done.stdout.startswith("dry run: nothing changed (no terminal to ask in)\n"), done.stdout
+    log = (home / "dfr-setup" / "clone.log").read_text()
+    assert shown_values(log)[1:4] == [f"REPLICATOR_ROLE='{PWNED}'", "HOST_INSTANCE='`touch pwned`'",
+                                      'HOST_GROUPS=\'"quote" sg-0aaa1111bbbb2222c\'']
     # dfr-fetch shows the script's lines as the file holds them, to read before it runs.
     (tmp_path / "host-out").write_text(script)
     done = shell_line(shell, tmp_path, home, fetch_command("clone").text)
@@ -343,11 +345,12 @@ def test_a_record_that_got_past_from_json_still_runs_nothing(tmp_path: Path, key
     held = values_of(script, VALUES, tmp_path / "values", "dfr-teardown.sh")
     assert held == {"REGION": given.region, "CDC_STREAM": given.cdc_stream_id, "REPLICATOR_ROLE": given.role,
                     "CLONE": given.clone, "ORIGINAL": given.original}
-    ran = run_in(script, tmp_path / "run", ACCOUNT, env={"TEARDOWN": "yes"})
+    # As dfr-run 6 runs it (DFR_TOOLS=6), whose end names the host it was fetched from (G11-09).
+    ran = run_in(script, tmp_path / "run", ACCOUNT, env={"TEARDOWN": "yes", "DFR_TOOLS": "6"})
     assert ran.code == 0, ran.out + ran.err
     assert pwned(tmp_path) == []
     out = flat(ran.out)
-    shown = {"by": f"by {value} would delete:", "instance_id": f"the host {value}"}
+    shown = {"by": f"by {value} this shell's AWS account:", "instance_id": f"left the host {value} (running)"}
     if key in shown:
         assert shown[key] in out, out
 

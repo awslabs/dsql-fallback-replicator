@@ -270,6 +270,22 @@ def _shell_sql(words: Sequence[str]) -> Iterator[str]:
             yield word[2:]
 
 
+def _operator_sql(command: str) -> bool:
+    """Whether every SQL text of a ``dfr shell`` command is the person's own to write, one of
+    ``OPERATOR_PLACEHOLDERS`` (``'<your SQL>'``, ``'<SQL 1>; <SQL 2>'``: dfr shell's usage errors'
+    fixes, G12-16): whether it only reads is theirs to say, so no shell-write problem."""
+    from dsql_fallback_replicator.runnable import without_context
+
+    try:
+        words = without_context(shlex.split(command)[1:])
+    except ValueError:
+        return False
+    if words[:1] != ["shell"]:
+        return False
+    sql = list(_shell_sql(words))
+    return bool(sql) and all(text in OPERATOR_PLACEHOLDERS for text in sql)
+
+
 def command_problems(words: list[str], *, confirmed: bool = False) -> list[tuple[str, str]]:
     """(kind, why) for each reason ``dfr <words>`` does not run as printed for a person (or, when
     ``confirmed``, for a script). The kinds: ``parse`` (the parser refuses it; nothing else is
@@ -398,9 +414,10 @@ def problems(commands: Iterable[Command], *, here: Optional[Where] = "host",
             if command.where != "host":
                 found.append(f"{text!r}: dfr runs on the host, not in the {command.where}")
             elif not dynamic(text):
+                theirs = _operator_sql(text)
                 found += [f"{text!r}: {why}"
                           for kind, why in _dfr_problems(PLACEHOLDER.sub("X", text), confirmed=command.confirmed)
-                          if not _tolerated(kind, text, tolerance)]
+                          if not _tolerated(kind, text, tolerance) and not (kind == "shell-write" and theirs)]
         elif first == "aws":
             if not re.search(r"(?:^| )--region(?:[ =]|$)", text):
                 found.append(f"{text!r}: an aws command without --region")
@@ -427,6 +444,11 @@ _TAG = re.compile(r"^ \[(?P<where>host|admin shell)\]")
 # alone after the label and its tag: a note that only ends in the word ("once it is confirmed:")
 # is a person's.
 _CONFIRMED = re.compile(r"(?:, |^ (?:\[(?:host|admin shell)\] )?)confirmed:$")
+# A dry run's screen (line 1 "dry run: nothing changed (no terminal to ask in)", or the piped form):
+# its next: is the --yes form of the command, so its commands are confirmed whatever the label
+# says. dfr-run's dry run names the Region and account there instead ("next: [admin shell] create
+# them in <Region>, account <id>:", G04-prepare-dry-run), which leaves no room for the word.
+_DRY_RUN = re.compile(r"^dry run: nothing changed \(")
 # The copy markers around a block of 2 or more command lines (R-A of the 2026-12-08 output batch):
 # ASCII, 2 columns left of the commands, dashes to column 76 exactly; the header counts the lines
 # between them.
@@ -466,8 +488,10 @@ def rendered_problems(text: str, *, here: Where = "host", strict_width: bool = F
         found += [f"line {n}: {line.strip()!r}: {columns(line)} columns, more than {WIDTH}"
                   for n, line in enumerate(lines, 1) if columns(line) > WIDTH and not _one_word(line)]
     number = 0
+    dry_run = False
     while number < len(lines):
         line = lines[number]
+        dry_run = dry_run or bool(_DRY_RUN.match(line))
         label = _LABEL.match(line)
         number += 1
         if not label:
@@ -495,7 +519,7 @@ def rendered_problems(text: str, *, here: Where = "host", strict_width: bool = F
         where: Where = tagged.group("where") if tagged else here  # type: ignore[assignment]
         if rest and not rest.endswith(":"):
             continue                    # a note without commands
-        confirmed = bool(_CONFIRMED.search(rest))
+        confirmed = bool(_CONFIRMED.search(rest)) or dry_run
         header = _COPY_MARKER.match(lines[number]) if number < len(lines) else None
         first = number + 1 if header else number
         if header:

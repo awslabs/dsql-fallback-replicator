@@ -20,43 +20,47 @@ did. A PostgreSQL target gets default_transaction_read_only=on in PGOPTIONS, a M
 ``--init-command=SET SESSION TRANSACTION READ ONLY`` (and no other --init-command: the client
 keeps only the last). Aurora DSQL takes no session-level setting, so -c, -f and standard input run
 inside ``BEGIN READ ONLY`` … ``ROLLBACK`` (and -1, which opens a transaction of its own, is
-refused); a terminal session on DSQL is not guarded, and its banner says so first. The settings
+refused); a terminal session on DSQL is not guarded, and its line says so first. The settings
 guard against mistakes; they are not a security boundary: a deliberate SET (or a COMMIT in DSQL's
-input, or a client escape) can still write, and each banner says that. There is no statement
-runner and no SQL check of the tool's own (U2).
+input, or a client escape) can still write. ``dfr shell --help`` and the runbook say that, not
+the screen. There is no statement runner and no SQL check of the tool's own (U2).
 
-``--write`` (S23) opens the same client without the settings, after its question: in a terminal
-the banner (what a write does, H32) and ``Type yes to open it read-write`` (with -c: the SQL and
-``Type yes to run it``); ``--yes`` skips it; without a terminal and without ``--yes`` it only
-previews (exit 2).
+``--write`` (S23) opens the same client without the settings, at once, in a terminal or without
+one: typed with the SQL, it is the operator's choice (the 2026-12-18 redesign, G12; without a
+terminal a command that no longer asks just runs). ``--yes`` is kept for scripts and changes
+nothing.
 
 install.sh installs psql (postgresql17, else postgresql16) unless --no-sql-clients, and the
 MariaDB client with --with-mysql-client (mariadb1011). An Oracle MySQL client found instead is
 given its own TLS options (--ssl-mode).
 
-The banner of a session a write can reach (``--write``, DSQL in a terminal) says what a write
-does (H32). It reads the freeze with a short target connection (5 s): after a rollback the target
-is the application's database and nothing overwrites a write there, and a write to DSQL no longer
-reaches the target. When the freeze cannot be read, the banner says neither.
+Around the client's output dfr prints at most one line, on standard error and before it, and
+none after (conventions §7): only a session a write can reach has one. ``--write`` says where the
+write goes and what a write there does (H32): ``read-write on DSQL, the application's database:
+writes replicate``, ``read-write on the clone <id>: replication writes here too``. It reads the
+freeze for that with a short target connection (5 s): after a rollback the target is the
+application's database and nothing overwrites a write there, and a write to DSQL stays in DSQL.
+When the freeze cannot be read, the line says neither. DSQL's terminal session without --write
+says it is not read-only. A read-only shell prints nothing of its own: the read-only banners went
+(the user's approval of 2026-12-18), and the shell is a view, whose activity record is its one
+line (``activity.VIEWS``).
 """
 
 from __future__ import annotations
 
-import dataclasses
 import os
 import sys
 import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, Callable, Literal, NamedTuple, Optional
 
-from .. import activity, calltrace, certs
-from ..config.model import ReplicatorConfig
+from .. import calltrace, certs
+from ..config.model import ReplicatorConfig, TargetConfig, rds_endpoint
 from ..errors import ExitCode, ReplicatorError
-from ..runnable import Command, config_show, dfr
-from .prompt import GO, Ask, Gate, through
-from .report import Report
+from ..runnable import Command, config_show
+from .prompt import GO, Gate
 
 # The packages install.sh tries for each client, the newest first, for the not-installed error: one
 # command line that tries them in turn, since an older Amazon Linux release has no postgresql17.
@@ -83,22 +87,26 @@ READ_ONLY_MYSQL = "--init-command=SET SESSION TRANSACTION READ ONLY"
 # rollback); only theirs: a global -q would hide the tag of a write that got past the guard.
 DSQL_BEGIN = ["-v", "ON_ERROR_STOP=1", "-v", "QUIET=on", "-c", "BEGIN READ ONLY", "-c", "\\set QUIET off"]
 DSQL_END = ["-c", "\\set QUIET on", "-c", "ROLLBACK"]
-GUARD = "it guards against mistakes; it is not a security boundary"
-# The read-only banners' lead-in to the write command: wrapped as one piece (``wrapped``), so that
-# no line is "asks first):" alone (re-test Q-67's review, UX-11).
-TO_WRITE = "To write (it asks first):"
-# The banner's width (S27); the write question's is its gate's.
+# The one line a session a write can reach gets (conventions §7), and its width: it never wraps.
+READ_WRITE = "read-write"
 WIDTH = 76
+# DSQL's terminal session without --write: nothing can put it inside a transaction (S5), so its
+# line says first that it can write, and which inputs are guarded (71 cells).
+DSQL_TERMINAL = "read-write on DSQL: a terminal session is not read-only (-c and -f are)"
+# What a corrected command holds in place of the operator's SQL: never their SQL echoed back (a
+# masked password literal would run wrong, an unmasked one would show), and pasted as it is it
+# runs nothing (G12-16).
+YOUR_SQL = "'<your SQL>'"
 
 MysqlFlavour = Literal["mariadb", "mysql"]
 
-# How long the banner waits for the freeze (H32): a target out of reach must not hold the shell up.
+# How long the line waits for the freeze (H32): a target out of reach must not hold the shell up.
 FREEZE_TIMEOUT_SECONDS = 5.0
 
 
 @dataclass(frozen=True)
 class Freeze:
-    """The rollback freeze as the banner reads it; None in its place: it could not be read."""
+    """The rollback freeze as the line reads it; None in its place: it could not be read."""
 
     frozen: bool
     at: Optional[datetime] = None
@@ -109,9 +117,12 @@ NOT_FROZEN = Freeze(False)
 
 @dataclass(frozen=True)
 class Shell:
+    """The client to start, its environment, and dfr's one line before it on standard error
+    (empty: none, a read-only shell)."""
+
     argv: list[str]
     env: dict[str, str] = field(repr=False)
-    banner: str
+    line: str
 
 
 @dataclass(frozen=True)
@@ -132,6 +143,8 @@ def child_environment(environ: Mapping[str, str]) -> dict[str, str]:
 
 
 def _usage(what: str, why: str, action: str, command: str) -> ReplicatorError:
+    """A usage mistake, before anything ran, exit 2: ``error: <what>``; ``next:`` gives
+    ``command``, the why is the full rendering's."""
     return ReplicatorError(what, why=why, action=action, commands=(Command(command),),
                            exit_code=ExitCode.CONFIG_ERROR)
 
@@ -166,8 +179,12 @@ def client_arguments(rest: Sequence[str], which: str = "target") -> ClientWords:
         return ClientWords(write, yes, words[1:])
     later = [option for option in TOOL_OPTIONS if option in _before_end(words)]
     if later:
+        # The fix with the placeholder, not the operator's SQL (YOUR_SQL); --yes after --write when
+        # it was given, here or later.
+        given_yes = " --yes" if "--yes" in given or "--yes" in later else ""
         raise _usage(f"{later[0]} goes right after {which}", why="psql or mysql would get it as an unknown option",
-                     action=f"put it right after {which}", command=f"dfr shell {which} --write -c 'SELECT 1'")
+                     action=f"put {later[0]} right after {which}",
+                     command=f"dfr shell {which} --write{given_yes} -c {YOUR_SQL}")
     return ClientWords(write, yes, words)
 
 
@@ -244,9 +261,9 @@ def _refuse_single_transaction(words: Sequence[str]) -> None:
     if any(option.name == "single-transaction" for option in psql_options(words)):
         raise _usage("-1 does not go with the read-only dsql shell",
                      why="psql would open a read-write transaction of its own around the input, and BEGIN READ "
-                         "ONLY would not take hold inside it",
-                     action="leave it out: -c, -f and standard input run in one read-only transaction already",
-                     command="dfr shell dsql -c 'SELECT 1'")
+                         "ONLY would not take hold inside it; -c, -f and standard input run in one read-only "
+                         "transaction already",
+                     action="leave -1 out", command=f"dfr shell dsql -c {YOUR_SQL}")
 
 
 def dsql_read_only(words: Sequence[str], *, terminal: bool) -> Optional[list[str]]:
@@ -264,7 +281,7 @@ def dsql_read_only(words: Sequence[str], *, terminal: bool) -> Optional[list[str
         # review, finding S22: "give it after it", and -c's example for -f).
         if bare[0].name == "command":
             raise _usage("-c needs the SQL to run", why="nothing follows it", action="put the SQL right after -c",
-                         command="dfr shell dsql -c 'SELECT 1'")
+                         command=f"dfr shell dsql -c {YOUR_SQL}")
         raise _usage("-f needs a file to run", why="nothing follows it", action="put the file right after -f",
                      command="dfr shell dsql -f query.sql")
     if given:
@@ -291,7 +308,7 @@ def mysql_arguments(extra: Sequence[str]) -> list[str]:
         if word in ("-c", "--command", "-e", "--execute"):
             if i + 1 >= len(words):
                 raise _usage(f"{word} needs the SQL to run", why="nothing follows it",
-                             action=f"put the SQL right after {word}", command=f"dfr shell target {word} 'SELECT 1'")
+                             action=f"put the SQL right after {word}", command=f"dfr shell target {word} {YOUR_SQL}")
             given += 1
             out += ["-e" if word in ("-c", "-e") else "--execute", words[i + 1]]
             i += 2
@@ -307,7 +324,7 @@ def mysql_arguments(extra: Sequence[str]) -> list[str]:
         i += 1
     if given > 1:
         raise _usage("mysql takes one -c", why=f"{given} SQL texts were given (-c or -e)",
-                     action="put the statements in one -c", command="dfr shell target -c 'SELECT 1; SELECT 2'")
+                     action="put the statements in one -c", command="dfr shell target -c '<SQL 1>; <SQL 2>'")
     return out
 
 
@@ -363,33 +380,24 @@ def _mysql_tls(tls: str, ca: str, flavour: MysqlFlavour) -> list[str]:
             "require": ["--ssl", "--disable-ssl-verify-server-cert"], "disable": ["--skip-ssl"]}[tls]
 
 
-def _rollback_time(at: Optional[datetime], now: Optional[datetime] = None) -> str:
-    """``05:19 UTC`` today, ``2026-12-01 05:19 UTC`` on another day (``output.when``, STYLE rule 4)."""
-    from .output import when
-
-    if at is None:
-        return "an unknown time"
-    return when(at.astimezone(timezone.utc), now or datetime.now(timezone.utc), ago=False)
-
-
-def target_write_line(freeze: Optional[Freeze], *, now: Optional[datetime] = None) -> str:
-    """What a write on the target does, for the banner; empty when the freeze is not known."""
+def target_write_line(freeze: Optional[Freeze]) -> str:
+    """What a write on the target does, as the clause after ``read-write on <where>`` (H32, G12-12):
+    replication writes there too until a rollback, after it the target is the application's
+    database (its time is ``dfr status``'s); empty when the freeze is not known."""
     if freeze is None:
         return ""
-    if freeze.frozen:
-        return (f"Replication is frozen (rollback at {_rollback_time(freeze.at, now)}): this is the application's "
-                "database, and nothing overwrites a write.\n")
-    return ("The target is the replicator's: a write to a replicated table is overwritten by the next change from "
-            "DSQL, or holds replication up.\n")
+    return ": the application's database" if freeze.frozen else ": replication writes here too"
 
 
 def dsql_write_line(freeze: Optional[Freeze]) -> str:
-    """What a write on DSQL does, for the banner; empty when the freeze is not known."""
+    """What a write on DSQL does, as the clause after ``read-write on DSQL`` (H32, G12-02, G12-12):
+    it is the application's database and a write replicates, or after a rollback it stays in
+    DSQL; empty when the freeze is not known."""
     if freeze is None:
         return ""
     if freeze.frozen:
-        return "Replication is frozen: a write here stays in DSQL and no longer reaches the target.\n"
-    return "This is the application's database now: a write here replicates to the target like the application's.\n"
+        return ": a write here stays in DSQL (replication is frozen)"
+    return ", the application's database: writes replicate"
 
 
 def read_freeze(cfg: ReplicatorConfig, *, opener: Optional[Callable[[ReplicatorConfig], Any]] = None,
@@ -438,29 +446,35 @@ def _freeze_connection(cfg: ReplicatorConfig) -> Any:
                        network_timeout=FREEZE_TIMEOUT_SECONDS)
 
 
-def _place(user: str, host: str, port: int, default_port: int) -> str:
-    """``admin on host`` (``host:port`` when the port is not the engine's own)."""
-    return f"{user} on {host}" + ("" if port == default_port else f":{port}")
+def target_where(target: TargetConfig) -> str:
+    """The target as the write line names it, the way start and status do: ``the clone <id>`` with
+    clone_of and an RDS endpoint (``TargetConfig.place`` without ``of <original>``), ``the
+    database <id>`` with existing, else ``TargetConfig.noun``. A rehearsal's clone reads apart from
+    the real one by its id."""
+    if target.clone_of is not None and rds_endpoint(target.host):
+        return f"the clone {target.host_label}"
+    if target.existing is not None:
+        return f"the database {target.existing}"
+    return target.noun()
 
 
-def _sentences(*parts: str) -> str:
-    """One paragraph of the banner from its sentences (each may end in a newline, or be empty)."""
-    return " ".join(part.strip() for part in parts if part.strip())
+def target_line(target: TargetConfig, freeze: Optional[Freeze]) -> str:
+    """``read-write on <where><clause>``, one line within ``WIDTH`` cells: a name too long for it
+    gives way to the shorter ones (``TargetConfig.noun``, then ``the target``), never the clause."""
+    from .output import cells
 
-
-def _read_only(side: str, place: str, how: str, still: str) -> str:
-    """A read-only banner, the target's and DSQL's in one shape (re-test Q-67): where, how it is
-    held, what can still write, then the way to write, which asks first."""
-    return (_sentences(f"dfr shell {side}: read-only, {place}", f"{how}: {GUARD}: {still} can still write.",
-                       TO_WRITE) + f"\n    dfr shell {side} --write\n")
+    clause = target_write_line(freeze)
+    forms = [f"{READ_WRITE} on {where}{clause}" for where in (target_where(target), target.noun(), "the target")]
+    return next((form for form in forms if cells(form) <= WIDTH), forms[-1])
 
 
 def target_shell(cfg: ReplicatorConfig, extra: Sequence[str], *, resolver: Any = None,
                  environ: Optional[Mapping[str, str]] = None, write: bool = False,
                  mysql: Optional[MysqlClient] = None, freeze: Optional[Freeze] = NOT_FROZEN) -> Shell:
     """psql (``-X``) or mysql on the target, as the replicator's admin account connects. Without
-    ``write`` the session is read-only (PGOPTIONS, or mysql's one --init-command, S22); with it
-    the banner says what a write does there (H32)."""
+    ``write`` the session is read-only (PGOPTIONS, or mysql's one --init-command, S22), and dfr
+    says nothing before the client; with it, the one line says where a write goes and what it does
+    there (H32)."""
     from ..target.credentials import CredentialResolver
 
     target = cfg.target
@@ -477,7 +491,6 @@ def target_shell(cfg: ReplicatorConfig, extra: Sequence[str], *, resolver: Any =
         options = "-c TimeZone=UTC" + ("" if write else f" {READ_ONLY_PG}")
         env.update(PGPASSWORD=creds.password, PGAPPNAME="dfr shell", PGOPTIONS=options)
         argv = ["psql", "-X", dsn, *extra]
-        setting, default_port = f"sets {READ_ONLY_PG.split(' ', 1)[1]}", 5432
     else:
         client = mysql or MysqlClient()
         if not write:
@@ -486,18 +499,9 @@ def target_shell(cfg: ReplicatorConfig, extra: Sequence[str], *, resolver: Any =
         argv = [client.command, f"--host={target.host}", f"--port={port}", f"--user={creds.username}",
                 *_mysql_tls(target.tls, ca, client.flavour), *([] if write else [READ_ONLY_MYSQL]),
                 *mysql_arguments(extra)]
-        setting, default_port = f"runs {READ_ONLY_MYSQL.split('=', 1)[1]}", 3306
-    place = f"as {_place(creds.username, target.host, port, default_port)} (TLS {target.tls})."
-    if write:
-        banner = _sentences(f"dfr shell target: read-write, {place}", target_write_line(freeze)) + "\n"
-    else:
-        # "read-only" first, then the setting that makes it so, and --write asks first as DSQL's
-        # says (the 2026-12-07 output review, finding S21).
-        banner = _read_only("target", place, f"The session {setting}", "a deliberate SET ...")
-    if creds.iam:
-        banner += ("The IAM token lasts 15 minutes: if the client cannot reconnect after that, leave and run "
-                   "dfr shell target again.\n")
-    return Shell(argv, env, banner)
+    # An IAM token's 15 minutes are the runbook's (SQL shells): the client's own error says when a
+    # reconnect fails.
+    return Shell(argv, env, target_line(target, freeze) if write else "")
 
 
 def _conninfo(**params: Any) -> str:
@@ -512,8 +516,9 @@ def dsql_shell(cfg: ReplicatorConfig, extra: Sequence[str], *,
                environ: Optional[Mapping[str, str]] = None, freeze: Optional[Freeze] = NOT_FROZEN,
                write: bool = False, terminal: bool = False) -> Shell:
     """psql (``-X``) on DSQL as ``source.database_role``, with an IAM token. Without ``write``,
-    -c, -f and standard input (``terminal`` False) run inside BEGIN READ ONLY … ROLLBACK, and a
-    terminal session is not guarded: its banner says so first, and what a write does (H32)."""
+    -c, -f and standard input (``terminal`` False) run inside BEGIN READ ONLY … ROLLBACK, and dfr
+    says nothing before the client; a terminal session is not guarded, and its line says so first.
+    With ``write`` the line says what a write does (H32)."""
     words = list(extra) if write else dsql_read_only(extra, terminal=terminal)
     import boto3
 
@@ -525,32 +530,25 @@ def dsql_shell(cfg: ReplicatorConfig, extra: Sequence[str], *,
                     else client.generate_db_connect_auth_token)
         token = generate(Hostname=host, Region=region, ExpiresIn=DSQL_TOKEN_SECONDS)
     except Exception as exc:  # noqa: BLE001 - botocore raises many types; nothing secret is in its message
-        raise ReplicatorError(f"cannot create an IAM authentication token for Aurora DSQL {host}",
-                              why=str(exc) or type(exc).__name__,
+        # Line 1 short and without the endpoint (it wrapped); the cause as a ✗ row, which the
+        # screen keeps: a shell is a view, with no --verbose and no full rendering to hold it.
+        said = next(iter(str(exc).strip().splitlines()), "").strip() or type(exc).__name__
+        raise ReplicatorError("cannot create an IAM token for DSQL", why=f"✗ {said}",
                               action="check this host's instance role and source.region",
                               commands=(config_show("source.region"),)) from None
     env = child_environment(os.environ if environ is None else environ)
     env.update(PGPASSWORD=token, PGAPPNAME="dfr shell")
     ca = src.tls_ca_file or certs.path(certs.AMAZON_TRUST_ROOTS)
     dsn = _conninfo(host=host, port=5432, dbname="postgres", user=role, sslmode="verify-full", sslrootcert=ca)
-    place = f"as {role} on {host} (TLS verify-full)."
     if write:
-        banner = _sentences(f"dfr shell dsql: read-write, {place}", dsql_write_line(freeze)) + "\n"
+        line = f"{READ_WRITE} on DSQL{dsql_write_line(freeze)}"
     elif words is None:
-        # Not guarded: said first, with what a write does, and the guarded way to read; no --write
-        # line, which opens the same session (the 2026-12-07 output review, finding S5).
-        banner = _sentences("dfr shell dsql: not read-only. Aurora DSQL has no read-only session setting: in a "
-                            "terminal nothing here stops a write.", dsql_write_line(freeze), f"Connected {place}",
-                            "To read inside BEGIN READ ONLY (a guard against mistakes, not a security boundary), "
-                            "give the SQL with -c or -f:") + "\n    dfr shell dsql -c 'SELECT 1'\n"
+        # Not guarded: said first, with the inputs that are (S5); no freeze read, and no claim one
+        # would have to back. Aurora DSQL's one-hour connection is the runbook's (SQL shells).
+        line = DSQL_TERMINAL
     else:
-        flags = sorted({"-c" if option.name == "command" else "-f" for option in psql_input(extra)})
-        what = " and ".join(flags) or "standard input"
-        banner = _read_only("dsql", place, f"The SQL runs inside BEGIN READ ONLY around {what}", "a COMMIT in the SQL")
-    if terminal and not psql_input(extra):
-        banner += ("Aurora DSQL ends a connection after an hour, and the IAM token lasts an hour: if psql cannot "
-                   "reconnect, leave and run dfr shell dsql again.\n")
-    return Shell(["psql", "-X", dsn, *(extra if words is None else words)], env, banner)
+        line = ""
+    return Shell(["psql", "-X", dsn, *(extra if words is None else words)], env, line)
 
 
 def install_command(client: str) -> Command:
@@ -559,8 +557,10 @@ def install_command(client: str) -> Command:
 
 
 def _not_installed(client: str) -> ReplicatorError:
+    """``refused: <client> is not installed on this host`` (G12-17): nothing ran, exit 1. A missing
+    optional client is said by the command that needs it, not by install (conventions §7)."""
     return ReplicatorError(f"{client} is not installed on this host", why=WHY_MISSING[client], action="install it",
-                           commands=(install_command(client),))
+                           commands=(install_command(client),), kind="refused")
 
 
 def _isatty(stream: object) -> bool:
@@ -571,55 +571,41 @@ def _isatty(stream: object) -> bool:
         return False
 
 
-def would_run(words: Sequence[str], *, mysql: bool) -> list[str]:
-    """What the client's words run instead of a session, for the write question (S23): each -c (or
-    mysql's -e) SQL, each -f file. Empty: a session."""
-    if not mysql:
-        return [f"would run: {option.value}" if option.name == "command" else
-                "would run standard input" if option.value == "-" else f"would run the file {option.value}"
-                for option in psql_input(words) if option.value is not None]
-    out, converted = [], mysql_arguments(words)
-    for i, word in enumerate(converted):
-        if word == "--":
-            break
-        if word in ("-e", "--execute") and i + 1 < len(converted):
-            out.append(f"would run: {converted[i + 1]}")
-        elif word.startswith("--execute="):
-            out.append(f"would run: {word.split('=', 1)[1]}")
-    return out
+def say_line(line: str, stream: Any = None, *, color: bool = False) -> None:
+    """dfr's one line before the client, on ``stream`` (standard error): ``read-write`` bold, the
+    rest plain; nothing for an empty line (a read-only shell)."""
+    from .output import paint
 
-
-def _write_report(shell: Shell, runs: Sequence[str], *, width: int) -> Report:
-    """The write question's preview (S23): the banner, then what it would run."""
-    from .output import prose_lines
-
-    lines = [line for text in runs for line in prose_lines(text, indent=0, hang=4, width=width)]
-    return Report(command="shell --write", config="", checks=[], verdict=shell.banner.strip(),
-                  sections=[("", lines)] if lines else [], verbose_option=False, json_option=False)
+    if not line:
+        return
+    stream = sys.stderr if stream is None else stream
+    if line.startswith(READ_WRITE):
+        line = paint(READ_WRITE, "bold", enabled=color) + line[len(READ_WRITE):]
+    stream.write(line + "\n")
+    stream.flush()
 
 
 def run_shell(cfg: ReplicatorConfig, which: Literal["target", "dsql"], rest: Sequence[str], *,
               write: bool = False, gate: Gate = GO, terminal: Optional[bool] = None,
               config_path: Optional[str] = None) -> int:
     """The client on the target or DSQL (S22); with ``write`` (or ``--write`` right after target or
-    dsql), read-write through ``gate`` (S23): ``ask`` shows the banner and what it would run and
-    asks for ``yes``; ``go`` (``--yes``) opens it; ``preview`` shows it and exits 2. ``terminal``
-    None: whether standard input is a terminal (DSQL's read-only input is wrapped otherwise).
+    dsql), read-write (S23). Nothing asks (G12), in a terminal or without one: the client starts
+    after its one line; ``--yes`` changes nothing. ``terminal`` None: whether standard input is a
+    terminal (DSQL's read-only input is wrapped otherwise).
 
     Before the clone (S15, ``host_state.no_clone``): the target's shell is refused before a
     credential is read or a client looked for; DSQL's opens, without the freeze read, which could
-    only wait for a target that is not there (its banner then says nothing about writes, H32)."""
+    only wait for a target that is not there (its line then says nothing about writes, H32)."""
     import shutil
 
     from .. import host_state
+    from .output import color_enabled
 
     given = client_arguments(rest, which)
     write, extra = write or given.write, given.words
-    if given.yes and gate.mode != "go":
-        gate = dataclasses.replace(gate, mode="go")
     terminal = _isatty(sys.stdin) if terminal is None else terminal
     if which == "dsql" and not write:
-        _refuse_single_transaction(extra)                   # before the token and the freeze
+        _refuse_single_transaction(extra)                   # before the token
     missing = host_state.no_clone(cfg, config_path)
     if which == "target" and missing is not None:
         from .. import services
@@ -635,9 +621,8 @@ def run_shell(cfg: ReplicatorConfig, which: Literal["target", "dsql"], rest: Seq
         mysql = find_mysql_client(path)
         if mysql is None:
             raise _not_installed("mysql")
-    # The freeze only for a banner that says what a write does: --write, and DSQL's terminal (H32).
-    unguarded = write or (which == "dsql" and terminal and not psql_input(extra))
-    freeze = read_freeze(cfg) if unguarded and missing is None else None
+    # The freeze only for the line that says what a write does: --write on either side (H32).
+    freeze = read_freeze(cfg) if write and missing is None else None
     if which == "dsql":
         shell = dsql_shell(cfg, extra, freeze=freeze, write=write, terminal=terminal)
     elif mysql is None:
@@ -646,43 +631,9 @@ def run_shell(cfg: ReplicatorConfig, which: Literal["target", "dsql"], rest: Seq
         shell = target_shell(cfg, extra, write=write, mysql=mysql, freeze=freeze)
     if shutil.which(shell.argv[0], path=shell.env.get("PATH")) is None:
         raise _not_installed("psql" if shell.argv[0] == "psql" else "mysql")
-    if write and gate.mode != "go":
-        runs = would_run(extra, mysql=mysql is not None and which == "target")
-        try:
-            flagged: tuple[Command, ...] = (
-                dataclasses.replace(dfr("shell", which, "--write", "--yes", *extra), confirmed=True),)
-            report = _write_report(shell, runs, width=gate.width)
-        except ValueError:              # SQL of more than one line, or a backtick: no command line holds it
-            flagged = ()
-            report = _write_report(shell, [*runs, "--yes right after --write runs it without asking."],
-                                   width=gate.width)
-        ask = Ask("yes", "Type yes to run it" if runs else "Type yes to open it read-write", with_flag=flagged)
-        outcome = through(gate, report, ask)
-        if outcome == "declined":
-            activity.note("declined at the prompt")
-            return ExitCode.OK
-        if outcome == "previewed":
-            from .surface import find
-
-            activity.note("previewed")
-            return find(("shell",)).previewed_exit
-    else:
-        sys.stderr.write(wrapped(shell.banner))
-        sys.stderr.flush()
+    # The CLI's color decision (--no-color, NO_COLOR) for a line on standard error.
+    say_line(shell.line, sys.stderr, color=gate.color and color_enabled(sys.stderr))
     return run_client(shell)
-
-
-def wrapped(banner: str, *, width: int = WIDTH) -> str:
-    """The banner as printed: its prose wrapped at ``width`` cells (``output.wrap``, V2-16: a
-    Hangul database or user name is 2 cells a character), a command line (indent 4) whole, and
-    ``TO_WRITE`` whole."""
-    from .output import GLUE, unglued, wrap
-
-    lines: list[str] = []
-    for line in banner.splitlines():
-        held = line.replace(TO_WRITE, TO_WRITE.replace(" ", GLUE))
-        lines += [line] if line.startswith("    ") else [unglued(w) for w in wrap(held, width, orphans=False)] or [""]
-    return "\n".join(lines) + "\n" if lines else ""
 
 
 def _let_the_client_have_it(signum: int, frame: Any) -> None:

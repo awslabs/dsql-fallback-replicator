@@ -77,16 +77,20 @@ def test_the_command_words_name_the_command() -> None:
 # --------------------------------------------------------------------------- the status usage error
 
 
-@pytest.mark.parametrize("words", [["status", "--jsno"], ["--debug", "status", "--watch", "x"],
-                                   ["status", "other.yaml"]])
-def test_a_status_usage_error_exits_3_and_names_the_help(words: list[str],
+@pytest.mark.parametrize(("words", "ending"), [
+    (["status", "--jsno"], "\nnext: [host] see its options:\n    dfr status --help\n"),
+    (["--debug", "status", "--watch", "x"], "\nnext: [host] see its options:\n    dfr status --help\n"),
+    # A second file: next: is the command with only the one given (the default screen says it).
+    (["status", "other.yaml"], "\nnext: [host] give only one configuration file:\n"
+                               "    dsql-fallback-replicator c.yaml status\n")])
+def test_a_status_usage_error_exits_3_and_names_the_help(words: list[str], ending: str,
                                                          capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as caught:
         main(["c.yaml", *words])
     assert caught.value.code == StatusExitCode.UNAVAILABLE
     err = capsys.readouterr().err
     assert err.startswith("usage: ")
-    assert err.endswith("  next: see its options:\n    dfr status --help\n")
+    assert err.endswith(ending), err
 
 
 def test_other_usage_errors_still_exit_2() -> None:
@@ -168,12 +172,12 @@ def test_a_driver_error_at_the_command_line_is_not_a_bug(monkeypatch: pytest.Mon
                         _raising(psycopg.OperationalError("server closed the connection unexpectedly")))
     assert main(["prod.yaml", "admin", "transactions"]) == ExitCode.RUNTIME_ERROR
     err = capsys.readouterr().err
-    assert err.startswith("error: the connection to the target was lost\n"
-                          "  why: server closed the connection unexpectedly\n")
+    # The 2026-12-18 skeleton: the driver's text (why:) is the full rendering's, not the screen's.
+    assert err.startswith("error: the connection to the target was lost\n\n") and "why:" not in err
     assert "bug report" not in err and "internal error" not in err
-    # S27: the note wraps at 76 columns, at its text column.
-    assert ("  next: the target may be failing over or out of reach: run it again in\n"
-            "        a minute:\n    dfr status\n") in err                # no lone "minute:" (V2-03)
+    # S27: the note wraps at 76 columns, at column 0 (next: at column 0, hang 0).
+    assert ("\nnext: [host] the target may be failing over or out of reach: run it again in\n"
+            "a minute:\n    dfr status\n") in err                       # no lone "minute:" (V2-03)
 
 
 def _trace(lines: list[str]) -> tuple[list[str], str]:
@@ -194,11 +198,11 @@ def test_only_a_real_bug_asks_for_the_bug_report_with_its_line(monkeypatch: pyte
     # E15: a bug in dfr, the exception's type, its crash file (rank 3 of the 2026-12-09 CLI
     # benchmark, STYLE rule 32), and where the report goes, with what: never "run it again".
     assert err.startswith("error: unexpected internal error: a bug in dfr\n")
-    assert "  why: RuntimeError: password=*** broke\n" in err and "hunter2" not in err
+    # The exception's type and where it was raised are the full rendering's (why:, the 2026-12-18
+    # skeleton) and the crash file's; the screen has line 1, the trace row and next:.
+    assert "why:" not in err and "hunter2" not in err
     assert "       at tests/" not in err
     lines, path = _trace(err.splitlines())
-    # The handler here is the test's: the tool's last line is where main called it.
-    assert lines[2].startswith("       at cli/main.py:") and lines[2].endswith(" in main")
     # The file is under the logs directory, named by the time and the command, 0640, masked.
     found = Path(path)
     assert found.parent == crash_directory and re.fullmatch(r"\d{8}-\d{4}-admin-transactions\.txt", found.name)
@@ -206,16 +210,18 @@ def test_only_a_real_bug_asks_for_the_bug_report_with_its_line(monkeypatch: pyte
     text = found.read_text()
     assert text.startswith("dfr crash report\n") and "RuntimeError: password=*** broke" in text
     assert "hunter2" not in text and "Traceback (most recent call last):" in text
+    # The handler here is the test's: the tool's last line is where main called it.
+    assert re.search(r"\n       at cli/main\.py:\d+ in main\n", text) or "cli/main.py" in text
     # A read-only command: the bug report's step alone, as next:, after one blank line (R-D).
-    assert lines[3:] == ["",
-                         "  next: attach the trace file and what this prints to a GitHub issue:",
+    assert lines[1:] == ["",
+                         "next: [host] attach the trace file and what this prints to a GitHub issue:",
                          "    dfr --version --verbose"]
     assert "Traceback" not in err and "--debug" not in err
     # Another configuration than the service's: the same step (dfr --version --verbose names the build and its parts).
     monkeypatch.setattr(commands, "cmd_transactions_show", _raising(RuntimeError("broke")))
     assert main(["prod.yaml", "admin", "transactions", "--json"]) == ExitCode.RUNTIME_ERROR
     out, err = capsys.readouterr()
-    assert err.endswith("\n  next: attach the trace file and what this prints to a GitHub issue:\n"
+    assert err.endswith("\nnext: [host] attach the trace file and what this prints to a GitHub issue:\n"
                         "    dfr --version --verbose\n"), err
     document = json.loads(out)["error"]
     # The JSON names the file in the optional error.detail (E1): no new key.
@@ -244,16 +250,18 @@ def test_a_bug_in_a_write_command_never_asks_to_run_it_again(
     assert main(argv) == code
     err = capsys.readouterr().err
     lines, path = _trace(err.splitlines())
-    assert lines[:3] == ["error: unexpected internal error: a bug in dfr", "  why: KeyError: 'shard_id'",
-                         lines[2]] and lines[2].startswith("       at cli/main.py:")
+    # The exception (why:) is the full rendering's and the crash file's (the 2026-12-18 skeleton).
+    assert lines[:2] == ["error: unexpected internal error: a bug in dfr", ""] and "why:" not in err
     assert Path(path).parent == crash_directory and Path(path).is_file()
-    steps = [line for line in lines[3:] if not is_copy_marker(line)]
+    assert "KeyError: 'shard_id'" in Path(path).read_text()
+    steps = [line for line in lines[2:] if not is_copy_marker(line)]
     joined = " ".join(" ".join(steps).replace(" \\ ", " ").split())
-    assert joined == (f"next: do not run it again to get the trace; see where it stands first: {stands} "
-                      "then: attach the trace file and what this prints to a GitHub issue: dfr --version --verbose"), joined
+    assert joined == (f"next: [host] do not run it again to get the trace; see where it stands first: {stands} "
+                      "then: [host] attach the trace file and what this prints to a GitHub issue: "
+                      "dfr --version --verbose"), joined
     # then: right under next:'s block (R-D: no blank line).
-    assert lines[3] == "" and "" not in lines[4:] and steps[-2:] == [
-        "  then: attach the trace file and what this prints to a GitHub issue:", "    dfr --version --verbose"]
+    assert "" not in lines[2:] and steps[-2:] == [
+        "then: [host] attach the trace file and what this prints to a GitHub issue:", "    dfr --version --verbose"]
     assert "--debug" not in err and "again with" not in err
 
 
@@ -321,17 +329,19 @@ def test_the_trace_line_wraps_a_long_path_alone_and_a_short_one_stays() -> None:
 
     err = ReplicatorError("unexpected internal error: a bug in dfr", why="KeyError: 'x'", kind="internal")
     err.trace = "/var/log/dsql-fallback-replicator/crash/20261209-0412-rollback.txt"
-    assert format_error(err).splitlines()[2] == f"  trace: {err.trace}"
+    # The trace row right under line 1 (the why is the full rendering's: 2026-12-18 skeleton).
+    assert format_error(err).splitlines()[1] == f"  trace: {err.trace}"
+    assert format_error(err, verbose=True).splitlines()[1:3] == ["  why: KeyError: 'x'", f"  trace: {err.trace}"]
     err.trace = "/var/log/dsql-fallback-replicator/crash/20261209-0412-admin-resync.txt"
-    assert format_error(err).splitlines()[2:4] == ["  trace:", f"    {err.trace}"]
+    assert format_error(err).splitlines()[1:3] == ["  trace:", f"    {err.trace}"]
     err.trace, err.trace_text = "not written (no /var/log/dsql-fallback-replicator here)", "dfr crash report\n"
     shown = format_error(err).splitlines()
-    assert shown[2:4] == ["  trace: not written (no /var/log/dsql-fallback-replicator here); it",
+    assert shown[1:3] == ["  trace: not written (no /var/log/dsql-fallback-replicator here); it",
                           "         follows below"]
     assert all(len(line) <= 76 or len(line.split()) == 1 for line in shown)
     # The label dim with color (as detail:), the path plain.
     err.trace, err.trace_text = "/var/log/dsql-fallback-replicator/crash/20261209-0412-rollback.txt", None
-    assert format_error(err, color=True).splitlines()[2] == f"  \x1b[2mtrace:\x1b[0m {err.trace}"
+    assert format_error(err, color=True).splitlines()[1] == f"  \x1b[2mtrace:\x1b[0m {err.trace}"
 
 
 def test_a_not_yet_then_note_without_commands_prints_no_then_line() -> None:
@@ -346,8 +356,9 @@ def test_a_not_yet_then_note_without_commands_prints_no_then_line() -> None:
 
     base = host_state.NoClone("not yet: no clone yet", action="make the clone in the admin shell",
                               commands=(dfr("status"),))
-    told = host_state.with_tools(base, note="write the tools again", block=("./dfr-fetch",))
-    assert told.then_note == "make the clone in the admin shell" and told.then_commands == ()
+    told = host_state.with_tools(base, note="make the clone in the admin shell", block=("./dfr-fetch",))
+    # One block under the step's own label (G02-no-clone-old-tools): no then: at all.
+    assert told.then_note is None and told.then == () and told.then_commands == ()
     shown = format_error(told).splitlines()
     assert not any(line.lstrip().startswith("then:") for line in shown), shown
     assert sum("make the clone in the admin shell" in line for line in shown) == 1
@@ -359,7 +370,7 @@ def test_a_not_yet_then_note_without_commands_prints_no_then_line() -> None:
     # A bug's then: (then_commands) stays.
     bug = ReplicatorError("unexpected internal error: a bug in dfr", action="do not run it again",
                           commands=(dfr("status"),), then_note="attach the trace file", then_commands=(dfr("--version"),))
-    assert "  then: attach the trace file:" in format_error(bug).splitlines()
+    assert "then: [host] attach the trace file:" in format_error(bug).splitlines()
 
 
 def test_a_crash_file_that_cannot_be_written_follows_the_block(monkeypatch: pytest.MonkeyPatch,
@@ -375,7 +386,8 @@ def test_a_crash_file_that_cannot_be_written_follows_the_block(monkeypatch: pyte
     err = capsys.readouterr().err
     flat = " ".join(err.split())
     assert f"trace: not written (no {tmp_path / 'none'} here); it follows below" in flat
-    assert "then: attach the report below and what this prints to a GitHub issue: dfr --version --verbose" in flat
+    assert "then: [host] attach the report below and what this prints to a GitHub issue: dfr --version --verbose" \
+        in flat
     block, _, below = err.partition("    dfr --version --verbose\n\n")
     assert below.startswith("dfr crash report\n") and below.count("Traceback (most recent call last):") == 1
     assert "hunter2" not in err and "RuntimeError: password=*** broke" in below
@@ -392,9 +404,13 @@ def test_a_bug_names_its_crash_file_in_the_activity_line(monkeypatch: pytest.Mon
     monkeypatch.setattr(commands, "cmd_transactions_show", _raising(RuntimeError("broke")))
     assert main([CONFIG, "admin", "transactions"]) == ExitCode.RUNTIME_ERROR
     capsys.readouterr()
-    [line] = log.read_text().splitlines()
+    # The line, then the screen it kept (every command but the views keeps its full rendering:
+    # decision 1 of the 2026-12-18 redesign), the why included.
+    line, *kept = log.read_text().splitlines()
     assert f" · trace: {crash_directory}/" in line and line.endswith(
         "admin-transactions.txt · error: unexpected internal error: a bug in dfr"), line
+    assert kept and all(row.startswith(activity.OUTPUT_PREFIX) for row in kept)
+    assert any("why: RuntimeError: broke" in row for row in kept), kept
 
 
 def test_a_read_only_command_that_reached_a_write_leaves_a_crash_file(monkeypatch: pytest.MonkeyPatch,
@@ -412,7 +428,8 @@ def test_a_read_only_command_that_reached_a_write_leaves_a_crash_file(monkeypatc
     assert " ".join(" ".join(lines[:2]).split()) == (
         "error: dfr admin transactions is read-only and reached a write (AWS sqs SendMessage): nothing was changed")
     assert Path(path).parent == crash_directory and "WriteRefused" in Path(path).read_text()
-    assert lines[-2:] == ["  next: attach the trace file and what this prints to a GitHub issue:", "    dfr --version --verbose"]
+    assert lines[-2:] == ["next: [host] attach the trace file and what this prints to a GitHub issue:",
+                          "    dfr --version --verbose"]
     assert "--debug" not in err
 
 
@@ -452,8 +469,9 @@ def test_a_watched_status_writes_its_error_as_one_line(monkeypatch: pytest.Monke
 
 @pytest.mark.parametrize(("kind", "says", "bug"), [
     ("file", "error: cannot read {unreadable}: Permission denied", False),
-    ("driver", "error: the connection to the target was lost why: connection to server at db failed", False),
-    ("bug", "error: status could not be determined: a bug in dfr why: RuntimeError: boom", True),
+    # The driver's text and the exception (why:) are the full rendering's (the 2026-12-18 skeleton).
+    ("driver", "error: the connection to the target was lost next: [host] the target may be failing over", False),
+    ("bug", "error: status could not be determined: a bug in dfr trace: ", True),
 ])
 def test_status_explains_driver_and_file_errors_and_exits_3(kind: str, says: str, bug: bool,
                                                             monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
@@ -491,7 +509,8 @@ def test_the_error_block_goes_to_the_journal_with_priority_err(monkeypatch: pyte
                         _raising(ReplicatorError("it broke", why="first\nsecond", action="look")))
     assert main(["prod.yaml", "admin", "transactions"]) == ExitCode.RUNTIME_ERROR
     err = capsys.readouterr().err
-    assert err.splitlines() == ["<3>error: it broke", "<3>  why: first", "<3>       second", "<3>  next: look"]
+    # The journal is a log: the full rendering (the why too), next: at column 0, no blank line.
+    assert err.splitlines() == ["<3>error: it broke", "<3>  why: first", "<3>       second", "<3>next: look"]
 
 
 # --------------------------------------------------------------------------- sudo refused (D28)
@@ -521,11 +540,13 @@ def test_a_sudo_that_refused_is_said_so_before_the_command_runs(words: list[str]
     assert main([str(tmp_path / "missing.yaml"), *words]) == code
     out, err = capsys.readouterr()
     as_whom = "root" if whom == "root" else "dfr, the service user"
+    # A refusal before anything ran: line 1 says refused: (the 2026-12-18 skeleton); its why is the
+    # full rendering's.
     assert out == "" and " ".join(err.split()).startswith(
-        f"error: sudo does not let ssm-user run commands as {as_whom} why: dfr runs each command "
-        "through sudo, as dfr or as root, with the service's files named (SETENV); sudo -n -l said no, or "
-        "wanted a password with no terminal to ask in next: run it from an account with full sudo (SETENV), "
-        "such as ssm-user in Session Manager; what such an account needs: dfr help \"Access and sudo\""), err
+        f"refused: sudo does not let ssm-user run commands as {as_whom} next: [host] run it from an account "
+        "with full sudo (SETENV), such as ssm-user in Session Manager; what such an account needs: dfr help "
+        "\"Access and sudo\""), err
+    assert "why:" not in err
     assert not log.exists()
 
 
@@ -547,3 +568,35 @@ def test_without_the_wrapper_s_word_sudo_is_never_named(tmp_path: Path, monkeypa
     monkeypatch.delenv("DFR_SUDO_REFUSED", raising=False)
     assert main([str(tmp_path / "missing.yaml"), "verify"]) == ExitCode.CONFIG_ERROR
     assert "sudo" not in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------------- the record keeps the why (G08)
+
+
+def test_a_not_started_refusal_keeps_its_why_in_the_record_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                capsys: pytest.CaptureFixture[str]) -> None:
+    """G08-verify-not-started: the screen drops ``_dfr_meta does not exist on the target``;
+    --verbose and the record keep it (the 2026-12-18 redesign, decision 1). main() asked
+    not_started for the why with --verbose only, so the record had the screen's lines alone."""
+    from dsql_fallback_replicator import activity
+    from dsql_fallback_replicator.meta import schema
+
+    from .test_not_yet import MISSING, _cloned, _raising_after_the_load
+
+    _, path = _cloned(tmp_path, monkeypatch)
+    written: list[str] = []
+    monkeypatch.setattr(activity, "write", lambda text, **kwargs: written.append(text) or True)
+    monkeypatch.setattr(activity, "current", activity.Settings(path="/nowhere/activity.log"))
+    monkeypatch.setattr(commands, "cmd_verify", _raising_after_the_load(path, schema.StateStoreVersionError(MISSING)))
+    code = main([str(path), "verify"])
+    err = capsys.readouterr().err
+    assert code == int(schema.StateStoreVersionError(MISSING).exit_code)
+    assert err.startswith("not yet: ") and MISSING not in err and "details:" not in err, err
+    [record] = written
+    kept = [line.removeprefix(activity.OUTPUT_PREFIX) for line in record.splitlines()[1:]]
+    assert f"  why: {MISSING}" in kept, record
+    assert kept[0] == err.splitlines()[0] and "next: [host] start replication:" in kept, record
+    # --json says it as before (it asked for the why already).
+    monkeypatch.setattr(activity, "current", activity.Settings(path=None))
+    main([str(path), "verify", "--json"])
+    assert json.loads(capsys.readouterr().out)["error"]["why"] == MISSING

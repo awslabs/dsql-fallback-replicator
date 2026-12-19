@@ -158,7 +158,7 @@ def report_text(exc: BaseException, *, now: datetime, config: Optional[str], com
     from . import version
 
     try:
-        built = version.text()
+        built = version.report_text()
     except Exception:  # noqa: BLE001 - a crash report never fails on its header
         built = f"{version.NAME} {version.__version__}"
     try:

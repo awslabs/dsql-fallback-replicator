@@ -54,8 +54,10 @@ Class = Literal["read-only", "write", "machine"]
 # shell with older tools to write them again before its next command. Tools 5 also take a form they
 # do not know (one word of lower-case letters, setup_cmd.FORM_MAX at most, not one of
 # setup_cmd.NOT_FETCHED; the host's argparse refuses one it has not): a form a later host adds
-# needs no new version (the no-clone spec's Q2, b).
-TOOLS_VERSION = 5
+# needs no new version (the no-clone spec's Q2, b). 6 since the 2026-12-18 redesign (G04): dfr-run
+# and dfr-fetch show the preview, the question, the live line and the end screen, and send the
+# steps to ~/dfr-setup/<form>.log; tools 5 ignore the new script's ``#:`` lines and run it as before.
+TOOLS_VERSION = 6
 
 # The hidden option the unset alias passes to config set: a key 90-local.yaml does not set is
 # nothing to do (exit 0, as unset always did), not the error a typed KEY= is.
@@ -116,8 +118,10 @@ LEAVES: tuple[Leaf, ...] = (
     # Reads by default, not enforced (other16 of the 2026-12-09 CLI benchmark): a SET or \! can
     # change the target or read the service's files, so a shell is an operator's command. The
     # plan's longer line passed a leaf's 66 columns.
+    # --write asks nothing since the 2026-12-18 redesign (G12), in a terminal or without one: typed
+    # with it, it is the operator's choice; --yes is kept for scripts and changes nothing.
     Leaf(("shell",), "read-only", "SQL on the target or DSQL; reads (not enforced) unless --write.",
-         word="yes",
+         word=None,
          reads="the target or DSQL through psql or mysql opened with read-only session settings; "
                "--write: whatever the operator types"),
     _write(("configure",), "Write the configuration from a few questions.",
@@ -135,10 +139,14 @@ LEAVES: tuple[Leaf, ...] = (
            "or a restart of a running unit", root=True),
     _write(("stop",), "Stop replication (--disable: also at boot).",
            "the unit: stop; --disable: disable --now", root=True),
+    # verify asks nothing since the 2026-12-18 redesign (G08), in a terminal or without one, and
+    # never previews (no exit 2): it only reads both sides and records the result; --yes is kept
+    # for scripts and changes nothing. Its previewed_exit is the default, read by no one.
     _write(("verify",), "Compare tables with DSQL now; records the result.",
-           "_dfr_meta.verify_log (--pk: nothing, it only reads)", word="verify"),
-    # In a terminal rollback asks its own words, rollback --verify asks verify, and the dry run
-    # asks nothing: the leaf has no single word.
+           "_dfr_meta.verify_log (--pk: nothing, it only reads)", word=None),
+    # In a terminal rollback asks the reason and one word (rollback, or force while a check fails:
+    # decision 3 of 2026-12-18), --verify compares without asking, and the dry run asks nothing:
+    # the leaf has no single word.
     # --set: its dry run only (takes_set); --apply, --verify and the terminal's flow refuse it.
     _write(("rollback",), "Roll back to the target; --dry-run rehearses it.",
            "the freeze, sequences, triggers, cutback_log; the dry run: one dry_run row of cutback_log; "
@@ -595,19 +603,21 @@ def holds_terminal(words: Sequence[str], *, piped: bool = False) -> bool:
 
     A write leaf asks its word (``Leaf.word``) unless ``--yes``; ``config set-password`` reads the
     password whatever is given, and ``configure`` its questions unless ``--example``. Of the
-    conditional leaves: ``verify --pk`` only reads; ``rollback --dry-run`` asks only with
-    ``--verify`` and without ``--yes``, ``rollback --apply`` unless ``--yes`` or ``--json`` (in a
-    terminal it shows the checks and asks the word rollback: rank 9 of the 2026-12-09 CLI
-    benchmark), and ``rollback`` alone is the terminal's flow, which asks; ``run`` holds the
-    terminal (the service in the foreground) unless ``--check`` or ``--dry-run``, and ``--reset-crash-limit`` asks unless ``--yes``; ``shell`` is a session of
-    psql or mysql on the terminal unless SQL or a file to run is given (``-c``, ``-f``, as the
-    client takes them), and asks first with ``--write`` unless ``--yes``. Of the read-only ones,
-    ``logs`` pages through less (the wrapper's; not with ``--no-pager`` or ``--activity``, nor
-    ``piped``, its output into a pipe) and follows until Ctrl-C with ``-f``; ``status --watch``
-    redraws until Ctrl-C (``status --wait`` ends by itself, at READY or its timeout: D13 of batch
-    B), and ``rollback --wait`` is the terminal's flow, which asks after its wait. ``--help`` and
-    ``--version`` read nothing, and words that name no command neither; ``dfr help TOPIC`` shows a
-    section in a pager (``cli.topics``), unless ``piped``."""
+    conditional leaves: ``verify`` asks nothing (G08); ``rollback --dry-run`` asks nothing in any
+    form (``--verify`` compares without asking: decision 3 of 2026-12-18, G10), ``rollback
+    --apply`` asks unless ``--yes`` or ``--json`` (in a terminal it shows the checks and asks one
+    word: rank 9 of the 2026-12-09 CLI benchmark), and ``rollback`` alone is the terminal's flow,
+    which asks the reason and the word; ``run`` holds the terminal (the service in the
+    foreground) unless ``--check`` or ``--dry-run``, and ``--reset-crash-limit`` asks unless
+    ``--yes``; ``shell`` is a session of psql or mysql on the terminal unless SQL or a file to run
+    is given (``-c``, ``-f``, as the client takes them); ``--write`` asks nothing (G12). Of the
+    read-only ones, ``logs`` pages through less (the wrapper's; not with ``--no-pager`` or
+    ``--activity``, nor ``piped``, its output into a pipe) and follows until Ctrl-C with ``-f``;
+    ``status --watch`` redraws until Ctrl-C (``status --wait`` ends by itself, when every table is
+    verified or at its timeout: D13 of batch B, G07), and ``rollback --wait`` is the terminal's
+    flow, which asks after its wait. ``--help`` and ``--version`` read nothing, and words that
+    name no command neither; ``dfr help TOPIC`` shows a section in a pager (``cli.topics``),
+    unless ``piped``."""
     leaf, rest, given = _leaf_words(words)
     if TOPIC in given:
         return not piped                # dfr help TOPIC: a section in the pager (cli.topics), on a terminal
@@ -622,19 +632,19 @@ def holds_terminal(words: Sequence[str], *, piped: bool = False) -> bool:
     if leaf.path == ("shell",):
         session = not any(word in _SQL_GIVEN or word.startswith(("--command=", "--execute=", "--file="))
                           or (word[:2] in ("-c", "-e", "-f") and len(word) > 2) for word in rest)
-        return session or "--write" in given and "--yes" not in given
+        return session
     if leaf.path == ("run",):
         if given & {"--check", "--dry-run"}:
             return False
         return "--yes" not in given if "--reset-crash-limit" in given else True
     if leaf.path == ("rollback",):
         if "--dry-run" in given:
-            return "--verify" in given and "--yes" not in given
+            return False                # it asks nothing, --verify included (G10)
         if "--apply" in given:
             return not given & {"--yes", "--json"}
         return True
     if leaf.path == ("verify",):
-        return not given & {"--pk", "--yes"}
+        return False                    # it asks nothing (G08)
     if leaf.path == ("configure",):
         return "--example" not in given
     if leaf.path == ("config", "set-password"):

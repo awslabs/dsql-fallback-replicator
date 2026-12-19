@@ -37,9 +37,8 @@ EXAMPLE = CUTOVER_EXAMPLE
 # next:'s note over the same command with the time in UTC (other11: it said "add Z or +09:00"). It
 # says what it takes the time for: dfr only added UTC to it, and a time of another zone pasted so
 # would move checkpoints by that zone's offset (the review of batch D, D-UX-7). No example offset
-# (rule 38: no +09:00 in a refusal).
-SAME_IN_UTC = ("if it is a time from the screens (they are in UTC), the same command; for another zone, its "
-               "offset in place of UTC")
+# (rule 38: no +09:00 in a refusal). One line under its tag (the 2026-12-18 skeleton).
+SAME_IN_UTC = "if it is UTC as on dfr's screens (else give its offset)"
 # A time without its zone, read to give the same time in dfr's form (the date, then the clock).
 _CLOCK = re.compile(r"(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}(?::\d{2})?)", re.IGNORECASE)
 _SHOWN = 40          # the most of a value a refusal repeats, as cutover_refusal's
@@ -102,7 +101,9 @@ _RELATIVE = re.compile(r"(?:-(?P<back>\d+)(?P<unit>[smhdw])|(?P<ago>\d+)\s*(?P<a
 _UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
 _UTC_CLOCK = re.compile(r"\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2}(?::\d{2})?)?")
 _TODAY_CLOCK = re.compile(r"\d{2}:\d{2}(?::\d{2})?")      # a clock alone: today's, as journalctl reads it
-FILTER_HINT = f"give a time such as {EXAMPLE}, -1h, 30m ago, today or yesterday"
+# next:'s label over the typed command with --since today (G09 of the 2026-12-18 redesign): one line of
+# the forms a person types most; -S's help lists them all (30m ago, yesterday too).
+FILTER_HINT = f"give a time such as today, -1h or {EXAMPLE}"
 
 
 def filter_moment(text: str, option: str, now: datetime) -> datetime:

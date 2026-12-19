@@ -24,6 +24,7 @@ from dsql_fallback_replicator.config.layers import load_layers
 from dsql_fallback_replicator.config.model import ReplicatorConfig
 from dsql_fallback_replicator.errors import ConfigError
 from dsql_fallback_replicator.host import instance_place, instance_role
+from dsql_fallback_replicator.host_state import AWS_BLOCK_NOTE
 from dsql_fallback_replicator.runnable import Command, admin_shell_setup
 
 from .runnable_checks import problems
@@ -97,12 +98,12 @@ def test_configure_asks_again_until_an_answer_fits() -> None:
     assert ask("Target engine", None, lambda a: None if a in ("aurora-mysql",) else "one of aurora-mysql") \
         == "aurora-mysql"
     assert "  expected one of aurora-mysql" in stderr.getvalue()
-    with pytest.raises(ConfigError, match="no more input"):
+    with pytest.raises(ConfigError, match="the input ended before the last answer"):
         ask("Again", None, lambda a: None)
 
 
 @pytest.mark.parametrize(("answer", "hint"), [
-    ("arn:aws:secretsmanager:ap-northeast-2:111122223333:secret:x-AbC123", "the ARN is the next question"),
+    ("arn:aws:secretsmanager:ap-northeast-2:111122223333:secret:x-AbC123", "the ARN comes next"),
     ("/etc/dsql-fallback-replicator/env", "not a path"),
     ("secret", "1 or 2"),
 ])
@@ -119,6 +120,52 @@ def test_a_secret_arn_cut_when_pasted_is_asked_again() -> None:
     assert "arn:aws:secretsmanager" in (configure_cmd._secret_arn("g-AbCdEf") or "")
 
 
+# G03-configure-refused-answer: the live test's secret, whose ARN ran to 95 columns in its brackets.
+LIVE_SECRET = "arn:aws:secretsmanager:ap-northeast-2:111122223333:secret:dsql-migrator/source-seoul-AbCdEf"
+LIVE_ENDPOINT = "source-seoul-auroramysql.cluster-example0hash.ap-northeast-2.rds.amazonaws.com"
+SECRET_PROMPT = "ARN of the original cluster's admin user secret"
+
+
+def test_a_long_default_is_shortened_in_its_brackets_and_enter_keeps_the_whole_value() -> None:
+    """The 2026-12-18 redesign: a default too long for its line is shown cut at the front (…),
+    never twice; Enter still takes the whole one, and a copy of the cut form is refused."""
+    question = configure_cmd._question(SECRET_PROMPT, LIVE_SECRET)
+    assert question == f"{SECRET_PROMPT}\n[…:secret:dsql-migrator/source-seoul-AbCdEf]: "
+    assert all(len(line) <= 76 for line in question.split("\n"))
+    assert configure_cmd.terminal_ask(Terminal("\n"), io.StringIO())(
+        SECRET_PROMPT, LIVE_SECRET, configure_cmd._secret_arn) == LIVE_SECRET
+    assert configure_cmd._secret_arn("…:secret:dsql-migrator/source-seoul-AbCdEf") == \
+        "the whole ARN: Enter keeps the one in [brackets]"
+    # A short default is shown whole.
+    assert configure_cmd._question("AWS Region", "ap-northeast-2") == "AWS Region [ap-northeast-2]: "
+
+
+def test_an_endpoint_at_the_secret_question_is_refused_and_asked_again() -> None:
+    """G03-configure-refused-answer: the endpoint pasted at the ARN question (the live test), one
+    expected line saying what it is, and the question again (the terminal echoed the answer)."""
+    from dsql_fallback_replicator import activity
+
+    err = Terminal()
+    assert configure_cmd.terminal_ask(Terminal(f"{LIVE_ENDPOINT}\n\n"), err)(
+        SECRET_PROMPT, LIVE_SECRET, configure_cmd._secret_arn) == LIVE_SECRET
+    question = configure_cmd._question(SECRET_PROMPT, LIVE_SECRET)
+    assert err.getvalue() == (question
+                              + "  expected a secret's ARN, arn:aws:secretsmanager:…, not an endpoint\n"
+                              + question)
+    # The record keeps the accepted answer as typed, Enter as "(Enter)"; the refused one is not kept.
+    kept: list[str] = []
+    tee = activity.Tee(Terminal(), kept)
+    configure_cmd.terminal_ask(Terminal(f"{LIVE_ENDPOINT}\napp\n"), tee)("Answer", None, lambda a: None)
+    configure_cmd.terminal_ask(Terminal(f"{LIVE_ENDPOINT}\n\n"), tee)(
+        SECRET_PROMPT, LIVE_SECRET, configure_cmd._secret_arn)
+    record = "".join(kept)
+    # An answer that would pass the record's width (70 cells, under the log's prefix) after its
+    # question's last line is alone on the next line, at indent 2.
+    assert record.startswith(f"Answer: \n  {LIVE_ENDPOINT}\n{question}\n  expected a secret's ARN")
+    assert record.endswith(f"{question}(Enter)\n")
+    assert record.count(LIVE_ENDPOINT) == 1
+
+
 def test_the_env_variable_question_wants_a_name() -> None:
     assert configure_cmd._env_variable("DFR_TARGET_PASSWORD") is None
     assert "the file is always /etc/dsql-fallback-replicator/env" in (
@@ -132,7 +179,7 @@ def test_the_admin_shell_gets_the_preparation_script_from_the_host_through_sessi
     from dsql_fallback_replicator.runnable import ADMIN_SHELL_RUN, admin_shell_setup
 
     lines = admin_shell_setup("i-0123456789abcdef0", "ap-northeast-2")
-    assert "I=i-0123456789abcdef0 R=ap-northeast-2" in lines
+    assert "I=i-0123456789abcdef0 R=ap-northeast-2 W=" in lines
     assert "  --parameters 'commands=[\"/usr/local/bin/dfr setup --packed\"]' \\" in lines
     assert "> dfr-prepare.sh" in "\n".join(lines)
     # The last if runs only a script that came whole (unpacked whole, or nothing saved): it writes
@@ -140,9 +187,9 @@ def test_the_admin_shell_gets_the_preparation_script_from_the_host_through_sessi
     # it says so, status 1 (the block stops at its first failure, the 2026-12-07 hands-on test).
     assert lines[-3:] == ["if grep -qs 'dfr-end$' dfr-prepare.sh; then",
                           "  DFR_TOOLS_ONLY=yes bash dfr-prepare.sh && ./dfr-run prepare --local",
-                          'else echo "nothing ran: no whole script came from the host"; false; fi']
+                          'else echo "${W:-stopped: no whole script came from the host}"; false; fi']
     assert max(len(line) for line in lines) <= 72            # pasted from a terminal or a guide
-    assert "I=<instance-id> R=<region>" in admin_shell_setup(None, None)
+    assert "I=<instance-id> R=<region> W=" in admin_shell_setup(None, None)
     # It runs only a whole script, and keeps the script's exit status through tee.
     assert ADMIN_SHELL_RUN == ("grep -q 'dfr-end$' dfr-prepare.sh && (set -o pipefail; AWS_DEFAULT_OUTPUT=json "
                                "bash dfr-prepare.sh 2>&1 | tee prepare.log)")
@@ -201,8 +248,9 @@ def test_the_sns_question_is_for_run_s_notices_and_takes_an_arn_or_none() -> Non
     asked: list[str] = []
     data = configure_cmd.interview(scripted({**ANSWERS, "SNS topic": TOPIC}, asked), ("ap-northeast-2", "111122223333"))
     assert data["observability"] == {"sns_topic_arn": TOPIC}
-    assert asked[-1] == ("SNS topic for alerts: when it stops (or starts) being safe to roll back, and when "
-                         "replication stops (an ARN; empty: none, and nobody is told)")
+    # The 2026-12-18 redesign: one line, the ARN asked for by name; what the alerts are is the
+    # getting started guide's to say.
+    assert asked[-1] == "SNS topic ARN for alerts (empty: no alerts)"
     assert "alarm" not in asked[-1].lower()
     assert configure_cmd._sns_topic("") is None and configure_cmd._sns_topic("none") is None
     assert configure_cmd._sns_topic(TOPIC) is None and configure_cmd._sns_topic(TOPIC + ".fifo") is None
@@ -220,55 +268,29 @@ def test_the_file_has_no_command_between_backticks() -> None:
 SOURCE = "/home/ssm-user/config.yaml"
 
 
-def test_configure_ends_with_the_check_the_install_and_the_admin_shell_steps() -> None:
-    text = configure_cmd.next_steps("ap-northeast-2", "i-0123456789abcdef0", source=SOURCE)
+def test_the_older_form_ends_with_one_next_the_check_and_the_install() -> None:
+    """The older form (the file went to stdout): line 1 says it is written, not installed yet (the
+    commands name the file, so line 1 does not); one next:, the block that checks it and installs
+    it on this host (conventions §3: one next step). Once it is installed, bare dfr gives the AWS
+    step, and dfr check and dfr start name a password still to set: no other step, no optional
+    tool (G03-configure-end-no-mysql-client)."""
+    text = configure_cmd.next_steps(source=SOURCE)
     lines = text.splitlines()
-    # Each step's block is one to copy, between copy markers (R-A of the 2026-12-08 output batch).
-    assert lines[:9] == [
-        "written to /home/ssm-user/config.yaml; next:",
-        "  1. on this host: check it, then install it:",
+    assert lines == [
+        "done: the configuration is written, not installed yet",
+        "",
+        "next: [host] check it, then install it:",
         copy_marker(3, indent=2),
         "    dfr config --file /home/ssm-user/config.yaml",
         "    sudo install -b -m 0640 -o root -g dfr /home/ssm-user/config.yaml \\",
         "      /etc/dsql-fallback-replicator/config.yaml",
         copy_marker(None, indent=2),
-        # CONF-1, CRIT-10: the bootstrap block's one note, admin credentials named, in 2 lines
-        # (V2-10 c: the markers say to paste it, and the script asks before it creates anything).
-        "  2. [admin shell] create the AWS resources, with admin AWS credentials, on",
-        "     your PC or in CloudShell (getting started, Create the AWS resources):",
     ]
     assert all(len(line) <= 76 for line in lines)
-    # S24: the block alone, its last if running ./dfr-run prepare --local (it shows the script and
-    # asks); the old run line after it would run the script a second time, without asking.
-    block = ["    " + line for line in admin_shell_setup("i-0123456789abcdef0", "ap-northeast-2")]
-    assert lines[9:] == [copy_marker(len(block), indent=2), *block, copy_marker(None, indent=2)]
-    assert lines[-3:-1] == ["      DFR_TOOLS_ONLY=yes bash dfr-prepare.sh && ./dfr-run prepare --local",
-                            '    else echo "nothing ran: no whole script came from the host"; false; fi']
-    assert "tee prepare.log" not in text
-    assert "    I=i-0123456789abcdef0 R=ap-northeast-2" in lines and "dnf" not in text and "password" not in text
-    # H15: every command line fits 76 columns, the last too.
-    assert max(len(line) for line in lines if line.startswith("    ")) <= 76
-    assert problems([Command(lines[3].strip())]) == []
-
-
-def test_answer_2_adds_the_password_step() -> None:
-    text = configure_cmd.next_steps("ap-northeast-2", None, source=SOURCE, password_env="DFR_TARGET_PASSWORD")
-    lines = text.splitlines()
-    step = lines.index("  2. put the password in the env file (asked twice, not shown):")
-    assert lines[step + 1] == "    dfr config set-password DFR_TARGET_PASSWORD"
-    assert lines[step + 2].startswith("  3. [admin shell] create the AWS resources, with admin AWS credentials")
-    assert problems([Command(lines[step + 1].strip())]) == []
-
-
-def test_configure_on_a_mysql_target_adds_the_mysql_client() -> None:
-    """install.sh installs only psql by default: dfr shell target on MySQL needs the MariaDB client."""
-    text = configure_cmd.next_steps("ap-northeast-2", "i-0123456789abcdef0", "aurora-mysql", source=SOURCE)
-    lines = text.splitlines()
-    assert lines[1:3] == ["  1. on this host: check it, then install it, and install the mysql client",
-                          "     (for dfr shell target):"]
-    assert lines[3] == copy_marker(4, indent=2)         # the client is in the step's block to copy
-    assert lines[7:9] == ["    sudo dnf install -y mariadb1011", copy_marker(None, indent=2)]
-    assert "dnf" not in configure_cmd.next_steps("ap-northeast-2", None, "aurora-postgresql", source=SOURCE)
+    assert SOURCE not in lines[0]
+    assert "dnf" not in text and "mysql" not in text and "password" not in text and "admin shell" not in text
+    assert "  1. " not in text and "note:" not in text
+    assert problems([Command(lines[4].strip())]) == []
 
 
 class Terminal(io.StringIO):
@@ -278,8 +300,8 @@ class Terminal(io.StringIO):
 
 def test_the_older_form_writes_the_file_into_stdout_and_names_it_by_its_absolute_path(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """S16: dfr configure > config.yaml still prints the file (OP11: named by /proc/self/fd/1), with
-    a note that configure installs it itself now; nothing is installed."""
+    """S16: dfr configure > config.yaml still prints the file (OP11: named by /proc/self/fd/1);
+    its end on stderr is next_steps' (no note line); nothing is installed."""
     target = tmp_path / "config.yaml"
     real = os.readlink
     monkeypatch.setattr(os, "readlink", lambda p: str(target) if str(p).startswith("/proc/self/fd/") else real(p))
@@ -296,21 +318,18 @@ def test_the_older_form_writes_the_file_into_stdout_and_names_it_by_its_absolute
     data = yaml.safe_load(target.read_text())
     assert data["observability"] == {"sns_topic_arn": TOPIC}
     assert data["target"]["credentials"] == {"username": "postgres", "password_env": "DFR_TARGET_PASSWORD"}
-    after = stderr.getvalue().split("press Enter to take them.\n", 1)[1]
+    after = stderr.getvalue().split(configure_cmd.INTRO_NEW + "\n", 1)[1]
     # One blank line after the last answer (re-test Q-21): the terminal echoes the answer's Enter.
-    assert ": \n" + configure_cmd.OLDER_FORM_NOTE + "\n" in after
-    assert configure_cmd.OLDER_FORM_NOTE == "note: dfr configure installs the configuration itself now (no > FILE)"
-    assert after[after.index("written to "):] == configure_cmd.next_steps(
-        "ap-northeast-2", "i-0123456789abcdef0", "aurora-postgresql", source=str(target),
-        password_env="DFR_TARGET_PASSWORD")
+    assert after.endswith(": \n" + configure_cmd.next_steps(source=str(target)))
+    assert "note:" not in after
     assert not service.path.exists()
 
 
 def test_the_older_form_s_steps_take_stderr_s_own_color_decision(tmp_path: Path,
                                                                  monkeypatch: pytest.MonkeyPatch) -> None:
-    """F3 of the review of 2026-12-08: the steps go to stderr, whose color decision (err_color) is
-    not stdout's (the file): on a terminal, bold commands, dim markers, next: and [admin shell]
-    painted; the file has no escape, and without the colors the steps are the plain ones."""
+    """F3 of the review of 2026-12-08: the end goes to stderr, whose color decision (err_color) is
+    not stdout's (the file): on a terminal, the lead and the label painted, bold commands, dim
+    markers; the file has no escape, and without the colors the end is the plain one."""
     from dsql_fallback_replicator.cli.output import plain
 
     target = tmp_path / "config.yaml"
@@ -326,14 +345,13 @@ def test_the_older_form_s_steps_take_stderr_s_own_color_decision(tmp_path: Path,
                                            instance_id="i-0123456789abcdef0", target=service, environ={},
                                            err_color=True) == 0
     assert "\x1b" not in target.read_text()
-    steps = stderr.getvalue().split(configure_cmd.OLDER_FORM_NOTE + "\n", 1)[1]
-    assert steps.startswith(f"written to {target}; \x1b[1;36mnext:\x1b[0m\n")
-    assert "  3. \x1b[1;35m[admin shell]\x1b[0m " in steps
+    # After the last question and its blank line (the terminal echoes the answer's Enter).
+    steps = stderr.getvalue().rsplit(": \n", 1)[1]
+    assert steps.startswith("\x1b[") and steps.split("\n", 1)[0].endswith(
+        "the configuration is written, not installed yet")
     assert "\n    \x1b[1mdfr config --file " in steps            # each command line bold, after its indent
     assert re.search(r"\n  \x1b\[2m-- copy from here: \d+ lines -+\x1b\[0m\n", steps)
-    assert plain(steps) == configure_cmd.next_steps(
-        "ap-northeast-2", "i-0123456789abcdef0", "aurora-postgresql", source=str(target),
-        password_env="DFR_TARGET_PASSWORD")
+    assert plain(steps) == configure_cmd.next_steps(source=str(target))
 
 
 def test_where_stdout_cannot_be_told_the_file_is_the_operator_s_home_config() -> None:
@@ -388,14 +406,15 @@ def test_every_question_fits_76_columns() -> None:
             assert text.endswith(": ") and past == [], (prompt, default, past)
     sns, source = io.StringIO(), io.StringIO()
     assert configure_cmd.terminal_ask(io.StringIO("x\n"), sns)(configure_cmd.SNS_QUESTION, "", lambda a: None) == "x"
+    # A choice too long for its line wraps under its own text (column 5), not at column 0.
     assert configure_cmd.terminal_ask(io.StringIO("2\n"), source)(
         "Where should the replicator read the target's password?\n  1) the admin user's Secrets Manager "
-        "secret: its ARN is the next question\n  2) the env file /etc/dsql-fallback-replicator/env: the "
-        "user name and the variable's name come next\nType 1 or 2", "1", lambda answer: None) == "2"
+        "secret: its ARN comes next, and then the clone's name and the database\n  2) the env file "
+        "/etc/dsql-fallback-replicator/env\nType 1 or 2", "1", lambda answer: None) == "2"
     lines = sns.getvalue().split("\n") + source.getvalue().split("\n")
     assert all(len(line) <= 76 for line in lines), lines
-    assert lines[0].startswith("SNS topic for alerts: ") and lines[1].endswith("is told): ")
-    assert "     variable's name come next" in lines
+    assert lines[0] == "SNS topic ARN for alerts (empty: no alerts): "
+    assert "     the clone's name and the database" in lines
     assert lines[-1] == "Type 1 or 2 [1]: "
 
 
@@ -441,7 +460,7 @@ def _ask_installed(path: Path, answers: dict[str, str]) -> tuple[dict[str, Any],
 
 def test_with_a_configuration_installed_the_clone_s_keys_are_kept_and_enter_changes_nothing(tmp_path: Path) -> None:
     data, told, commands = _ask_installed(_installed(tmp_path), {})
-    assert told == [f"Fallback target: {CLONE_HOST}  (set by dfr setup clone: kept)"]
+    assert told == ["Fallback target: the clone app-fallback (kept, not asked)"]
     assert data["target"]["host"] == CLONE_HOST and commands == []
 
 
@@ -463,7 +482,7 @@ def test_a_key_dfr_config_set_wrote_is_asked_with_its_value_and_can_change(tmp_p
                      f"observability:\n  sns_topic_arn: {TOPIC}\n")
     local.chmod(0o640)
     data, told, commands = _ask_installed(path, {})
-    assert told == [f"Fallback target: {CLONE_HOST}  (set by dfr setup clone: kept)"]
+    assert told == ["Fallback target: the clone app-fallback (kept, not asked)"]
     assert data["observability"] == {"sns_topic_arn": TOPIC} and commands == []
     other = TOPIC.replace("dfr-alerts", "dfr-pager")
     _, told, commands = _ask_installed(path, {"SNS topic": other})
@@ -491,12 +510,14 @@ def test_with_a_topic_installed_enter_keeps_it_and_none_takes_it_away(tmp_path: 
 
         data = configure_cmd.interview(ask, None, installed=installed)
         assert [c.text for c in configure_cmd.change_commands(installed, data)] == expected
-        assert asked[-1] == configure_cmd.SNS_QUESTION_KEEP and "none: no topic" in asked[-1]
+        assert asked[-1] == configure_cmd.SNS_QUESTION_KEEP and "none: no alerts" in asked[-1]
 
 
 def test_configure_needs_a_terminal(tmp_path: Path) -> None:
-    with pytest.raises(ConfigError, match="needs a terminal") as refused:
+    with pytest.raises(ConfigError, match="^the questions need a terminal$") as refused:
         configure_cmd.run_configure(Terminal(), stdin=io.StringIO(""), err=io.StringIO())
+    # A refusal before anything was asked (refused:, no details: line); the other way is the record's.
+    assert refused.value.kind == "refused" and refused.value.action == "run it in a terminal"
     # Two ways, each a block of its own: configure asks, so it is its block's last line (with the
     # --example line after it in one block, that line was configure's first answer).
     assert [c.text for c in refused.value.commands] == ["dfr configure"]

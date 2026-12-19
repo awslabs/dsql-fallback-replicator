@@ -28,6 +28,7 @@ from botocore.exceptions import ClientError, EndpointConnectionError, NoCredenti
 
 from dsql_fallback_replicator.cli import commands, run_cmd
 from dsql_fallback_replicator.cli.main import main
+from dsql_fallback_replicator.cli.output import format_error
 from dsql_fallback_replicator.config import ReplicatorConfig
 from dsql_fallback_replicator.errors import ReplicatorError
 from dsql_fallback_replicator.exit_codes import ExitCode
@@ -35,7 +36,8 @@ from dsql_fallback_replicator.host import ProcessIdentity
 from dsql_fallback_replicator.logs import configure_logging
 from dsql_fallback_replicator.runnable import rebuild_after_stream_replaced_commands
 from dsql_fallback_replicator.services import Services
-from dsql_fallback_replicator.source.aws import OUTAGE_ACTION, THROTTLED_ACTION, Boto3Resources, aws_error
+from dsql_fallback_replicator.source.aws import (NO_CREDENTIALS_ACTION, NO_CREDENTIALS_WHY, OUTAGE_ACTION, OUTAGE_WHY,
+                                                 THROTTLED_ACTION, Boto3Resources, aws_error)
 from dsql_fallback_replicator.source.kinesis import Boto3Kinesis, KinesisThrottled, KinesisUnavailable
 
 from .conftest import KINESIS_ARN
@@ -124,8 +126,21 @@ def test_outside_run_an_aws_outage_says_what_to_check_not_how_run_restarts() -> 
     """init and admin commands use aws_error too: they are not restarted and count no crashes.
     Throttling is waited out, not a network fault."""
     outage = aws_error(unreachable(), "Kinesis stream x", kinesis=True)
-    assert outage.action == OUTAGE_ACTION == ("check this host's network path to AWS (a VPC endpoint or NAT) and "
-                                              "its instance role, then run it again")
+    # next:'s label on one line with "next: [host] " (the 2026-12-18 skeleton); what to look at on
+    # the path is the why's last line, shown with --verbose and kept in the record.
+    assert outage.action == OUTAGE_ACTION == "check this host's network path to AWS, then run it again"
+    assert (outage.why or "").splitlines()[-1] == OUTAGE_WHY == ("the path is a VPC endpoint or a NAT; check this "
+                                                                 "host's instance role too")
+    assert len(f"next: [host] {OUTAGE_ACTION}:") <= 76
+    screen = format_error(outage)
+    assert screen.splitlines()[-1] == f"next: {OUTAGE_ACTION}" and "VPC endpoint" not in screen
+    assert "VPC endpoint or a NAT" in " ".join(format_error(outage, verbose=True).split())
+    missing = aws_error(NoCredentialsError(), "Kinesis stream x")
+    assert missing.action == NO_CREDENTIALS_ACTION and len(f"next: [host] {NO_CREDENTIALS_ACTION}:") <= 76
+    assert (missing.why or "").splitlines() == ["Unable to locate credentials", NO_CREDENTIALS_WHY]
+    assert "instance role is attached and that this host reaches its instance metadata service" in NO_CREDENTIALS_WHY
+    assert format_error(missing).splitlines() == ["error: this host has no AWS credentials", "",
+                                                  f"next: {NO_CREDENTIALS_ACTION}"]
     throttled = aws_error(client_error("LimitExceededException"), "Kinesis stream x", kinesis=True)
     assert not throttled.counts_as_crash and throttled.action == THROTTLED_ACTION
     assert THROTTLED_ACTION == "wait a minute and run it again: AWS is limiting the calls"
@@ -199,7 +214,10 @@ def test_missing_credentials_in_an_admin_command_say_what_to_check(
     # The stream by its short name, the call in the verdict, the network path and the role to
     # check; no policy and no script: AccessDenied never comes this way (E12).
     assert "error: Kinesis stream dfr-cdc is out of reach (ListShards)\n" in err
-    assert "why: Unable to locate credentials\n" in err
+    # The why is the full rendering's (the 2026-12-18 skeleton): --verbose and the record.
+    assert "why:" not in err
+    assert main(["prod.yaml", "admin", "checkpoint", "reset", "--all", "--yes", "--verbose"]) == ExitCode.RUNTIME_ERROR
+    assert "why: Unable to locate credentials\n" in capsys.readouterr().err
     flat = " ".join(err.split())
     assert "network path to Kinesis (a VPC endpoint or NAT) and its instance role" in flat
     assert "dfr setup" not in err and "policy" not in err
@@ -235,10 +253,18 @@ def test_a_deleted_stream_is_named_with_the_setting_to_check(
     assert "unexpected internal error" not in err
     assert "error: Kinesis stream dfr-cdc was not found\n" in err      # the ARN once, in why (E20)
     flat = " ".join(err.split())
-    assert f"why: Stream dfr-cdc under account 111122223333 not found. ({KINESIS_ARN})" in flat
     assert "source.kinesis_stream_arn" in flat and "source.cdc_stream_id" in flat
+    # The first step on the screen (one next:, the 2026-12-18 skeleton); the why and every step of
+    # the rebuild are the full rendering's (--verbose and the record).
     unwrapped = err.replace(" \\\n      ", " ")          # a long command goes on at indent 6
-    assert all(f"\n    {step.text}\n" in unwrapped for step in rebuild_after_stream_replaced_commands())
+    first, *later = rebuild_after_stream_replaced_commands()
+    assert f"\n    {first.text}\n" in unwrapped and "why:" not in err
+    assert all(f"\n    {step.text}\n" not in unwrapped for step in later)
+    assert main(["prod.yaml", "admin", "checkpoint", "reset", "--all", "--yes", "--verbose"]) == ExitCode.RUNTIME_ERROR
+    verbose = capsys.readouterr().err
+    assert f"why: Stream dfr-cdc under account 111122223333 not found. ({KINESIS_ARN})" in " ".join(verbose.split())
+    assert all(f"\n    {step.text}\n" in verbose.replace(" \\\n      ", " ")
+               for step in rebuild_after_stream_replaced_commands())
     assert "`" not in flat
 
 

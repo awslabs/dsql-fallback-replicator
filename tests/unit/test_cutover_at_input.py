@@ -199,6 +199,11 @@ def _installed(root: Path, baseline: Optional[dict[str, Any]] = None) -> Path:
     return path
 
 
+# config set's item for the cut over time (its [code] is the record's since the 2026-12-18 redesign).
+ITEM = "  ! baseline  cutover_at"
+AHEAD = "is later than this"
+
+
 def _set(path: Path, *assignments: str, gate: Optional[Gate] = None, stream: Any = None) -> tuple[int, str]:
     out = io.StringIO()
     code = config_cmd.run_config("set", config_path=str(path), file=None, label=None, keys=[],
@@ -214,13 +219,14 @@ def test_config_set_refuses_a_number_as_the_example_shows(root: Path) -> None:
         _set(path, "baseline.cutover_at=20261209")
     error = refused.value
     assert error.exit_code == ExitCode.CONFIG_ERROR
+    # The 2026-12-18 redesign: line 1, then one next: with its tag; the why is the full rendering's.
     assert format_error(error) == (
         "error: baseline.cutover_at: 20261209 is a number, not a time\n"
-        "  why: a number counts seconds since 1970: 20261209 would be\n"
-        "       1970-08-23 12:06 UTC\n"
         "\n"
-        "  next: give a date and a time, e.g. 2026-12-03 04:59 UTC:\n"
+        "next: [host] give a date and a time, e.g. 2026-12-03 04:59 UTC:\n"
         f"    {FILL_IN}")
+    assert ("  why: a number counts seconds since 1970: 20261209 would be\n"
+            "       1970-08-23 12:06 UTC\n") in format_error(error, verbose=True)
     assert rendered_problems(format_error(error), strict_width=True) == []
     assert problems(error.commands) == []
     assert not (root / "config.d").exists()                              # nothing was written
@@ -260,7 +266,7 @@ def test_config_set_names_a_time_without_its_timezone_and_what_to_add(root: Path
     assert format_error(refused.value) == (
         f"error: baseline.cutover_at: {value} has no timezone\n"
         "\n"
-        "  next: add one, e.g. 2026-12-03 04:59 UTC:\n"
+        "next: [host] add one, e.g. 2026-12-03 04:59 UTC:\n"
         f"    {FILL_IN}")
     assert rendered_problems(format_error(refused.value), strict_width=True) == []
     assert not (root / "config.d").exists()
@@ -273,7 +279,7 @@ def test_config_set_takes_dfr_s_own_form_and_writes_iso(root: Path) -> None:
     assert "  baseline.cutover_at  (none) → 2026-12-03T04:59:00Z" in text
     written = yaml.safe_load((root / "config.d" / "90-local.yaml").read_text())
     assert written["baseline"]["cutover_at"] in ("2026-12-03T04:59:00Z", datetime(2026, 12, 3, 4, 59, tzinfo=UTC))
-    assert "[cutover_" not in text                       # a time in the past, the stream not known: no item
+    assert ITEM not in text                               # a time in the past, the stream not known: no item
 
 
 def test_config_set_gives_an_item_for_a_time_ahead_of_the_host_s_clock(root: Path) -> None:
@@ -288,14 +294,15 @@ def test_config_set_gives_an_item_for_a_time_ahead_of_the_host_s_clock(root: Pat
     rows = preview.splitlines()
     at = rows.index(f"  baseline.cutover_at  (none) → {ahead:%Y-%m-%dT%H:%M:%S}Z")
     assert rows[at + 1].startswith(f"  ! baseline  cutover_at {ahead:%Y-%m-%d %H:%M} UTC (in 2d ")
+    # No [code] on a default screen since the 2026-12-18 redesign (the record keeps it).
     assert " ".join(preview.split()).count(
-        "is later than this host's clock: run would skip what is written before it [cutover_ahead] → if it is "
+        "is later than this host's clock: run would skip what is written before it → if it is "
         f"not the time the clone was made, set that time: {FILL_IN}") == 1, preview
     assert rendered_problems(preview, strict_width=True) == []
     # With --yes no preview is printed: the written screen has the item under the changes.
     code, text = _set(path, "baseline.start=at-timestamp", word)
-    assert code == 0 and "[cutover_ahead]" in text, text
-    assert text.index("[cutover_ahead]") < text.index("to undo:") < text.index("next:")
+    assert code == 0 and AHEAD in text, text
+    assert text.index(AHEAD) < text.index("to undo:") < text.index("next:")
     assert rendered_problems(text, strict_width=True) == []
 
 
@@ -312,7 +319,7 @@ def test_config_set_gives_an_item_for_a_time_before_the_kinesis_stream(root: Pat
     assert code == 0 and len(asked) == 1
     assert " ".join(text.split()).count(
         "! baseline cutover_at 2025-11-20 03:00 UTC is before the Kinesis stream was created (2026-11-20 03:00 "
-        "UTC): no record holds the changes in between [cutover_before_stream]") == 1, text
+        "UTC): no record holds the changes in between") == 1, text
     assert rendered_problems(text, strict_width=True) == []
 
 
@@ -322,22 +329,22 @@ def test_config_set_judges_only_a_new_time_and_only_where_it_is_read(root: Path)
     path = _installed(root, {"mode": "snapshot"})
     code, text = _set(path, "baseline.start=at-timestamp", "baseline.cutover_at=2025-11-20 03:00 UTC",
                       stream=_no_aws)
-    assert code == 0 and "[cutover_" not in text
+    assert code == 0 and ITEM not in text
     shutil.rmtree(root / "config.d")
     # The trim horizon: cutover_at is not where run reads from.
     path = _installed(root)
     code, text = _set(path, "baseline.cutover_at=2025-11-20 03:00 UTC", stream=_no_aws)
-    assert code == 0 and "[cutover_" not in text
+    assert code == 0 and ITEM not in text
     # Another key changes, the time stays: nothing judged.
     shutil.rmtree(root / "config.d")
     path = _installed(root, {"start": "at-timestamp", "cutover_at": "2025-11-20T03:00:00Z"})
     code, text = _set(path, "concurrency.workers=8", stream=_no_aws)
-    assert code == 0 and "[cutover_" not in text
+    assert code == 0 and ITEM not in text
     # AWS does not answer (None): no item; the time is judged again by init and check.
     code, text = _set(path, "baseline.cutover_at=2025-11-21 03:00 UTC", stream=lambda cfg: None)
-    assert code == 0 and "[cutover_" not in text
+    assert code == 0 and ITEM not in text
     code, text = _set(path, "baseline.cutover_at=2025-11-22 03:00 UTC", stream=lambda cfg: created)
-    assert "[cutover_before_stream]" in text
+    assert "is before the Kinesis stream was created" in " ".join(text.split())
 
 
 def test_the_stream_read_is_bounded_and_never_raises(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -385,12 +392,13 @@ def _declared(cutover: datetime, **baseline: Any) -> Any:
 
 
 def test_init_gives_an_item_for_a_time_ahead_of_the_host_s_clock(init: Any) -> None:  # noqa: F811
+    # The item as --verbose and the record show it: its [code] and its later step under then:.
     code, text = init(Target(triggers=(), consumed=False), _declared(NOW + timedelta(hours=2)),
-                      forward_cdc_stopped=True)
+                      forward_cdc_stopped=True, verbose=True)
     assert code == 0, text                                 # a look: the exit codes stay
     flat = " ".join(text.split())
     assert text.splitlines()[1].startswith("init passed; dfr start would start run; 2 items need a look"), text
-    assert re.search(r"! baseline cutover_at (\d{4}-\d\d-\d\d )?\d\d:\d\d UTC \(in 1h \d+m\) is later than this host's clock: run "
+    assert re.search(r"! baseline cutover_at (\d{4}-\d\d-\d\d )?\d\d:\d\d UTC \(in (1h \d+m|2h)\) is later than this host's clock: run "
                      r"would skip what is written before it \[cutover_ahead\] → set the time the clone was made, "
                      r"then check again: "
                      # config set asks, so init is the next step's, under then: (output.steps).
@@ -399,19 +407,24 @@ def test_init_gives_an_item_for_a_time_ahead_of_the_host_s_clock(init: Any) -> N
     assert rendered_problems(text, strict_width=True) == []
     # Within the start margin: a clock that fast still reaches AWS, and run reads from 5m before it.
     code, text = init(Target(triggers=(), consumed=False), _declared(NOW + timedelta(minutes=4)),
-                      forward_cdc_stopped=True)
+                      forward_cdc_stopped=True, verbose=True)
     assert code == 0 and "[cutover_ahead]" not in text
     # --strict: it blocks, as the CDC stream's baseline item does.
     code, text = init(Target(triggers=(), consumed=False), _declared(NOW + timedelta(hours=2)),
-                      forward_cdc_stopped=True, strict=True)
+                      forward_cdc_stopped=True, strict=True, verbose=True)
     assert code == 1 and "✗ baseline" in text and "[cutover_ahead]" in text
+    # The default screen: the item's first step only, no [code] (the 2026-12-18 redesign).
+    code, text = init(Target(triggers=(), consumed=False), _declared(NOW + timedelta(hours=2)),
+                      forward_cdc_stopped=True)
+    assert code == 0 and "! baseline" in text and "[cutover_ahead]" not in text and "then:" not in text
+    assert rendered_problems(text, strict_width=True) == []
 
 
 def test_init_gives_one_item_for_a_time_before_the_kinesis_stream(init: Any) -> None:  # noqa: F811
     """The harness's Kinesis and CDC streams were created 10 days ago: a cut over 20 days ago is
     before both, and the Kinesis item says it (the CDC stream's would say less)."""
     code, text = init(Target(triggers=(), consumed=False), _declared(NOW - timedelta(days=20)),
-                      forward_cdc_stopped=True)
+                      forward_cdc_stopped=True, verbose=True)         # with its [code] and then: steps
     flat = " ".join(text.split())
     assert code == 0, text
     assert (f"! baseline cutover_at {NOW - timedelta(days=20):%Y-%m-%d %H:%M} UTC is before the Kinesis stream was "
@@ -424,7 +437,7 @@ def test_init_gives_one_item_for_a_time_before_the_kinesis_stream(init: Any) -> 
     assert rendered_problems(text, strict_width=True) == []
     # Not before the Kinesis stream (created with the CDC stream): neither item.
     code, text = init(Target(triggers=(), consumed=False), _declared(NOW - timedelta(days=10, seconds=-1)),
-                      forward_cdc_stopped=True)
+                      forward_cdc_stopped=True, verbose=True)
     assert "[cutover_before_stream]" not in text and "[cutover_ahead]" not in text
 
 
@@ -455,8 +468,15 @@ def test_check_shows_init_s_item_as_a_look(monkeypatch: pytest.MonkeyPatch, tmp_
     report = full(monkeypatch, cfg, CheckServices(tmp_path=tmp_path), FakeInit([*init_checks(), item], changes=[]))
     assert report.exit_code == 0
     text = render_text(report)
-    assert text.splitlines()[0] == "check: run would start; init's checks pass; 1 item needs a look", text
-    assert "[cutover_ahead]" in text and rendered_problems(text, strict_width=True) == []
+    # The 2026-12-18 redesign (G06): line 1 is the state, the look a row under it; --json keeps the verdict.
+    assert text.splitlines()[0] == "not yet: replication has not started", text
+    # The moment as rule 4 says it: its date too when it is not today's (3h on may pass midnight UTC).
+    row = text.splitlines()[1]
+    assert re.match(rf"  ! baseline: cutover_at (\d{{4}}-\d\d-\d\d )?{ahead.baseline.cutover_at:%H:%M} UTC \(in ",
+                    row), text
+    assert render_json(report)["verdict"] == "check: run would start; init's checks pass; 1 item needs a look"
+    assert "[cutover_ahead]" not in text and rendered_problems(text, strict_width=True) == []
+    assert "[cutover_ahead]" in render_text(report, verbose=True)          # --verbose's and the record's
     assert [i for i in render_json(report)["items"] if i.get("code") == "cutover_ahead"]
 
 

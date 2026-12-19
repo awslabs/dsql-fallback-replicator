@@ -41,13 +41,13 @@ from dsql_fallback_replicator.errors import ReplicatorError
 from dsql_fallback_replicator.runnable import BINARY, ENV_FILE, SCRIPT_END, STATE_DIR
 
 from .runnable_checks import problems, rendered_problems
-from .setup_harness import HOST, INSTANCE, KINESIS, SERVICE_CONFIG, Ran, bash_or_skip, clone_config, not_found
+from .setup_harness import HOST, KINESIS, SERVICE_CONFIG, Ran, bash_or_skip, clone_config, not_found
 from .test_no_clone import configuration
 from .test_setup_forms import ACCOUNT, RDS_HOST, STREAM as RECORDED_STREAM, cli_problems, deletes, flat, pastes, \
     record, streams_listed, tag_and_time
 from .test_setup_forms import run as run_script
 from .test_shellcheck import _shellcheck
-from .test_teardown import FROZEN, STREAM, Host, rehearsal_more, teardown
+from .test_teardown import FROZEN, STREAM, Host, _a_fresh_record, kept, rehearsal_next, teardown  # noqa: F401
 
 REHEARSAL = "/etc/dsql-fallback-replicator/rehearsal.yaml"
 OTHER_KINESIS = "arn:aws:kinesis:ap-northeast-2:111122223333:stream/rehearsal-cdc"
@@ -98,8 +98,10 @@ def test_a_rehearsal_s_host_part_as_root_never_stops_the_service(tmp_path: Path,
     assert code == 0, out + err
     assert systemctl_calls(host) == [] and host.active
     assert "run disabled" not in out and "run is off" not in out
-    assert f"  · the service's unit is not touched: it runs only\n    {SERVICE_CONFIG}\n" in out
-    assert rehearsal_more(out, REHEARSAL)
+    record_text = kept()
+    assert "run disabled" not in record_text and "run is off" not in record_text
+    assert f"  · the service's unit is not touched: it runs only\n    {SERVICE_CONFIG}\n" in record_text
+    assert out.startswith("done: the host part is taken down\n") and rehearsal_next(out), out
     # Its own children still ran, as dfr, with its own file: the reports, then the drop.
     drops = [argv for argv in host.calls if teardown_cmd.MODULE in argv and "drop" in argv]
     assert len(drops) == 1 and REHEARSAL in drops[0]
@@ -132,21 +134,32 @@ def test_the_preview_says_the_service_is_not_touched_and_what_is_kept(tmp_path: 
     host = no_rollback_host()
     code, out, _ = rehearsal_teardown(tmp_path, host, monkeypatch)
     assert code == 2 and host.calls[1:] == [] and systemctl_calls(host) == []     # the facts only
-    # The service first: a look, since nothing here stops this file's run.
-    assert out.split("\n")[2] == "  ! service  not touched: its unit runs only"
+    # Its title, line 1, no stop row (nothing here stops this file's run), then the look that says so.
+    assert out.splitlines()[:7] == [f"dfr 0.1.0 teardown: {REHEARSAL}",
+                                    "dry run: nothing changed (no terminal to ask in)",
+                                    "  drop    _dfr_meta on the clone",
+                                    "  drop    the DSQL canary",
+                                    "  stays   the clone app-rehearsal",
+                                    "  stays   the original app, the DSQL cluster",
+                                    ""], out
+    assert "  ! stop this file's run first, if it runs (Ctrl-C in its terminal)\n" in out
+    assert "stop and disable run" not in out and "  stop  " not in out
+    # The service's fact, where in AWS (qw11 of the 2026-12-09 CLI benchmark) and what is kept for
+    # it: the record's (G11-02's code_changes).
+    record_text = kept()
     assert (f"not touched: its unit runs only {SERVICE_CONFIG}; stop this file's run first, if it runs (Ctrl-C "
-            "in its terminal)") in flat(out)
-    assert "stop and disable run" not in out
-    # Where in AWS (qw11 of the 2026-12-09 CLI benchmark): the Kinesis stream's Region and account.
-    assert ("  in AWS, after:     the clone's security group\n"
-            "                     (ap-northeast-2, account 111122223333)\n") in out
+            "in its terminal)") in flat(record_text)
+    # G11-01: the security group only if the clone's script made one (it reuses one that fits).
+    assert ("in AWS, after: the clone's security group, if the clone script made one (ap-northeast-2, "
+            "account 111122223333)") in flat(record_text)
+    assert all(len(line) <= 76 for line in record_text.splitlines())
     assert ("kept: the CDC and Kinesis streams, the CDC role, the host's policies and the parameter group: "
-            f"{SERVICE_CONFIG} uses them too") in flat(out)
-    # Its confirmed commands are this file's own, as root, never dfr teardown.
+            f"{SERVICE_CONFIG} uses them too") in flat(record_text)
+    # Its confirmed command is this file's own, as root, never dfr teardown.
     # flat passes over the block's copy markers (they frame a block, R-A): its last command ends it.
     commands = flat(out).replace(" \\ ", " ")
     assert "dfr teardown" not in out
-    assert f"{OWN_TEARDOWN} --yes --delete-clone " in commands and commands.endswith(f"{OWN_TEARDOWN} --yes")
+    assert commands.endswith(f"{OWN_TEARDOWN} --yes") and "--delete-clone" not in out
     assert output.is_copy_marker(out.rstrip("\n").splitlines()[-1])
     assert teardown_cmd.read_record(tmp_path / "state") is None
     assert rendered_problems(out, strict_width=True, tolerate=()) == []
@@ -173,7 +186,8 @@ def test_a_resync_in_a_unit_refuses_another_file_s_host_part(tmp_path: Path, mon
                                 resync_unit="dfr-resync-x.service", resync_tables=("app.t1",)), ordered=False)
     code, out, _ = rehearsal_teardown(tmp_path, host, monkeypatch, yes=True)
     assert code == 1 and systemctl_calls(host) == []
-    assert "teardown refused: a resync is running" in out and "in dfr-resync-x.service" in flat(out)
+    assert out.startswith("refused: a resync is running\n") and "in dfr-resync-x.service" in flat(out)
+    assert f"{OWN_TEARDOWN}" in flat(out).replace(" \\ ", " ")
     assert "dfr teardown" not in out and teardown_cmd.read_record(tmp_path / "state") is None
 
 
@@ -272,8 +286,10 @@ def test_the_aws_part_of_a_shared_record_reads_and_plans_only_its_clone(tmp_path
     ran = run_script(script, tmp_path, REHEARSAL_ACCOUNT)
     assert ran.code == 2, ran.out + ran.err
     assert deletes(ran) == [] and shared_calls(ran) == []
-    assert f"  clone            {REHEARSAL_CLONE}, with a final snapshot" in ran.out
-    assert f"  security group   dfr-fallback-db-{REHEARSAL_CLONE}, once no database uses it\n" in ran.out
+    assert f"  clone            {REHEARSAL_CLONE} (deletion protection off first)\n" in ran.out
+    assert f"  final snapshot   {REHEARSAL_CLONE}-dfr-final-" in ran.out
+    # The clone goes before it, so its group goes without a condition (G11-05).
+    assert f"  security group   dfr-fallback-db-{REHEARSAL_CLONE}\n" in ran.out
     assert "  Kinesis stream " not in ran.out and "  CDC role " not in ran.out and "  CDC stream " not in ran.out
     assert ("kept: the CDC and Kinesis streams, the CDC role, the host's policies and the parameter group: "
             f"{SERVICE_CONFIG} uses them too") in flat(ran.out)
@@ -293,7 +309,10 @@ def test_the_aws_part_of_a_shared_record_deletes_only_the_clone_and_its_group(tm
     assert [c.split()[1] for c in changed] == ["modify-db-cluster", "delete-db-instance", "delete-db-cluster",
                                                "delete-security-group"]
     assert "--group-id sg-0reh1234" in changed[-1]
-    assert "teardown done: 3 deleted" in flat(ran.out)
+    # The clone and its security group (the final snapshot is kept: no delete of its own).
+    assert "\nthis run: 2 of 2 deleted (3 calls)\n\ndone: the fallback is taken down\n" in ran.out
+    assert ran.out.endswith(f"  left  final snapshot {REHEARSAL_CLONE}-dfr-final-{changed[2].split('-dfr-final-')[1][:8]}"
+                            " (billed)\n")
     pastes(ran)
     assert cli_problems(ran.calls) == []
 
@@ -302,7 +321,9 @@ def test_a_shared_record_that_keeps_the_clone_deletes_only_its_group(tmp_path: P
     ran = run_script(shared_script(), tmp_path, REHEARSAL_ACCOUNT, env={"TEARDOWN": "yes"})
     assert ran.code == 0, ran.out + ran.err
     assert shared_calls(ran) == [] and [c.split()[1] for c in deletes(ran)] == ["delete-security-group"]
-    assert f"stays (not touched): the clone {REHEARSAL_CLONE}" in flat(ran.out)
+    assert (f"  stays            the clone {REHEARSAL_CLONE}\n"                # a row of its own (conventions §2)
+            "  stays            the original app, the DSQL cluster\n") in ran.out
+    assert ran.out.endswith(f"  left  the clone {REHEARSAL_CLONE} (running, deletion protection on)\n")
     pastes(ran)
 
 
@@ -321,10 +342,10 @@ def test_a_shared_record_before_the_clone_has_nothing_of_its_own(tmp_path: Path)
     assert ran.code == 0, ran.out + ran.err
     assert shared_calls(ran) == [] and deletes(ran) == []
     # The clone first: the plan reads it before its group (its creation time too, rank 1 B).
-    assert (f"  · not there: the clone {REHEARSAL_CLONE}, the security group\n"
-            f"    dfr-fallback-db-{REHEARSAL_CLONE}\n") in ran.out
-    assert "  · kept: the CDC and Kinesis streams" in ran.out
-    assert "teardown done: nothing of this deployment is left to delete" in flat(ran.out)
+    assert (f"\nnot there: the clone {REHEARSAL_CLONE}, the security group\n"
+            f"  dfr-fallback-db-{REHEARSAL_CLONE}\n") in ran.out
+    assert "\nkept: the CDC and Kinesis streams" in ran.out
+    assert ran.out.endswith("\n\nnothing to do: nothing of this fallback is left in AWS\n")
     pastes(ran)
 
 
@@ -406,28 +427,28 @@ def kinesis_at(at: str) -> str:
     return f"*CreationTimestamp*) echo '{at}';;"
 
 
-VERDICT = ("teardown not done: another preparation uses these names; this script, from the host part's record "
-           "(2026-12-04 09:12 UTC), deletes nothing (getting started, Taking the fallback down)")
+# Line 1 of the refusal (G11: it stops every delete before the question, in the section 6 form).
+VERDICT = "refused: another preparation uses these names"
 # A time it cannot read: said as found, not as proven (batch C's review, C-UX-5).
 UNREAD = "(no creation time it can read)"
 MAY_VERDICT = VERDICT.replace("another preparation uses", "another preparation may use")
 
 
 def refused_newer(ran: Ran, *names: str, may: bool = False) -> None:
-    """Exit 1 with nothing deleted, nothing asked: the step that lists ``names`` under kept, then
-    the verdict, its last line, and no run line (running it again refuses again). ``may``: one of
-    them has a time it cannot read, so neither line says another preparation made them."""
+    """Exit 1 with nothing deleted, nothing asked: line 1, then the row that lists ``names`` under
+    kept, the last lines, and no run line (running it again refuses again: no next:). ``may``:
+    one of them has a time it cannot read, so neither line says another preparation made them."""
     assert ran.code == 1, ran.out + ran.err
     assert deletes(ran) == [], ran.calls
-    assert "Type teardown" not in ran.err and "would delete:" not in ran.out
-    text = flat(ran.err)
+    assert "Type teardown" not in ran.out + ran.err and "would delete" not in ran.out
     why = ("not known to be older than this host part, so maybe another preparation's" if may else
            "made after this host part, so another preparation's")
-    assert text.startswith(f"! kept: {', '.join(names)}: {why} "), text
-    assert text.endswith(MAY_VERDICT if may else VERDICT), text
+    # One blank line after the first lines, then line 1 and its row (section 6); nothing after it.
+    _, line, rows = ran.out.partition(f"\n\n{MAY_VERDICT if may else VERDICT}\n")
+    assert line, ran.out
+    assert rows.startswith("  ! kept: ") and flat(rows) == f"! kept: {', '.join(names)}: {why}", rows
+    assert ran.err == "" and "\n\n\n" not in ran.out
     assert "./dfr-run" not in ran.out + ran.err and "next:" not in ran.out + ran.err
-    # Its sections apart (R-B): the first line, the step, the verdict.
-    assert ran.out.endswith("\n\n") and "\n\nteardown not done: " in ran.err and "\n\n\n" not in ran.out + ran.err
     pastes(ran)
     assert cli_problems(ran.calls) == []
 
@@ -437,11 +458,8 @@ def test_a_kinesis_stream_made_after_the_host_part_stops_every_delete(tmp_path: 
     ran = run_script(setup_forms.render_teardown(clone_config(), SERVICE_CONFIG, record=record(delete_clone=True)),
                      tmp_path, [kinesis_at(v2(AFTER)), *ACCOUNT], env=env)
     refused_newer(ran, f"the Kinesis stream dfr-cdc {created(AFTER)}")
-    assert ran.err == (f"  ! kept: the Kinesis stream dfr-cdc {created(AFTER)}: made\n"
-                       "    after this host part, so another preparation's\n\n"
-                       "teardown not done: another preparation uses these names; this script, from\n"
-                       "the host part's record (2026-12-04 09:12 UTC), deletes nothing\n"
-                       "(getting started, Taking the fallback down)\n")
+    assert ran.out.endswith(f"\n\n{VERDICT}\n  ! kept: the Kinesis stream dfr-cdc {created(AFTER)}: made\n"
+                            "    after this host part, so another preparation's\n")
 
 
 def test_in_a_terminal_it_asks_nothing(tmp_path: Path) -> None:
@@ -588,12 +606,12 @@ def test_a_clone_made_since_the_plan_is_kept_alone(tmp_path: Path, second: str) 
     cannot read then is kept the same way, said as found (batch C's review, C-UX-5)."""
     from .test_clone_teardown_guards import clone_calls, then
 
-    later = then(f"printf '{second}\\tapp\\n'")
+    later = then(f"printf '{second}\\tavailable\\tTrue\\tapp\\n'")
     ran = run_script(setup_forms.render_teardown(clone_config(), SERVICE_CONFIG, record=record(delete_clone=True)),
                      tmp_path, [later, *ACCOUNT], env={"TEARDOWN": "yes"})
     assert ran.code == 0, ran.out + ran.err
-    assert "clone app-fallback, with a final snapshot (deletion protection off first)" in flat(ran.out)
-    assert clone_calls(ran) == [] and not [c for c in ran.calls if "snapshot" in c or "DeletionProtection" in c]
+    assert "  clone            app-fallback (deletion protection off first)\n" in ran.out
+    assert clone_calls(ran) == [] and not [c for c in ran.calls if "snapshot" in c or "modify-db" in c]
     why = ("it was made after this host part: another preparation's" if second != "None" else
            "its creation time cannot be read: maybe another preparation's")
     assert f"· the clone app-fallback is kept: {why} " in flat(ran.out)
@@ -601,8 +619,9 @@ def test_a_clone_made_since_the_plan_is_kept_alone(tmp_path: Path, second: str) 
         assert ("  · the clone app-fallback is kept: it was made after this host part:\n"
                 "    another preparation's\n") in ran.out
     assert "kinesis delete-stream --stream-name dfr-cdc --region ap-northeast-2" in ran.calls
-    assert flat(ran.out).endswith("1 kept (above); stays (not touched): the clone app-fallback, the original app, "
-                                  f"the DSQL cluster, the host {INSTANCE}, ~/dfr-setup (getting started, Taking the fallback down)")
+    # Left to you as it is (G11-09), nothing about its protection.
+    assert re.search(r"\nthis run: \d+ of \d+ deleted \(\d+ calls\), 1 kept; never there: ", ran.out), ran.out
+    assert ran.out.endswith("\n\ndone: the fallback is taken down\n  left  the clone app-fallback (running)\n")
     assert "no-deletion-protection" not in ran.out + ran.err
     pastes(ran)
 

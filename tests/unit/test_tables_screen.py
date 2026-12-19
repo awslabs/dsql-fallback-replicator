@@ -74,18 +74,15 @@ def mapping_cfg(*, exclude_tables: tuple[str, ...] = (), include_schemas: tuple[
 def test_the_default_lists_only_the_tables_that_need_a_look(monkeypatch: pytest.MonkeyPatch) -> None:
     text = show(monkeypatch, EVERY)
     assert rendered_problems(text, strict_width=True, tolerate=()) == []
-    # Each command of a remedy that asks (a SQL session, a question) is the last line of its block, so
-    # the next one goes under then: [host]: (the asking-last rule, after R-A of the 2026-12-08 batch).
+    # The 2026-12-18 redesign's rows: no [code] and no then: (decision 1): each remedy's first
+    # command, the next screens give the steps after it.
     assert text.splitlines() == [
         "tables: 4 of 8 need a look; DSQL catalog cached 05:00 UTC (0s ago)",
         "  1 ok · 3 with warnings · 1 infeasible · 2 excluded (1 at init) · 1 new",
         "  ✗ app.bad    cannot be replicated: target table app.bad has no primary key",
-        "               [infeasible]",
         "               → to replicate it, fix the target table, then refresh",
         "                 the mapping:",
         "    dfr shell target --write",
-        "               then: [host] read both catalogs again:",
-        "    dfr admin mapping refresh",
         "               → or leave it out on purpose:",
         "    dfr config set mapping.exclude_tables+=app.bad",
         "  ! app.codes  primary key column code (utf8mb4_0900_ai_ci) compares values",
@@ -95,31 +92,25 @@ def test_the_default_lists_only_the_tables_that_need_a_look(monkeypatch: pytest.
         "               → change the target's key to compare as DSQL's does, then",
         "                 refresh the mapping:",
         "    dfr shell target --write",
-        "               then: [host] read both catalogs again:",
-        "    dfr admin mapping refresh",
         "  ! app.new    a new DSQL table the target does not have (app.new): a",
-        "               rollback loses its rows [unmapped_new]",
+        "               rollback loses its rows",
         "               → to keep its rows, create it on the target, then map and",
         "                 copy it:",
         "    dfr shell target --write",
-        "               then: [host] read both catalogs again:",
-        "    dfr admin mapping refresh",
-        "               then: [host] load it from DSQL:",
-        "    dfr admin resync --tables app.new",
         "               → or leave it out on purpose:",
         "    dfr config set mapping.exclude_tables+=app.new",
         "  ! app.users  nickname: a DSQL column the target does not have; a rollback",
-        "               loses its values [columns_not_replicated]",
+        "               loses its values",
         "               → to keep its values, add it on the target, then map and",
         "                 copy the table:",
         "    dfr shell target --write",
-        "               then: [host] read both catalogs again:",
-        "    dfr admin mapping refresh",
-        "               then: [host] load it from DSQL:",
-        "    dfr admin resync --tables app.users",
         "               → or leave it out on purpose:",
         "    dfr config set mapping.exclude_columns.app.users+=nickname",
-        "More: dfr status --tables --verbose (8 tables)"]
+        # The list is cut: the way to every table is the screen's one next:, no dim More: line
+        # (the 2026-12-18 redesign, conventions §3).
+        "",
+        "next: [host] see every table:",
+        "    dfr status --tables --verbose"]
 
 
 def test_tables_left_out_on_purpose_and_harmless_warnings_need_no_look(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -135,7 +126,9 @@ def test_with_nothing_to_look_at_it_is_the_summary_and_the_way_to_see_every_tabl
     assert show(monkeypatch, quiet).splitlines() == [
         "tables: none needs a look; DSQL catalog cached 05:00 UTC (0s ago)",
         "  1 ok · 0 with warnings · 0 infeasible · 1 excluded · 0 new",
-        "More: dfr status --tables --verbose (2 tables)"]
+        "",
+        "next: [host] see every table:",
+        "    dfr status --tables --verbose"]
 
 
 def test_the_catalog_time_has_its_date_on_another_day_and_the_counts_wrap_between_two(

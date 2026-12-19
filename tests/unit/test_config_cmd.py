@@ -40,7 +40,18 @@ CLONE_HEADER = ("# dsql-fallback-replicator: written by dfr setup clone on 2026-
                 "Manager.\n# The tool rewrites this file whole: do not edit it. To change a value: dfr config set "
                 "KEY=VALUE;\n# dfr config KEY shows which file sets it.\n")
 TITLE = f"dfr 0.1.0 config: {ETC}/config.yaml\n"                 # one line (V2-09)
-MORE = "More: dfr config --verbose (every value and where it comes from)\n"
+# The view's one next: when nothing needs a look (G03-config-ok): bare dfr for the service's
+# configuration. No More line since the 2026-12-18 redesign: --verbose and the record hold the values.
+LEFT = "\nnext: [host] see what is left to do:\n    dfr\n"
+
+
+def _left(path: Path) -> str:
+    """The view's next: for a file other than the service's (a test's): bare dfr for that file,
+    as the screen names it (``_screen``'s directory)."""
+    from dsql_fallback_replicator.cli.output import next_block
+    from dsql_fallback_replicator.host_state import alone
+
+    return _screen("\n" + "\n".join(next_block("see what is left to do", alone(str(path)))) + "\n", path.parent)
 # The copy markers around a block of 2 or more command lines at indent 4 (R-A of the 2026-12-08
 # output batch), each with its newline.
 TO = copy_marker(None, indent=2) + "\n"
@@ -133,14 +144,49 @@ def _commands_run(text: str) -> None:
 
 # --------------------------------------------------------------------------- dfr config: the report
 
-def test_the_default_screen_is_the_verdict_and_the_more_line(tmp_path: Path) -> None:
-    code, text = _view(_installed(tmp_path, clone=True))
+def test_the_default_screen_is_the_verdict_and_the_next_step(tmp_path: Path) -> None:
+    """G03-config-ok: line 1 names the files only (who wrote each, and when, are the record's), then
+    bare dfr's next: (the guide's P3-3: what is left to do); no More line."""
+    path = _installed(tmp_path, clone=True)
+    code, text = _view(path)
     assert code == 0
-    assert _screen(text, tmp_path) == (
-        TITLE +
-        "config OK: config.yaml and 1 drop-in (config.d/50-clone.yaml, written by dfr\n"
-        "setup clone on 2026-12-01 05:02 UTC)\n" + MORE)
+    assert _screen(text, tmp_path) == TITLE + "config OK: config.yaml and 1 drop-in (50-clone.yaml)\n" + _left(path)
+    assert "More:" not in text and "written by" not in text
     _commands_run(text)
+    # The JSON's verdict keeps its words (--json unchanged).
+    document = json.loads(_view(path, "--json")[1])
+    assert document["verdict"] == ("config OK: config.yaml and 1 drop-in (config.d/50-clone.yaml, written by dfr "
+                                   "setup clone on 2026-12-01 05:02 UTC)")
+
+
+def test_line_1_never_wraps_the_drop_ins_are_counted_past_76(tmp_path: Path) -> None:
+    path = _installed(tmp_path, clone=True)
+    for name in ("20-a-rather-long-name-of-the-operator.yaml", "30-another-long-name-for-tuning.yaml"):
+        (tmp_path / "config.d" / name).write_text("concurrency: {}\n")
+        (tmp_path / "config.d" / name).chmod(0o640)
+    code, text = _view(path)
+    assert code == 0
+    assert _screen(text, tmp_path).splitlines()[1] == "config OK: config.yaml and 3 drop-ins"
+
+
+def test_the_record_keeps_every_value_the_screen_leaves_out(tmp_path: Path) -> None:
+    """Canonical 3: dfr config is no view the record leaves out: it keeps what --verbose prints, the
+    items, the facts and every value with its file and line, then the screen's next:."""
+    path = _installed(tmp_path, clone=True)
+    out = io.StringIO()
+    kept: list[str] = []
+    tee = activity.Tee(out, kept)
+    code = config_cmd.run_config("view", config_path=str(path), file=None, label=None, keys=[], assignments=[],
+                                 changed=False, as_json=False, by=None, environ={}, out=tee, err=io.StringIO(),
+                                 stdin=io.StringIO(""))
+    assert code == 0
+    record = _screen("".join(kept), tmp_path)
+    assert _screen(out.getvalue(), tmp_path) == TITLE + "config OK: config.yaml and 1 drop-in (50-clone.yaml)\n" + \
+        _left(path)
+    assert "  files   config.yaml · config.d/50-clone.yaml (written by dfr setup clone\n" in record
+    assert "values (each with the file and line that set it):\n" in record
+    assert "  mapping.on_infeasible = fail   (default)\n" in record
+    assert record.endswith(_left(path))
 
 
 def test_the_service_s_configuration_has_no_title_by_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -149,7 +195,11 @@ def test_the_service_s_configuration_has_no_title_by_default(tmp_path: Path, mon
 
     path = _installed(tmp_path)
     monkeypatch.setattr(report, "HOST_CONFIG", str(path))
-    assert _view(path)[1] == "config OK: config.yaml (no drop-ins)\n" + MORE
+    from dsql_fallback_replicator import host_state
+
+    monkeypatch.setattr(host_state, "HOST_CONFIG", str(path))
+    # G03-config-ok, word for word.
+    assert _view(path)[1] == "config OK: config.yaml (no drop-ins)\n" + LEFT
 
 
 def test_verbose_shows_the_items_the_facts_and_every_value_with_its_origin(tmp_path: Path) -> None:
@@ -158,8 +208,7 @@ def test_verbose_shows_the_items_the_facts_and_every_value_with_its_origin(tmp_p
     screen = _screen(text, tmp_path)
     assert screen.startswith(
         TITLE +
-        "config OK: config.yaml and 1 drop-in (config.d/50-clone.yaml, written by dfr\n"
-        "setup clone on 2026-12-01 05:02 UTC)\n"
+        "config OK: config.yaml and 1 drop-in (50-clone.yaml)\n"
         "  · clone   target.host (config.yaml:7) is the clone's value from\n"
         "            config.d/50-clone.yaml:5\n"
         "  ✓ values  every value passes the checks run makes when it starts\n"
@@ -179,6 +228,7 @@ def test_verbose_shows_the_items_the_facts_and_every_value_with_its_origin(tmp_p
     assert (f"  target.host = {CLONE_HOST}\n"
             "      (config.d/50-clone.yaml:5, over config.yaml:7)\n") in screen
     assert "  mapping.on_infeasible = fail   (default)\n" in screen and "More:" not in screen
+    assert screen.endswith(_left(path := tmp_path / "config.yaml"))     # the one next:, after the values
     assert all(len(line) <= 76 for line in screen.splitlines()), screen
 
 
@@ -188,17 +238,24 @@ def test_a_key_90_local_replaces_needs_a_look_with_the_command_that_takes_it_out
     assert _set(path, "mapping.exclude_tables-=app.audit")[0] == 0
     code, text = _view(path)
     assert code == 0
+    # One row for the look, its command as the one next: (conventions §2: the rows carry none).
     assert _screen(text, tmp_path) == (
         TITLE +
         "config OK: 1 item needs a look\n"
-        "  ! mapping.exclude_tables\n"
-        "                    config.yaml:13 sets [app.audit, app.tmp];\n"
-        "                    config.d/90-local.yaml:5 sets [app.tmp] and comes later\n"
-        "                    [config_replaced]\n"                       # alone, not with a word (V2-06)
-        "                    → to let config.yaml's list apply again, take it out\n"   # → is 2 cells
-        "                      of 90-local.yaml:\n"
-        "    dfr config set mapping.exclude_tables=\n" + MORE)
+        "  ! mapping.exclude_tables: config.d/90-local.yaml:5 replaces config.yaml:13\n"
+        "\n"
+        "next: [host] take mapping.exclude_tables out of 90-local.yaml:\n"
+        "    dfr config set mapping.exclude_tables=\n")
     _commands_run(text)
+    # --verbose (and the record) keep the item whole, its code and its remedy (V2-06).
+    verbose = _screen(_view(path, "--verbose")[1], tmp_path)
+    assert ("  ! mapping.exclude_tables\n"
+            "                    config.yaml:13 sets [app.audit, app.tmp];\n"
+            "                    config.d/90-local.yaml:5 sets [app.tmp] and comes later\n"
+            "                    [config_replaced]\n"                       # alone, not with a word (V2-06)
+            "                    → to let config.yaml's list apply again, take it out\n"   # → is 2 cells
+            "                      of 90-local.yaml:\n"
+            "    dfr config set mapping.exclude_tables=\n") in verbose
     document = json.loads(_view(path, "--json")[1])
     [item] = [i for i in document["items"] if i["mark"] == "warn"]
     assert item["code"] == "config_replaced"
@@ -222,23 +279,27 @@ def test_an_operator_drop_in_or_an_env_file_variable_that_replaces_a_key_names_i
     env.chmod(0o600)
     code, text = _view(path, environ={"DFR_ENV_FILE": str(env)})
     assert code == 0
+    # A row each, one line (shorter when the whole would wrap); the first look's edit is the one
+    # next: (conventions §2: next: clears the first).
     assert _screen(text, tmp_path) == (
         TITLE +
         "config OK: 2 items need a look\n"
-        "  ! target.port     config.yaml:10 sets 5432; config.d/20-mine.yaml:2 sets\n"
-        "                    5433 and comes later [config_replaced]\n"
-        "                    → 20-mine.yaml sets it, so an edit of config.yaml does\n"
-        "                      nothing here:\n"
-        f"    sudoedit {ETC}/config.d/20-mine.yaml\n"
-        "  ! concurrency.workers\n"
-        "                    config.yaml:14 sets 4; DFR__CONCURRENCY__WORKERS (env\n"
-        "                    file) sets 8 and comes later [config_replaced]\n"
-        "                    → the variable DFR__CONCURRENCY__WORKERS in\n"
-        f"                      {ETC}/env (line 1) replaces\n"
-        "                      it; take that line out to let config.yaml's\n"
-        "                      value apply:\n"                           # no word alone (V2-03)
-        f"    sudoedit {ETC}/env\n" + MORE)
+        "  ! target.port: config.d/20-mine.yaml:2 replaces config.yaml:10\n"
+        "  ! concurrency.workers: DFR__CONCURRENCY__WORKERS (env file) replaces it\n"
+        "\n"
+        "next: [host] change it in 20-mine.yaml:\n"
+        f"    sudoedit {ETC}/config.d/20-mine.yaml\n")
     _commands_run(text)
+    # --verbose has each look whole, with its own edit.
+    verbose = _screen(_view(path, "--verbose", environ={"DFR_ENV_FILE": str(env)})[1], tmp_path)
+    assert ("  ! concurrency.workers\n"
+            "                    config.yaml:14 sets 4; DFR__CONCURRENCY__WORKERS (env\n"
+            "                    file) sets 8 and comes later [config_replaced]\n"
+            "                    → the variable DFR__CONCURRENCY__WORKERS in\n"
+            f"                      {ETC}/env (line 1) replaces\n"
+            "                      it; take that line out to let config.yaml's\n"
+            "                      value apply:\n"                           # no word alone (V2-03)
+            f"    sudoedit {ETC}/env\n") in verbose
 
 
 def test_a_candidate_on_standard_input_is_checked_with_the_installed_drop_ins(tmp_path: Path) -> None:
@@ -249,17 +310,16 @@ def test_a_candidate_on_standard_input_is_checked_with_the_installed_drop_ins(tm
     candidate.write_text(path.read_text())
     code, text = _view(path, file="-", label=str(candidate), stdin=path.read_text())
     assert code == 0
+    # Line 1 never wraps: the candidate by its name under the title that names it whole.
     assert _screen(text, tmp_path) == (
         f"dfr 0.1.0 config: {ETC}/home/config.yaml\n"
-        f"config OK: {ETC}/home/config.yaml and 1 drop-in\n"
-        "(config.d/50-clone.yaml, written by dfr setup clone on\n"
-        "2026-12-01 05:02 UTC) installed\n"
+        "config OK: config.yaml and 1 drop-in (50-clone.yaml) installed\n"
         "\n"
-        "next: install it:\n"
+        "next: [host] install it:\n"
         + _from(3) +
         "    sudo install -b -m 0640 -o root -g dfr \\\n"
         f"      {ETC}/home/config.yaml \\\n"
-        f"      {ETC}/config.yaml\n" + TO + MORE)
+        f"      {ETC}/config.yaml\n" + TO)
     _commands_run(text)
 
 
@@ -275,16 +335,17 @@ def test_a_candidate_before_the_first_install(tmp_path: Path) -> None:
         "dfr 0.1.0 config: /home/ssm-user/config.yaml\n"
         "config OK: /home/ssm-user/config.yaml (no drop-in installed yet)\n"
         "\n"
-        "next: install it:\n"
+        "next: [host] install it:\n"
         + _from(2) +
         "    sudo install -b -m 0640 -o root -g dfr /home/ssm-user/config.yaml \\\n"
-        f"      {ETC}/config.yaml\n" + TO + MORE)
+        f"      {ETC}/config.yaml\n" + TO)
     _commands_run(screen)
     # Without the wrapper the file is read directly, and named by its absolute path.
     candidate.write_text(text)
     direct = _view(service, file=str(candidate))
     assert direct == _view(service, file="-", label=str(candidate), stdin=text)
-    assert f"config OK: {candidate} (no drop-in installed yet)" in " ".join(direct[1].split())
+    # Its path whole on the title; line 1, which never wraps, names it short when the path is long.
+    assert direct[1].startswith(f"dfr 0.1.0 config: {candidate}\nconfig OK: config.yaml (no drop-in installed yet)\n")
     # A label that is the installed file itself: nothing to install.
     installed = _installed(tmp_path)
     assert "next:" not in _view(installed, file="-", label=str(installed), stdin=text)[1]
@@ -308,17 +369,16 @@ def test_an_invalid_configuration_exits_2_and_names_each_problem_with_its_file(t
         "config invalid: 2 problems; run would not start with it\n"
         "  ✗ mapping.exclude_tabels\n"
         "                    unknown key; did you mean mapping.exclude_tables?\n"
-        "                    (config.d/90-local.yaml:6) [config_invalid]\n"
+        "                    (config.d/90-local.yaml:6)\n"                 # no [code] (decision 1)
         # One remedy for both: printed once, under the last (the 2026-12-07 output review, NS6).
         "  ✗ baseline.cutover_at\n"
         "                    2026-11-01T09:00:00 has no timezone: add one, e.g.\n"
         "                    2026-12-03 04:59 UTC (config.d/90-local.yaml:4)\n"
-        "                    [config_invalid]\n"
         "                    → take it out of config.d/90-local.yaml (the tool\n"
         "                      cannot write to a configuration that does not load):\n"
         f"    sudoedit {ETC}/config.d/90-local.yaml\n"
         "\n"
-        "next: every setting, explained:\n"
+        "next: [host] every setting, explained:\n"
         "    dfr configure --example\n")
     _commands_run(text)
     # A key asked for of an invalid configuration: the same report (there is no value to show).
@@ -342,11 +402,11 @@ def test_a_problem_in_config_yaml_or_in_a_candidate_names_the_edit_that_fixes_it
     assert _screen(text, tmp_path).endswith(
         "  ✗ concurrency.workers\n"
         "                    Input should be greater than or equal to\n"
-        "                    1 (config.yaml:13) [config_invalid]\n"          # no word alone (V2-03)
+        "                    1 (config.yaml:13)\n"
         "                    → change it in config.yaml:\n"
         f"    sudoedit {ETC}/config.yaml\n"
         "\n"
-        "next: every setting, explained:\n"
+        "next: [host] every setting, explained:\n"
         "    dfr configure --example\n")
     _commands_run(text)
     candidate = tmp_path / "home" / "config.yaml"
@@ -417,7 +477,12 @@ def test_a_secret_arn_without_its_suffix_needs_a_look(tmp_path: Path) -> None:
     path = _installed(tmp_path, {"target": {"credentials": {"secret_arn": short}}})
     code, text = _view(path)
     assert code == 0 and "config OK: 1 item needs a look" in text
-    assert "  ! target.credentials.secret_arn\n" in text and "[config_warning]" in text
+    # The row is the warning's first clause; no command clears it, so next: is bare dfr's.
+    assert _screen(text, tmp_path) == (TITLE + "config OK: 1 item needs a look\n"
+                                       "  ! target.credentials.secret_arn has no -XXXXXX suffix\n" + _left(path))
+    verbose = _view(path, "--verbose")[1]
+    assert "  ! target.credentials.secret_arn\n" in verbose and "[config_warning]" in verbose
+    assert "partial" in " ".join(verbose.split())
 
 
 # --------------------------------------------------------------------------- dfr config KEY, --changed
@@ -487,7 +552,7 @@ def test_a_change_typed_without_set_is_refused_with_the_set_that_makes_it(words:
     assert refused.value.what.startswith("dfr config only shows values: ") and "is a change" in refused.value.what
     assert refused.value.exit_code == ExitCode.CONFIG_ERROR
     assert [c.text for c in refused.value.commands] == [command]
-    assert refused.value.action == "to make it (it shows the change, then asks)"
+    assert refused.value.action == "to make it"            # no reassurance in next: (conventions §3)
     assert problems(refused.value.commands) == []
 
 
@@ -538,7 +603,7 @@ def test_in_a_terminal_set_shows_the_change_asks_then_writes(tmp_path: Path, mon
         "  baseline.mode           declared (default) → snapshot\n"
         "  mapping.exclude_tables  [] (default) → [app.audit]\n"
         "\n"                                                  # before the question (V2-04)
-        "Type yes to write it: ")
+        "Type yes to write it (Enter cancels): ")              # the one question form (conventions §4)
     assert text == (
         "changed in config.d/90-local.yaml (a new file):\n"
         "  baseline.mode           declared (default) → snapshot\n"
@@ -546,10 +611,9 @@ def test_in_a_terminal_set_shows_the_change_asks_then_writes(tmp_path: Path, mon
         "to undo:\n"
         "    dfr config set mapping.exclude_tables-=app.audit baseline.mode=\n"
         "\n"
-        "next: apply it: this checks the change, then restarts replication with it\n"
-        "(it shows what it changes, then asks):\n"
+        "next: [host] restart replication to apply it:\n"
         "    dfr start\n")
-    _commands_run(screen.getvalue() + text)
+    _commands_run(screen.getvalue().replace("(Enter cancels): ", "(Enter cancels): yes\n") + text)
     written = yaml.safe_load((tmp_path / "config.d" / "90-local.yaml").read_text())
     assert written == {"baseline": {"mode": "snapshot"}, "mapping": {"exclude_tables": ["app.audit"]}}
     # The undo, run as printed, puts the values in effect back.
@@ -563,10 +627,23 @@ def test_enter_at_the_question_writes_nothing_and_exits_0(tmp_path: Path) -> Non
     screen = Terminal()
     code, text = _set(path, "observability.log_level=DEBUG", gate=Gate("ask", Terminal("\n"), screen))
     assert code == 0 and text == ""
-    assert screen.getvalue().endswith("Type yes to write it: nothing changed: yes was not typed\n")
+    assert screen.getvalue().endswith("Type yes to write it (Enter cancels): cancelled: nothing changed (got an "
+                                      "empty line, not yes)\n")
     assert not (tmp_path / "config.d").exists()
     code, _ = _set(path, "observability.log_level=DEBUG", gate=Gate("ask", Terminal("y\n"), Terminal()))
     assert code == 0 and not (tmp_path / "config.d").exists()
+
+
+def test_a_cancel_of_the_service_s_change_offers_it_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The conventions' cancel (canonical 5's form): the command typed, to run it again."""
+    path = _installed(tmp_path)
+    monkeypatch.setattr(config_cmd, "HOST_CONFIG", str(path))
+    screen = Terminal()
+    code, text = _set(path, "observability.log_level=DEBUG", gate=Gate("ask", Terminal("\n"), screen))
+    assert code == 0 and text == "" and not (tmp_path / "config.d").exists()
+    assert screen.getvalue().endswith("cancelled: nothing changed (got an empty line, not yes)\n\n"
+                                      "next: [host] to go ahead after all, run it again:\n"
+                                      "    dfr config set observability.log_level=DEBUG\n")
 
 
 def test_without_a_terminal_and_without_yes_it_previews_and_exits_2(tmp_path: Path) -> None:
@@ -577,10 +654,11 @@ def test_without_a_terminal_and_without_yes_it_previews_and_exits_2(tmp_path: Pa
     assert code == ExitCode.CONFIG_ERROR and text == ""
     assert _screen(screen.getvalue(), tmp_path) == (
         f"dfr 0.1.0 config set: {ETC}/config.yaml\n"
-        "dry run: nothing changed; would change config.d/90-local.yaml:\n"
+        "dry run: nothing changed (no terminal to ask in)\n"
         "  observability.log_level  INFO (default) → DEBUG\n"
         "\n"
-        "next: write it, confirmed:\n"
+        # The question's offer alone (G06: line 1 says it is a dry run; the command carries --yes).
+        "next: [host] write it:\n"
         "    dfr config set observability.log_level=DEBUG --yes\n")
     assert rendered_problems(screen.getvalue(), strict_width=True) == []
     assert not (tmp_path / "config.d").exists()
@@ -692,8 +770,7 @@ def test_a_list_item_and_a_value_print_the_change_its_undo_and_the_next_steps(
         "to undo:\n"
         "    dfr config set mapping.exclude_columns.app.customers-=full_name\n"
         "\n"
-        "next: apply it: this checks the change, then restarts replication with it\n"
-        "(it shows what it changes, then asks):\n"
+        "next: [host] restart replication to apply it:\n"
         "    dfr start\n")
     _commands_run(text)
     code, text = _set(path, "observability.log_level=DEBUG")
@@ -703,8 +780,7 @@ def test_a_list_item_and_a_value_print_the_change_its_undo_and_the_next_steps(
         "to undo:\n"
         "    dfr config set observability.log_level=\n"
         "\n"
-        "next: apply it: this restarts replication with it (it checks, shows what it\n"
-        "changes, then asks):\n"
+        "next: [host] restart replication to apply it:\n"
         "    dfr start\n")
     _commands_run(text)
 
@@ -728,22 +804,22 @@ def test_key_equals_undoes_a_set(tmp_path: Path) -> None:
     assert "    dfr config set observability.log_level=DEBUG\n" in text
 
 
-_INIT_ACTIVE = "apply it: this checks the change, then restarts replication with it (it shows what it changes, then asks)"
-_INIT_STOPPED = "apply it: this checks the change, then starts replication with it (it shows what it changes, then asks)"
+# The 2026-12-18 redesign (G02-running-config-changed, G03-configure-edit-change-written): the
+# note says what to do, whether init's sections changed or not; dfr start's own screen says the rest.
+_ACTIVE = "restart replication to apply it"
+_STOPPED = "start replication to apply it"
 _BEFORE = "replication uses it when it starts, on the cut over day; to see what the checks say now"
 
 
 # S29: one command, dfr start once replication started, dfr check before the first start.
 @pytest.mark.parametrize(("key", "phase", "started", "note", "texts"), [
-    ("mapping.exclude_tables", "active", True, _INIT_ACTIVE, ["dfr start"]),
-    ("mapping.exclude_tables", "stopped", True, _INIT_STOPPED, ["dfr start"]),
+    ("mapping.exclude_tables", "active", True, _ACTIVE, ["dfr start"]),
+    ("mapping.exclude_tables", "stopped", True, _STOPPED, ["dfr start"]),
     ("mapping.exclude_tables", "never", False, _BEFORE, ["dfr check"]),
     ("mapping.exclude_tables", "stopped", False, _BEFORE, ["dfr check"]),
-    ("policy.lossy", "active", True, _INIT_ACTIVE, ["dfr start"]),
-    ("policy.dlq_threshold.count", "active", True,
-     "apply it: this restarts replication with it (it checks, shows what it changes, then asks)", ["dfr start"]),
-    ("concurrency.workers", "stopped", True, "apply it: this starts replication with it (it checks, then asks)",
-     ["dfr start"]),
+    ("policy.lossy", "active", True, _ACTIVE, ["dfr start"]),
+    ("policy.dlq_threshold.count", "active", True, _ACTIVE, ["dfr start"]),
+    ("concurrency.workers", "stopped", True, _STOPPED, ["dfr start"]),
     ("concurrency.workers", "never", False, _BEFORE, ["dfr check"]),
 ])
 def test_the_next_step_follows_the_section_the_phase_and_whether_replication_started(
@@ -827,13 +903,15 @@ def test_by_setup_clone_writes_only_the_clone_s_keys_into_50_clone(tmp_path: Pat
     screen = io.StringIO()
     code, _ = _set(path, *words, by="setup-clone", gate=Gate("preview", io.StringIO(), screen))
     assert code == ExitCode.CONFIG_ERROR and not (tmp_path / "config.d").exists()
-    assert "dry run: nothing changed; would change config.d/50-clone.yaml:" in screen.getvalue()
+    # The no-terminal preview's line 1, then its rows (conventions §4: the header gives way).
+    assert "dry run: nothing changed (no terminal to ask in)\n  target.host\n" in screen.getvalue()
     assert "--by setup-clone --yes" in " ".join(screen.getvalue().replace("\\\n", " ").split())
     assert rendered_problems(screen.getvalue()) == []
     # In a terminal it asks.
     asked = Terminal()
     assert _set(path, *words, by="setup-clone", gate=Gate("ask", Terminal("\n"), asked))[0] == 0
-    assert asked.getvalue().endswith("Type yes to write it: nothing changed: yes was not typed\n")
+    assert asked.getvalue().endswith("Type yes to write it (Enter cancels): cancelled: nothing changed (got an "
+                                     "empty line, not yes)\n")
     assert not (tmp_path / "config.d").exists()
     code, text = _set(path, *words, by="setup-clone")                       # --yes
     assert code == 0 and text.startswith("changed in config.d/50-clone.yaml (a new file):\n")
@@ -863,15 +941,17 @@ def test_each_write_adds_its_result_to_the_one_activity_line(tmp_path: Path) -> 
     path = _installed(tmp_path, {"observability": {"activity_log": str(log)}})
     assert main([str(path), "config", "set", "observability.log_level=DEBUG", "--yes"]) == 0
     assert main([str(path), "config", "set", "observability.log_level=DEBUG", "--yes"]) == 0
-    lines = log.read_text().splitlines()
+    # One line per command; under it, its screen (decision 1 of 2026-12-18: "    | " lines).
+    lines = [line for line in log.read_text().splitlines() if not line.startswith(activity.OUTPUT_PREFIX)]
     assert len(lines) == 2
     assert re.search(r"  config set observability\.log_level=DEBUG --yes  → exit 0 · [0-9.]+s · changed "
                      r"config\.d/90-local\.yaml: observability\.log_level$", lines[0]), lines[0]
     # The second set changed nothing: its line has no note.
     assert re.search(r"  config set observability\.log_level=DEBUG --yes  → exit 0 · [0-9.]+s$", lines[1]), lines[1]
+    assert f"{activity.OUTPUT_PREFIX}changed in config.d/90-local.yaml (a new file):" in log.read_text()
     # A write the configuration refuses: the line says so, and has no note of a change.
     assert main([str(path), "config", "set", "concurrency.workers=0", "--yes"]) == ExitCode.CONFIG_ERROR
-    lines = log.read_text().splitlines()
+    lines = [line for line in log.read_text().splitlines() if not line.startswith(activity.OUTPUT_PREFIX)]
     assert len(lines) == 3 and "changed" not in lines[2] and "→ exit 2" in lines[2], lines[2]
 
 
@@ -900,9 +980,10 @@ def test_the_service_s_file_not_there_yet_is_a_not_yet_screen(capsys: pytest.Cap
     the step that writes it, as dfr alone says it; --json keeps the failed item (its schema)."""
     assert main([HOST_CONFIG, "config"]) == ExitCode.CONFIG_ERROR
     out, err = capsys.readouterr()
-    assert out + err == (f"no configuration yet: {HOST_CONFIG} is not there\n"
+    # Bare dfr's words for this state (G01-dfr-not-configured, G02-not-configured).
+    assert out + err == ("not yet: the configuration is not written\n"
                          "\n"
-                         "next: write it from a few questions (it shows the file, then asks):\n"
+                         "next: [host] write the configuration:\n"
                          "    dfr configure\n")
     assert rendered_problems(out + err, strict_width=True) == []
     assert main([HOST_CONFIG, "config", "--json"]) == ExitCode.CONFIG_ERROR
@@ -921,9 +1002,11 @@ def test_a_file_that_is_not_yaml_names_the_line_and_its_edit(tmp_path: Path,
     assert main([str(bad), "config"]) == ExitCode.CONFIG_ERROR
     out = capsys.readouterr().out
     assert "  ✗ configuration  line 3, column 24: mapping values are not allowed here\n" in out
+    # No More line (conventions §9): the snippet is --verbose's and the record's.
     assert " ".join(out.split()).endswith(
         "(often an indentation, or a ':' inside a value: quote the value) → change it in bad.yaml: "
-        f"sudoedit {bad} More: dfr config --verbose")
+        f"sudoedit {bad}")
+    assert "More:" not in out
     assert "^" not in out
     assert main([str(bad), "config", "--verbose"]) == ExitCode.CONFIG_ERROR
     verbose = capsys.readouterr().out
@@ -945,10 +1028,8 @@ def test_a_candidate_that_is_not_yaml_is_changed_by_its_owner_and_checked_again(
     assert "sudoedit" not in text
     assert f"→ change it in mine.yaml, then check it again: dfr config --file {mine}" in " ".join(
         text.replace("\\\n", " ").split())
-    # The More line names the candidate (dfr config --verbose would check the installed one), and
-    # is left out when it would pass 76 columns.
-    more = f"More: dfr config --verbose --file {mine}"
-    assert text.endswith(f"{more}\n" if len(more) <= 76 else f"{mine}\n")
+    # No More line (conventions §9): the screen ends with the item's command.
+    assert text.endswith(f"    dfr config --file {mine}\n") and "More:" not in text
     _commands_run(text)
     code, text = _view(path, file="-", stdin=broken)
     assert code == ExitCode.CONFIG_ERROR
@@ -992,10 +1073,10 @@ def test_a_quote_left_open_names_where_it_starts(tmp_path: Path, capsys: pytest.
     lines = err.splitlines()
     assert lines[-1] == copy_marker(None, indent=2)
     start = lines.index(copy_marker(4, indent=2))
-    assert lines[start - 1] == "  next: fix that line, then check the file:"
+    assert lines[start - 1] == "next: [host] fix that line, then check the file:"
     shown = "\n".join(lines[:start] + lines[start + 1:-1])
     assert " ".join(shown.replace("\\\n", " ").split()).endswith(
-        f"next: fix that line, then check the file: {program_command(str(bad), 'config').text}")
+        f"next: [host] fix that line, then check the file: {program_command(str(bad), 'config').text}")
     _commands_run(err)
 
 
@@ -1023,11 +1104,12 @@ def test_a_refused_value_says_nothing_was_written_and_shows_where_it_is_set(
     path = _installed(tmp_path)
     assert main([str(path), "config", "set", "concurrency.workers=0", "--yes"]) == ExitCode.CONFIG_ERROR
     err = capsys.readouterr().err
+    # The problem is a ✗ row (conventions §2), next: at column 0 with its tag.
     assert err == ("error: concurrency.workers=0 would make the configuration invalid;\n"
                    "nothing was written\n"
-                   "  why: concurrency.workers: Input should be greater than or equal to 1\n"
+                   "  ✗ concurrency.workers: Input should be greater than or equal to 1\n"
                    "\n"
-                   "  next: set another value; its value now and where it is set:\n"
+                   "next: [host] set another value; its value now and where it is set:\n"
                    "    dfr config concurrency.workers\n")
     assert not (tmp_path / "config.d" / "90-local.yaml").exists()
 

@@ -46,17 +46,19 @@ SECRET_REFUSED = (f"cannot read secret {ORIGINAL_SECRET}: AccessDeniedException:
 # the error form, which has no --verbose): STYLE rule 1, the 2026-12-07 output review (X2, S9).
 WHY = ("the clone's script makes it and tells this host its endpoint\n"
        "target.clone_of is app and config.d/50-clone.yaml is not there")
-# A "not yet" has no "error:"; a wrapped half of a why of several lines sits 2 columns in (the
-# 2026-12-07 output review: FOUND's not-yet form, E9); one blank line before next: (R-D of the
-# 2026-12-08 output batch).
+# A "not yet" has no "error:"; one blank line before next: (R-D of the 2026-12-08 output batch).
+# Line 1 is every screen's before the clone, its why --verbose's and the record's; next: at
+# column 0 with its tag (G08-verify-no-clone, G12-15-target-before-clone).
 ERROR = """\
-no clone yet: no target to connect to
+not yet: no clone until the cut over day
+
+next: [admin shell] once the migration's replication has stopped:
+    cd ~/dfr-setup && ./dfr-run clone"""
+# --verbose: the why, its second line 2 columns in under its first (E9).
+VERBOSE_WHY = """\
   why: the clone's script makes it and tells this host its endpoint
        target.clone_of is app and config.d/50-clone.yaml is not there
-
-  next: [admin shell] create the clone once the migration's replication has
-        stopped (getting started, Create the clone):
-    cd ~/dfr-setup && ./dfr-run clone"""
+"""
 
 
 def configuration(directory: Path, name: str = "config.yaml", *, cloned: bool = False,
@@ -92,16 +94,15 @@ def test_the_error_says_no_clone_yet_and_names_the_clone_script(tmp_path: Path,
     missing = host_state.no_clone(cfg)
     assert isinstance(missing, host_state.NoClone)
     assert missing.exit_code == 2 and missing.kind == "refused" and missing.counts_as_crash is False
-    assert missing.what == "no clone yet: no target to connect to" and missing.why == WHY
-    assert missing.action == ("create the clone once the migration's replication has stopped "
-                              "(getting started, Create the clone)")
-    assert (missing.code, missing.reason, missing.state) == ("no_clone", "no clone yet",
-                                                            "not yet: no clone (it is made on the cut over day)")
+    assert missing.what == host_state.NO_CLONE_STATE and missing.why == WHY
+    assert missing.action == "once the migration's replication has stopped"
+    assert (missing.code, missing.reason, missing.state) == ("no_clone", "no clone yet", host_state.NO_CLONE_STATE)
     # Another configuration than the service's: its own clone script.
     assert [c.text for c in missing.commands] == ["cd ~/dfr-setup && ./dfr-run clone-config"]
     monkeypatch.setattr(host_state, "HOST_CONFIG", str(path))
     service = host_state.no_clone(cfg)
     assert service is not None and format_error(service) == ERROR
+    assert VERBOSE_WHY in format_error(service, verbose=True)
     assert rendered_problems(ERROR, strict_width=True) == [] and problems(service.commands) == []
     assert "secret" not in ERROR
     assert host_state.no_clone(cfg, what="no clone yet: nothing to drop").what == "no clone yet: nothing to drop"
@@ -194,18 +195,13 @@ def test_run_check_says_no_clone_yet_and_opens_nothing(tmp_path: Path, monkeypat
     monkeypatch.setattr(host_state, "HOST_CONFIG", str(path))
     out = io.StringIO()
     assert check_cmd.run_check(cfg, Unopened(tmp_path), config_label=str(path), out=out) == 1
-    # The title names the configuration (a path of a test's): the screen after it.
-    assert out.getvalue().endswith("""
-run would not start yet: no clone yet
-  ✗ prepared  not made yet: the clone's script makes it on the cut over day;
-              the target's checks wait for it [no_clone]
+    # check's layout is its owner's: the lone not-yet item's step is next:, in dfr's words.
+    assert out.getvalue().endswith(f"""
 
-next: [admin shell] create the clone once the migration's replication has
-stopped (getting started, Create the clone):
+next: [admin shell] {host_state.NO_CLONE_ACTION}:
     cd ~/dfr-setup && ./dfr-run clone
-
-More: dfr run --check --verbose
-""")
+"""), out.getvalue()
+    assert "run would not start yet: no clone yet" in out.getvalue()
     assert rendered_problems(out.getvalue()) == []
     out = io.StringIO()
     assert check_cmd.run_check(cfg, Unopened(tmp_path), config_label=str(path), out=out, as_json=True) == 1
@@ -230,8 +226,8 @@ def test_the_dry_run_says_no_clone_yet_and_reads_nothing(tmp_path: Path) -> None
     assert code == 1
     text = out.getvalue()
     assert "\ndry run cannot run yet: no clone yet; nothing was read or written\n  ✗ prepared  " in text
-    assert "[no_clone]" in text and text.endswith("    cd ~/dfr-setup && ./dfr-run clone-rehearsal\n\n"
-                                                  "More: dfr run --dry-run --verbose\n")
+    assert text.endswith(f"\n\nnext: [admin shell] {host_state.NO_CLONE_ACTION}:\n"
+                         "    cd ~/dfr-setup && ./dfr-run clone-rehearsal\n"), text
     assert rendered_problems(text, strict_width=True) == []
     out = io.StringIO()
     assert shadow_cmd.run_shadow(cfg, Unopened(tmp_path), seconds=1.0, records=1, out=out, as_json=True,
@@ -323,9 +319,8 @@ def test_commands_that_need_the_target_are_refused_before_a_credential_is_read(
     code = main([str(path), *words])
     err = capsys.readouterr().err
     assert code == (3 if words[0] == "status" else 2), err
-    assert err.startswith("no clone yet: no target to connect to\n  why: the clone's script makes it and "
-                          "tells this host its endpoint\n")
-    assert "\n       target.clone_of is app and config.d/50-clone.yaml is not there\n" in err
+    assert err.startswith(f"{host_state.NO_CLONE_STATE}\n\nnext: [admin shell] {host_state.NO_CLONE_ACTION}:\n"), err
+    assert "target.clone_of" not in err                                       # --verbose's
     assert err.endswith("\n    cd ~/dfr-setup && ./dfr-run clone-config\n")
     assert rendered_problems(err, strict_width=True) == [], err
     assert aws.calls == ["kinesis", "cdc"]          # the AWS side is there (R5-C): the clone's script
@@ -344,9 +339,9 @@ def test_before_the_aws_preparation_they_give_dfr_alone_not_the_clone_s_script(
     code = main([str(path), *words])
     err = capsys.readouterr().err
     assert code == (3 if words[0] == "status" else 2), err
-    assert err.startswith("not yet: the AWS preparation is not done (the host has no access to"), err
+    assert err.startswith(f"not yet: {host_state.AWS_NOT_DONE}\n\n"), err
     assert "./dfr-run" not in err and "dfr-setup" not in err, err
-    assert "see the next step (it checks the AWS preparation first)" in " ".join(err.split()), err
+    assert f"next: [host] {host_state.NEXT_STEP_NOTE}:" in err, err
     assert aws.calls == ["kinesis"]
     assert rendered_problems(err, strict_width=True) == [], err
 
@@ -389,7 +384,7 @@ def test_the_state_verbs_say_there_is_nothing_to_change(words: tuple[str, ...], 
     path = configuration(tmp_path / "etc", "rehearsal.yaml")
     assert main([str(path), *words]) == 2
     err = capsys.readouterr().err
-    assert err.startswith(f"{what}\n") and "rehearsal.d/50-clone.yaml is not" in err
+    assert err.startswith(f"{what}\n\nnext: [admin shell] ") and "rehearsal.d/50-clone.yaml" not in err, err
     assert err.endswith("\n    cd ~/dfr-setup && ./dfr-run clone-rehearsal\n")
     assert rendered_problems(err, strict_width=True) == [], err
 
@@ -402,7 +397,7 @@ def test_the_json_error_is_a_refusal(words: tuple[str, ...], tmp_path: Path, cap
     code = main([str(path), *words])
     document = json.loads(capsys.readouterr().out)
     assert document["exit_code"] == code and document["ok"] is False
-    assert document["error"]["kind"] == "refused" and document["error"]["what"].startswith("no clone yet")
+    assert document["error"]["kind"] == "refused" and document["error"]["what"] == host_state.NO_CLONE_STATE
     assert [c["text"] for c in document["error"]["commands"]] == ["cd ~/dfr-setup && ./dfr-run clone-config"]
 
 
@@ -423,8 +418,8 @@ def test_once_the_clone_is_made_they_go_on(tmp_path: Path, monkeypatch: pytest.M
 def test_the_dsql_shell_opens_without_the_freeze_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
                                                       capsys: pytest.CaptureFixture[str]) -> None:
     """DSQL's shell is no target's: it opens, but its freeze read could only wait up to 5 s for a
-    target that is not there. Its banner then says nothing about writes, as for a freeze not known
-    (H32)."""
+    target that is not there. Its --write line then says nothing about writes, as for a freeze not
+    known (H32, G12-12)."""
     cfg, path = loaded(tmp_path)
     monkeypatch.setattr(shell_cmd, "read_freeze", lambda cfg: pytest.fail("the freeze was read"))
     monkeypatch.setattr(shell_cmd, "run_client", lambda shell: 0)
@@ -433,12 +428,13 @@ def test_the_dsql_shell_opens_without_the_freeze_read(tmp_path: Path, monkeypatc
 
     def dsql_shell(cfg: ReplicatorConfig, extra: Any, **kw: Any) -> shell_cmd.Shell:
         seen.update(kw)
-        return shell_cmd.Shell(["psql"], {"PATH": "/usr/bin"}, shell_cmd.dsql_write_line(kw["freeze"]))
+        return shell_cmd.Shell(["psql"], {"PATH": "/usr/bin"}, "read-write on DSQL" + shell_cmd.dsql_write_line(
+            kw["freeze"]))
 
     monkeypatch.setattr(shell_cmd, "dsql_shell", dsql_shell)
-    assert shell_cmd.run_shell(cfg, "dsql", [], terminal=True, config_path=str(path)) == 0
-    assert seen["freeze"] is None
-    assert capsys.readouterr().err == shell_cmd.wrapped(shell_cmd.dsql_write_line(None))
+    assert shell_cmd.run_shell(cfg, "dsql", ["--write"], terminal=True, config_path=str(path)) == 0
+    assert seen["freeze"] is None and seen["write"] is True
+    assert capsys.readouterr().err == "read-write on DSQL\n"
     with pytest.raises(host_state.NoClone):
         shell_cmd.run_shell(cfg, "target", [], terminal=True, config_path=str(path))
 
@@ -499,8 +495,10 @@ def test_rollback_through_the_command_line(tmp_path: Path, monkeypatch: pytest.M
                         lambda cfg: Refused(tmp_path, ReplicatorError(SECRET_REFUSED)))
     assert main([str(path), "rollback", "--dry-run"]) == 2
     err = capsys.readouterr().err
-    assert err.startswith("no clone yet: no target to connect to\n")
-    assert "\n       opening it said: cannot read secret\n" in err
+    assert err.startswith(f"{host_state.NO_CLONE_STATE}\n"), err
+    assert "opening it said" not in err                                       # --verbose's (the why)
+    assert main([str(path), "rollback", "--dry-run", "--verbose"]) == 2
+    assert "\n       opening it said: cannot read secret\n" in capsys.readouterr().err
     assert rendered_problems(err, strict_width=True) == [], err
 
 
@@ -548,9 +546,14 @@ def test_the_screens_quote_the_shared_words(tmp_path: Path) -> None:
     files = "target.clone_of is app and config.d/50-clone.yaml is not there"
     assert (item.detail, item.action, item.commands, item.code) == (f"{host_state.NO_CLONE_ITEM}\n{files}",
                                                                  missing.action, missing.commands, "no_clone")
-    text = render_text(check_cmd.full_check_report(cfg, Unopened(tmp_path), config_label=str(path)), title=False)
-    assert text.startswith("check: run would not start yet: no clone yet\n") and "(step 5)" not in text
-    assert "the clone's script makes it" in text
+    report = check_cmd.full_check_report(cfg, Unopened(tmp_path), config_label=str(path))
+    # The 2026-12-18 redesign (G06-start-before-clone): line 1 is the planned state and the lone item's
+    # step is next: (no row, no citation); the full rendering (--verbose, the record) keeps the item.
+    screen, full = check_cmd.text_reports(report)
+    text = render_text(screen, title=False)
+    assert text.startswith("not yet: no clone until the cut over day\n") and "(step 5)" not in text
+    assert "next: [admin shell] once the migration's replication has stopped:" in text and "getting started" not in text
+    assert "the clone's script makes it" in render_text(full, verbose=True, title=False)
 
 
 def test_the_runbook_quotes_the_error_as_the_tool_prints_it() -> None:

@@ -156,11 +156,13 @@ def test_snapshot_without_yes_shows_what_it_would_overwrite_and_changes_nothing(
         before = full_state(target, schema)
         code, text = snapshot(target, schema, cfg, yes=False, verbose=False)
         assert code == ExitCode.CONFIG_ERROR
-        assert text.startswith(f"dry run: nothing changed; resync would replace {schema}.orders with DSQL's rows "
-                               "(about 3 rows); run is not running"), text
+        # Line 1 the dry run and why, the preview's verdict under it (the 2026-12-18 skeleton).
+        assert text.startswith(f"dry run: nothing changed (no terminal to ask in) resync would replace {schema}.orders "
+                               "with DSQL's rows (about 3 rows); run is not running"), text
         # The command to run, whole (D108).
-        assert (f"next: overwrite {schema}.orders on the target, confirmed: dfr admin resync --tables {schema}.orders "
-                "--chunk-rows 4 --yes") in text
+        # The question's words: app_<8 hex>.orders makes it pass its cap, so the table is counted.
+        assert (f"next: [host] overwrite 1 table on the target: dfr admin resync --tables "
+                f"{schema}.orders --chunk-rows 4 --yes") in text
         code, text = snapshot(target, schema, cfg, yes=False)
         assert f"{schema}.orders DSQL 3 rows · target 2 rows" in text
         assert "NULLs included" in text and "deletes the target rows DSQL does not have" in text
@@ -179,8 +181,8 @@ def test_snapshot_copies_rows_and_removes_rows_dsql_no_longer_has(target: DbTarg
         code, text = snapshot(target, schema, cfg)
         assert code == ExitCode.OK, text
         assert f"✓ {schema}.orders 10 rows copied · 2 deleted · " in text
-        assert text.startswith("resync done: 1 table equals DSQL as of its read")
-        assert f"next: check it: dfr verify --tables {schema}.orders" in text
+        assert text.startswith("done: 1 table equals DSQL as of its read")
+        assert f"next: [host] check it: dfr verify --tables {schema}.orders" in text
         assert full_state(target, schema) == {i: (i * 10, f"n{i}", f"{i}.25") for i in range(1, 11)}
         db = open_db(target)
         try:
@@ -368,7 +370,7 @@ def test_the_delete_phase_frees_a_unique_value_before_dsqls_row_needs_it(target:
         assert error is None and code == ExitCode.OK, logs[-2000:]
         assert "snapshot" in result, "run never published its mapping: " + logs[-2000:]
         snap_code, text = result["snapshot"]
-        assert snap_code == ExitCode.OK and text.startswith("resync done: 1 table equals DSQL"), text
+        assert snap_code == ExitCode.OK and text.startswith("done: 1 table equals DSQL"), text
         assert f"✓ {schema}.users 2 rows copied · 1 deleted" in text and "held" not in text
         assert users_state(target, schema) == {9: "x@x", 10: "y@x"}
         assert holds_and_letters(target) == (0, 0)
@@ -385,7 +387,7 @@ def test_a_value_freed_in_a_later_chunk_is_settled_at_the_tables_end(target: DbT
                          "(3, 'x@x', 'c'), (5, 'y@x', 'e')")
         target_sql(target, f"INSERT INTO {q(target, schema, 'users')} (id, email, name) VALUES (5, 'x@x', 'e')")
         code, text = snapshot(target, schema, cfg, tables=f"{schema}.users", chunk_rows=2)
-        assert code == ExitCode.OK and text.startswith("resync done: 1 table equals DSQL"), text
+        assert code == ExitCode.OK and text.startswith("done: 1 table equals DSQL"), text
         assert users_state(target, schema) == {1: "a@x", 3: "x@x", 5: "y@x"}
         assert holds_and_letters(target) == (0, 0)
     finally:
@@ -451,7 +453,7 @@ def test_an_interrupted_all_goes_on_without_copying_the_finished_tables_again(ta
         assert progress_of(target, f"{schema}.orders").completed_at == orders.completed_at
         assert progress_of(target, f"{schema}.users").finished
         assert "done in the interrupted resync" in text and "(resumed)" in text, text
-        assert text.startswith("resync done: 3 tables equal DSQL as of their read"), text
+        assert text.startswith("done: 3 tables equal DSQL as of their read"), text
         assert users_state(target, schema) == {1: "a@x", 2: "b@x", 3: "c@x"}
     finally:
         drop(target, schema)

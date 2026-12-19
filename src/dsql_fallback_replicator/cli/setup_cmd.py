@@ -325,7 +325,9 @@ def _helper_lines(*, ask: bool = True, not_found: Sequence[str] = NOT_FOUND, rds
       wrapped at spaces, a word longer than a line alone on its own; one line per step; a command at
       indent 4, wrapped with a backslash past 76 columns (R5). A guide citation is one word to the
       wrap (``_CITE_GLUE``), and so is the duration a ✓ line ends in.
-    - ``ask_word``: a question only in a terminal, on stderr, because dfr-run pipes stdout to tee (D35).
+    - ``ask_word``: a question only in a terminal, after what was typed before it is drained (bash
+      3.2: ``read -t 1``), on fd 5 (dfr-run's screen, or stderr: D35); ``declined`` and ``got``
+      say a cancel (conventions §5); ``account`` checks the shell's AWS account first.
     - ``live``: with a terminal on fd 4 (dfr-run's own stderr: it pipes the script's 1 and 2 to
       tee) or on stderr (bash run by hand), ``wait_until`` keeps one line there that changes every
       second (the state, the time waited); ``say`` takes it away first, and the next one waits a
@@ -333,37 +335,32 @@ def _helper_lines(*, ask: bool = True, not_found: Sequence[str] = NOT_FOUND, rds
       (a ``·`` is no step) says how long (``dur``, ``output.format_duration``'s spelling: ``4s``,
       ``2m``, ``14m 20s``, ``1h 5m``). The log gets only the steps: the 2026-12-07 hands-on test
       asked to see a wait go on, not a line every two minutes.
-    - ``end``: the EXIT trap's verdict of a run that stopped (STYLE rule 9; ADM-06, ADM-23, X6,
-      NS8): what to do, with the exact command to run it again (``./dfr-run <name>``, a
-      rehearsal's own name), then one verdict line that names where it stopped (``WHERE``, which
-      each step sets) and no more: the next: above it says that a run continues from there, and
-      the ✓ legend ("each ✓ step above is done") is gone (V2-12 of the visual style v2). The
-      note in parentheses, "(it continues from there)" or the script's own (``_trap``), is one
-      word to the wrap (``_CITE_GLUE``): it never leaves "from there):" alone on a line (V2-03).
-      ``NEXT`` replaces "fix the error above" (a wait
-      that ran out, a stop); expired credentials say to renew them first, and a clock AWS refused
-      (``CLOCK``) to set it right, with the time it reads; ``AGAIN`` names another
+    - ``end``: the EXIT trap's screen of a run that stopped (the 2026-12-18 redesign, G04 and
+      conventions §6; it replaces the verdict as the last line, V2-12, and the "(it continues from
+      there)" note): line 1 first, ``stopped (Ctrl-C) <WHERE>`` (bold), ``stopped <WHERE>:
+      <CAUSE>`` (bold red) or the script's own ``LEAD`` (``refused:``, ``waiting:``), ending in
+      the run's total from a minute on (dropped, after AWS's error code, to stay in 76 columns);
+      then, when the script names its steps' kinds (``STEP_KINDS``), ``done`` and ``to do`` rows
+      (``DONE_KINDS``, and what AWS goes on doing by itself, ``GOES_ON``); a blank line, one
+      ``next: [admin shell] …:`` with the run line (``again``), ``OTHER_WAY``, and a dim
+      ``details: ~/dfr-setup/NAME.log`` when dfr-run keeps the log (``DFR_LOG``). ``CAUSE`` is the
+      script's, else read from AWS's answer (``creds``: expired, missing or unknown credentials,
+      a clock AWS refused, each with its NEXT), else ``AWS refused a call (<code>)``. ``NEXT``
+      replaces "fix what the log shows" (a wait that ran out, a stop); ``AGAIN`` names another
       script to run first (the preparation, NS10); ``KEEP`` goes on the run line before
       ``./dfr-run`` (the value to give: a placeholder ``guard`` refused, the pinned cutover_at);
-      ``OTHER_WAY`` is another way on, printed after the run line (the stale pin's); ``VERDICT``
-      keeps it quiet once the script said its own. Each of these, ``STOPPED`` and ``LIVE`` is
-      emptied in the helpers' first lines, never read from the person's environment (the review
-      of batch E: an exported ``AGAIN`` or ``KEEP`` rewrote the run line). The advice is said
-      once: ``exists`` and ``get`` no longer say it. No ``More:`` line (X6, R9): the verdict is
-      the last line (X7), and the AWS answer is already printed whole under the ``✗``.
-    - Ctrl-C (CRIT-02): the live line (and the ``^C`` on it) goes, then the same verdict, saying
-      it stopped (Ctrl-C) and where; dfr-run's tee and sed ignore the signal, so the verdict
-      reaches the screen and the log. dfr-aws.err is made after the traps (``_trap``), and ``end``
-      reads it with ``grep -s``, so that a stop before it is there says nothing more.
-    - Sections (R-B): one blank line apart, never two: the first line, the steps, ``next:`` with
-      its run line, the verdict. ``end`` opens both of its parts with a blank, but not the first
-      after a Ctrl-C right after a section's blank line (``BLANK=1``, which the script sets with that
-      ``echo``; ``say`` and ``step`` clear it). ``ask_word`` ends its question's line, and what
-      the answer does follows it directly, on the screen as in the log (re-test Q-04): an
-      answer's Enter, which the terminal echoes and the log does not get, is taken back first
-      (cursor up a line), and an end of input (Ctrl-D) gets the same newline. A Ctrl-C at the
-      question (``BLANK=q``) keeps the question and its ``^C``: the teardown's trap ends that
-      line instead of clearing it (the review of 2026-12-08, L2).
+      ``VERDICT`` keeps it quiet once the script said its own. Each of these is emptied in the
+      helpers' first lines, never read from the person's environment (the review of batch E: an
+      exported ``AGAIN`` or ``KEEP`` rewrote the run line). The advice is said once.
+    - Ctrl-C (CRIT-02): the live line (and the ``^C`` on it) goes, then the same screen, its line 1
+      ``stopped (Ctrl-C) <WHERE>``; before the yes (``ASKING``) it is a cancel: ``cancelled
+      (Ctrl-C): nothing changed``, the question's line kept (``BLANK=q``). dfr-run's sed ignores
+      the signal, so the end reaches the log. dfr-aws.err is made after the traps (``_trap``),
+      and ``end`` reads it with ``grep -s``, so that a stop before it is there says nothing more.
+    - The screen (``SCREEN``): under dfr-run 6, stdout and stderr go to NAME.log only, and what the
+      person sees goes through ``show`` (dfr-run's stdout, fd 5, and the log): the preview, the
+      question (``ask_word``, after typed input is drained), the live line (fd 4) and the end.
+      Without it (by hand, tools 5's dfr-run, VERBOSE=yes) every line is on the screen as before.
     - Colors (R-C): with ``DFR_COLOR`` (dfr-run sets it for a run on a terminal without
       NO_COLOR; the script clears it on a dumb terminal, TERM=dumb, since tools 4's dfr-run set it
       there too), ``step`` colors its mark only, after the wrap (widths are of the plain text):
@@ -383,6 +380,12 @@ def _helper_lines(*, ask: bool = True, not_found: Sequence[str] = NOT_FOUND, rds
            "insufficient-capacity*|deleting*|deleted*|DELETING*|DELETED*)"] if rds else ["FAILED*|DELETING*|DELETED*)"]
     return [
         "exec 3>&2",
+        # SCREEN: dfr-run 6 keeps the script's stdout and stderr for NAME.log only (DFR_SCREEN) and
+        # gives its own screen on fd 5: what the person sees there is said through show (the
+        # preview, the question, the end lines); the steps, AWS's answers and the heartbeats go to
+        # the log. Else (bash by hand, tools 5's dfr-run, VERBOSE=yes) fd 5 is stderr and every line
+        # is on the screen, as before (G04, canonical 3).
+        'SCREEN=; if [[ ${DFR_SCREEN-} == 1 ]] && { true >&5; } 2>/dev/null; then SCREEN=1; else exec 5>&2; fi',
         # BLANK: the last line said is a section's blank line (1; say and step clear it), or (q)
         # the cursor is after a question (ask_word): what a Ctrl-C's verdict starts with (end, R-B).
         # STEP_START: when the step before began (step's duration).
@@ -391,8 +394,22 @@ def _helper_lines(*, ask: bool = True, not_found: Sequence[str] = NOT_FOUND, rds
         # anything reads them: one exported in the person's shell (dfr-run passes it on) never
         # changes a verdict or the run line it gives (AGAIN='teardown --yes' made a failed clone's
         # run line skip the teardown's typed word; VERDICT=1 hid the verdict; the review of batch E).
+        # LEAD: end's line 1 when the script chose it (refused:, waiting:); CAUSE: why a step
+        # stopped, in the person's words; KIND: the step's kind (begin), DONE_KINDS the kinds in
+        # place, STEP_KINDS all of them (|-separated), GOES_ON what AWS goes on doing by itself;
+        # ASKING=1 while nothing can have changed (the preview, the question); DONE and TODO: a stop's
+        # rows in the script's own words, in place of the kinds' (the clone's, G05-clone-ctrl-c);
+        # MILESTONE: a line the person acts on was shown (the clone's cutover_at), and line 1 then
+        # follows one blank line; ABOUT: the step's estimate in seconds, which the live line names;
+        # LOOK: a ! row under the to do row, what a stop left changed (the teardown's clone, its
+        # deletion protection off: G11-07).
         # '' but for the last: an empty one followed by another is SC1007.
-        "NEXT='' KEEP=() AGAIN='' OTHER_WAY='' VERDICT='' STOPPED='' LIVE=",
+        "NEXT='' KEEP=() AGAIN='' OTHER_WAY='' VERDICT='' STOPPED='' LEAD='' CAUSE='' KIND='' LIVE_TEXT=''"
+        " GOES_ON='' GOING='' WAITING='' DONE_KINDS='' STEP_KINDS='' ASKING='' DONE='' TODO='' MILESTONE=''"
+        " LOOK='' ABOUT=0 RUN_START=$SECONDS LIVE=",
+        # The values set by the person on dfr-run's line (DFR_OWN, printf %q's words), kept on every
+        # run line the script gives (again).
+        'RUN_OWN=(); read -r -a RUN_OWN <<<"${DFR_OWN-}" || :',
         # A dumb terminal (TERM=dumb) moves no cursor: no live line (\r\e[K) and no cursor up at
         # ask_word (\e[A), as the host's cursor_ok (STYLE rule 15; the packed transport's extra 1).
         # It gets no color either, whoever passed DFR_COLOR: tools 4's dfr-run never checks TERM
@@ -400,7 +417,7 @@ def _helper_lines(*, ask: bool = True, not_found: Sequence[str] = NOT_FOUND, rds
         "[[ ${TERM-} != dumb ]] || DFR_TTY='' DFR_COLOR=",
         # ESC: an escape's start when dfr-run's screen is a terminal (DFR_COLOR, which it sets for
         # each run: empty without one, or with NO_COLOR); dfr-run takes the escapes out of the log
-        # (R-C). WHERE: where a run stopped, which each step sets (end's verdict).
+        # (R-C). WHERE: where a run stopped, which each step sets (end's line 1).
         "ESC=${DFR_COLOR:+$'\\e['}; WHERE=\"before anything was created\"",
         # live TEXT: "  ◌ TEXT", cut to 76 columns before the ◌ is made dim. live "" takes it away
         # only while one shows (LIVE): fd 4 is the terminal itself, the script's lines come later
@@ -408,14 +425,28 @@ def _helper_lines(*, ask: bool = True, not_found: Sequence[str] = NOT_FOUND, rds
         # (say calls live "" before every line; the flake of 2026-12-11).
         'live() { [[ -z $DFR_TTY || -z $1$LIVE ]] ||',
         '  { LIVE=$1; printf \'\\r\\e[K%s\' "${1:+  ${ESC:+${ESC}2m}◌${ESC:+${ESC}m} ${1:0:72}}" >&4; }; }',
+        # tick: the step's live line (LIVE_TEXT, the time since it began: G04-prepare-progress), with
+        # its estimate while under it (ABOUT, G05-clone-progress), and safe to Ctrl-C once nothing is
+        # asked (the reads before a question are a cancel: G05-clone-fetch-wait). doing TEXT [ABOUT]:
+        # what the live line says from now on; begin KIND [TEXT [ABOUT]]: a step starts (where a stop
+        # names), its line drawn here, in the script's own shell, so that end knows to take it away.
+        'tick() { [[ -z $LIVE_TEXT ]] || { local took=$((SECONDS - STEP_BEGAN)) of=; ((took >= ABOUT)) ||'
+        ' of=" of about $(dur "$ABOUT")"; [[ $ASKING ]] || of+=" · safe to Ctrl-C"; live "$LIVE_TEXT, $(dur $took)$of"; }; }',
+        'doing() { LIVE_TEXT=$1 STEP_BEGAN=$SECONDS ABOUT=${2:-0}; tick; }',
+        'begin() { KIND=$1 WHERE="at the $1"; doing "${2:-creating the $1}" "${3-}"; }',
+        # kind_done: the step's kind is in place (a ✓ step, or one found there already).
+        'kind_done() { [[ -z $KIND || ", $DONE_KINDS, " == *", $KIND, "* ]] || DONE_KINDS+=${DONE_KINDS:+, }$KIND; }',
         # format_duration's two largest units: 4s, 2m, 14m 20s, 1h 5m, 3d 2h.
         'dur() { local parts=() left=$1 unit size; for unit in 86400d 3600h 60m 1s; do size=${unit%?};'
         ' ((left < size)) ||',
         '  { parts+=("$((left / size))${unit: -1}"); left=$((left % size)); }; done;'
         ' echo "${parts[0]:-0s}${parts[1]:+ ${parts[1]}}"; }',
+        # With VERBOSE=yes each call's line, the live line taken away first (it comes through
+        # tee, after the live line: on its row otherwise); else the step's live line, its time.
         "aws() {",
-        '  [[ ${VERBOSE-} != yes ]] || printf \'+ aws %s\\n\' "$*" >&3',
-        # AWS's answer as it is kept, folded to the screen's 76 columns as every line (R5).
+        '  if [[ ${VERBOSE-} == yes ]]; then live ""; printf \'+ aws %s\\n\' "$*" >&3; else tick; fi',
+        # AWS's answer as it is kept, folded to the screen's 76 columns as every line (R5): in the
+        # log only when dfr-run keeps the output (SCREEN).
         "  command aws \"$@\" 2>dfr-aws.err || { local code=$?; say \"\" \"\" \"$(tr '\\n' ' ' <dfr-aws.err)\" >&2;"
         " return $code; }",
         "}",
@@ -427,24 +458,43 @@ def _helper_lines(*, ask: bool = True, not_found: Sequence[str] = NOT_FOUND, rds
         '; line+="${filled:+ }$word"; filled=1; done',
         f"  printf '%s\\n' \"${{line//{_CITE_GLUE}/ }}\"; }}",
         # Painted once the text is wrapped (V2-18: widths are of the plain text), as the host's
-        # labelled: a leading next: or then: bold cyan, and [host] right after it or after a "→ "
-        # FIRST bold blue (the packed transport's extra 7), the label (or the →) apart from the text.
-        # An item's "then: " FIRST (need's step after a command that asks) is painted as next: is.
-        'say() { local words=() text label=; BLANK=; live ""; read -r -a words <<<"$3"; text=$(wrap "$1" "$2" ""'
+        # labelled: a leading next: or then: bold cyan, and [host] or [admin shell] right after it or
+        # after a "→ " FIRST bold blue (the packed transport's extra 7), the label (or the →) apart
+        # from the text. An item's "then: " FIRST (need's step after a command that asks) is painted
+        # as next: is. With SCREEN a line said goes to the log, and the live line stays.
+        'say() { local words=() text tag label=; BLANK=; [[ $SCREEN ]] || live ""; read -r -a words <<<"$3"; text=$(wrap "$1" "$2" ""'
         ' ${words[@]+"${words[@]}"})',
         '  [[ -z $ESC ]] || { case $text in next:*|then:*) label="${ESC}1;36m${text:0:5}${ESC}m" text=${text:5};;',
         '  *) [[ $1 != *"→ " && $1 != *"then: " ]] || label=${1% } text=${text#"${1% }"}'
         ' label=${label/then:/${ESC}1;36mthen:${ESC}m};; esac',
-        '  [[ $text != " [host]"* ]] || text=" ${ESC}1;34m[host]${ESC}m${text:7}"; }; echo "$label$text"; }',
+        '  case $text in " [host]"*|" [admin shell]"*) tag=${text%%]*}]; text=" ${ESC}1;34m${tag:1}${ESC}m${text:${#tag}}";; esac'
+        '; }; echo "$label$text"; }',
+        # show COMMAND...: what COMMAND prints, on dfr-run's screen too when the output is kept for
+        # the log (SCREEN), the live line taken away first.
+        'show() { local text; text=$("$@"); [[ -z $SCREEN ]] || { live ""; printf \'%s\\n\' "$text" >&5; }; printf \'%s\\n\' "$text"; }',
+        # lead LINE: a line 1, its lead painted as the host's (output.lead): up to its first colon,
+        # or the whole of a stop's with no colon but its total; done green, a stop by an error,
+        # refused and cannot tell bold red, the rest bold (conventions §1). Wrapped only past 76.
+        'lead() { local head=${1%%:*} color="1;31" text; [[ $head == "$1" ]] && { [[ $1 != *")" ]] || head=${1% (*}; } || head+=:',
+        '  case $1 in done:*) color=32;; "stopped (Ctrl-C)"*|waiting:*|cancelled*|"dry run:"*|"nothing to do:"*) color=1;; esac',
+        # Painted line by line, once wrapped: a lead that wraps (a long WHERE) is painted on each of
+        # its lines, after the indent; left, its characters still to paint (a break takes a space).
+        '  text=$(say "" "  " "$1"); [[ $ESC ]] || { echo "$text"; return 0; }; local left=${#head} line pad part',
+        '  while IFS= read -r line; do pad=${line%%[! ]*} part=${line#"$pad"}; if ((left <= 0)); then echo "$line"',
+        '    elif ((${#part} >= left)); then echo "$pad$ESC${color}m${part:0:left}${ESC}m${part:left}"; left=0',
+        '    else echo "$pad$ESC${color}m$part${ESC}m"; left=$((left - ${#part} - 1)); fi; done <<<"$text"; }',
         # The mark is colored once the line is wrapped (R-C): ✓ green, ✗ red, ! yellow, · dim.
         'step() { local took=$((SECONDS - STEP_START)) text=$2 color=2; BLANK=; [[ $1 == · ]] || STEP_START=$SECONDS',
-        f'  [[ $1 != ✓ ]] || ((took < 10)) || text+=" ($(dur $took | tr \' \' \'{_CITE_GLUE}\'))"',
+        f'  [[ $1 != ✓ ]] || {{ kind_done; ((took < 10)) || text+=" ($(dur $took | tr \' \' \'{_CITE_GLUE}\'))"; }}',
         '  text=$(say "  $1 " "    " "$text"); case $1 in ✓)color=32;;✗)color=31;;!)color=33;;esac',
         '  echo "${text/"$1"/${ESC:+$ESC${color}m}$1${ESC:+${ESC}m}}"; }',
         # cmd WORD...: a command as a person copies it, wrapped; each line bold after its indent
         # with DFR_COLOR, as the host's (output.copy_block; the packed transport's extra 6).
         'cmd() { local line; wrap "    " "      " " \\\\" "$@" | while IFS= read -r line; do',
         '  echo "${line%%[! ]*}${ESC:+${ESC}1m}${line#"${line%%[! ]*}"}${ESC:+${ESC}m}"; done; }',
+        # again: this script's run line, with the values set by the person (RUN_OWN) and a
+        # placeholder to fill in (KEEP) in front of ./dfr-run, as one command to paste.
+        'again() { cmd cd \\~/dfr-setup "&&" ${KEEP[@]+"${KEEP[@]}"} ${RUN_OWN[@]+"${RUN_OWN[@]}"} ./dfr-run "${AGAIN:-$RUN_NAME}"; }',
         # mark [N]: a copy marker (R-A, output.copy_marker's text) at indent 2, its dashes to column
         # 76, dim with DFR_COLOR: before a block of N lines, or (no N) after it.
         'mark() { local text="-- to here "; [[ -z ${1-} ]] || text="-- copy from here: $1 lines "',
@@ -453,94 +503,166 @@ def _helper_lines(*, ask: bool = True, not_found: Sequence[str] = NOT_FOUND, rds
         # copy markers from 2 lines on (R-A; the packed transport's extra 5), its lines as they are.
         "blk() { local count=${1//[!$'\\n']/}; count=$((${#count} + 1)); ((count < 2)) || mark $count; printf '%s\\n'"
         " \"$1\"; ((count < 2)) || mark; }",
-        # A placeholder (<...>) the run line did not fill in: the verdict says which, and its run line
-        # has it in front, quoted, to fill in: pasted as it is, it is refused again, no redirection
-        # (the review of K5). KEEP is an array: a quote in a plain variable is ShellCheck's SC2089.
-        'guard() { local name; for name; do [[ ${!name} != "<"* ]] ||',
-        "  { NEXT=\"fill in $name on the run line, then run it again\" KEEP=(\"$name='${!name}'\"); exit 1; }; done; }",
+        # A placeholder (<...>) the run line did not fill in: refused, and its run line has it in
+        # front, quoted, to fill in: pasted as it is, it is refused again, no redirection (the
+        # review of K5). KEEP is an array: a quote in a plain variable is ShellCheck's SC2089.
+        'guard() { local name; for name; do [[ ${!name} != "<"* ]] || { LEAD="refused: $name is not filled in"',
+        "  NEXT=\"fill in $name, then run it again\" KEEP=(\"$name='${!name}'\"); exit 1; }; done; }",
+        # creds: CAUSE and NEXT from AWS's answer kept in dfr-aws.err when it is the shell's
+        # credentials (RENEW) or its clock (CLOCK, with the time it reads); 1 when neither.
+        "creds() {",
+        # The time it reads and its UTC glued (_CITE_GLUE), never parted by the wrap.
+        f"  if grep -sqE '{CLOCK}' dfr-aws.err; then CAUSE=\"this shell's clock is off"
+        f" {_glued('(it reads ')}$(date -u +%H:%M){_glued(' UTC)')}\"",
+        "    NEXT=\"set this shell's clock right, then run it again\"; return 0; fi",
+        f"  grep -sqE '{RENEW}' dfr-aws.err || return 1",
+        "  NEXT=\"renew this shell's AWS credentials, then run it again\"; case $(<dfr-aws.err) in",
+        "    *ClientTokenId*|*nrecognizedClient*) CAUSE=\"AWS does not know this shell's credentials\";;",
+        "    *locate\\ cred*) CAUSE=\"this shell has no AWS credentials\";; *) CAUSE=\"this shell's AWS credentials expired\";;",
+        "  esac; }",
         *([] if not ask else [
-            # Then its line ends, the same on the screen and in the log, and what the answer does
-            # follows directly (STYLE rules 4 and 16, re-test Q-04): an answer's Enter, which the
-            # terminal echoes and the log does not get, is taken back first (cursor up) on the
-            # terminal of fd 4; an end of input (Ctrl-D) echoes none. On a dumb terminal (no cursor
-            # up) the screen keeps the echo's line: one blank line the log has not.
-            "# ask_word WORD QUESTION: true only when WORD was typed in a terminal.",
+            # The question on dfr-run's screen (fd 5), after what was typed before it is taken away
+            # (bash 3.2 has no read -t 0: one second with nothing typed), and in the log with its
+            # answer. Without SCREEN, on stderr: its line ends the same on the screen and in the log
+            # (STYLE rules 4 and 16, re-test Q-04): an answer's Enter, which the terminal echoes and
+            # the log does not get, is taken back first (cursor up) on the terminal of fd 4; an end
+            # of input (Ctrl-D) echoes none. On a dumb terminal (no cursor up) the screen keeps the
+            # echo's line: one blank line the log has not.
             "ask_word() {",
-            "  local answer",
-            "  [ -t 0 ] || return 1",
-            "  printf '%s: ' \"$2\" >&2; BLANK=q",
-            "  if read -r answer; then [[ -z $DFR_TTY ]] || printf '\\e[A' >&4; else answer=\"\"; fi",
-            "  echo >&2; STEP_START=$SECONDS BLANK=",
-            '  [ "$answer" = "$1" ]',
-            "}"]),
+            "  local eof=; ANSWER=; [ -t 0 ] || return 1",
+            "  while read -r -t 1 _; do :; done",
+            "  printf '%s: ' \"$2\" >&5; BLANK=q ASKED=$2",
+            "  if read -r ANSWER; then [[ $SCREEN || -z $DFR_TTY ]] || printf '\\e[A' >&4; else ANSWER='' eof=1; fi",
+            "  if [[ -z $SCREEN ]]; then echo >&2; else [[ -z $eof ]] || echo >&5; printf '%s: %s\\n' \"$2\" \"$ANSWER\"; fi",
+            "  STEP_START=$SECONDS RUN_START=$SECONDS BLANK=",
+            '  [ "$ANSWER" = "$1" ]',
+            "}",
+            # account ID [NOTE]: the shell's AWS credentials are for account ID, checked before the
+            # preview (sts get-caller-identity; --region: an admin shell may have no default one):
+            # else refused, or cannot tell when AWS does not answer or refuses the check; nothing has
+            # changed yet. NOTE: where ID comes from, for the log (the teardown's: the record's).
+            "account() {",
+            '  local seen id; if ! seen=$(aws sts get-caller-identity --region "$REGION" --query "[Account,Arn]" --output text)',
+            # Expired or missing credentials: refused; AWS's refusal with an error code (AccessDenied,
+            # an opt-in Region's RegionDisabledException, a wrong secret key's SignatureDoesNotMatch):
+            # "cannot tell: AWS refused the account check (<code>)", a check before the preview, not
+            # a stopped run (no done or to do rows); no answer at all: cannot tell either.
+            '  then if creds; then LEAD="refused: $CAUSE"; else'
+            " id=$(sed -n 's/.*An error occurred (\\([A-Za-z0-9.]*\\)).*/\\1/p' dfr-aws.err 2>/dev/null | head -n 1) || :",
+            '    if [[ $id ]]; then LEAD="cannot tell: AWS refused the account check ($id)"; else',
+            '    LEAD="cannot tell: AWS does not answer this shell (could not connect)"',
+            '    NEXT="once this shell reaches AWS, run it again"; fi; fi; exit 1; fi',
+            '  id=${seen%%[[:space:]]*}; [[ $id != "$1" ]] || { echo "this shell\'s AWS account: $id (${2:-checked})"; return 0; }',
+            '  echo "this shell\'s AWS account: $id, not $1${2:+ ($2)}"; echo "  ${seen#*[[:space:]]}"',
+            '  LEAD="refused: this shell\'s AWS credentials are for account $id"',
+            '  NEXT="sign in to account $1, then run it again"; exit 1',
+            "}",
+            # declined [ (Ctrl-C)] [GOT]: the answer was not the word; nothing changed (conventions §5).
+            "declined() {",
+            '  show lead "cancelled$1: nothing changed${2-}"; show echo',
+            '  show say "" "" "next: [admin shell] to go ahead after all, run it again:"; show blk "$(again)"',
+            "}",
+            # got: what came instead of the word, for declined: an empty line (Ctrl-D too), the
+            # answer quoted when it is short and printable, else another answer.
+            "got() {",
+            '  local text="an empty line"; [[ -z $ANSWER ]] || text="another answer"',
+            '  [[ -z $ANSWER || ${#ANSWER} -gt 20 || $ANSWER == *[![:print:]]* || $ANSWER == *\\"* ]] || text="\\"$ANSWER\\""',
+            '  echo " (got $text, not $1)"; }']),
         # exists AWS-ARGS: 1 only when AWS says it is not there; failed WHAT ERROR: a step that
-        # failed, AWS's answer folded under it once (ADM-04, F13).
+        # failed, AWS's answer folded under it once (ADM-04, F13), in the log with SCREEN.
         "exists() {",
         '  local err; err=$(aws "$@" 2>&1 >/dev/null) && return 0',
         '  case $err in',
         # One arm, its patterns continued at each |\ (bytes: SSM_LIMIT, the review of 2026-12-08).
-        *[f"    {arm}|\\" for arm in arms[:-1]], f"    {arms[-1]}) return 1;;",
+        # Not there is an answer, not a refusal: dfr-aws.err is emptied, so that a stop of the
+        # script's own after it is never "AWS refused a call" (end).
+        *[f"    {arm}|\\" for arm in arms[:-1]], f"    {arms[-1]}) : >dfr-aws.err; return 1;;",
         "  esac",
         # The note one word to the wrap (_CITE_GLUE; V2-03): never "nothing):" alone on a line.
         f'  failed "could not ask AWS about ${{4:-it}} {_glued("(this step changed nothing):")}" "$err"',
         "}",
         'failed() { step ✗ "$1" >&2; say "    " "    " "${2//$\'\\n\'/ }" >&2; exit 1; }',
         # wait_until MINUTES WANTED WHAT COMMAND...: raw, the state as COMMAND prints it (state, with
-        # its tabs as commas); before, where the script was (WHERE) before the wait.
+        # its tabs as commas). While it waits, AWS goes on by itself (GOES_ON, end's done row) and
+        # what it waits for is kept for the log (WAITING), which end writes after a stop.
         "wait_until() {",
-        "  local minutes=$1 wanted=$2 what=$3 raw state tries=0 began=$SECONDS before=$WHERE text; shift 3",
+        "  local minutes=$1 wanted=$2 what=$3 raw state tries=0 began=$SECONDS text; shift 3",
+        '  [[ -z $KIND ]] || GOES_ON="AWS goes on ${GOING:-creating} the $KIND"',
         "  while :; do",
-        "    raw=$(\"$@\"); state=${raw//$'\\t'/, }",
-        # "was" glued to the state (_CITE_GLUE, 0 bytes; V2-03): the Ctrl-C verdict never ends
-        # with the state alone ("CREATING") on its last line.
-        f'    WHERE="while $what was{_CITE_GLUE}$state"',
+        "    raw=$(\"$@\"); state=${raw//$'\\t'/, }; text=$(dur $((SECONDS - began))); WAITING=\"$what was $state ($text)\"",
         # wanted is a pattern: unquoted.
         "    # shellcheck disable=SC2254",
         '    case $raw in',
-        '      $wanted) live ""; WHERE=$before; return 0;;',
+        '      $wanted) [[ $LIVE_TEXT ]] || live ""; GOES_ON=\'\' WAITING=; return 0;;',
         *[f"      {line}" for line in bad],
+        '        GOES_ON=\'\' WAITING=\'\' CAUSE="it will not become ready (${state%%,*})"',
         '        say "" "" "$what is $state: it will not become ready" >&2; exit 1;;',
         "    esac",
-        "    text=$(dur $((SECONDS - began)))",
         "    ((tries < minutes * 6)) || { say \"\" \"\" \"$what is still $state after $text: nothing failed\" >&2",
-        '      NEXT="run it again to go on waiting"; exit 1; }',
-        # From two minutes on, every two minutes; the advice on the first only (ADM-01).
+        '      LEAD="waiting: $what is still $state ($text)"; GOES_ON=\'\' WAITING=\'\' NEXT="run it again to go on waiting"',
+        '      [[ -z $KIND ]] || LEAD="waiting: AWS is still ${GOING:-creating} the $KIND ($text)"; exit 1; }',
+        # From two minutes on, every two minutes; the advice on the first only (ADM-01), and none
+        # where the live line says it (LIVE_TEXT).
         "    if ((tries && tries % 12 == 0)); then",
-        '      ((tries > 12)) || text+="; safe to stop (Ctrl-C): running it again continues from here"',
+        '      ((tries > 12)) || [[ $LIVE_TEXT ]] || text+="; safe to stop (Ctrl-C): running it again continues from here"',
         '      step · "$what: $state, $text"',
         "    fi",
         "    ((++tries))",
         '    if [[ -z $DFR_TTY ]]; then sleep 10; else',
-        '      for _ in {1..10}; do sleep 1; live "$what: $state, $(dur $((SECONDS - began)))"; done',
+        '      for _ in {1..10}; do sleep 1; if [[ $LIVE_TEXT ]]; then tick; else live "$what: $state, $(dur $((SECONDS - began)))"; fi; done',
         "    fi",
         "  done",
         "}",
-        # end CODE VERDICT NAME [NOTE]: a blank line before next: and before the verdict (R-B),
-        # but none of its own after a section's blank line when it is a Ctrl-C's (130: the INT trap
-        # takes the ^C away and prints nothing; BLANK=1): one blank line, not two (the review of
-        # 2026-12-08, L1). A failure's error is always said last, in a subshell too (aws).
+        # end CODE: the EXIT trap's screen of a run that stopped (G04, conventions §6): line 1 (a
+        # Ctrl-C's stop, the script's own LEAD, or "stopped <WHERE>: <CAUSE>", the cause read from
+        # AWS's answer when the script gave none), with the run's total from a minute on; the done
+        # and to do rows by kind (STEP_KINDS); next: with the run line; details: when dfr-run keeps
+        # the log. Before the yes (ASKING) a Ctrl-C is a cancel: nothing changed. Line 1 drops
+        # AWS's error code first, then the total, to stay in 76 columns.
         "end() {",
-        '  [[ $1 != 0 && -z $VERDICT ]] || return 0; local said fail',
-        f"  ! grep -sqE '{RENEW}' dfr-aws.err || NEXT=\"renew this shell's AWS credentials, then run it again\"",
-        # A clock more than 5 minutes off (CLOCK): every signed call is refused, which read as "fix
-        # the error above". The time it reads, glued to its UTC (_CITE_GLUE, as a citation is).
-        f"  ! grep -sqE '{CLOCK}' dfr-aws.err || NEXT=\"set this shell's clock right"
-        f" (it reads $(date -u +%H:%M){_CITE_GLUE}UTC), then run it again\"",
-        # The note in parentheses one word to the wrap (_CITE_GLUE; V2-03): never "from there):" alone.
-        '  [[ $1$BLANK = 1301 ]] || echo; say "" "" "next: ${NEXT:-fix the error above, then run it again}'
-        f' (${{4:-{_glued("it continues from there")}}}):"',
-        '  blk "$(cmd cd \\~/dfr-setup "&&" ${KEEP[@]+"${KEEP[@]}"} ./dfr-run "${AGAIN:-$3}")"',
-        '  [[ -z $OTHER_WAY ]] || echo "$OTHER_WAY"',
-        # The verdict's fail words (not done, not ready) bold red once it is wrapped (V2-02, V2-18;
-        # the packed transport's extra 3): the first line holds them, the rest stays plain.
-        '  echo; said=$(say "" "" "$2: stopped${STOPPED:+ (Ctrl-C)} $WHERE"); fail="not ${2##* not }"',
-        '  echo "${said/"$fail"/${ESC:+${ESC}1;31m}$fail${ESC:+${ESC}m}}"',
-        "} >&2",
-        # The ^C's line is taken away (a terminal's only): end's blank line takes its place, on the
-        # screen as in the log (one, not two; R-B). int_trap=False: the script sets its own before
-        # anything runs (the teardown's, which also stops its waiter).
-        # LIVE=1: the ^C is there to take away, whether or not a live line was up.
-        *(["""trap 'LIVE=1 live ""; STOPPED=1 NEXT="run it again"; exit 130' INT"""] if int_trap else []),
+        '  [[ $1 != 0 && -z $VERDICT ]] || return 0; local line code total=\'\' kind todo=',
+        '  if [[ $1 == 130 && $ASKING ]]; then declined " (Ctrl-C)"; return 0; fi',
+        '  live ""; [[ -z $WAITING ]] || step · "$WAITING"',
+        "  code=$(sed -n 's/.*An error occurred (\\([A-Za-z0-9.]*\\)).*/\\1/p' dfr-aws.err 2>/dev/null | head -n 1) || :",
+        '  if [[ $1 == 130 && $STOPPED ]]; then line="stopped (Ctrl-C) $WHERE"',
+        '  elif [[ $LEAD ]]; then line=$LEAD',
+        '  else creds || [[ $CAUSE ]] || { CAUSE="a step failed"; [[ ! -s dfr-aws.err ]] || CAUSE="AWS refused a call${code:+ ($code)}"; }',
+        '    line="stopped $WHERE: $CAUSE"; fi',
+        '  ((SECONDS - RUN_START < 60)) || total=" ($(dur $((SECONDS - RUN_START))))"',
+        '  [[ $line != stopped* ]] || { line+=$total; ((${#line} < 77)) || line=${line/" ($code)"/}'
+        '; ((${#line} < 77)) || line=${line%"$total"}; }',
+        # The script's own NEXT stands (a teardown's "once AWS has deleted it"); the INT trap empties it.
+        '  [[ -z $STOPPED || ${NEXT-} ]] || NEXT="to go on from there, run it again"',
+        '  kind=${DFR_LOG:+what the log shows}; [[ ${NEXT-} ]] || NEXT="fix ${kind:-the error above}, then run it again"',
+        # A blank line before it (in the log only, with SCREEN; on the screen too after a milestone
+        # kept above it, G05-clone-ctrl-c), but none of its own after a section's blank line when it
+        # is a Ctrl-C's (BLANK=1): one, not two (the review of 2026-12-08, L1).
+        '  if [[ $MILESTONE ]]; then show echo; elif [[ $1$BLANK != 1301 ]]; then echo; fi; show lead "$line"',
+        # The rows: none for a refusal; the script's own (DONE, TODO); else by kind (STEP_KINDS).
+        '  if [[ $line == refused:* || $line == "cannot tell:"* ]]; then DONE=',
+        '  elif [[ $DONE ]]; then todo=$TODO',
+        '  elif [[ $STEP_KINDS ]]; then',
+        '    while read -r -d "|" kind; do [[ ", $DONE_KINDS, " == *", $kind, "* || $GOES_ON == *" $kind" ]] ||'
+        ' todo+=${todo:+, }$kind; done <<<"$STEP_KINDS|"',
+        '    DONE=${DONE_KINDS:-nothing yet}${GOES_ON:+; $GOES_ON}',
+        "  fi",
+        '  [[ -z $DONE ]] || show say "  done   " "         " "$DONE"',
+        '  while IFS= read -r kind; do [[ -z $kind ]] || show say "  to do  " "         " "$kind"; done <<<"$todo"'
+        '; [[ -z $LOOK ]] || show step ! "$LOOK"',
+        f'  show echo; show say "" "" "next: [admin{_CITE_GLUE}shell] $NEXT:"; show blk "$(again)"',
+        '  [[ -z $OTHER_WAY ]] || show echo "$OTHER_WAY"',
+        '  [[ -z ${DFR_LOG-} || $line == refused:* ]] ||'
+        ' { show echo; show echo "${ESC:+${ESC}2m}details: ~/dfr-setup/$DFR_LOG${ESC:+${ESC}m}"; }',
+        # To fd 3, the script's own stderr (its first line): a Ctrl-C during a call of the aws
+        # function runs the traps with that call's 2>dfr-aws.err still in place (command is a
+        # builtin, its redirection the shell's), and end's lines went into the file, on neither the
+        # screen (tools 5) nor the log (SCREEN).
+        "} >&3",
+        # The ^C's line is taken away (a terminal's only): line 1 takes its place, on the screen as
+        # in the log; a Ctrl-C at a question (BLANK=q) keeps the question and ends its line.
+        # int_trap=False: the script sets its own before anything runs (the teardown's, which also
+        # stops its waiter). LIVE=1: the ^C is there to take away, whether or not a live line was up.
+        *(["""trap '[[ $BLANK == q ]] && { echo >&5; [[ -z $SCREEN ]] || echo "$ASKED:"; } || LIVE=1 live ""; STOPPED=1 NEXT=; exit 130' INT"""] if int_trap else []),
     ]
 
 
@@ -552,13 +674,14 @@ def _run_name(form: str, path: str) -> str:
 
 def _trap(verdict: str, form: str, path: str, note: str = "") -> str:
     """The EXIT trap of an admin script (``end``), right after its helpers (before them only its
-    values are set, and an exit there would find no ``end``), so that any stop ends with the
-    verdict: ``verdict`` (``preparation not done``), the name of this configuration's script,
-    and ``note``, how running it again goes on, when it is not "it continues from there" (one
-    word to the wrap, as that one: ``_glued``). Then dfr-aws.err, which the ``aws`` function keeps
-    AWS's answer in: once both traps are set (the review of K5)."""
-    extra = f' "{_glued(note)}"' if note else ""
-    return f"trap 'end $? \"{verdict}\" {_run_name(form, path)}{extra}' EXIT; :>dfr-aws.err"
+    values are set, and an exit there would find no ``end``), so that any stop ends with its
+    screen (G04, conventions §6), and ``RUN_NAME``, the name of this configuration's script, which
+    every run line the script gives runs (``again``). ``verdict`` and ``note`` are the words of the
+    verdict line before the 2026-12-18 redesign, kept for the callers: line 1 now says where it
+    stopped and why. Then dfr-aws.err, which the ``aws`` function keeps AWS's answer in: once both
+    traps are set (the review of K5)."""
+    del verdict, note
+    return f"RUN_NAME=${{DFR_NAME:-{_run_name(form, path)}}}; trap 'end $?' EXIT; :>dfr-aws.err"
 
 
 KMS_KEY = "@KMS_KEY_ARN@"
@@ -612,30 +735,44 @@ def _kms_lines() -> list[str]:
     ]
 
 
-def _fetch_run_lines(fetch: str, fetcher: str) -> list[str]:
+def _fetch_run_lines(fetch: str, fetcher: str, *, log: str = "prepare.log", say_it: bool = True) -> list[str]:
     """dfr-fetch and dfr-run, written before the first AWS step (D25), so that a run that stops
     later still leaves them. Each is written beside and then moved in place: ``./dfr-run prepare``
     runs this script, and a bash script rewritten in place under the running dfr-run would go on
     reading the new file at the old offset. With ``DFR_TOOLS_ONLY=yes`` (the bootstrap block, and
     the tools-only block of an admin shell whose tools are older, S35) the script ends there, before
-    its guards and any AWS call, with that one line; a whole run says nothing of the tools (they
-    are the copy that runs it; re-test Q-29)."""
+    its guards and any AWS call: the line that says so goes into the preparation's log ``log``
+    (with its time: the log's first line before dfr-run's record, G04), and, ``say_it``, on the
+    screen too, so that a tools-only block never ends on an empty screen (G12-14); the bootstrap
+    block, whose ``./dfr-run prepare --local`` follows at once, says nothing of them. A whole run
+    says nothing of the tools (they are the copy that runs it; re-test Q-29)."""
     lines = ['TOOLS_DIR=$HOME/dfr-setup; mkdir -p "$TOOLS_DIR"',
              'put() { local temp=$TOOLS_DIR/.$1.new; cat >"$temp"; chmod 755 "$temp"; mv -f "$temp" "$TOOLS_DIR/$1"; }']
     for name, text in ((fetcher, fetch), ("dfr-run", run_script())):
         lines += [f"put {shlex.quote(name)} <<'DFR_SCRIPT'", *text.rstrip("\n").split("\n"), "DFR_SCRIPT"]
-    return lines + ['[[ ${DFR_TOOLS_ONLY-} != yes ]] || '
-                    f'{{ say "" "" "{_in_quotes(fetcher)} and dfr-run written in ~/dfr-setup"; return 0; }}']
+    written = f"{_in_quotes(fetcher)} and dfr-run written in ~/dfr-setup"
+    return lines + [
+        f'[[ ${{DFR_TOOLS_ONLY-}} != yes ]] || {{ W="{written}" L=$TOOLS_DIR/{log}'
+        '; { [[ ! -s $L ]] || echo; echo "$W ($(date -u +%H:%M) UTC)"; } >>"$L"'
+        + ('; say "" "" "$W"' if say_it else "") + "; return 0; }"]
 
 
 def render_cli(cfg: ReplicatorConfig, config_label: str, role: Optional[str] = None, *,
-               instance_id: Optional[str] = None, now: Optional[datetime] = None) -> str:
+               instance_id: Optional[str] = None, now: Optional[datetime] = None,
+               tools_line: bool = True) -> str:
     """``setup`` (form ``prepare``, also bare): the preparation script, run in the admin shell. ``role`` and
     ``instance_id``: the replicator host's instance role and id (IMDS), when setup runs there; else
     a placeholder the script refuses to run with, and a dfr-fetch that asks for the host's id. On
     the host (``instance_id`` given), the configuration dfr-fetch gets the next scripts for is the
     one this was printed from (a rehearsal's has names of its own); else the service's: the run
-    line it names follows ``_host_config_path``, as every form's does. ``now``: the print time."""
+    line it names follows ``_host_config_path``, as every form's does. ``now``: the print time.
+    ``tools_line``: a tools-only run (``DFR_TOOLS_ONLY=yes``) says that it wrote the tools, as
+    the tools-only blocks need (``dfr setup tools``); False for the bootstrap block, whose
+    ``./dfr-run prepare --local`` follows at once: the line then goes to the log only (G04).
+
+    Under dfr-run 6 (``DFR_TOOLS=6``) it checks the shell's AWS account, previews what it creates
+    and asks for yes itself (``_preview_lines``); its steps go to the log, and the screen gets
+    line 1 and one next: (G04)."""
     n = Names(cfg)
     names = setup_names.names(cfg)
     path = _host_config_path(config_label, instance_id is not None)
@@ -645,6 +782,7 @@ def render_cli(cfg: ReplicatorConfig, config_label: str, role: Optional[str] = N
     existing = cfg.target.existing
     family = rds_mysql and not cfg.target.clone_of and not existing
     printed = _printed_at(now)
+    group = [] if existing else _target_preparation_lines(cfg, names)
     header = [
         "#!/usr/bin/env bash",
         f"# dsql-fallback-replicator {__version__}: the AWS preparation for {_comment(config_label)}",
@@ -652,10 +790,17 @@ def render_cli(cfg: ReplicatorConfig, config_label: str, role: Optional[str] = N
         # No line but the last may end in dfr-end: the bootstrap block's grep looks for it.
         "# below can be given on the run line; VERBOSE=yes shows each aws call. Cut short (no",
         "# dfr-end last line), it runs nothing.",
+        # dfr-run 6 shows no view of its own for a script that previews and asks itself (G04).
+        ASKS_MARK,
     ]
     source = ([] if not cfg.target.clone_of or cfg.target.engine != "aurora-mysql" else
               _variable("SOURCE_INSTANCE" if cfg.target.platform == "rds" else "SOURCE_CLUSTER",
                         cfg.target.clone_of, "the original, whose parameter group the target's copies"))
+    # The preview's rows, by kind (end's done and to do rows name the same kinds).
+    rows = [("Kinesis stream", "$STREAM"), ("CDC role", names.cdc_role),
+            ("CDC stream", "from DSQL cluster $DSQL_CLUSTER"),
+            ("host policy", f"{names.host_policy} on $REPLICATOR_ROLE"),
+            *([("parameter group", names.parameter_group)] if group else [])]
     lines = [
         *_variable("REGION", n.region),
         *_variable("DSQL_CLUSTER", n.cluster),
@@ -664,25 +809,28 @@ def render_cli(cfg: ReplicatorConfig, config_label: str, role: Optional[str] = N
         *source,
         *(_variable("PARAMETER_GROUP_FAMILY", RDS_FAMILY, "the original instance's parameter group family")
           if family else []),
-        *_helper_lines(ask=False, not_found=PREPARE_NOT_FOUND, rds=False),
+        *_helper_lines(not_found=PREPARE_NOT_FOUND, rds=False),
         # Once end is defined, before any check or AWS call: every stop ends with the verdict.
         _trap("preparation not done", "prepare", path),
         *_valid_lines(),
         # The tools first, before the guards and any AWS call: a tools-only run ends there.
-        *_fetch_run_lines(fetch_script(instance_id, n.region, path), fetcher),
+        *_fetch_run_lines(fetch_script(instance_id, n.region, path), fetcher,
+                          log="$RUN_NAME.log", say_it=tools_line),
         "",
+        # Before step 1: with a placeholder left in, steps 1-3 would create resources and a later
+        # step fail. The RDS for MySQL family has no default: a wrong one is only refused when the
+        # cut over day's restore attaches the group, the moment the fallback is needed.
+        f"guard REPLICATOR_ROLE{' PARAMETER_GROUP_FAMILY' if family else ''}",
+        # The stream's name once (_stream_lines), before the preview that names it.
+        _stream_name(n),
+        f'STEP_KINDS="{"|".join(kind for kind, _ in rows)}"; MADE_ANY=',
+        *_preview_lines(n.account, rows, teardown_log=f"{_run_name('teardown', path)}.log"),
         # dfr-prepare.sh (the 2026-12-07 rename) is 2 characters longer than dfr-setup.sh: "AWS
         # preparation", without "the", keeps a 26-character cluster id on the first line (76).
         f'say "" "" "$(basename "$0"): AWS preparation of DSQL cluster $DSQL_CLUSTER in $REGION, for'
         f' {_in_quotes(path)}"',
-        # Before step 1, after the line that says what this is: with a placeholder left in, steps
-        # 1-3 would create resources and a later step fail. The RDS for MySQL family has no default:
-        # a wrong one is only refused when the cut over day's restore attaches the group, the moment
-        # the fallback is needed.
-        f"guard REPLICATOR_ROLE{' PARAMETER_GROUP_FAMILY' if family else ''}",
-        # Its sections apart (R-B): the first line, the steps, next:, the verdict. After the guard,
-        # whose stop's verdict has its own blank line (end); BLANK=1: a Ctrl-C at the first AWS call
-        # gets no second one (L1), as the clone's.
+        # Its sections apart (R-B): the first line, the steps, the end. BLANK=1: a Ctrl-C at the
+        # first AWS call gets no second one (L1), as the clone's.
         "echo; BLANK=1",
         "",
         *_stream_lines(cfg, n),
@@ -691,7 +839,7 @@ def render_cli(cfg: ReplicatorConfig, config_label: str, role: Optional[str] = N
         "",
         ("# 4. The host's base policy (the access script writes the target policy)." if existing else
          "# 4. The replicator host's base policy (the clone script writes its target policy)."),
-        'WHERE="at the host\'s base policy"',
+        'begin "host policy" "writing the host policy"',
         *_kms_lines(),
         *_policy_heredoc(cfg, n, edits="$KMS_EDIT"),
         f'aws iam put-role-policy --role-name "$REPLICATOR_ROLE" --policy-name {names.host_policy} \\',
@@ -706,25 +854,118 @@ def render_cli(cfg: ReplicatorConfig, config_label: str, role: Optional[str] = N
         ' deletes both)"',
         "fi",
         *(['step · "the target exists (target.existing): no parameter group is made for it (init checks its'
-           ' settings)"'] if existing else _target_preparation_lines(cfg, names)),
+           ' settings)"'] if existing else group),
         "# Dedicated accounts instead of the admin users: dfr setup sql prints their SQL.",
         "",
-        # Here, not [admin shell]: the commands run where this script runs (output.command_lines'
-        # rule, the X17 skeptic). The note says what to do and when, and the citation is whole
-        # (NS9). Through say, as every next: of a script, so that it is bold cyan on a terminal
-        # (V2-18). The verdict alone, lowercase as every verdict (ADM-23): next: says "on the cut
-        # over day, once the migration's replication has stopped" (V2-12 of the visual style v2; a
-        # rehearsal's: its own clone, any day, re-test Q-27). A database that exists now: its
-        # access, any day before the cut over (NC-15).
-        *([f'echo; say "" "" "next: grant the host\'s access to {_in_quotes(existing)} (getting started, Grant'
-           ' access to an existing database):"', _blk(run_command("access", path))] if existing else [
-            'echo; say "" "" "next: on the cut over day, once the migration\'s replication has stopped, create'
-            ' the clone here (getting started, Create the clone):"' if path == SERVICE_CONFIG else
-            'echo; say "" "" "next: create the rehearsal clone here (runbook, Rehearsal before the cut over):"',
-            _blk(run_command("clone", path))]),
-        "echo $'\\npreparation done'",
+        *_prepare_end_lines(cfg, path, existing),
     ]
     return _fits(_wrapped(header, lines), "preparation", _long_values(cfg, path, role))
+
+
+# The marker of a script that previews and asks for its word itself (G04, G05): dfr-run 6 then
+# keeps its own view (line 2, the values) for the log and runs it with DFR_TOOLS=6; tools 5's
+# dfr-run, which asks first, passes none, and the script then runs as it always did.
+ASKS_MARK = "# dfr-asks"
+
+
+def _preview_lines(account: str, rows: Sequence[tuple[str, str]], *, teardown_log: str) -> list[str]:
+    """Under dfr-run 6 (``DFR_TOOLS=6``), before any step: the shell's AWS account checked
+    (``account``), then the preview and the question (G04). The preview is one of three: the first
+    run's (``would create in <Region>, account <id> (billed from now on):``), a run again after a
+    complete one (``would create or update … (billed):``), or the rest of one that stopped
+    (``would finish the preparation started <time> (n of m done):``, the rows left), told from this
+    admin shell's log (``DFR_LOG``): its last run that got past the question, with the same full
+    preview, and no teardown since. The log gets the full preview; the screen the one chosen.
+    Without a terminal: the dry run (exit 2); with ``--yes`` (``DFR_YES``) the preview, then the
+    steps; else the question, and anything but yes cancels (exit 0)."""
+    def bash_rows(indent: str) -> list[str]:
+        return [f'{indent}"{kind}|{text}"' for kind, text in rows]
+    first = f"would create in $REGION, account {account} (billed from now on):"
+    again_header = f"would create or update in $REGION, account {account} (billed):"
+    return [
+        'if [[ ${DFR_TOOLS-} == 6 ]]; then',
+        f"  ASKING=1; account {account}",
+        "  ROWS=(", *bash_rows("    "), "  )",
+        # row KIND|TEXT: a preview row, its text at column 19, wrapped there past 76.
+        "  row() { say \"$(printf '  %-15s  ' \"${1%%|*}\")\" \"                   \" \"${1#*|}\"; }",
+        f'  HEAD="{first}" VERB=create SHOWN=("${{ROWS[@]}}"); FULL=$HEAD',
+        '  for R in "${ROWS[@]}"; do FULL+=$\'\\n\'$(row "$R"); done',
+        # The last run past the question (a section of the log after its stamp line): its start
+        # (20 characters), how it ended, the kinds its done row names (the one AWS went on with
+        # after a stop counted as done, as the teardown's resume counts it), then its full
+        # preview; none when the teardown's log has a later stamp.
+        "  LAST=; [[ ! -s ${DFR_LOG-} ]] || LAST=$(awk -v t=\"$(sed -n \\",
+        f"    's/^# \\.\\/dfr-run [^,]*, //p' {teardown_log} 2>/dev/null | tail -n 1)\" '",
+        '    function k() { if (q && e) L = s "|" e "|" d "\\n" p }',
+        '    /^# \\.\\/dfr-run / { k(); s = substr($0, index($0, ", ") + 2); p = q = e = d = f = ""; next }',
+        "    /^would create in / && !q { p = $0; f = 1; next }",
+        '    f && $0 { p = p "\\n" $0; next }',
+        '    { f = "" }',
+        "    /^Type yes to .*: yes( \\(--yes\\))?$/ { q = 1 }",
+        '    q && /^(done: |stopped |waiting: )/ { e = $0; d = "" }',
+        '    q && e && /^  done   / { d = substr($0, 10); sub(/; AWS goes on [a-z]+ the /, ", ", d) }',
+        "    END { k(); if (L && !(t && t >= substr(L, 1, 20))) print L }' \"$DFR_LOG\") || :",
+        '  if [[ $LAST && ${LAST#*$\'\\n\'} == "$FULL" ]]; then',
+        '    LAST=${LAST%%$\'\\n\'*}; SINCE=${LAST%%|*} GONE=${LAST##*|}',
+        f'    if [[ ${{LAST#*|}} == done:* ]]; then HEAD="{again_header}" VERB="create or update"',
+        '    elif [[ $GONE && $GONE != "nothing yet" ]]; then',
+        "      SHOWN=(); for R in \"${ROWS[@]}\"; do [[ \", $GONE, \" == *\", ${R%%|*}, \"* ]] || SHOWN+=(\"$R\"); done",
+        '      [[ ${SINCE%% *} != "$(date -u +%F)" ]] || SINCE=${SINCE#* }',
+        '      HEAD="would finish the preparation started $SINCE ($((${#ROWS[@]} - ${#SHOWN[@]})) of ${#ROWS[@]} done):"',
+        "    fi",
+        "  fi",
+        '  THEM=them; ((${#SHOWN[@]} > 1)) || THEM=it',
+        # The log keeps the full preview, the screen gets the one chosen (with SCREEN; else one).
+        '  [[ -z $SCREEN ]] || printf \'\\n%s\\n\\n\' "$FULL"',
+
+        "  if [[ ! -t 0 && -z ${DFR_YES-} ]]; then",
+        '    VERDICT=1; show lead "dry run: nothing changed (no terminal to ask in)"',
+        '    for R in "${SHOWN[@]}"; do show row "$R"; done',
+        f'    LABEL="next: [admin{_CITE_GLUE}shell] $VERB $THEM in $REGION, account {account}:"',
+        '    ((${#LABEL} < 77)) || LABEL=${LABEL/ $THEM/}',
+        '    AGAIN="$RUN_NAME --yes${DFR_LOCAL:+ --local}"; show echo; show say "" "" "$LABEL"; show blk "$(again)"; exit 2',
+        "  fi",
+        '  { echo "$HEAD"; for R in "${SHOWN[@]}"; do row "$R"; done; echo; } >&5',
+        "  if [[ ${DFR_YES-} ]]; then",
+        '    [[ -z $SCREEN ]] || echo "Type yes to $VERB $THEM (Enter cancels): yes (--yes)"',
+        f'  elif ! ask_word yes "Type ${{ESC:+${{ESC}}1m}}yes${{ESC:+${{ESC}}m}} to $VERB $THEM (Enter cancels)"; then',
+        '    VERDICT=1; declined "" "$(got yes)"; exit 0',
+        "  fi",
+        "  ASKING=; RUN_START=$SECONDS; echo",
+        "fi",
+    ]
+
+
+def _prepare_end_lines(cfg: ReplicatorConfig, path: str, existing: Optional[str]) -> list[str]:
+    """The preparation's end (G04-prepare-done): line 1, ``done: the AWS resources are created``
+    when a step created one (``MADE_ANY``), else ``up to date``, with the run's total from a minute
+    on; then one next:, picked here by the host's state: a database that exists now gets its
+    access; a rehearsal, its own clone; the service's configuration whose clone is made (a run again
+    after an SNS topic or namespace change), bare dfr on the host, never a second clone; else the
+    clone, once the migration's replication has stopped. No citation: the guide's step names it."""
+    from ..host_state import _clone_made
+
+    made = None if existing or path != SERVICE_CONFIG else _clone_made(cfg, path)
+    if existing:
+        label, command = "[admin shell] grant the host access to the database", run_command("access", path)
+    elif path != SERVICE_CONFIG:
+        label, command = "[admin shell] create the rehearsal clone", run_command("clone", path)
+    elif made is not None and made[0]:
+        label, command = "[host] see what to do next", Command("dfr")
+    else:
+        label, command = "[admin shell] once the migration's replication has stopped", run_command("clone", path)
+    return [
+        'TOTAL=; ((SECONDS - RUN_START < 60)) || TOTAL=" ($(dur $((SECONDS - RUN_START))))"',
+        'HOW="up to date"; [[ -z $MADE_ANY ]] || HOW=created',
+        'live ""; echo; show lead "done: the AWS resources are $HOW$TOTAL"',
+        f'show echo; show say "" "" "next: {label.replace(" shell]", _CITE_GLUE + "shell]")}:"',
+        "show " + _blk(command),
+    ]
+
+
+def _stream_name(n: Names) -> str:
+    """STREAM and STREAM_ARN, set before the preview (render_cli): the name once in the script."""
+    return f'STREAM={shlex.quote(n.stream)}; STREAM_ARN="{n.stream_arn[:-len(n.stream)]}$STREAM"'
 
 
 def _stream_lines(cfg: ReplicatorConfig, n: Names) -> list[str]:
@@ -737,13 +978,12 @@ def _stream_lines(cfg: ReplicatorConfig, n: Names) -> list[str]:
     # Each step's line has one shape, '<the kind> <name>: <created | written | there already |
     # updated>; <details>' (written: a policy put again on every run, re-test Q-32), and the
     # retention is written 168h, the AWS unit (the 2026-12-07 output review, X8).
-    # The stream's name once: its ARN and the policies' resources are made from it (_STREAM_MARK),
-    # since a name may have 128 characters (SSM_LIMIT; the review of K5). A failed create is a
-    # step's ✗, as a check's (failed).
+    # The stream's name once (_stream_name, set before the preview): its ARN and the policies'
+    # resources are made from it (_STREAM_MARK), since a name may have 128 characters (SSM_LIMIT;
+    # the review of K5). A failed create is a step's ✗, as a check's (failed).
     return [
         f"# 1. The Kinesis stream: records up to 10 MiB, kept {hours}h (the longest outage run survives).",
-        f'STREAM={shlex.quote(n.stream)}; STREAM_ARN="{n.stream_arn[:-len(n.stream)]}$STREAM"',
-        'WHERE="at the Kinesis stream"',
+        'begin "Kinesis stream"',
         f"summary() {{ aws kinesis describe-stream-summary {on} \\",
         '  --query "StreamDescriptionSummary.$1" --output text; }',
         'kinesis_wait() { wait_until 10 ACTIVE "the Kinesis stream $STREAM" summary StreamStatus; }',
@@ -752,7 +992,7 @@ def _stream_lines(cfg: ReplicatorConfig, n: Names) -> list[str]:
         f"  E=$(aws kinesis create-stream {on} --stream-mode-details StreamMode=ON_DEMAND \\",
         '    --max-record-size-in-ki-b 10240 2>&1 > /dev/null) || failed "the Kinesis stream $STREAM was not created:"'
         ' "$E"',
-        "  MADE=1",
+        "  MADE=1 MADE_ANY=1",
         "fi",
         "STATUS=$(summary StreamStatus)",
         'if [[ ! $STATUS =~ ^(ACTIVE|UPDATING|CREATING)$ ]]; then',
@@ -760,7 +1000,7 @@ def _stream_lines(cfg: ReplicatorConfig, n: Names) -> list[str]:
         '  say "" "" "the Kinesis stream $STREAM is $STATUS, not ACTIVE: the replicator could not read it;'
         ' this step changed nothing; to see it:" >&2',
         '  blk "$(cmd aws kinesis describe-stream-summary --stream-name "$STREAM" --region "$REGION")" >&2',
-        "  exit 1",
+        '  CAUSE="it is $STATUS, not ACTIVE"; exit 1',
         "fi",
         wait.strip(),
         "read -r SIZE HOURS ENCRYPTION <<<\"$(summary '[MaxRecordSizeInKiB,RetentionPeriodHours,EncryptionType]')\""
@@ -782,7 +1022,7 @@ def _stream_lines(cfg: ReplicatorConfig, n: Names) -> list[str]:
         f'WHAT="records up to 10 MiB, kept {hours}h, encrypted"',
         'if [[ -n $MADE ]]; then step ✓ "the Kinesis stream $STREAM: created; $WHAT"',
         'elif [[ -n $SET ]]; then step ✓ "the Kinesis stream $STREAM: updated; ${SET#, }"',
-        'else step · "the Kinesis stream $STREAM: there already; $WHAT"; fi',
+        'else step · "the Kinesis stream $STREAM: there already; $WHAT"; kind_done; fi',
     ]
 
 
@@ -812,7 +1052,7 @@ def _cdc_lines(n: Names, names: SetupNames) -> list[str]:
     query = "[targetDefinition.kinesis.streamArn,status,targetDefinition.kinesis.roleArn,statusReason.error]"
     return [
         f"# 2. The role DSQL writes CDC records with: the CDC stream's, else {names.cdc_role}.",
-        'WHERE="at the CDC role"',
+        'begin "CDC role"',
         "cat >dfr-cdc-trust.json <<'JSON'",
         _tight(cdc_trust_policy(n)),
         "JSON",
@@ -831,7 +1071,7 @@ def _cdc_lines(n: Names, names: SetupNames) -> list[str]:
         '    say "" "" "the CDC stream $S is IMPAIRED ($WHY): fix that first (runbook, CDC stream IMPAIRED);'
         ' this step changed nothing" >&2',
         # The verdict names the stream, not the role this loop looks for (STYLE rule 9).
-        '    WHERE="at the CDC stream $S"; exit 1',
+        '    KIND="CDC stream" WHERE="at the CDC stream" CAUSE="it is IMPAIRED"; exit 1',
         "  fi",
         '  STREAM_ID=$S; CDC_ROLE=${ROLE##*/}',
         "done",
@@ -846,13 +1086,13 @@ def _cdc_lines(n: Names, names: SetupNames) -> list[str]:
         # of this cluster is one too (re-test C-07).
         '      say "" "" "the role $CDC_ROLE has a trust other than all of this cluster\'s streams: it may belong'
         ' to another deployment; this step changed nothing" >&2',
-        "      exit 1",
+        '      CAUSE="the role may belong to another deployment"; exit 1',
         "    fi",
         "  done",
         "else",
         '  aws iam create-role --role-name "$CDC_ROLE" --assume-role-policy-document file://dfr-cdc-trust.json \\',
         "    >/dev/null",
-        '  ROLE_HOW=created',
+        '  ROLE_HOW=created MADE_ANY=1',
         "fi",
         'aws iam update-assume-role-policy --role-name "$CDC_ROLE" --policy-document file://dfr-cdc-trust.json',
         f'aws iam put-role-policy --role-name "$CDC_ROLE" --policy-name {names.cdc_policy} \\',
@@ -861,7 +1101,7 @@ def _cdc_lines(n: Names, names: SetupNames) -> list[str]:
         f' (policy {names.cdc_policy})"',
         "",
         "# 3. The CDC stream, unless there is one (the caller needs iam:PassRole on the role).",
-        'WHERE="at the CDC stream"',
+        'begin "CDC stream"',
         'STREAM_HOW="there already"',
         'if [[ -z $STREAM_ID ]]; then',
         "  TARGET=$(printf '{\"kinesis\":{\"streamArn\":\"%s\",\"roleArn\":\"%s\"}}' \\",
@@ -876,12 +1116,13 @@ def _cdc_lines(n: Names, names: SetupNames) -> list[str]:
         '    case $ERR in',
         # A step of the list, as the stream script's, and why the wait is expected (ADM-02, X9).
         f'      *"IAM role"*) step · "{_ROLE_NOT_YET.format(role="$CDC_ROLE")} ($TRY/{CDC_STREAM_TRIES})"',
-        f"                    sleep {CDC_STREAM_WAIT_SECONDS};;",
+        f"                    for ((W = 0; W < {CDC_STREAM_WAIT_SECONDS}; W++)); do sleep 1; tick; done;;",
         '      *) failed "the CDC stream was not created:" "$ERR";;',
         "    esac",
         "  done",
-        '  if [[ -z $STREAM_ID ]]; then say "" "" "create-stream kept failing on the role $CDC_ROLE" >&2; exit 1; fi',
-        '  STREAM_HOW=created',
+        '  if [[ -z $STREAM_ID ]]; then say "" "" "create-stream kept failing on the role $CDC_ROLE" >&2'
+        '; CAUSE="DSQL kept refusing the CDC role"; exit 1; fi',
+        '  STREAM_HOW=created MADE_ANY=1',
         "fi",
         'wait_until 10 ACTIVE "the CDC stream $STREAM_ID" dsql get-stream --stream-identifier "$STREAM_ID" \\',
         "  --query status --output text",
@@ -908,7 +1149,7 @@ def _target_preparation_lines(cfg: ReplicatorConfig, names: SetupNames) -> list[
     plural = "DBParameterGroups" if rds else "DBClusterParameterGroups"
     binlog = "ROW" if rds else "OFF"
     lines = ["", "# 5. The target's parameter group: the original's settings but the binlog's and GTIDs'.",
-             'WHERE="at the parameter group"']
+             'begin "parameter group"']
     if cfg.target.clone_of:
         original = ("instances --db-instance-identifier \"$SOURCE_INSTANCE\"",
                     "'DBInstances[0].DBParameterGroups[0].DBParameterGroupName'") if rds else \
@@ -927,7 +1168,7 @@ def _target_preparation_lines(cfg: ReplicatorConfig, names: SetupNames) -> list[
         f"  aws rds create-{kind}-parameter-group --{kind}-parameter-group-name {group} \\",
         '    --db-parameter-group-family "$FAMILY" --description "dsql-fallback-replicator target" \\',
         '    --region "$REGION" >/dev/null',
-        '  GROUP_HOW=created',
+        '  GROUP_HOW=created MADE_ANY=1',
         "fi",
     ]
     if cfg.target.clone_of:
@@ -1173,7 +1414,8 @@ def fetch_script(instance_id: Optional[str], region: str, config: Optional[str] 
         # ends of the signal, as before the line (dfr-run then says it stopped: UX-6 of batch A's
         # review; it read as if the line still asked).
         "trap '[[ -z ${LIVE-} ]] || { live; printf ^C >&2; }; trap - INT; kill -INT $$' INT",
-        f'live "asking $I for $NAME, up to {SSM_WAITER}"',
+        # What it gets and how long the waiter may take (G05-clone-fetch-wait): no instance id.
+        f'live "getting the $FORM script from the host, up to {SSM_WAITER}"',
         f'ask "$WORDS {PACKED}"',
         # A host older than --packed (argparse, nothing printed): asked again plain. Else unpacked,
         # gunzip's status alone deciding, as in the blocks (base64's taken out under pipefail).
@@ -1221,7 +1463,8 @@ def fetch_script(instance_id: Optional[str], region: str, config: Optional[str] 
         '    cmd cd \\~/dfr-setup "&&" "./dfr-fetch$STEM" "$FORM"; } >&2',
         "  exit 1; }",
         "printf '%s\\n' \"$OUT\" >\"$NAME\"",
-        '[[ -z ${DFR_RUN-} ]] || { say $\'\\n\'"dfr-run: got $NAME from $I ($R)"; exit 0; }',
+        # Under dfr-run, for its log (dfr-run 6 keeps dfr-fetch's stdout there, after its stamp).
+        '[[ -z ${DFR_RUN-} ]] || { echo "dfr-run: got $NAME from $I ($R)"; exit 0; }',
         'echo $\'\\n\'"dfr-fetch: dfr $WORDS on $I ($R),"',
         # Folded: a rehearsal's long name made it 79 columns.
         'say "saved as $NAME (complete)"; echo',
@@ -1325,7 +1568,7 @@ def run_script() -> str:
         # code, the exit status dfr-fetch gives (its EXIT_CODE), then the script's (the scripts' aws
         # and waited say code too: a status is a state, Session Manager's or a stream's).
         "  local name='' yes='' here='' arg count=0 once state line key value color by_you answer summary=''"
-        " own=() code=0 cut='' esc off=",
+        " own=() code=0 cut='' esc off='' got='' tint='' asks=",
         '  for arg; do',
         '    case $arg in --yes) yes=1;; --local) here=1;; *) name=$arg; ((++count));; esac',
         "  done",
@@ -1355,10 +1598,64 @@ def run_script() -> str:
         # whole: the copy here ends in its last line, past the blank line the AWS CLI's text output
         # adds after the script's own.
         "  whole() { [[ -e $script && \"$(awk 'NF{l=$0}END{print l}' \"$script\")\" == *'# dfr-end' ]]; }",
+        # stamp: the log's line before each run, which and when (below). about: the script's line 2
+        # (what it is for), folded at 74 as comment lines.
+        "  stamp() { echo \"# ./dfr-run $name, $(date -u +'%F %H:%M UTC')\"; }",
+        # ended: the log's last line for a script that asks itself (asks), after its own last
+        # line, in the stamp's form, with its exit status: prepare.log, clone.log and teardown.log
+        # end the same way (G05-clone-ready). The log only, never the screen.
+        "  ended() { [[ -z $asks ]] || echo \"# ended $(date -u +'%F %H:%M UTC'), exit $code\" >>\"$name.log\"; }",
+        "  about() { sed -n '2s/^# //p' \"$script\" | fold -s -w 74 | sed 's/ *$//; s/^/# /'; }",
+        # values: the values as the run resolves them (below), painted with esc and off, own
+        # the ones set by you; plain into the log for a script that asks itself.
+        "  values() {",
+        "    local pattern='^([A-Z0-9_]+)=\"\\$\\{[A-Z0-9_]+:-(.*)\\}\"$' note=",
+        "    while IFS= read -r line; do",
+        "      key=${line%%=*} value=${line#*=} color=36 by_you=",
+        '      if [[ $line =~ $pattern ]]; then',
+        "        value=${BASH_REMATCH[2]}",
+        '        if [[ ${!key-} ]]; then value=${!key} color=33 by_you=1; own+=("$key=$(printf %q "$value")")',
+        '        elif [[ -z $value && $note ]]; then echo "  $note"; fi',
+        "        if [[ $value == *\\'* ]]; then value=$(printf %q \"$value\")",
+        "        elif [[ -z $value || $value == *[!A-Za-z0-9_./:@%+,=-]* || :$value == *:=* ]]; then"
+        " value=\"'$value'\"; fi",
+        "      fi",
+        # Red: still to fill, a '<...>' (guard's), the fixed lines' too, or an empty default with no
+        # note above it. An empty value with its note says what empty means, and an empty fixed line
+        # the run line cannot change: the script's (the packed transport's extra 2; _variable gives
+        # every empty default its note).
+        "      [[ $value != \\'\\<*\\>\\' && ( $value != \"''\" || $note || $line != *':-}\"' ) ]] || color=31",
+        # A value set by you: "(set by you)" after it, on a line of its own (indent 4) when the line
+        # would pass 76 columns (2 + NAME + = + value + 15: NAME and value as shown 59 or more; the
+        # value alone is one word; the review of 2026-12-08, L6): cut, the 59th character, if any,
+        # puts a newline and a space before the note's 3 spaces.
+        '      [[ $line == "#"* ]] || { cut=$key$value; cut=${cut:58:1}',
+        '        echo "  $key=${esc:+$esc${color}m}$value$off${by_you:+${cut:+$\'\\n\' }   (set by you)}"; }',
+        '      note=; [[ $line != "# "* ]] || note=$line',
+        "    done < <(awk '/^(if|exec) /{exit} f || /^REGION=/{f=1;print}' \"$script\" | sed 's/\\\\\\(.\\)/\\1/g')",
+        "  }",
         # Ctrl-C before the script runs: nothing ran, said so (STYLE rule 8), apart from the line the
         # ^C ended (R-B). Taken off before it runs: the script says its own, and dfr-run then ends
         # with its status.
-        "  trap 'echo; echo; say \"stopped (Ctrl-C): nothing ran\"; exit 130' INT",
+        # paint: a terminal, no NO_COLOR, and not a dumb one (TERM=dumb, STYLE rule 3; the packed
+        # transport's extra 1): DFR_COLOR stays empty for the script otherwise.
+        "  ! paint || tint=1",
+        # The values' heading: the screen's (bold on a terminal), or the log's.
+        "  local heading='the values it runs with (NAME=value in front of ./dfr-run changes one):'",
+        # Ctrl-C before the script runs: nothing changed, said so (conventions §5) one newline after
+        # the line the ^C ended (R-B; G04, G05: as the script's own cancel at its question), with
+        # the line that runs it again. The log gets the run too (G05-clone-fetch-wait): its stamp
+        # when none is there yet (a Ctrl-C while it gets the script), the cancel, and ended's line;
+        # cmd paints nothing there (its stdout is no terminal). Taken off before it runs:
+        # the script says its own, and dfr-run then ends with its status.
+        # Called by the INT trap only, which ShellCheck does not follow here (SC2329).
+        "  # shellcheck disable=SC2329",
+        "  cancel() { { [[ $asks ]] || { [[ ! -s $name.log ]] || echo; stamp; }; echo 'cancelled (Ctrl-C): nothing changed'; echo",
+        "    echo 'next: [admin shell] to go ahead after all, run it again:'; again; } >>\"$name.log\"; asks=1 code=130; ended",
+        "    echo; say \"${tint:+$'\\e[1m'}cancelled (Ctrl-C):${tint:+$'\\e[m'} nothing changed\"; echo",
+        "    say \"next: ${tint:+$'\\e[1;34m'}[admin shell]${tint:+$'\\e[m'} to go ahead after all, run it again:\"; again"
+        "; exit 130; }",
+        "  trap cancel INT",
         # dfr-fetch saves only a whole script: a copy fetched before is still there. Its exit 3:
         # Session Manager refused the call, and dfr-fetch said why and what to do first (renew the
         # credentials when that is why): a copy here would fail the same way. Else the host's error
@@ -1370,7 +1667,8 @@ def run_script() -> str:
         # mistyped, or a rehearsal not prepared yet) is said so, not bash's error (F6 of the review).
         '  [[ $here || -e $fetcher ]] || { say $\'\\n\'"nothing ran: $fetcher is not here (the preparation of its configuration'
         ' writes it)" >&2; exit 1; }',
-        '  [[ $here ]] || DFR_RUN=1 "$fetcher" "$form" || code=$?',
+        # Its line (got: which script, from where) is kept until the script says how it is shown.
+        '  [[ $here ]] || got=$(DFR_RUN=1 "$fetcher" "$form") || code=$?',
         '  if [[ $code == 3 ]]; then again >&2; exit 1',
         '  elif [[ $code != 0 ]]; then',
         "    { echo $'\\nnothing ran'; if whole; then say \"to run the copy fetched at $(fetched) instead:\"; again --local",
@@ -1389,8 +1687,34 @@ def run_script() -> str:
         '    state="is not here"; [[ ! -e $script ]] || state="is incomplete"',
         '    say $\'\\n\'"$script $state: nothing ran; to get it and run it:" >&2; again >&2; exit 1',
         "  fi",
-        '  [[ -z $here ]] || { echo; say "dfr-run: $script, the copy fetched at $(fetched)"; }',
-        "  sed -n '2s/^# //p' \"$script\" | fold -s -w 74 | sed 's/ *$//; s/^/# /'",
+        # A script that previews and asks itself (ASKS_MARK, G04): where it came from, its line 2
+        # and the values it runs with go to the log, and it runs with DFR_TOOLS=6. Its stdout and
+        # stderr go to NAME.log only (without the escapes), the screen is on fd 5 (dfr-run's
+        # stdout) and the live line on fd 4; VERBOSE=yes keeps every line on the screen as well
+        # (tee). DFR_OWN: the values set by you, for its run lines; DFR_YES, DFR_LOCAL: --yes and
+        # --local, which its dry run keeps.
+        # NAME.log keeps every run, each after a line that says which and when (a blank line before
+        # it from the second run on, but not right after the tools' line of the bootstrap block):
+        # the log of the run before is not lost (qw18 of the benchmark review of 2026-12-09). For a
+        # script that asks itself, first, before what came and the values, so that the log holds
+        # the run in the order it happened (G04).
+        f'  if grep -qx {shlex.quote(ASKS_MARK)} "$script"; then',
+        "    asks=1 line=; [[ ! -s $name.log ]] || line=$(tail -n 1 \"$name.log\")",
+        "    { [[ -z $line || $line == *' written in ~/dfr-setup ('*' UTC)' ]] || echo",
+        '      stamp; [[ -z $got ]] || echo "$got"',
+        '      [[ -z $here ]] || echo "dfr-run: $script, the copy fetched at $(fetched)"',
+        "      about; echo $'\\n'\"$heading\"; values; } >>\"$name.log\"",
+        '    export DFR_TOOLS=6 DFR_NAME=$name DFR_LOG=$name.log DFR_OWN="${own[*]+${own[*]}}" DFR_YES=$yes DFR_LOCAL=$here',
+        "    if [[ ${VERBOSE-} != yes ]]; then trap - INT; exec 6>&1",
+        '      DFR_SCREEN=1 DFR_COLOR=$tint AWS_DEFAULT_OUTPUT=json bash "$script" 4>&2 5>&6 6>&- 2>&1 |',
+        "        (trap '' INT; LC_ALL=C sed -u $'s/\\e[^m]*m//g' >>\"$name.log\") || code=$?",
+        '      ended; exit "$code"',
+        "    fi",
+        # Else tools 5's view, its line first (R-B: a blank line before it).
+        "  else",
+        '    [[ -z $got ]] || { echo; say "$got"; }',
+        '    [[ -z $here ]] || { echo; say "dfr-run: $script, the copy fetched at $(fetched)"; }',
+        "    about",
         # The values as the run resolves them: NAME="${NAME:-DEFAULT}" is the environment's, else
         # DEFAULT, shown without the backslashes that escape it (_default: each escapes the character
         # after it; the view's other lines hold none). Not in a pipe: own, the ones set by you, goes
@@ -1409,59 +1733,34 @@ def run_script() -> str:
         # would be printed, COPY-2), off: its end.
         # paint: a terminal, no NO_COLOR, and not a dumb one (TERM=dumb, STYLE rule 3; the packed
         # transport's extra 1): DFR_COLOR stays empty for the script otherwise.
-        "  ! paint || esc=$'\\e[' off=$'\\e[m'",
-        "  echo $'\\n'\"${esc:+${esc}1m}the values it runs with (NAME=value in front of ./dfr-run changes one):$off\"",
-        "  local pattern='^([A-Z0-9_]+)=\"\\$\\{[A-Z0-9_]+:-(.*)\\}\"$' note=",
-        "  while IFS= read -r line; do",
-        "    key=${line%%=*} value=${line#*=} color=36 by_you=",
-        '    if [[ $line =~ $pattern ]]; then',
-        "      value=${BASH_REMATCH[2]}",
-        '      if [[ ${!key-} ]]; then value=${!key} color=33 by_you=1; own+=("$key=$(printf %q "$value")")',
-        '      elif [[ -z $value && $note ]]; then echo "  $note"; fi',
-        "      if [[ $value == *\\'* ]]; then value=$(printf %q \"$value\")",
-        "      elif [[ -z $value || $value == *[!A-Za-z0-9_./:@%+,=-]* || :$value == *:=* ]]; then"
-        " value=\"'$value'\"; fi",
-        "    fi",
-        # Red: still to fill, a '<...>' (guard's), the fixed lines' too, or an empty default with no
-        # note above it. An empty value with its note says what empty means, and an empty fixed line
-        # the run line cannot change: the script's (the packed transport's extra 2; _variable gives
-        # every empty default its note).
-        "    [[ $value != \\'\\<*\\>\\' && ( $value != \"''\" || $note || $line != *':-}\"' ) ]] || color=31",
-        # A value set by you: "(set by you)" after it, on a line of its own (indent 4) when the line
-        # would pass 76 columns (2 + NAME + = + value + 15: NAME and value as shown 59 or more; the
-        # value alone is one word; the review of 2026-12-08, L6): cut, the 59th character, if any,
-        # puts a newline and a space before the note's 3 spaces.
-        '    [[ $line == "#"* ]] || { cut=$key$value; cut=${cut:58:1}',
-        '      echo "  $key=${esc:+$esc${color}m}$value$off${by_you:+${cut:+$\'\\n\' }   (set by you)}"; }',
-        '    note=; [[ $line != "# "* ]] || note=$line',
-        "  done < <(awk '/^(if|exec) /{exit} f || /^REGION=/{f=1;print}' \"$script\" | sed 's/\\\\\\(.\\)/\\1/g')",
-        "  say $'\\n'\"$summary\"; echo",
-        '  if [[ $form == teardown ]]; then',
-        '    [[ -z $yes ]] || export TEARDOWN=yes',
-        '  elif [[ -z $yes ]]; then',
-        "    if [ ! -t 0 ]; then",
-        '      echo "dry run: nothing ran"',
-        "      say $'\\n'\"next: run $script, confirmed:\"",
-        '      again --yes ${here:+--local}',
-        "      exit 2",
-        "    fi",
-        "    printf 'Type yes to run %s: ' \"$script\" >&2",
+        "    [[ -z $tint ]] || esc=$'\\e[' off=$'\\e[m'",
+        "    echo $'\\n'\"${esc:+${esc}1m}$heading$off\"",
+        "    values",
+        "    say $'\\n'\"$summary\"; echo",
+        '    if [[ $form == teardown ]]; then',
+        '      [[ -z $yes ]] || export TEARDOWN=yes',
+        '    elif [[ -z $yes ]]; then',
+        "      if [ ! -t 0 ]; then",
+        '        echo "dry run: nothing ran"',
+        "        say $'\\n'\"next: run $script, confirmed:\"",
+        '        again --yes ${here:+--local}',
+        "        exit 2",
+        "      fi",
+        "      printf 'Type yes to run %s: ' \"$script\" >&2",
         # An end of input (Ctrl-D) echoes no newline: one first, so that the refusal is apart (L4).
-        "    read -r answer || { answer=; echo >&2; }",
+        "      read -r answer || { answer=; echo >&2; }",
         # Not a dead end (NS17): the copy fetched, to read, and its run line.
-        '    if [[ $answer != yes ]]; then',
-        "      echo $'\\nnothing ran: yes was not typed'; say \"to run this copy later (it is ~/dfr-setup/$script):\"",
-        "      again --local; exit 0",
+        '      if [[ $answer != yes ]]; then',
+        "        echo $'\\nnothing ran: yes was not typed'; say \"to run this copy later (it is ~/dfr-setup/$script):\"",
+        "        again --local; exit 0",
+        "      fi",
         "    fi",
-        "  fi",
         # Where the output is kept, said before it runs (the verdict stays the last line, ADM-29),
         # on the terminal only: the log is the script's own output. One line of 67 columns for the
         # preparation (V2-18 of the visual style v2: "its output goes to ... too" wrapped "too").
-        '  say "dfr-run: running $script (logged to ~/dfr-setup/$name.log)"; echo',
-        # NAME.log keeps every run, each after a line that says which and when (a blank line before
-        # it from the second run on): the log of the run before is not lost (qw18 of the benchmark
-        # review of 2026-12-09).
-        "  { [[ ! -s $name.log ]] || echo; echo \"# ./dfr-run $name, $(date -u +'%F %H:%M UTC')\"; } >>\"$name.log\"",
+        '    say "dfr-run: running $script (logged to ~/dfr-setup/$name.log)"; echo',
+        '    { [[ ! -s $name.log ]] || echo; stamp; } >>"$name.log"',
+        "  fi",
         "  trap - INT",
         # tee, sed and cat ignore Ctrl-C: the script's verdict after a stop reaches the screen and the
         # log (CRIT-02). The script colors its marks when dfr-run's screen is a terminal (DFR_COLOR,
@@ -1473,9 +1772,9 @@ def run_script() -> str:
         # dfr-run with it, ends only once the log has every line. sed reads bytes (LC_ALL=C): in a
         # UTF-8 locale a Mac's sed stops at a byte that is not UTF-8 ("RE error: illegal byte
         # sequence"), and tee, and the script with it, then died of SIGPIPE (V2-18).
-        '  DFR_COLOR=${off:+1} AWS_DEFAULT_OUTPUT=json bash "$script" 4>&2 2>&1 |',
+        '  DFR_COLOR=$tint AWS_DEFAULT_OUTPUT=json bash "$script" 4>&2 2>&1 |',
         "    (trap '' INT; tee >(LC_ALL=C sed -u $'s/\\e[^m]*m//g' 2>&1 >>\"$name.log\") | cat) || code=$?",
-        '  exit "$code"',
+        '  ended; exit "$code"',
         "}",
         'run "$@"',
     ]) + "\n"
@@ -1683,7 +1982,7 @@ def _valid_lines() -> list[str]:
         '  [[ ${#1} -gt $3 || ! $1 =~ $2 ]] || return 0',
         '  local shown; shown=$(printf %s "$1" | LC_ALL=C tr -c "A-Za-z0-9.:/_+=@!-" "?")',
         '  ((${#shown} <= 70)) || shown="...${shown: -67}"',
-        '  say "" "" "$4, $shown, is not $5" >&2',
+        '  say "" "" "$4, $shown, is not $5" >&2; CAUSE="$4 is not $5"',
         "  exit 1",
         "}",
     ]
@@ -1710,9 +2009,9 @@ def _target_policy_lines(cfg: ReplicatorConfig, n: Names, target: str, *, instan
     what the host step writes.
 
     Two parts since batch F (the no-clone spec's NC-25, its plan's G2-C), the clone's bytes as they
-    were: the clone's secret swap (``_secret_swap_lines``), then the policy itself
-    (``_put_target_policy_lines``), which the access script of a database that exists now uses
-    without the swap (``setup_access``)."""
+    were: the clone's secret swap (``_secret_swap_lines``, which ``_secret_read_lines`` began
+    before the preview), then the policy itself (``_put_target_policy_lines``), which the access
+    script of a database that exists now uses without the swap (``setup_access``)."""
     iam, secrets = _iam_auth(cfg), _secret_arns(cfg)
     if not (iam or secrets):
         return []
@@ -1722,45 +2021,69 @@ def _target_policy_lines(cfg: ReplicatorConfig, n: Names, target: str, *, instan
     return lines + _put_target_policy_lines(cfg, n, target, instance=instance, policy=policy)
 
 
-def _secret_swap_lines(cfg: ReplicatorConfig, target: str, *, instance: bool) -> list[str]:
-    """The clone's own admin user secret in place of the original's (``_target_policy_lines``):
-    ``ORIGINAL_SECRET``, ``OLD_SECRETS``, ``SECRET_ARN`` (``--manage-master-user-password`` on the
-    clone when it has none) and the ``EDITS`` that put it in the policy. The clone's only: never
-    the access script's, which changes nothing of a database dfr did not make (NC-25, NC-29)."""
-    kind = "instance" if instance else "cluster"
-    plural = "DBInstances" if instance else "DBClusters"
-    # Its owner as _made_lines names it: the clone, or the restored instance on RDS (ADM-13).
-    owner = "the clone's" if cfg.target.platform == "aurora" else "the restored instance's"
+def _secret_kind(cfg: ReplicatorConfig, target: str, instance: bool) -> tuple[str, str, str]:
+    """The target's kind, its list in the answer and the command that prints its admin user
+    secret's ARN (``None`` when it has none)."""
+    kind, plural = ("instance", "DBInstances") if instance else ("cluster", "DBClusters")
+    return kind, plural, f"rds_get {kind} \"{target}\" '{plural}[0].MasterUserSecret.SecretArn'"
+
+
+def _secret_read_lines(cfg: ReplicatorConfig, target: str, *, instance: bool) -> list[str]:
+    """Before the preview (G05-clone-preview): ``ORIGINAL_SECRET`` and ``OLD_SECRETS``, the
+    configuration's secrets the clone's own replaces (``_target_policy_lines``), and
+    ``NEW_SECRET`` (1: the target gets an admin user secret managed by RDS, a preview row), when
+    there are some and the target has none yet; with none, the log says that the configuration's
+    stay (the summary's condition in its words, re-test Q-36: the original's secret is not
+    RDS-managed). It changes nothing."""
+    if not _secret_arns(cfg):
+        return []
+    _, _, secret = _secret_kind(cfg, target, instance)
     source_kind, source = ("instance", "$SOURCE_INSTANCE") if cfg.target.platform == "rds" else \
         ("cluster", "$SOURCE_CLUSTER")
-    secret = f"rds_get {kind} \"{target}\" '{plural}[0].MasterUserSecret.SecretArn'"
-    status = "DBInstanceStatus" if instance else "Status"
     return [
         f"ORIGINAL_SECRET=$(rds_get {source_kind} \"{source}\" "
         f"'{'DBInstances' if source_kind == 'instance' else 'DBClusters'}[0].MasterUserSecret.SecretArn')",
-        'OLD_SECRETS=""',
+        'OLD_SECRETS="" NEW_SECRET=',
         *[f"{variable}={shlex.quote(secret)}" for _, variable, secret in _credential_secrets(cfg)],
         f"for S in {' '.join('$' + variable for _, variable, _ in _credential_secrets(cfg))}; do",
         '  if [[ $S == "$ORIGINAL_SECRET" || $S == *":secret:rds!"* ]]; then OLD_SECRETS="$OLD_SECRETS $S"; fi',
         "done",
+        'if [[ -z $OLD_SECRETS ]]; then step · "the configuration\'s secrets stay: none is RDS-managed"',
+        f'elif [[ $TARGET_EXISTS == no || $({secret}) == None ]]; then NEW_SECRET=1; fi',
+    ]
+
+
+def _secret_swap_lines(cfg: ReplicatorConfig, target: str, *, instance: bool) -> list[str]:
+    """The clone's own admin user secret in place of the original's (``_target_policy_lines``),
+    after ``_secret_read_lines``: ``SECRET_ARN`` (``--manage-master-user-password`` on the clone
+    when it has none) and the ``EDITS`` that put it in the policy. The clone's only: never the
+    access script's, which changes nothing of a database dfr did not make (NC-25, NC-29)."""
+    kind, plural, secret = _secret_kind(cfg, target, instance)
+    # Its owner as _made_lines names it: the clone, or the restored instance on RDS (ADM-13).
+    owner = "the clone's" if cfg.target.platform == "aurora" else "the restored instance's"
+    status = "DBInstanceStatus" if instance else "Status"
+    return [
         'SECRET_ARN=""',
         'if [[ -n $OLD_SECRETS ]]; then',
         f"  SECRET_ARN=$({secret})",
         '  if [[ $SECRET_ARN == None ]]; then',
+        f'    doing "making {owner} own admin user secret"',
         f'    aws rds modify-db-{kind} --db-{kind}-identifier "{target}" --manage-master-user-password \\',
         '      --apply-immediately --region "$REGION" >/dev/null',
         f'    wait_until 30 available "{target}" rds_get {kind} "{target}" \'{plural}[0].{status}\'',
         "  fi",
+        # Line 1 of a timeout names it as a kind (KIND, GOING): AWS's two states are the log's
+        # (a line of 76 cells never wraps, G05).
+        '  KIND="admin user secret" GOING=making',
         f'  wait_until 15 "available*active" "{owner} admin user secret" rds_get {kind} "{target}" \\',
         f"    '{plural}[0].[{status},MasterUserSecret.SecretStatus]'",
+        "  KIND='' GOING=''",
         f"  SECRET_ARN=$({secret})",
         *_valid("$SECRET_ARN", SECRET_ARN_PATTERN, 2048, f"the admin user secret of {target}",
                 f"a Secrets Manager ARN: {_NOTHING_SENT}", indent="  "),
         # Its name is enough to know it: the whole ARN is in what the host is given.
         f'  step ✓ "{owner} own admin user secret ${{SECRET_ARN##*:secret:}}, in place of the original\'s"',
-        "else",
-        # The summary's condition, in its words (re-test Q-36): the original's secret is RDS-managed too.
-        '  step · "the configuration\'s secrets stay: none is RDS-managed"',
+        '  [[ $LIVE_TEXT != making* ]] || doing "setting up the host"',
         "fi",
         'for S in $OLD_SECRETS; do EDITS="${EDITS:+$EDITS;}s|$S|$SECRET_ARN|g"; done',
     ]
@@ -1832,6 +2155,7 @@ def _group_lines(cfg: ReplicatorConfig, names: SetupNames, path: str) -> list[st
         "  else",
         f'    say "" "" "the parameter group {new} is not there: the preparation creates it (getting started,'
         ' Create the AWS resources)" >&2',
+        f'    LEAD="refused: the parameter group {new} is not there"',
         f'    NEXT="run the preparation first, then this script again" AGAIN={_run_name("prepare", path)}; exit 1',
         "  fi",
         "fi",
@@ -1888,13 +2212,49 @@ def _made_lines(cfg: ReplicatorConfig, *, instance: bool, name: str, member: Opt
     ]
 
 
+def _instance_read_lines(cfg: ReplicatorConfig) -> list[str]:
+    """Before the preview: ``INSTANCE_EXISTS``, and for an instance still to make the original
+    writer's settings (``_writer_lines``: its class is a preview row). RDS: the restored instance
+    is the target itself, and a RESTORE_TIME after the latest time RDS can restore the original to
+    is refused before anything is made (the benchmark review of 2026-12-09, other13; batch D, D4).
+    Before a restore only: a run again after it is never stopped by AWS's moving clock. AWS's text
+    form (a fraction, +00:00) read as the clone's CUTOVER_AT is; a value it cannot read (None,
+    empty) skips the check, and RDS's own refusal stands. No new IAM action."""
+    if cfg.target.platform == "rds":
+        return [
+            "INSTANCE_EXISTS=$TARGET_EXISTS",
+            'if [[ $TARGET_EXISTS == no ]]; then',
+            "  LATEST=$(rds_get instance \"$SOURCE_INSTANCE\" 'DBInstances[0].LatestRestorableTime')",
+            '  if [[ $LATEST =~ ^(.{19})(\\.[0-9]+)?(Z|\\+00:00)$ ]] && LATEST=${BASH_REMATCH[1]}Z &&'
+            ' LATEST_EPOCH=$(epoch "$LATEST") && (($(epoch "$RESTORE_TIME") > LATEST_EPOCH)); then',
+            '    say "" "" "RESTORE_TIME $RESTORE_TIME is after $LATEST, the latest time RDS can restore'
+            ' $SOURCE_INSTANCE to" >&2; LEAD="refused: RESTORE_TIME is after the latest time RDS can restore to"',
+            '    NEXT="wait a few minutes, or give an earlier RESTORE_TIME"'
+            " KEEP=(\"RESTORE_TIME='$RESTORE_TIME'\"); exit 1",
+            "  fi",
+            "fi",
+        ]
+    return [
+        'INSTANCE_EXISTS=yes',
+        'if ! exists rds describe-db-instances --db-instance-identifier "$FALLBACK_CLUSTER-1" --region "$REGION" \\',
+        "    --query 'DBInstances[0].DBInstanceIdentifier'; then",
+        "  INSTANCE_EXISTS=no",
+        *_writer_lines(cfg),
+        "fi",
+    ]
+
+
 def _aurora_clone_lines(cfg: ReplicatorConfig, n: Names, names: SetupNames) -> list[str]:
     """The fallback target is a copy-on-write clone of the original cluster (runbook b), so the
     replicator never writes to the original, which stays as it was at the cut over. Safe to run
-    again: after a failure, fix the cause and run the script again."""
+    again: after a failure, fix the cause and run the script again. The live line says the clone's
+    step and its estimate (G05-clone-progress), counted from the clone's creation on a run again
+    (G05-clone-run-again); a stop names what AWS goes on doing and what is left (``DONE``,
+    ``TODO``: G05-clone-ctrl-c)."""
     mysql = cfg.target.engine == "aurora-mysql"
+    policy = _iam_auth(cfg) or bool(_secret_arns(cfg))
     return [
-        'WHERE="at the clone"',
+        'begin clone "creating the clone" 900',
         'if [[ $TARGET_EXISTS == no ]]; then',
         "  SUBNET_GROUP=$(rds_get cluster \"$SOURCE_CLUSTER\" 'DBClusters[0].DBSubnetGroup')",
         "  SECURITY_GROUPS=$(rds_get cluster \"$SOURCE_CLUSTER\" \\",
@@ -1914,10 +2274,11 @@ def _aurora_clone_lines(cfg: ReplicatorConfig, n: Names, names: SetupNames) -> l
         '  step ✓ "clone $FALLBACK_CLUSTER asked for: a copy-on-write clone of $SOURCE_CLUSTER"',
         "else",
         '  step · "the clone $FALLBACK_CLUSTER is there already"',
+        '  [[ $CREATE_TIME =~ ^(.{19})(\\.[0-9]+)?(Z|\\+00:00)$ ]] && MADE_EPOCH=$(epoch "${BASH_REMATCH[1]}Z") &&'
+        ' STEP_BEGAN=$((SECONDS + MADE_EPOCH - $(date -u +%s))) || :',
         "fi",
-        'if ! exists rds describe-db-instances --db-instance-identifier "$FALLBACK_CLUSTER-1" --region "$REGION" \\',
-        "    --query 'DBInstances[0].DBInstanceIdentifier'; then",
-        *_writer_lines(cfg),
+        'DONE="clone asked for; AWS goes on creating it (billed)" TODO="its instance, then set up the host"',
+        'if [[ $INSTANCE_EXISTS == no ]]; then',
         '  aws rds create-db-instance --db-instance-identifier "$FALLBACK_CLUSTER-1" \\',
         f'    --db-cluster-identifier "$FALLBACK_CLUSTER" --engine {cfg.target.engine} "${{OPTIONS[@]}}" \\',
         '    --region "$REGION" >/dev/null',
@@ -1926,34 +2287,35 @@ def _aurora_clone_lines(cfg: ReplicatorConfig, n: Names, names: SetupNames) -> l
         "else",
         '  step · "the clone\'s instance $FALLBACK_CLUSTER-1 is there already"',
         "fi",
+        'DONE="clone and instance asked for; AWS goes on creating them (billed)"'
+        ' TODO="wait until they are available, then set up the host"',
         "wait_until 45 available \"$FALLBACK_CLUSTER-1\" rds_get instance \"$FALLBACK_CLUSTER-1\" \\",
         "  'DBInstances[0].DBInstanceStatus'",
+        *_ready_lines("clone and instance available", policy),
         *_made_lines(cfg, instance=False, name="$FALLBACK_CLUSTER", member="$FALLBACK_CLUSTER-1"),
         *_target_policy_lines(cfg, n, "$FALLBACK_CLUSTER", instance=False, policy=names.target_policy),
+        *(['DONE+=", the host\'s target policy written" TODO="the host\'s reach and configuration"'] if policy else []),
         "WHERE=\"at the host's reach of the clone\"",
         "ENDPOINT=$(rds_get cluster \"$FALLBACK_CLUSTER\" 'DBClusters[0].Endpoint')",
     ]
 
 
+def _ready_lines(done: str, policy: bool) -> list[str]:
+    """Once the target is available: a stop's rows from here (``DONE``, ``TODO``), and the live
+    line of the host's steps, which are no kind of AWS resource (``KIND``: a wait that runs out
+    names what it waited for)."""
+    todo = "the host's target policy, reach and configuration" if policy else "the host's reach and configuration"
+    return [f'DONE="{done}" TODO="{todo}"', 'KIND=; doing "setting up the host"']
+
+
 def _rds_restore_lines(cfg: ReplicatorConfig, n: Names, names: SetupNames) -> list[str]:
-    """RDS has no copy-on-write clone: restore the original instance to a point in time instead."""
+    """RDS has no copy-on-write clone: restore the original instance to a point in time instead
+    (RESTORE_TIME checked before the preview: ``_instance_read_lines``)."""
     mysql = cfg.target.engine == "aurora-mysql"
+    policy = _iam_auth(cfg) or bool(_secret_arns(cfg))
     return [
-        'WHERE="at the restored instance"',
+        'begin "restored instance" "restoring the instance"',
         'if [[ $TARGET_EXISTS == no ]]; then',
-        # RESTORE_TIME after the latest time RDS can restore the original to (the benchmark review
-        # of 2026-12-09, other13; batch D, D4): said before the restore, the run line keeping it.
-        # Before a restore only: a run again after it is never stopped by AWS's moving clock. AWS's
-        # text form (a fraction, +00:00) read as the clone's CUTOVER_AT is; a value it cannot read
-        # (None, empty) skips the check, and RDS's own refusal stands. No new IAM action.
-        "  LATEST=$(rds_get instance \"$SOURCE_INSTANCE\" 'DBInstances[0].LatestRestorableTime')",
-        '  if [[ $LATEST =~ ^(.{19})(\\.[0-9]+)?(Z|\\+00:00)$ ]] && LATEST=${BASH_REMATCH[1]}Z &&'
-        ' LATEST_EPOCH=$(epoch "$LATEST") && (($(epoch "$RESTORE_TIME") > LATEST_EPOCH)); then',
-        '    say "" "" "RESTORE_TIME $RESTORE_TIME is after $LATEST, the latest time RDS can restore'
-        ' $SOURCE_INSTANCE to" >&2',
-        '    NEXT="wait a few minutes and run it again, or give an earlier RESTORE_TIME on the run line"'
-        " KEEP=(\"RESTORE_TIME='$RESTORE_TIME'\"); exit 1",
-        "  fi",
         "  SUBNET_GROUP=$(rds_get instance \"$SOURCE_INSTANCE\" 'DBInstances[0].DBSubnetGroup.DBSubnetGroupName')",
         "  SECURITY_GROUPS=$(rds_get instance \"$SOURCE_INSTANCE\" \\",
         "    'DBInstances[0].VpcSecurityGroups[].VpcSecurityGroupId')",
@@ -1971,10 +2333,14 @@ def _rds_restore_lines(cfg: ReplicatorConfig, n: Names, names: SetupNames) -> li
         "else",
         '  step · "the restored instance $FALLBACK_INSTANCE is there already"',
         "fi",
+        'DONE="restored instance asked for; AWS goes on restoring it (billed)"'
+        ' TODO="wait until it is available, then set up the host"',
         "wait_until 120 available \"$FALLBACK_INSTANCE\" rds_get instance \"$FALLBACK_INSTANCE\" \\",
         "  'DBInstances[0].DBInstanceStatus'",
+        *_ready_lines("restored instance available", policy),
         *_made_lines(cfg, instance=True, name="$FALLBACK_INSTANCE", member=None),
         *_target_policy_lines(cfg, n, "$FALLBACK_INSTANCE", instance=_rds_instance(cfg), policy=names.target_policy),
+        *(['DONE+=", the host\'s target policy written" TODO="the host\'s reach and configuration"'] if policy else []),
         "WHERE=\"at the host's reach of the restored instance\"",
         "ENDPOINT=$(rds_get instance \"$FALLBACK_INSTANCE\" 'DBInstances[0].Endpoint.Address')",
     ]
@@ -2117,11 +2483,6 @@ def _after_clone(path: str) -> Command:
     return dfr("start") if path == SERVICE_CONFIG else file_command(path)
 
 
-def _after_clone_note(path: str) -> str:
-    return ("start replication (getting started, Start replication)" if path == SERVICE_CONFIG
-            else "see what to do next for it (it changes nothing)")
-
-
 def _host_config_path(config_label: str, on_host: bool) -> str:
     """The configuration whose host step it writes, and whose script names every re-run line of
     the four forms gives (``run_command(form, <this>)``): the one the script was printed from, on
@@ -2255,54 +2616,65 @@ def _target_exists_lines(cfg: ReplicatorConfig) -> list[str]:
     """``TARGET_EXISTS``, and a target there already that is not dfr's stops the script before it
     tags, changes or adds to it (the review of batch D, D-SAFE-3): a name chosen for a rehearsal
     (``<original>-test``) may be someone else's. dfr's carries ``FALLBACK_TAG`` with the original's
-    name from its creation (``--tags`` on the restore), which the teardown reads too."""
-    kind, plural, name, _ = _target_kind(cfg)
+    name from its creation (``--tags`` on the restore), which the teardown reads too. ``CREATE_TIME``:
+    a target there already's creation time (a cutover_at without a pin, the live line of a run
+    again: G05-clone-run-again), else empty."""
+    kind, plural, name, field = _target_kind(cfg)
     source = "$SOURCE_INSTANCE" if cfg.target.platform == "rds" else "$SOURCE_CLUSTER"
     return [
-        f'TARGET_EXISTS=no; if exists rds describe-db-{kind}s --db-{kind}-identifier "{name}" --region "$REGION" \\',
-        f"    --query '{plural}[0].{'DBInstanceIdentifier' if kind == 'instance' else 'DBClusterIdentifier'}'; then",
+        f'TARGET_EXISTS=no CREATE_TIME=; if exists rds describe-db-{kind}s --db-{kind}-identifier "{name}" \\',
+        f"    --region \"$REGION\" --query '{plural}[0].{'DBInstanceIdentifier' if kind == 'instance' else 'DBClusterIdentifier'}'; then",
         "  TARGET_EXISTS=yes",
         f"  OWNER=$(rds_get {kind} \"{name}\" \"{plural}[0].TagList[?Key=='{FALLBACK_TAG}'].Value|[0]\")",
         f'  if [[ $OWNER != "{source}" ]]; then',
         f'    say "" "" "{name} is there already and is not dfr\'s: it is not tagged {FALLBACK_TAG}={source};'
         ' nothing of it was changed" >&2',
         # The run line keeps the variable (KEEP), with a placeholder quoted as guard's are (pasted
-        # as it is, guard refuses it; unquoted, its < and > would be redirections).
-        f'    NEXT="give {name.lstrip("$")} a name of its own on the run line, then run it again"'
+        # as it is, guard refuses it; unquoted, its < and > would be redirections). Line 1 says why
+        # on the screen too: the line above is the log's (G05), and names it when line 1 cannot in
+        # 76 cells (a long name: line 1 names the variable next: gives a new value).
+        f'    LEAD="refused: {name} is there already and is not dfr\'s"; ((${{#LEAD}} < 77)) ||'
+        f' LEAD="refused: {name.lstrip("$")} is there already and is not dfr\'s"',
+        f'    NEXT="give {name.lstrip("$")} a new name, then run it again"'
         f' KEEP=("{name.lstrip("$")}=\'<new-name>\'"); exit 1',
         "  fi",
+        f"  CREATE_TIME=$(rds_get {kind} \"{name}\" '{plural}[0].{field}')",
         "fi",
     ]
 
 
 def _cutover_lines(cfg: ReplicatorConfig, n: Names, config: Optional[str] = None) -> list[str]:
-    """``CUTOVER_AT``, pinned on the first run, before the target is created: a run again after a
-    timeout or expired credentials used to take the clock again, later than the application's
-    first writes to DSQL, and run then never read them. ``config``: the configuration whose run
-    line it prints (a rehearsal's has a name of its own). In snapshot mode the host gets no
-    cutover_at: nothing to pin.
+    """``CUTOVER_AT`` read before the preview (G05-clone-preview), pinned only after the yes
+    (``_pin_lines``): a run again after a timeout or expired credentials used to take the clock
+    again, later than the application's first writes to DSQL, and run then never read them.
+    ``config``: the configuration whose run line it prints (a rehearsal's has a name of its own).
+    In snapshot mode the host gets no cutover_at: nothing to pin. ``RETENTION`` and ``CREATED``:
+    the Kinesis stream's retention and creation time (in UTC: the AWS CLI prints an epoch time in
+    the local zone), for the age check below and the deadline the end names (``_clone_end_lines``).
 
     The pin's second line, ``made``, says the target was asked for. Such a pin with no target is
     a clone's that no longer exists (deleted, or a rehearsal's of the same name): it is not used
-    (finding 33). A pin without it is a first run's that stopped before the target was asked
-    for, and the application may write to DSQL since: it is kept."""
+    (finding 33), and deleted after the yes (``GONE``). A pin without it is a first run's that
+    stopped before the target was asked for, and the application may write to DSQL since: it is
+    kept."""
     if cfg.baseline.mode == "snapshot":
         return []
-    kind, plural, name, field = _target_kind(cfg)
+    kind, plural, name, _ = _target_kind(cfg)
     share, whole = PIN_SHARE
     return [
         f'PIN="$(dirname "$0")/dfr-clone.${{{name.lstrip("$")}}}.cutover_at"',
         "pin() { printf '%s\\n' \"$CUTOVER_AT\" \"$@\" > \"$PIN\"; }",
-        'if [[ $TARGET_EXISTS == no && -s "$PIN" ]] && grep -qx made "$PIN"; then',
-        '  step · "the pin $(head -n 1 "$PIN") is of a clone that is gone: not used"',
-        '  rm -f "$PIN"',
+        'GONE=; if [[ $TARGET_EXISTS == no && -s "$PIN" ]] && grep -qx made "$PIN"; then',
+        '  step · "the pin $(head -n 1 "$PIN") is of a clone that is gone: not used"; GONE=1',
         "fi",
         "NOW=$(date -u +%FT%TZ)",
-        f'RETENTION=$(aws kinesis describe-stream-summary --stream-name {n.stream} --region "$REGION" \\',
-        "  --query StreamDescriptionSummary.RetentionPeriodHours --output text)",
+        f'SUMMARY=$(TZ=UTC aws kinesis describe-stream-summary --stream-name {n.stream} --region "$REGION" \\',
+        "  --query 'StreamDescriptionSummary.[RetentionPeriodHours,StreamCreationTimestamp]' --output text)",
+        # The deadline is the service's only (a rehearsal's next: names none).
+        f'read -r RETENTION {"CREATED" if config == SERVICE_CONFIG else "_"} <<< "$SUMMARY" || true',
         'if [[ -n ${CUTOVER_AT-} ]]; then',
         '  HOW="given with CUTOVER_AT"',
-        'elif [[ -s "$PIN" ]]; then',
+        'elif [[ -s "$PIN" && -z $GONE ]]; then',
         '  CUTOVER_AT=$(head -n 1 "$PIN"); HOW="pinned by the first run"',
         'elif [[ $TARGET_EXISTS == yes ]]; then',
         # No pin, and the target is there (the pin was on another admin shell, or deleted): the
@@ -2314,7 +2686,7 @@ def _cutover_lines(cfg: ReplicatorConfig, n: Names, config: Optional[str] = None
         # earlier start only reads more again), never a later one, which this run's line may give
         # whatever the restore's was (the review of batch D, D-SAFE-2); an instance has no creation
         # time until it is available: it stops, as before batch D.
-        f"  CUTOVER_AT=$(rds_get {kind} \"{name}\" '{plural}[0].{field}')",
+        "  CUTOVER_AT=$CREATE_TIME",
         *(['  if [[ $CUTOVER_AT == None ]]; then',
            f'    say "" "" "{name} has no creation time until it is available, and there was no pin" >&2',
            '    NEXT="once it is available, run it again, or give the first run\'s time with CUTOVER_AT"; exit 1',
@@ -2339,33 +2711,73 @@ def _cutover_lines(cfg: ReplicatorConfig, n: Names, config: Optional[str] = None
         '  [[ ! -s "$PIN" ]] || OTHER_WAY=$(say "" "" "or, to pin the time now instead (or the target\'s),'
         ' delete the pin:"',
         f'    blk "$(cmd cd \\~/dfr-setup "&&" rm "$(printf %q "$PIN")" "&&" ./dfr-run {_run_name("clone", config or "")})")',
+        '  LEAD="refused: cutover_at is $(dur $AGE) old, likely from another attempt"',
         '  NEXT="to keep that time, give it on the run line" KEEP=("CUTOVER_AT=$CUTOVER_AT"); exit 1',
         "fi",
-        'if [[ $TARGET_EXISTS == yes ]]; then pin made; else pin; fi',
-        # One line for the step (D34): the pin's file is named by the stale-pin hint, where it matters.
-        # A run again keeps it: the operator who stops here need not note the time (NS8). Not where
-        # replication reads from: run starts 5 minutes before it (re-test Q-38).
-        'step ✓ "cutover_at $CUTOVER_AT ($HOW): the application may write to DSQL from now on (running it'
-        ' again keeps it)"',
     ]
 
 
-def _time_lines() -> list[str]:
+def _pin_lines(cfg: ReplicatorConfig, service: bool) -> list[str]:
+    """After the yes (G05-clone-progress): the pin written (``made`` when the target is there:
+    its time is the one a run again keeps), a cutover_at of "now" taken again at the yes, and its
+    ✓ line for the log. For the service's (``service``), on dfr-run's screen, the one line the
+    person acts on (``MILESTONE``): ``! cutover_at 02:53 UTC: the application may write to DSQL
+    from now on``, "since then" for a time before (given, or 15 minutes before the target's
+    creation), none after the date when the time is not today's; none for a pin a first run
+    made, which said it then. A rehearsal's application does not move: it has none."""
+    todo = ("TODO=\"the restored instance and the host's configuration\"" if cfg.target.platform == "rds" else
+            "TODO=\"the clone, its instance and the host's configuration\"")
+    if cfg.baseline.mode == "snapshot":
+        return [f'DONE="nothing yet" {todo}']
+    return [
+        '[[ -z $GONE ]] || rm -f "$PIN"',
+        '[[ $HOW != now* ]] || CUTOVER_AT=$(date -u +%FT%TZ)',
+        'if [[ $TARGET_EXISTS == yes ]]; then pin made; else pin; fi',
+        # One line for the step (D34): the pin's file is named by the stale-pin hint, where it matters.
+        # Not where replication reads from: run starts 5 minutes before it (re-test Q-38).
+        'step ✓ "cutover_at $CUTOVER_AT ($HOW): the application may write to DSQL from now on"',
+        *(['if [[ $SCREEN && $HOW != pinned* ]]; then',
+           '  W=" since then"; [[ $HOW != now* ]] || W=" from now on"; T=$(clock "$CUTOVER_AT")',
+           '  [[ $T != *-* ]] || W=; show step ! "cutover_at $T: the application may write to DSQL$W"; MILESTONE=1',
+           "fi"] if service else []),
+        f'DONE="cutover_at pinned; nothing created yet" {todo}',
+    ]
+
+
+def _time_lines(*, check: bool = True, clock: bool = False) -> list[str]:
     """``epoch TIME`` (seconds, GNU's date or a Mac's) and ``check_time TIME WHERE WHY``: TIME is a
     UTC time of ``2026-12-03T04:59:00Z``'s form, and not more than 5 minutes ahead of this shell's
-    clock, else it stops with WHERE and, for a time ahead, WHY (what it would do). The clone's
-    pinned cutover_at and, before any AWS call, an RDS restore's RESTORE_TIME (qw18 of the benchmark
-    review of 2026-12-09: AWS's refusal of a malformed time came after the clone's first steps)."""
+    clock, else it is refused (line 1 says which; the line above it, the log's, says how) with WHERE
+    and, for a time ahead, WHY (what it would do). The clone's pinned cutover_at and, before any AWS
+    call, an RDS restore's RESTORE_TIME (qw18 of the benchmark review of 2026-12-09: AWS's refusal
+    of a malformed time came after the clone's first steps). ``check``: without it (an Aurora
+    clone of a snapshot baseline: no time to check), ``epoch`` alone. ``clock``: also ``clock
+    TIME``, the time as a person reads it (``02:53 UTC``, its date in front when it is not
+    today's)."""
     return [
         'epoch() { date -u -d "$1" +%s 2>/dev/null || date -u -j -f %Y-%m-%dT%H:%M:%SZ "$1" +%s 2>/dev/null; }',
+        *(_check_time_lines() if check else []),
+        *(['clock() { local when="${1:11:5} UTC"; [[ ${1:0:10} == "$(date -u +%F)" ]] || when="${1:0:10} $when"'
+           '; echo "$when"; }']
+          if clock else []),
+    ]
+
+
+def _check_time_lines() -> list[str]:
+    """``check_time TIME WHERE WHY`` (see _time_lines). Line 1 names WHERE whole when it fits in
+    76 cells, else its first word (``cutover_at``: a time derived from the target's creation has a
+    long WHERE, which the line above it keeps)."""
+    return [
         "check_time() {   # TIME WHERE WHY",
+        "  local what=' is not a UTC time'",
         '  if [[ ! $1 =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] '
         '|| ! epoch "$1" >/dev/null; then',
         # The one example (timeinput.ISO_EXAMPLE; other11: a fixed November date before).
-        f'    say "" "" "$2: \'$1\' is not a UTC time such as {timeinput.ISO_EXAMPLE}" >&2; exit 1',
+        f'    say "" "" "$2: \'$1\' is not a UTC time such as {timeinput.ISO_EXAMPLE}" >&2',
         '  elif (($(epoch "$1") > $(date -u +%s) + 300)); then',
-        '    say "" "" "$2: $1 is in the future: $3" >&2; exit 1',
-        "  fi",
+        "    say \"\" \"\" \"$2: $1 is in the future: $3\" >&2; what=' is in the future'",
+        "  else return 0; fi",
+        '  LEAD="refused: $2$what"; ((${#LEAD} < 77)) || LEAD="refused: ${2%% *}$what"; exit 1',
         "}",
     ]
 
@@ -2386,6 +2798,123 @@ def _online_lines() -> list[str]:
         "else",
         '  step · "the host is not online in Session Manager ($SSM_STATUS): its steps are listed at the end"',
         "fi",
+    ]
+
+
+def _clone_preview_lines(cfg: ReplicatorConfig, n: Names, names: SetupNames, path: str) -> list[str]:
+    """Under dfr-run 6 (``DFR_TOOLS=6``), once the reads are done (G05-clone-preview): what this
+    run makes, with its exact names, and the question, whose words hold the precondition. Its
+    rows: the clone and its instance (with the writer's class) or the restored instance, when not
+    there yet, the admin user secret RDS makes for it, the host's target policy and the security
+    group it adds only when the host cannot reach the target. For the service's clone, ``!`` rows
+    (canonical 6): the application must have stopped writing to the original, and, when yes pins
+    cutover_at now, that the application moves to DSQL after it (``LOOKS``: how many). A run
+    again whose clone and instance are there and whose pin says so (or whose time is given) asks
+    nothing (G05-clone-run-again); one with a clone and no pin shows the cutover_at it takes
+    (15 minutes before the clone was made, one way). A rehearsal's has no ``!`` rows: its
+    application does not move. Without a terminal: the dry run (exit 2); with ``--yes``
+    (``DFR_YES``) the preview, then the steps; else anything but yes cancels (exit 0)."""
+    rds = cfg.target.platform == "rds"
+    snapshot = cfg.baseline.mode == "snapshot"
+    service = path == SERVICE_CONFIG
+    target, source = ("$FALLBACK_INSTANCE", "$SOURCE_INSTANCE") if rds else ("$FALLBACK_CLUSTER", "$SOURCE_CLUSTER")
+    account = n.account
+    kept = "" if snapshot else " && ( $HOW == pinned* || $HOW == given* )"
+    made = (['  [[ $TARGET_EXISTS == yes ]] || ROWS+=("instance|$FALLBACK_INSTANCE: $SOURCE_INSTANCE restored to'
+             ' $RESTORE_TIME")'] if rds else
+            ['  [[ $TARGET_EXISTS == yes ]] || ROWS+=("clone|$FALLBACK_CLUSTER of $SOURCE_CLUSTER")',
+             '  [[ $INSTANCE_EXISTS == yes ]] || ROWS+=("instance|$FALLBACK_CLUSTER-1 ($CLASS)")'])
+    extra = [*(['    [[ -z $NEW_SECRET ]] || ROWS+=("admin secret|' + target + '\'s own, managed by RDS")']
+               if _secret_arns(cfg) else []),
+             *([f'    ROWS+=("host policy|{names.target_policy}")'] if _iam_auth(cfg) or _secret_arns(cfg) else []),
+             f'    ROWS+=("security group|dfr-fallback-db-{target} (if needed)")']
+    if not service:
+        looks = ["  LOOKS=0"]
+    elif snapshot:
+        looks = ["  LOOKS=0; [[ $TARGET_EXISTS == yes ]] || LOOKS=1"]
+    else:
+        looks = ["  LOOKS=0; case $HOW in now*) LOOKS=2;; 15m*|given*) LOOKS=1;; esac"]
+    derived = ([] if snapshot else [
+        '  [[ $HOW != 15m* ]] || ROWS=("cutover_at|$(clock "$CUTOVER_AT")'
+        + (': $HOW"' if rds else f', 15m before {target} was made"') + ' ${ROWS[@]+"${ROWS[@]}"})'])
+    rows = ['  preview() { local entry; for entry in ${ROWS[@]+"${ROWS[@]}"}; do row "$entry"; done'
+            + ("; }" if not service else
+               f'; ((LOOKS == 0)) || {{ echo; step ! "the application must have stopped writing to {source}"; }}'),
+            *([] if not service else
+              ['    ((LOOKS < 2)) || step ! "yes pins cutover_at: move the application to DSQL after it, not before"; }'])]
+    return [
+        f'if [[ ${{DFR_TOOLS-}} == 6 ]] && ! [[ $TARGET_EXISTS == yes && $INSTANCE_EXISTS == yes{kept} ]]; then',
+        '  LIVE_TEXT=; live ""; ROWS=()',
+        *made,
+        f'  HEAD="would create in $REGION, account {account} (billed from now on):" VERB=create',
+        '  if [[ ${ROWS[*]-} ]]; then',
+        *extra,
+        f'  else HEAD="would change in $REGION, account {account} (one way):" VERB=change; fi',
+        *derived,
+        *looks,
+        '  THEM=them; ((${#ROWS[@]} > 1)) || THEM=it; Q="to $VERB $THEM"',
+        "  ((LOOKS == 0)) || Q=\"once the migration's replication has stopped\"",
+        # row KIND|TEXT: a preview row, its text at column 19, wrapped there past 76 (as the
+        # preparation's, _preview_lines).
+        "  row() { say \"$(printf '  %-15s  ' \"${1%%|*}\")\" \"                   \" \"${1#*|}\"; }",
+        *rows,
+        "  if [[ ! -t 0 && -z ${DFR_YES-} ]]; then",
+        '    VERDICT=1; show lead "dry run: nothing changed (no terminal to ask in)"; show preview',
+        f'    LABEL="next: [admin{_CITE_GLUE}shell] $VERB $THEM in $REGION, account {account}:"',
+        f'    ((LOOKS == 0)) || LABEL="next: [admin{_CITE_GLUE}shell] $Q:"',
+        '    ((${#LABEL} < 77)) || LABEL=${LABEL/ $THEM/}',
+        '    AGAIN="$RUN_NAME --yes${DFR_LOCAL:+ --local}"; show echo; show say "" "" "$LABEL"; show blk "$(again)"; exit 2',
+        "  fi",
+        # The log has the steps before it: a blank line there, none on the screen (line 1).
+        '  echo; show echo "$HEAD"; show preview; show echo',
+        "  if [[ ${DFR_YES-} ]]; then",
+        '    [[ -z $SCREEN ]] || echo "Type yes $Q (Enter cancels): yes (--yes)"',
+        f'  elif ! ask_word yes "Type ${{ESC:+${{ESC}}1m}}yes${{ESC:+${{ESC}}m}} $Q (Enter cancels)"; then',
+        '    VERDICT=1; declined "" "$(got yes)"; exit 0',
+        "  fi",
+        "fi",
+        "ASKING=; RUN_START=$SECONDS",
+    ]
+
+
+def _clone_end_lines(cfg: ReplicatorConfig, path: str) -> list[str]:
+    """The clone's end (G05-clone-ready): what is left to the operator (``need``'s items: the
+    clone is made, exit 1), else line 1, ``done: clone <name> is ready`` with the run's total from
+    a minute on, and one next:, for the service's: start replication before the records it has
+    to read can expire from Kinesis (bare dfr's deadline, ``next_cmd._deadline``: the later of the
+    stream's creation and START_MARGIN before cutover_at, plus the retention, less CLOCK_MARGIN),
+    none in snapshot mode (the resync loads every table); a rehearsal's names its own next step.
+    After the milestone (``MILESTONE``) line 1 follows one blank line on the screen too."""
+    from ..source.retention import CLOCK_MARGIN, START_MARGIN
+
+    rds = cfg.target.platform == "rds"
+    what, target = ("restored instance", "$FALLBACK_INSTANCE") if rds else ("clone", "$FALLBACK_CLUSTER")
+    deadline = path == SERVICE_CONFIG and cfg.baseline.mode != "snapshot"
+    label = ("start replication${DEADLINE:+ before $DEADLINE}" if deadline else
+             "start replication" if path == SERVICE_CONFIG else "see what to do next for it")
+    margin, clock = int(START_MARGIN.total_seconds()), int(CLOCK_MARGIN.total_seconds())
+    return [
+        # The verdict apart from the steps, and next: from them (R-B).
+        'VERDICT=1 LIVE_TEXT=; live ""; if [[ $MILESTONE ]]; then show echo; else echo; fi',
+        'if [[ $NEED_COUNT != 0 ]]; then',
+        '  N="$NEED_COUNT items need"; [[ $NEED_COUNT != 1 ]] || N="1 item needs"',
+        '  show echo "clone created; $N you:"; show printf %s "$NEEDS"; exit 1',
+        "fi",
+        'TOTAL=; ((SECONDS - RUN_START < 60)) || TOTAL=" ($(dur $((SECONDS - RUN_START))))"',
+        f'show lead "done: {what} {target} is ready$TOTAL"',
+        *(['DEADLINE=; if [[ $RETENTION =~ ^[0-9]+$ && $CREATED =~ ^(.{19})(\\.[0-9]+)?(Z|\\+00:00)$ ]] &&'
+           ' MADE_EPOCH=$(epoch "${BASH_REMATCH[1]}Z"); then',
+           f'  DEADLINE_EPOCH=$(($(epoch "$CUTOVER_AT") - {margin})); ((DEADLINE_EPOCH > MADE_EPOCH)) ||'
+           ' DEADLINE_EPOCH=$MADE_EPOCH',
+           f'  DEADLINE_EPOCH=$((DEADLINE_EPOCH + RETENTION * 3600 - {clock}))',
+           "  DEADLINE=$(date -u -d @$DEADLINE_EPOCH '+%F %H:%M UTC' 2>/dev/null ||"
+           " date -u -r $DEADLINE_EPOCH '+%F %H:%M UTC')",
+           "fi"] if deadline else []),
+        # dfr start says what it prepares, then asks; the ✓ line above names what was written (NS13, ADM-09).
+        # A rehearsal's: dfr --config NAME alone, which names its next step (D-SAFE-4 of batch D's
+        # review: dfr start drives the service, with the service's file).
+        f'show echo; show say "" "" "next: [host] {label}:"',
+        "show " + _cmd(_after_clone(path)),
     ]
 
 
@@ -2420,16 +2949,19 @@ def render_clone(cfg: ReplicatorConfig, config_label: str, role: Optional[str] =
     path = _host_config_path(config_label, instance_id is not None)
     # The run line as the hints print it, after its cd: this configuration's script name.
     given = run_command("clone", path, env=["HOST_GROUPS=sg-x"]).text.split(" && ", 1)[1]
+    snapshot = cfg.baseline.mode == "snapshot"
     header = [
         "#!/usr/bin/env bash",
-        # Line 2 is what dfr-run shows before it asks: when, for the service's (re-test Q-35); a
-        # rehearsal's clone is made while the migration goes on.
-        f"# dsql-fallback-replicator {__version__}: the fallback target for {_comment(config_label)}"
-        + (", once the migration finished" if path == SERVICE_CONFIG else ""),
+        # Line 2 is what dfr-run keeps in the log before the values (G05: the question's words say
+        # when, for the service's: once the migration's replication has stopped).
+        f"# dsql-fallback-replicator {__version__}: the fallback target for {_comment(config_label)}",
         f"# Printed by dfr setup clone on {_printed_at(now)}. It only reads the original. Safe to run again.",
         f"# Values below can be given on the run line ({given}); VERBOSE=yes shows",
         "# each aws call. Without its last line (dfr-end) the script was cut short, and runs nothing.",
+        # dfr-run 6 shows no view of its own for a script that previews and asks itself (G05).
+        ASKS_MARK,
     ]
+    target = "$FALLBACK_INSTANCE" if rds else "$FALLBACK_CLUSTER"
     body = [
         *_variable("REGION", n.region),
         *(_variable("REPLICATOR_ROLE", role or REPLICATOR_ROLE, "the replicator host's instance role"
@@ -2445,10 +2977,10 @@ def render_clone(cfg: ReplicatorConfig, config_label: str, role: Optional[str] =
         # Two lines of note, each within 76 columns (H15).
         *([f"# UTC by AWS's clock, such as {timeinput.ISO_EXAMPLE},",
            *_variable("RESTORE_TIME", RESTORE_TIME, "after the forward CDC's last apply")] if rds else []),
-        *_helper_lines(ask=False, not_found=CLONE_NOT_FOUND),
+        *_helper_lines(not_found=CLONE_NOT_FOUND),
         # Once end is defined, before any check or AWS call: every stop ends with the verdict.
         _trap("clone not ready", "clone", path),
-        *(_time_lines() if rds or cfg.baseline.mode != "snapshot" else []),
+        *_time_lines(check=rds or not snapshot, clock=not snapshot),
         "rds_get() {   # KIND NAME QUERY",
         '  aws rds "describe-db-$1s" "--db-$1-identifier" "$2" --region "$REGION" --query "$3" --output text',
         "}",
@@ -2457,7 +2989,9 @@ def render_clone(cfg: ReplicatorConfig, config_label: str, role: Optional[str] =
         *_ssm_lines(),
         "",
         'FOR=$HOST_INSTANCE; [[ $FOR != "<"* ]] || FOR="(HOST_INSTANCE not set)"',
-        # The engine once, with its version, in the available step (re-test Q-37).
+        # The engine once, with its version, in the available step (re-test Q-37). The log has the
+        # values above it (dfr-run 6): a blank line between.
+        '[[ -z $SCREEN ]] || echo',
         f'say "" "" "$(basename "$0"): {"restore" if rds else "clone"} ${source_var} → ${target_var}'
         f' in $REGION, for the replicator host $FOR and its {_in_quotes(path)}"',
         # After the line that says what this is, before any AWS call. Then a blank line before the
@@ -2473,10 +3007,18 @@ def render_clone(cfg: ReplicatorConfig, config_label: str, role: Optional[str] =
         *(['NEXT="fix RESTORE_TIME on the run line, then run it again" KEEP=("RESTORE_TIME=\'$RESTORE_TIME\'")',
            'check_time "$RESTORE_TIME" RESTORE_TIME "RDS restores only to a time that has passed"',
            "unset NEXT KEEP"] if rds else []),
+        # Under dfr-run 6 the reads before the preview change nothing: a Ctrl-C there cancels
+        # (ASKING), and the shell's AWS account is checked first (G05-clone-fetch-wait).
+        f'[[ ${{DFR_TOOLS-}} != 6 ]] || ASKING=1; doing "checking ${source_var} and the host"',
+        f"[[ ${{DFR_TOOLS-}} != 6 ]] || account {n.account}",
         *_online_lines(),
         *_target_exists_lines(cfg),
         *_group_lines(cfg, names, path),
         *_cutover_lines(cfg, n, path),
+        *_instance_read_lines(cfg),
+        *_secret_read_lines(cfg, target, instance=_rds_instance(cfg) if rds else False),
+        *_clone_preview_lines(cfg, n, names, path),
+        *_pin_lines(cfg, path == SERVICE_CONFIG),
         "",
         *(_rds_restore_lines(cfg, n, names) if rds else _aurora_clone_lines(cfg, n, names)),
         # Before dfr-reach.json and dfr-host-config.json, which take it to the host (security review F3).
@@ -2484,24 +3026,13 @@ def render_clone(cfg: ReplicatorConfig, config_label: str, role: Optional[str] =
                 f"a host name: {_NOTHING_SENT}"),
         "",
         *_reach_lines(cfg, path),
+        ('DONE+=" and its reach checked"' if needs_role else 'DONE+=", the host\'s reach checked"')
+        + ' TODO="the host\'s configuration"',
         "",
+        "WHERE=\"at the host's configuration\"",
         *_host_lines(cfg, path),
         "",
-        # The verdict apart from the steps, and next: from them (R-B).
-        "VERDICT=1; echo",
-        'if [[ $NEED_COUNT != 0 ]]; then',
-        '  N="$NEED_COUNT items need"; [[ $NEED_COUNT != 1 ]] || N="1 item needs"',
-        '  echo "clone created; $N you:"',
-        "  printf '%s' \"$NEEDS\"",
-        "  exit 1",
-        "fi",
-        # dfr start says what it prepares, then asks; the ✓ line above names what was written (NS13, ADM-09).
-        # A rehearsal's: dfr --config NAME alone, which names its next step (D-SAFE-4 of batch D's
-        # review: dfr start drives the service, with the service's file).
-        f'say "" "" "next: [host] {_after_clone_note(path)}:"',
-        _cmd(_after_clone(path)),
-        # The clone's name, one line: its endpoint is in the reach step above (re-test Q-39).
-        f'echo; say "" "" "clone ready: ${target_var}"',
+        *_clone_end_lines(cfg, path),
     ]
     return _fits(_wrapped(header, body), "clone", _long_values(cfg, path, role))
 

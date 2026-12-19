@@ -413,6 +413,7 @@ class _Parser(argparse.ArgumentParser):
                 self._unknown_command(choice["word"])
             self._unknown_below(choice["word"], message)
         if ("unrecognized arguments" in message or "invalid choice" in message) and _YAML_WORD.search(message):
+            self._yaml_misplaced(message)        # returns only when an option is among the words
             if self.given_config is None:
                 message += f"\nput the configuration file first: {PROG} prod.yaml status"
             else:
@@ -424,11 +425,37 @@ class _Parser(argparse.ArgumentParser):
             self._unrecognized(message)
         self._usage_error(message)
 
+    def _yaml_misplaced(self, message: str) -> None:
+        """A YAML word argparse could not place (``status prod.yaml``, ``c.yaml status other.yaml``):
+        what to do is next:'s, on the default screen (the 2026-12-18 skeleton prints no why:), with
+        the command to run: the file first (``<program> prod.yaml status``, the program's own form,
+        since only it takes a file), or, when a file was already given (the wrapper ends in one),
+        the command without the second. Returns, for the usage error with the hint in why:, when
+        an option is among the words argparse could not place (``status --wat prod.yaml``: the
+        similar option's case; ``--config``: ``_config_first``'s)."""
+        choice = _CHOICE.match(message)
+        words = [choice["word"]] if choice else message.partition("unrecognized arguments: ")[2].split()
+        if not words or any(word.startswith("-") for word in words):
+            return
+        yaml = next((word for word in words if _YAML_WORD.search(word)), None)
+        if yaml is None or yaml not in self.typed:
+            return
+        rest = list(self.typed)
+        rest.remove(yaml)
+        what = message.partition("\n")[0]
+        if self.given_config is None:
+            self._usage_error(what, why="the configuration file goes first, before the command",
+                              note="put the configuration file first",
+                              commands=(Command(" ".join([PROG, quote(yaml), *(quote(word) for word in rest)])),))
+        self._usage_error(what, why=f"a configuration file was already given ({self.given_config}); give only one",
+                          note="give only one configuration file",
+                          commands=(suggested(*rest, config=self.given_config),))
+
     def _offered(self, what: str, match: surface.Match) -> NoReturn:
         """The offer's error, without a usage line (a word misplaced, not an option): exit 2."""
         why, note, offered = offer_parts(match, config=self.given_config)
         err = ReplicatorError(what, why="\n".join(why) or None, action=note, commands=offered)
-        sys.stderr.write(format_error(err, color=_typed_color(self)) + "\n")
+        sys.stderr.write(format_error(err, color=_typed_color(self), verbose=_typed_verbose(self)) + "\n")
         self.exit(int(ExitCode.CONFIG_ERROR))
 
     def _unknown_command(self, word: str) -> NoReturn:
@@ -437,7 +464,7 @@ class _Parser(argparse.ArgumentParser):
             self._offered(f"unknown command {word}", match)
         err = ReplicatorError(f"unknown command {word}", action="see the commands",
                               commands=(suggested("--help", config=self.given_config),))
-        sys.stderr.write(format_error(err, color=_typed_color(self)) + "\n")
+        sys.stderr.write(format_error(err, color=_typed_color(self), verbose=_typed_verbose(self)) + "\n")
         self.exit(int(ExitCode.CONFIG_ERROR))
 
     def _unknown_below(self, word: str, message: str) -> None:
@@ -513,17 +540,20 @@ class _Parser(argparse.ArgumentParser):
                                   why=f"it names the file, {runnable.CONTEXT_DIR}/NAME.yaml, for the whole command",
                                   action="put it first", commands=(dfr("--config", name, *rest),))
         else:
-            err = ReplicatorError("--config NAME is the dfr wrapper's first word: the program takes the file first",
+            # Line 1 within 76 cells with its lead (error: …); the why says the rest.
+            err = ReplicatorError("--config NAME is the wrapper's word; the program takes the file first",
+                                  why="the dfr wrapper takes --config NAME as its first word; the program takes "
+                                  "the file itself, first",
                                   action="name the file first",
                                   commands=(suggested(*rest, config=f"{runnable.CONTEXT_DIR}/{name}.yaml"),))
-        sys.stderr.write(format_error(err, color=_typed_color(self)) + "\n")
+        sys.stderr.write(format_error(err, color=_typed_color(self), verbose=_typed_verbose(self)) + "\n")
         self.exit(int(StatusExitCode.UNAVAILABLE if self.status_usage else ExitCode.CONFIG_ERROR))
 
     def _set_refused(self) -> NoReturn:
         """``--set`` given to a command that refuses it (``dfr init --set ...``): set_refusal's error."""
         _, path, _ = self._reached()
         err = set_refusal(path, set_values(self.typed))
-        sys.stderr.write(format_error(err, color=_typed_color(self), mask=redact) + "\n")
+        sys.stderr.write(format_error(err, color=_typed_color(self), verbose=_typed_verbose(self), mask=redact) + "\n")
         self.exit(int(err.exit_code))
 
     def time_refused(self, refused: timeinput.TimeRefused, value: str) -> NoReturn:
@@ -537,7 +567,7 @@ class _Parser(argparse.ArgumentParser):
         if words is not None:
             err = ConfigError(refused.what, action=timeinput.SAME_IN_UTC,
                               commands=(suggested(*words, config=self.given_config),))
-        sys.stderr.write(format_error(err, color=_typed_color(self)) + "\n")
+        sys.stderr.write(format_error(err, color=_typed_color(self), verbose=_typed_verbose(self)) + "\n")
         self.exit(int(err.exit_code))
 
     def _reached(self) -> tuple[argparse.ArgumentParser, list[str], argparse.ArgumentParser]:
@@ -567,11 +597,12 @@ class _Parser(argparse.ArgumentParser):
         return parsers[-1], path, deepest
 
     def _usage_error(self, message: str, *, why: Optional[str] = None, note: Optional[str] = None,
-                     match: Optional[surface.Match] = None) -> NoReturn:
+                     match: Optional[surface.Match] = None, commands: Sequence[Command] = ()) -> NoReturn:
         """``dfr configure --bogus``: the usage of the command reached, the error and ``next: dfr
         configure --help``; exit 2, and 3 for status, so that a monitor reading status's exit code
         never takes a typo for a verdict. ``why``: in place of argparse's; ``note``: next's note
-        over the help; ``match``: the offer for a mistyped group or action, as next."""
+        over the help; ``match``: the offer for a mistyped group or action, as next; ``commands``:
+        next's commands in place of the help (a misplaced file's)."""
         from ..exit_codes import StatusExitCode
 
         parser, path, _ = self._reached()
@@ -581,14 +612,15 @@ class _Parser(argparse.ArgumentParser):
         choices = re.fullmatch(r"(.*?) \(choose from (.*)\)", what)
         if choices:
             what, said = choices[1], "\n".join(part for part in (f"choose from {choices[2]}", said) if part)
-        offered = (dfr(*path, "--help"),)       # HELP-1's form; an offer below is prog()'s
+        offered = tuple(commands) or (dfr(*path, "--help"),)    # HELP-1's form; an offer below is prog()'s
         action = note or "see its options"
         why = why or said or None
         if match is not None:
             lines, action, offered = offer_parts(match, config=self.given_config, where=False)
             why = "\n".join([*([why] if why else []), *lines]) or None
         err = ReplicatorError(what, why=why, action=action, commands=offered)
-        sys.stderr.write(parser.format_usage() + format_error(err, color=_typed_color(self)) + "\n")
+        shown = format_error(err, color=_typed_color(self), verbose=_typed_verbose(self))
+        sys.stderr.write(parser.format_usage() + shown + "\n")
         self.exit(int(StatusExitCode.UNAVAILABLE if self.status_usage else ExitCode.CONFIG_ERROR))
 
 
@@ -657,8 +689,20 @@ def offer_parts(match: surface.Match, *, config: Optional[str] = None,
     if first.via_help:
         note = "see what it changes before you run it" if first.changes else "see how to run it"
     else:
-        note = "did you mean (it changes something; it asks first)" if first.changes else "did you mean"
+        note = ("did you mean (it changes something; it asks first)" if _asks_first(first) else
+                "did you mean (it changes something)") if first.changes else "did you mean"
     return why, note, (suggested(*first.offered, config=config),)
+
+
+def _asks_first(offer: surface.Offer) -> bool:
+    """Whether the command offered asks before it changes anything in a terminal: its leaf has a
+    word (``Leaf.word``; verify and shell --write ask nothing since the 2026-12-18 redesign), or it
+    is rollback, which asks its own words."""
+    try:
+        leaf = surface.find(offer.words)
+    except KeyError:
+        return offer.changes
+    return leaf.word is not None or leaf.path == ("rollback",)
 
 
 def similar_option(typed: str, parser: argparse.ArgumentParser) -> Optional[str]:
@@ -836,6 +880,15 @@ def _typed_color(parser: argparse.ArgumentParser) -> bool:
     return color_enabled(sys.stderr, no_color="--no-color" in getattr(parser, "typed", ()))
 
 
+def _typed_verbose(parser: argparse.ArgumentParser) -> bool:
+    """The full rendering for an error before the words are parsed: --verbose (or -v) among the
+    words typed. The default screen has no why: (the 2026-12-18 skeleton); a usage error is no
+    command, so no record holds the rest (the other close words, the similar option, argparse's
+    choices): --verbose prints it."""
+    typed = getattr(parser, "typed", ())
+    return "--verbose" in typed or "-v" in typed
+
+
 class _Version(argparse.Action):
     """--version: ``version.text()``, read only when asked (it may run git in a checkout). With
     --verbose (or -v) among the root's options, before or after it, ``version.detail()``: the parts
@@ -883,7 +936,7 @@ class _Topic(argparse.Action):
         try:
             topics.show(str(values), out=sys.stdout)
         except ReplicatorError as err:
-            sys.stderr.write(format_error(err, color=_typed_color(parser)) + "\n")
+            sys.stderr.write(format_error(err, color=_typed_color(parser), verbose=_typed_verbose(parser)) + "\n")
             parser.exit(int(err.exit_code))
         parser.exit()
 
@@ -902,7 +955,7 @@ class _Gone(argparse.Action):
                  option_string: Optional[str] = None) -> None:
         err = ReplicatorError(f"{self.what} is gone: {self.note} is dfr {' '.join(self.replaced_by)}",
                               action="run it so (it asks nothing)", commands=(dfr(*self.replaced_by),))
-        sys.stderr.write(format_error(err, color=_typed_color(parser)) + "\n")
+        sys.stderr.write(format_error(err, color=_typed_color(parser), verbose=_typed_verbose(parser)) + "\n")
         parser.exit(int(ExitCode.CONFIG_ERROR))
 
 
@@ -1026,10 +1079,10 @@ def _status_arguments(cmd: argparse.ArgumentParser, name: str) -> None:
                      help="Refresh every SECONDS (default 5) until Ctrl-C.")
     # D13 of batch B: ends by itself, at READY (or FROZEN), or at --timeout.
     cmd.add_argument("--wait", action="store_true",
-                     help="Wait until status says READY (or FROZEN), then show it once; it does not judge the "
-                     "application's writes (dfr rollback does).")
+                     help="Wait until every table is verified (READY), a table differs (DEGRADED) or FROZEN, "
+                     "then show it once; it does not judge the application's writes (dfr rollback does).")
     cmd.add_argument("--timeout", type=_between(10, 24 * 3600, "10s to 24h"), default=None, metavar="TIME",
-                     help="With --wait: how long at most (30s, 10m, 2h; default 30m, up to 24h); then the "
+                     help="With --wait: how long at most (30s, 10m, 2h; default and most 24h); then the "
                      "verdict's exit code.")
     cmd.add_argument("--tables", nargs="?", const="", default=None, metavar="T1,T2",
                      help="How the tables map to the target: the ones that need a look (T1,T2: these; "
@@ -1088,25 +1141,27 @@ def _logs_arguments(cmd: argparse.ArgumentParser, name: str) -> None:
     """S20: the journal's options, which the wrapper passes to journalctl (and only these), and
     --activity's. The program itself reads only the activity log."""
     cmd.add_argument("--activity", action="store_true",
-                     help="The commands run on this host: when, who and how each ended; --since, --until and "
-                          "--grep filter them, before -n.")
+                     help="The commands run on this host: when, who, the command and how it ended; --since, "
+                          "--until and --grep filter them, before -n.")
     cmd.add_argument("-n", "--lines", type=_positive_int, default=None, metavar="N",
-                     help=f"How many of the latest lines (--activity: commands, default {commands.ACTIVITY_LAST}).")
+                     help=f"How many of the latest lines (--activity: commands, default {commands.ACTIVITY_LAST} "
+                          "of this fallback).")
     cmd.add_argument("--last", dest="lines", type=_positive_int, help=argparse.SUPPRESS)    # dfr activity's
     cmd.add_argument("-o", "--output", nargs="?", const="", default=None, metavar="FMT",
                      help="journalctl's own lines, in its format FMT (journalctl -o); without it, a line per "
-                     "record. --activity --output: each line whole, with the screen output the activity log kept "
-                     "(the record commands by default: observability.activity_log_verbose).")
+                     "record. --activity --output: the last command in full (what its screen and --verbose "
+                     "showed; observability.activity_log_verbose).")
     cmd.add_argument("--errors", action="store_true", help="Errors only.")
     cmd.add_argument("-f", "--follow", action="store_true", help="Follow it.")
     # In UTC: the wrapper runs journalctl with TZ=UTC, as every time dfr prints is UTC.
     # journalctl reads all three (other12): a read filter may take a relative time (STYLE rule 38).
     cmd.add_argument("-S", "--since", metavar="TIME",
-                     help=f"From TIME in UTC: '{timeinput.EXAMPLE}', -1h or '30m ago'.")
+                     help=f"From TIME in UTC: '{timeinput.EXAMPLE}', -1h, '30m ago', today or yesterday.")
     cmd.add_argument("-U", "--until", metavar="TIME", help="Up to TIME, in the forms --since takes.")
     cmd.add_argument("-e", "--pager-end", action="store_true", help="Open at the end.")
     cmd.add_argument("--no-pager", action="store_true", help="Print it without a pager.")
-    cmd.add_argument("-g", "--grep", metavar="RE", help="Only the lines that match RE.")
+    cmd.add_argument("-g", "--grep", metavar="RE",
+                     help="Only the lines that match RE (--activity: who, the command or how it ended).")
     cmd.add_argument("-r", "--reverse", action="store_true", help="The newest first.")
     cmd.add_argument("-x", "--catalog", action="store_true", help="journalctl's own lines, with its explanations.")
     cmd.add_argument("-p", "--priority", metavar="PRIO", help="Only this priority or a more urgent one.")
@@ -1155,15 +1210,16 @@ def _config_arguments(cmd: argparse.ArgumentParser, name: str) -> None:
 
 def _shell_arguments(cmd: argparse.ArgumentParser, name: str) -> None:
     cmd.add_argument("--write", action="store_true",
-                     help="Open it read-write (it asks first). Give it right after target or dsql: dfr shell "
-                     "target --write.")
-    _yes(cmd, "With --write: open it without asking (for scripts).")
+                     help="Open it read-write. Give it right after target or dsql: dfr shell target --write.")
+    _yes(cmd, "Kept for scripts: --write asks nothing and runs with or without it.")
     cmd.add_argument("which", choices=["target", "dsql"],
                      help="target (the fallback target, with its account and TLS) or dsql (as "
                      "source.database_role, with an IAM token).")
     cmd.add_argument("rest", nargs=argparse.REMAINDER, metavar="...",
                      help="Passed to psql or mysql, such as -c 'SELECT 1' (-c becomes -e for mysql). "
-                     "Input can come from a file: dfr shell target < file.sql. No history is kept.")
+                     "Input can come from a file: dfr shell target < file.sql. No history is kept. -c, -f and "
+                     "standard input run inside BEGIN READ ONLY on DSQL (a guard against mistakes, not a "
+                     "security boundary).")
     cmd.set_defaults(handler=commands.cmd_shell)
 
 
@@ -1406,7 +1462,7 @@ def _verify_arguments(parser: argparse.ArgumentParser) -> None:
                         help="Skip the search for target rows that DSQL does not have. Missing or different rows "
                         "are still recorded as a mismatch, but the pass is never recorded as a match "
                         "(no last-known-good).")
-    _yes(parser, "Verify without asking (for scripts).")
+    _yes(parser, "Kept for scripts: verify asks nothing and compares with or without it.")
     _verbose(parser)
     _json(parser)
     parser.epilog = _epilog(_example_of(("verify",)), _paragraph(EXITS["verify"]))
@@ -1464,8 +1520,8 @@ EXITS = {
               "with --tables, 0, or 3.",
     "check": "Exit: 0 run would start, 1 a check says no, 2 the configuration is invalid, 3 it cannot tell, "
              "4 frozen.",
-    "verify": "Exit: 0 every table matches, 1 a difference was found, 2 only previewed (no terminal and no --yes), "
-              "3 a table could not be compared and none differed, or a bug in dfr.",
+    "verify": "Exit: 0 every table matches, 1 a difference was found, 3 a table could not be compared and none "
+              "differed, or a bug in dfr.",
     # No 4: a rollback on a frozen target says so with 0 or 1; 4 is run's. 3 is a bug in its dry
     # run only (bug_exit): a bug after the questions may have frozen, and keeps 1.
     "rollback": "Exit: 0 rolled back (the dry run: it would), 1 a check fails or a step failed, 2 another target "
@@ -1492,16 +1548,18 @@ def _example_of(path: tuple[str, ...]) -> str:
 
 
 # What each form of rollback does, in a terminal and without one (qw16 of the 2026-12-09 CLI
-# benchmark): the help's last lines, wrapped at the help's width (the formatter keeps an epilog as
-# it is given); its exit codes after them (other9).
+# benchmark; decision 3 of 2026-12-18, G10-05 and G10-06: the reason, then one confirm word): the
+# help's last lines, wrapped at the help's width (the formatter keeps an epilog as it is given);
+# its exit codes after them (other9).
 ROLLBACK_EPILOG = _paragraph(
-    "Alone, in a terminal: the checks, the trust report and the plan, then the questions (verify stale "
-    "tables now, force for a check that fails, the reason, then the word rollback). Without a terminal: the "
-    "dry run (exit 0 when it would roll back, 1 when a check fails). --apply in a "
-    "terminal: the same screen, then the word rollback (--force answers force, --reason gives the reason, "
-    "--yes asks nothing). --apply without a terminal rolls back at once: for scripts. --wait, alone in a "
-    "terminal: when every check that fails passes by waiting (the writes, the lag), check again until they "
-    "pass, then the same questions.")
+    "Alone, in a terminal: the checks and what would change, then the reason and one word: rollback when "
+    "the checks are clean, force when a check fails (the preview lists what force accepts). Without a "
+    "terminal: the dry run (exit 0 when it would roll back, 1 when a check fails). --apply in a terminal: "
+    "the same screen, then only the word (--reason gives the reason, --force lets the word be force, --yes "
+    "asks nothing). --apply without a terminal rolls back at once: for scripts. --verify compares every "
+    "table with the checks, without asking. --wait, alone in a terminal: "
+    "when every check that fails passes by waiting (the writes, the lag), check again until they pass, "
+    "then the reason and the word.")
 
 
 def _rollback_arguments(parser: argparse.ArgumentParser) -> None:
@@ -1509,8 +1567,9 @@ def _rollback_arguments(parser: argparse.ArgumentParser) -> None:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--apply", dest="mode", action="store_const", const="apply", default="rollback",
                       help="Roll back: freeze replication, advance sequences and AUTO_INCREMENT, restore dropped "
-                      "triggers. Needs --reason. In a terminal it shows the checks and asks for the word rollback; "
-                      "--yes asks nothing. Refuses while a check fails, unless --force.")
+                      "triggers. Needs --reason. In a terminal it shows the checks and asks one word: rollback, or "
+                      "force when a check fails and --force is given; --yes asks nothing. Refuses while a check "
+                      "fails, unless --force.")
     mode.add_argument("--dry-run", dest="mode", action="store_const", const="dry-run",
                       help="Rehearse it: every check, the trust report and the plan, timed and recorded as a dry "
                       "run. Asks nothing; changes neither data nor replication state.")
@@ -1520,12 +1579,12 @@ def _rollback_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--force", action="store_true",
                         help="With --apply: proceed although checks failed (they are recorded with the rollback).")
     parser.add_argument("--verify", action="store_true",
-                        help="Also compare every table with DSQL as of the replicated time (needs DSQL; it asks "
-                        "first).")
+                        help="Also compare every table with DSQL as of the replicated time (needs DSQL). It asks "
+                        "nothing, with or without a terminal.")
     parser.add_argument("--wait", type=_between(30, 30 * 60, "30s to 30m"), default=None, metavar="TIME",
                         help="Alone in a terminal: wait up to TIME (30s to 30m) for checks that pass by waiting "
-                        "(the writes, the lag), then the same questions; it accepts nothing for you.")
-    _yes(parser, "With --apply or --verify: ask nothing (for scripts).")
+                        "(the writes, the lag), then the reason and the word; it accepts nothing for you.")
+    _yes(parser, "With --apply: ask nothing (for scripts).")
     parser.add_argument("--reason", metavar="TEXT", help="With --apply (required): why, recorded with the freeze.")
     # Rows per orphan-scan query (default 10000).
     parser.add_argument("--chunk-rows", type=_positive_int, default=10_000, help=argparse.SUPPRESS)
@@ -1775,10 +1834,17 @@ def _report(err: ReplicatorError, *, debug: bool, no_color: bool, args: Optional
     # color goes on (format_error's mask): a mask after it could take a color's end with a secret.
     # The journal gets no copy markers and no blank line: it is no screen (logs.journal_lines).
     verbose = debug or bool(args is not None and getattr(args, "verbose", False))
-    text = format_error(err, color=color, verbose=verbose, mask=redact, screen=not journal)
+    # The journal is a log, no screen: it gets the full rendering (the why and AWS's whole answer
+    # too; decision 1 of the 2026-12-18 redesign: the log holds what leaves the screen).
+    text = format_error(err, color=color, verbose=verbose or journal, mask=redact, screen=not journal)
     if journal:
         text = "\n".join(f"<3>{line}" for line in text.splitlines())
-    sys.stderr.write(text + "\n")
+        sys.stderr.write(text + "\n")
+    else:
+        # The record keeps the full rendering (the why, AWS's answer, the detail: decision 1 of
+        # the 2026-12-18 redesign), the screen only what blocks and the one next:.
+        full = None if verbose else format_error(err, verbose=True, mask=redact, screen=True)
+        activity.show(sys.stderr, text + "\n", full=None if full is None else full.rstrip("\n") + "\n")
     if err.trace_text:
         below = err.trace_text.rstrip("\n")
         if journal:
@@ -2064,7 +2130,7 @@ def journal_hangup(args: argparse.Namespace, hung: Hangup, seconds: float) -> No
 def main(argv: Optional[Sequence[str]] = None) -> int:
     from . import prompt
 
-    activity._notes.clear()       # a note left by an earlier command in this process is not this one's
+    activity.reset()              # a note, line 1 or kept text of an earlier command in this process is not this one's
     prompt.reset()                # nor a question it asked (what Ctrl-C says)
     words = list(sys.argv[1:] if argv is None else argv)
     # The rehearsal's context (batch D, D12): from the wrapper's DFR_CONTEXT, for the file it gave,
@@ -2115,12 +2181,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return code
     except ReplicatorError as err:
         # _dfr_meta missing or older after the clone (rollback --dry-run, the admin verbs): not yet,
-        # with dfr start; the schema numbers with --verbose and in the --json document (the
-        # 2026-12-07 output review, CRIT-03). A drop or a teardown recorded in the host's state
+        # with dfr start; the error's own words (``_dfr_meta does not exist on the target``, the
+        # schema numbers) as its why, which format_error keeps off the default screen: --verbose,
+        # the --json document, the journal and the record hold it (the 2026-12-07 output review,
+        # CRIT-03; G08-verify-not-started). A drop or a teardown recorded in the host's state
         # directory sends to dfr instead: it is no first start.
         from ..host_state import not_started
 
-        err = not_started(err, verbose=bool(getattr(args, "verbose", False) or getattr(args, "as_json", False))) or err
+        err = not_started(err, verbose=True) or err
         if err.kind == "internal" and err.trace is None:
             # A bug raised as an error of its own (a read-only command that reached a write): its
             # crash file too, and the same steps (STYLE rule 32).
@@ -2137,7 +2205,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                 color=color_enabled(sys.stderr, no_color=no_color),
                                 stop=STOPPED if hung is None else hung.what)
         try:
-            sys.stderr.write(text + "\n")
+            if text:                      # "": the command printed its own stop (prompt.told)
+                sys.stderr.write(text + "\n")
         except (OSError, ValueError):     # SIGHUP: a standard error that was no terminal may be gone too
             pass
         if hung is not None:
@@ -2162,7 +2231,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return code
     finally:
         hangups.hold()
-        output = capture.stop() if capture is not None else ""
+        # What activity.keep was given while no capture ran goes after the screen; a command not
+        # captured keeps none of it (its record is the line).
+        kept = activity.kept_text()
+        output = capture.stop() + kept if capture is not None else ""
         seconds = time.monotonic() - started
         _record(args, code, error, seconds, output)
         if hung is not None:
@@ -2190,23 +2262,83 @@ def _isatty(stream: Any) -> bool:
 STOPPED = "stopped (Ctrl-C)"
 
 
-def interrupted_text(args: argparse.Namespace, cls: Optional[str], *, terminal: bool, color: bool = False,
-                     stop: str = STOPPED) -> str:
-    """What Ctrl-C ended (CRIT-01, STYLE rule 8): a newline first in a terminal (the ``^C`` is still
-    on the question's line), then whether anything changed. A read-only command changes nothing;
-    a command that asked and was not answered changed nothing (a change waits for its word, D35);
-    configure writes only after its last question. Otherwise (a word typed, ``--yes``, a flag that
-    confirms, or a command that asks nothing) it may have changed something: ``dfr`` says where
-    it stands, after one blank line (R-D), its command bold with ``color``. Exit 130 stays.
-    ``stop`` names what ended it otherwise (``Hangup.what``: ``terminated (SIGTERM)``), in the
-    same words."""
+def again_commands(args: argparse.Namespace) -> tuple[Command, ...]:
+    """The command a cancel or a stop before anything changed offers to run again (``next: [host]
+    to go ahead after all, run it again:``): the command's own (``prompt.again``, set by the
+    command or its ``Ask.again``), else the words typed (a rehearsal's ``--config NAME`` is put
+    back by the screen, ``runnable.shown``; another file's command is the program with it). The
+    words typed are main's (``activity.words``); without them (a caller that parsed the words
+    itself) the parsed command's own (``command_words``: ``dfr teardown``, never ``dfr`` alone
+    for a command that was typed)."""
     from ..host_state import alone
     from . import prompt
 
+    if prompt.again:
+        return prompt.again
+    words = list(activity.words) or command_words(args).split()
+    if words[:1] == ["--config"]:
+        words = words[2:]
+    path = commands.config_path(args)
+    if runnable.CONTEXT is None and os.path.abspath(path) != runnable.HOST_CONFIG:
+        return (runnable.program_command(os.path.abspath(path), *words),) if words else (alone(path),)
+    return (dfr(*words),) if words else (Command("dfr"),)
+
+
+def interrupted_text(args: argparse.Namespace, cls: Optional[str], *, terminal: bool, color: bool = False,
+                     stop: str = STOPPED) -> str:
+    """What Ctrl-C ended (CRIT-01, STYLE rule 8; the 2026-12-18 redesign's phrases): a newline
+    first in a terminal (the ``^C`` is still on the question's line), then whether anything
+    changed, as line 1 (recorded: ``activity.said``).
+
+    - The command printed its own stop (``prompt.told``: start's ``stopped (Ctrl-C) at …``,
+      verify's after its first table, a watch's): nothing ("").
+    - status (``--wait``, ``--watch``, a read): ``stopped (Ctrl-C): replication goes on`` when its
+      last look saw replication running (``prompt.replication_on``), else ``stopped (Ctrl-C):
+      nothing changed``; another read-only command ``stopped (Ctrl-C): nothing changed (it only
+      reads)``. After a watch's frame, its verdict stays the record's line 1 and the stop is a note
+      (``prompt.record_stop``, G09: ``dfr logs --activity`` reads ``DEGRADED``, not ``stopped``);
+      a wait says its verdict only when it ends, so a stopped one reads ``stopped``.
+    - verify before its first table: ``stopped (Ctrl-C): nothing compared yet`` and the next: to
+      run it again (``again_commands``).
+    - At a question not answered with its word (configure's questions too): ``cancelled (Ctrl-C):
+      nothing changed``, one blank line and ``next: [host] to go ahead after all, run it again:``.
+    - Otherwise (a word typed, ``--yes``, a flag that confirms, or a command that asks nothing)
+      it may have changed something: ``dfr`` says where it stands, after one blank line (R-D).
+
+    Exit 130 stays. ``stop`` names what ended it otherwise (``Hangup.what``: ``terminated
+    (SIGTERM)``): ``terminated (SIGTERM): nothing changed`` where Ctrl-C's says nothing changed,
+    and no next:."""
+    from ..host_state import alone
+    from . import prompt
+    from .output import CANCELLED_CTRL_C, RUN_AGAIN, apart, lead as painted, next_block, next_lines
+
     words = command_words(args)
     lead = "\n" if terminal else ""
+    ctrl_c = stop == STOPPED
+    leaf = _leaf(args)
+    path = leaf.path if leaf is not None else None
+
+    def said(first: str, again: bool = False) -> str:
+        activity.said(first)
+        lines = [painted(first, color=color, phrases=False)]
+        if again and ctrl_c:
+            lines += ["", *next_block(RUN_AGAIN, again_commands(args), color=color)]
+        return lead + "\n".join(lines)
+
+    if prompt.told:
+        return ""
     if cls == "read-only":
-        return f"{lead}{stop}: nothing changed (it only reads)"
+        line = (prompt.watch_stopped(replication_on=bool(prompt.replication_on)) if ctrl_c and path == ("status",)
+                else f"{stop}: nothing changed (it only reads)")
+        if path == ("status",) and prompt.look_said():
+            # A watch stopped during a read after a frame (a Ctrl-C, a hang-up): its verdict stays
+            # the record's line 1 (``DEGRADED`` in dfr logs --activity, G09), the stop a note.
+            prompt.record_stop(line)
+            return lead + painted(line, color=color, phrases=False)
+        return said(line)
+    if path == ("verify",) and ctrl_c:
+        # Before its first table (verify prints its own stop after it, prompt.told).
+        return said(f"{stop}: nothing compared yet", again=True)
     # rollback --apply confirms itself only where it asks nothing (no terminal, --yes): in a
     # terminal it asks the word first (rank 9 of the 2026-12-09 CLI benchmark), or with its output
     # piped or --json is refused before the checks (re-test batch 1, P-26).
@@ -2216,18 +2348,16 @@ def interrupted_text(args: argparse.Namespace, cls: Optional[str], *, terminal: 
             mode in ("rollback", "dry-run") or mode == "apply" and not applied and not getattr(args, "yes", False)):
         # D21 of batch B: rollback alone, its dry run, and --apply in a terminal before its word,
         # stopped during the checks or rollback --wait: nothing is frozen before the word.
-        return f"{lead}{stop} at the checks: nothing changed"
+        return said(f"{stop} at the checks: nothing changed", again=mode == "rollback")
     confirmed = prompt.went_on or bool(getattr(args, "yes", False)) or applied or cls == "machine"
-    if not confirmed and words == "configure":
-        return f"{lead}{stop} at the questions: nothing was written"
-    if not confirmed and prompt.asked:
-        return f"{lead}{stop} at the question: nothing changed"
-    from .output import apart, next_lines
-
-    step = next_lines("see where it stands and what to run (it changes nothing)",
-                      (alone(commands.config_path(args)),), color=color)
+    if not confirmed and (words == "configure" or prompt.asked):
+        # A question not answered with its word (configure writes only after its last one).
+        return said(CANCELLED_CTRL_C if ctrl_c else f"{stop}: nothing changed", again=True)
+    step = next_lines("see where it stands and what to run", (alone(commands.config_path(args)),), color=color)
     name = f"dfr {words}" if words else "dfr"
-    return "\n".join(apart([f"{lead}{stop} while {name} ran: it may have changed something", *step]))
+    first = f"{stop} while {name} ran: it may have changed something"
+    activity.said(first)
+    return "\n".join(apart([f"{lead}{first}", *step]))
 
 
 def _leaf(args: argparse.Namespace) -> Optional[surface.Leaf]:
@@ -2260,14 +2390,29 @@ def _enter_read_only(args: argparse.Namespace) -> None:
 
 
 def _captured(args: argparse.Namespace, cls: Optional[str]) -> bool:
-    """The screen output is captured for the activity log of a command that changes something
-    (S36); never a read-only one's (row values of verify --pk --show-values stay out of the log),
-    a shell's (the client's own screen, not ours) or run itself's (the journal has it). Which of
-    them the log keeps is ``activity.keeps_output``'s, once the configuration is read (``_record``)."""
+    """The screen output is captured for the activity log of every command but the views (the
+    user's decision 1 of 2026-12-18: the record holds the full rendering, ``dfr logs --activity -n
+    1 --output`` reads it): never status's, logs', a shell's (``activity.VIEWS``), run itself's
+    (the journal has it; ``run --check`` and ``--reset-crash-limit`` are a person's: kept) or
+    set-password's (``activity.NEVER_KEPT``); nor a script ``dfr setup`` prints for the admin
+    shell (``--packed``, or into a file or a pipe: a program, not a screen), the row values of
+    ``verify --pk --show-values --json`` (the document is written as it is; without --json the
+    values are the terminal's only, ``activity.show``, and the record keeps the screen without
+    them) or ``admin dlq --raw``'s records. Which of them the log keeps is
+    ``activity.keeps_output``'s, once the configuration is read (``_record``). ``cls`` is kept
+    for the callers."""
+    del cls
     leaf = _leaf(args)
-    if leaf is None or cls != "write" or leaf.path == ("shell",):
+    if leaf is None or leaf.path in activity.VIEWS:
         return False
-    return not (leaf.path == ("run",) and not getattr(args, "reset_crash_limit", False))
+    person = getattr(args, "reset_crash_limit", False) or getattr(args, "check", False)   # not the service
+    if leaf.path in activity.NEVER_KEPT and not (leaf.path == ("run",) and person):
+        return False
+    if leaf.path == ("setup",) and (getattr(args, "packed", False) or not _isatty(sys.stdout)):
+        return False
+    if leaf.path == ("verify",) and getattr(args, "show_values", False) and getattr(args, "as_json", False):
+        return False
+    return not (leaf.path == ("admin", "dlq") and getattr(args, "raw", False))
 
 
 def _record(args: argparse.Namespace, code: int, error: Optional[str], seconds: float, output: str) -> None:
@@ -2279,7 +2424,8 @@ def _record(args: argparse.Namespace, code: int, error: Optional[str], seconds: 
     try:
         text = activity.line(activity.words, result=activity.result_text(code, seconds, error)) + "\n"
         if output and leaf is not None and activity.keeps_output(
-                leaf.path, reset_crash_limit=bool(getattr(args, "reset_crash_limit", False))):
+                leaf.path, reset_crash_limit=bool(getattr(args, "reset_crash_limit", False)),
+                check=bool(getattr(args, "check", False))):
             text += activity.output_lines(output)
         activity.write(text)
     except Exception:  # noqa: BLE001 - the log is a record, not part of the command

@@ -119,3 +119,30 @@ def test_a_read_only_command_keeps_tls_and_adds_the_read_only_session(minimal: d
     seen.clear()
     connect._connect_postgresql(_cfg(minimal).target, 5432, CREDS, "t", 60.0)
     assert seen["options"] == "-c TimeZone=UTC -c extra_float_digits=1"
+
+
+def test_a_connection_without_tls_is_refused_with_a_one_line_next() -> None:
+    """MySQL Connector/Python may fall back to plaintext: refused. next:'s label is one line (the
+    2026-12-18 skeleton); that Aurora has TLS on by default is the why's (--verbose, the record)."""
+    from dsql_fallback_replicator.cli.output import format_error
+    from dsql_fallback_replicator.errors import ReplicatorError
+
+    class Plain:
+        description = "app.cluster-x:3306 as dfr_run"
+
+        class dialect:
+            is_mysql = True
+
+        @staticmethod
+        def fetchone(sql: str) -> tuple[str, str]:
+            return ("Ssl_cipher", "")
+
+    with pytest.raises(ReplicatorError) as caught:
+        connect._require_tls(Plain(), types.SimpleNamespace(tls="verify-full"))  # type: ignore[arg-type]
+    err = caught.value
+    assert (err.action, err.why) == (connect.TLS_ACTION, connect.TLS_WHY)
+    assert format_error(err).splitlines() == [
+        "error: the connection to app.cluster-x:3306 as dfr_run is not encrypted", "",
+        "next: enable TLS on the target, or check the network path"]
+    assert len(f"next: [host] {connect.TLS_ACTION}:") <= 76
+    assert "Aurora has it on by default" in format_error(err, verbose=True)

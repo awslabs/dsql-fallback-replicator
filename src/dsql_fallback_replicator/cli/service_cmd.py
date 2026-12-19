@@ -327,29 +327,32 @@ def _systemctl_said(message: str) -> str:
 
 
 def watch_next(out: TextIO, *, snapshot: bool, into: Optional[str] = None, color: bool = False) -> None:
-    """Every start ends here: wait until replication is current (``status --wait`` ends at READY,
-    D13 of batch B; ``--watch`` held the terminal until Ctrl-C). READY is not yet a rollback that
-    takes every table (one not verified yet is refused): the words are READY's own (re-test Q-54).
-    The first start in snapshot mode loads the tables first (``into``, target.existing: the
-    database the first load writes into), and leaves the wait to its ``then:`` line (the review
-    of re-test batch 1, UX-9)."""
+    """Every start ends here (G06-start-first-end): wait until every table has a verification
+    result (``status --wait``, decision 2 of 2026-12-18). The first start in snapshot mode loads
+    the tables first (``admin resync --all``, which asks on its own; its screen gives the wait)."""
+    del into
     if snapshot:
-        say_next(out, f"load every table from DSQL{f' into {into}' if into else ''} (baseline.mode is snapshot; run "
-                      "keeps running)", (dfr("admin", "resync", "--all"), dfr("status", "--wait")), color=color)
+        say_next(out, "load every table from DSQL", (dfr("admin", "resync", "--all"),), color=color)
     else:
-        say_next(out, "wait until replication is current (READY)", (dfr("status", "--wait"),), color=color)
+        say_next(out, "wait until every table is verified", (dfr("status", "--wait"),), color=color)
 
 
 def act(verb: str, *, out: TextIO, runner: Callable[..., Any], read_unit: Callable[[], Optional[UnitState]],
         wait_seconds: float, sleep: Callable[[float], None], clock: Callable[[], datetime], began: datetime,
         snapshot: bool = False, also: Sequence[str] = (), color: bool = False, look: bool = False,
-        settled: Callable[[], None] = lambda: None, into: Optional[str] = None) -> int:
+        settled: Callable[[], None] = lambda: None, into: Optional[str] = None,
+        took: Optional[float] = None, step: Optional[Callable[[UnitState, datetime], None]] = None,
+        ending: Callable[[], None] = lambda: None, rows: Sequence[str] = ()) -> int:
     """systemctl (``also`` first: ``enable`` before a restart of a unit not enabled at boot), then
     the unit's state until it settles (``wait_seconds`` at most), in one line. ``color``: its
-    ``next:`` commands bold (``say_next``) and its result's word painted (``say``); ``look``: the
-    screen above showed a ``!`` or ``✗`` (``cannot tell …; starting anyway``), so ``started``
-    takes the look hue (V2-02). ``settled``: called once the wait is over, before anything is
-    said (dfr start takes its live line away, V2-14)."""
+    ``next:`` commands bold (``say_next``) and its result's word painted (``say``); ``look``: kept
+    for its callers (a ``done:`` line is green, conventions §1). ``settled``: called once the wait
+    is over, before anything is said (dfr start takes its live line away, V2-14). dfr start's
+    (G06): ``took``, the seconds since the answer (line 1 says the total from a minute on);
+    ``step``, given the unit's state once it settled (start's record keeps its ✓ line); ``ending``,
+    called after the screen and before a failure's ``details:`` line (start's detail block);
+    ``rows``, under a success's line 1 (a --force's ``!`` row)."""
+    del look
     message = ""
     for first in also:
         message = systemctl(first, runner=runner) or message
@@ -365,23 +368,39 @@ def act(verb: str, *, out: TextIO, runner: Callable[..., Any], read_unit: Callab
         raise ReplicatorError(f"systemd does not answer: the state of {UNIT} after systemctl is not known",
                               why=message or None)
     described = systemd.describe(state, now)          # systemd's words: the activity note's
+    if step is not None:
+        step(state, now)
     if _success(verb, state):
-        return _succeeded(verb, state, now, out=out, snapshot=snapshot, color=color, look=look, into=into)
+        code = _succeeded(verb, state, now, out=out, snapshot=snapshot, color=color, into=into, took=took,
+                          rows=rows)
+        ending()
+        return code
     word = "not " + _DONE[verb]
     shown = run_state(state, now)
     refused = bool(message) and not state.exit_code
     if verb in ("start", "restart"):
+        from .output import say_details, state_line
+
         reason = _reason(began)
-        say(out, f"{word}: {shown}" + (f": {reason}" if reason else ""), color=color)
+        at = "starting replication" if verb == "start" else "restarting replication"
+        forms = _stop_forms(state, shown, reason)
+        if message == _TIMED_OUT:
+            # systemctl gave up waiting (run may still come up): say that, not only the unit's state.
+            forms = [f"{_TIMED_OUT}; {shown}", _TIMED_OUT]
+        line = state_line(f"stopped at {at}", forms, color=color, took=took)
+        out.write(line + "\n")
         if refused:
-            say(out, _systemctl_said(message))
+            activity.keep(_systemctl_said(message))
         if state.exit_code in (2, 3, 4):
             say_next(out, "see what stops it", (check_command(),), color=color)
         else:
             say_next(out, "see what it logged", (logs_command(since=f"{began:%Y-%m-%d %H:%M:%S} UTC", errors=True),),
                      color=color)
+        ending()
+        say_details(out, "start", color=color)
     elif verb == "enable":
         say(out, f"not enabled at boot: {message or shown}", color=color, role="fail")
+        ending()
     else:
         if verb == "disable" and not running(state) and enabled(state):
             say(out, f"{word}: run is stopped but still starts at boot", color=color, role="fail")
@@ -395,14 +414,36 @@ def act(verb: str, *, out: TextIO, runner: Callable[..., Any], read_unit: Callab
         if refused and message != _REFUSED:
             say(out, _systemctl_said(message))
         say_next(out, "see what systemd says", (Command(f"sudo systemctl status {UNIT}"),), color=color)
+        ending()
     activity.note(f"{word}: {described}")
     return ExitCode.RUNTIME_ERROR
 
 
+def _stop_forms(state: UnitState, shown: str, reason: Optional[str]) -> list[str]:
+    """Line 1's reason when systemd did not complete a start, longest first: ``run exited with
+    code 2 (an operator must act: not restarted): <why>`` down to ``run exited with code 2
+    (config error)`` (G06-start-after-stop), so that it fits on one line."""
+    forms = ([f"{shown}: {reason}"] if reason else []) + [shown]
+    if state.exit_code is not None:
+        try:
+            name = ExitCode(state.exit_code).name.lower().replace("_", " ")
+        except ValueError:
+            name = ""
+        exited = f"run exited with code {state.exit_code}"
+        forms += [f"{exited} ({name})", exited] if name else [exited]
+    return forms
+
+
 def _succeeded(verb: str, state: UnitState, now: datetime, *, out: TextIO, snapshot: bool,
-               color: bool = False, look: bool = False, into: Optional[str] = None) -> int:
+               color: bool = False, into: Optional[str] = None, took: Optional[float] = None,
+               rows: Sequence[str] = ()) -> int:
+    from .output import state_line
+
     if verb in ("start", "restart"):
-        say(out, f"{_DONE[verb]}: {run_state(state, now)}", color=color, look=look)
+        reason = "replication is on" if verb == "start" else "replication restarted with the changed configuration"
+        out.write(state_line("done", reason, took=took, color=color) + "\n")
+        for row in rows:
+            out.write(row + "\n")
         watch_next(out, snapshot=snapshot, into=into, color=color)
         activity.note(f"running, pid {state.main_pid}" if state.main_pid else "running")
     elif verb == "stop":
@@ -410,7 +451,7 @@ def _succeeded(verb: str, state: UnitState, now: datetime, *, out: TextIO, snaps
         say(out, f"stopped: run is not running{boot}", color=color, role="ok")
         activity.note("stopped")
     elif verb == "enable":
-        say(out, "enabled: it starts at boot again", color=color, role="ok")
+        out.write(state_line("done", "replication now starts at boot too", color=color) + "\n")
         activity.note("enabled at boot")
     else:
         say(out, "disabled: run is stopped and does not start at boot", color=color, role="ok")

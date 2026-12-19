@@ -83,15 +83,20 @@ def setup(target: DbTarget) -> Any:
     s.drop()
 
 
+def replicated(setup: Setup) -> str:
+    """The mapping item's count of the 3 tables (``tables_text``): MySQL TEXT holds 64 KiB, less
+    than DSQL text, so every MySQL table has a length warning."""
+    return f"3 replicated ({3 if setup.target.engine == 'aurora-mysql' else 1} with warnings)"
+
+
 def test_first_init_needs_the_migration_confirmed(setup: Setup) -> None:
     code, text = setup.init(InitOptions())
     assert code == ExitCode.RUNTIME_ERROR and "migration" in text and "--confirm-migration-complete" in text
     code, text = setup.init()
     assert code == ExitCode.OK, text
     assert "✓ migration complete" in text and "row counts match in 3 tables" in text
-    # MySQL TEXT holds 64 KiB, less than DSQL text: every MySQL table gets a length warning.
-    summary = ("0 ok · 3 with warnings" if setup.target.engine == "aurora-mysql" else "2 ok · 1 with warnings")
-    assert f"{summary} · 0 infeasible · 0 excluded" in text
+    # The mapping item counts in status's words (tables_text: infeasible only when there is one).
+    assert f"✓ mapping {replicated(setup)} · 0 excluded" in text
     db = open_db(setup.target)
     try:
         cached = load_catalog(db, "dsql")
@@ -154,7 +159,7 @@ def test_infeasible_tables_fail_unless_allowed(setup: Setup) -> None:
     code, text = setup.init()
     assert code == ExitCode.RUNTIME_ERROR and f"{setup.schema}.tokens:" in text and "--exclude-unsupported-tables" in text
     code, text = setup.init(InitOptions(forward_cdc_stopped=True, allow_infeasible=True))
-    assert code == ExitCode.OK and "0 infeasible · 1 excluded" in text, text
+    assert code == ExitCode.OK and f"✓ mapping {replicated(setup)} · 1 excluded" in text, text
     assert "1 table excluded at init (--exclude-unsupported-tables)" in text
     # run derives the mapping with on_infeasible: fail. It refused the table init had excluded and
     # sent the operator back to init, which passed again: a crash loop under systemd.

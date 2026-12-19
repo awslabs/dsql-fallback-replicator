@@ -194,35 +194,39 @@ def test_as_admin_the_canary_goes_with_meta_and_a_second_run_finds_nothing(drop:
     assert dsql.sql == ["DROP TABLE dfr._dfr_canary", "DROP SCHEMA dfr"]      # one DDL per transaction
     assert dsql.schemas == {"public": set()} and dsql.closed == 1
     assert statements == ["DROP DATABASE `_dfr_meta`"]
-    # One line each, as the teardown's steps say them; no periods (the 2026-12-07 output review,
-    # finding X13).
-    assert text == "the DSQL canary dropped (table dfr._dfr_canary and schema dfr)\n_dfr_meta dropped\n"
+    # Line 1 says what went (the 2026-12-18 skeleton); each thing, one line as the teardown's
+    # steps say them (finding X13 of the 2026-12-07 output review), is the record's.
+    assert text == "done: _dfr_meta and the DSQL canary dropped\n"
+    assert admin_meta.drop_record_lines(admin_meta.Dropped(meta=True, canary="dropped",
+                                                           names="table dfr._dfr_canary and schema dfr")) == [
+        "the DSQL canary dropped (table dfr._dfr_canary and schema dfr)", "_dfr_meta dropped"]
 
     code, text, statements = drop(meta, dsql)
     assert code == ExitCode.OK and statements == [] and len(dsql.sql) == 2
-    assert text == "nothing to drop: _dfr_meta does not exist and no DSQL canary is left\n"
+    assert text == "nothing to do: _dfr_meta does not exist and no DSQL canary is left\n"
     # Without --yes as well: there is nothing to confirm.
     code, text, _ = drop(meta, dsql, yes=False)
-    assert code == ExitCode.OK and text.startswith("nothing to drop")
+    assert code == ExitCode.OK and text.startswith("nothing to do: ")
 
 
 def test_a_dedicated_role_prints_the_statements_for_the_admin_role(drop: Any) -> None:
     dsql = Dsql()
     code, text, statements = drop(Meta(), dsql, config(role="dfr_replicator"))
     assert code == ExitCode.OK and dsql.sql == [] and statements == ["DROP DATABASE `_dfr_meta`"]
-    # The statements under a → of their own, as every remedy is (the review of the K6 patch, S7).
-    assert text == ("the DSQL canary is left to the DSQL admin role (source.database_role is\n"
-                    "  dfr_replicator)\n"
-                    "  → as admin in DSQL, run each statement on its own:\n"
+    # The statements are the one next: (the 2026-12-18 skeleton), for the DSQL admin role: a block
+    # to copy, one statement a line.
+    assert text == ("done: _dfr_meta dropped\n"
+                    "\n"
+                    "next: [admin shell] as admin in DSQL, run each statement on its own:\n"
+                    f"{output.copy_marker(2, indent=2)}\n"
                     "    DROP TABLE dfr._dfr_canary;\n"
                     "    DROP SCHEMA dfr;\n"
-                    "\n"
-                    "_dfr_meta dropped\n")
+                    f"{output.copy_marker(None, indent=2)}\n")
     # The admin ran the first one only: the rerun names what is left.
     dsql.schemas["dfr"].clear()
     code, text, _ = drop(Meta(exists=False), dsql, config(role="dfr_replicator"))
     assert code == ExitCode.OK and "    DROP SCHEMA dfr;\n" in text and "DROP TABLE" not in text
-    assert text.endswith("_dfr_meta does not exist: nothing to drop on the target\n")
+    assert text.startswith("nothing to do: the DSQL canary is left to the DSQL admin role\n")
 
 
 def test_a_schema_with_other_tables_and_public_are_kept(drop: Any) -> None:
@@ -230,7 +234,9 @@ def test_a_schema_with_other_tables_and_public_are_kept(drop: Any) -> None:
     code, text, _ = drop(Meta(), dsql)
     assert code == ExitCode.OK and dsql.sql == ["DROP TABLE dfr._dfr_canary"]
     assert dsql.schemas == {"dfr": {"notes"}}
-    assert text.startswith("the DSQL canary dropped (table dfr._dfr_canary)\n")
+    assert text == "done: _dfr_meta and the DSQL canary dropped\n"
+    assert admin_meta.drop_record_lines(admin_meta.Dropped(meta=True, canary="dropped", names="table dfr._dfr_canary")
+                                        )[0] == "the DSQL canary dropped (table dfr._dfr_canary)"
     dsql = Dsql(schemas={"public": {"_dfr_canary"}})
     code, _, _ = drop(Meta(), dsql, config(canary_schema="public"))
     assert code == ExitCode.OK and dsql.sql == ["DROP TABLE public._dfr_canary"] and "public" in dsql.schemas
@@ -245,7 +251,7 @@ def test_without_yes_it_previews_what_goes_and_the_command_with_every_flag(drop:
     code, text, statements = drop(meta, dsql, yes=False)
     assert code == ExitCode.CONFIG_ERROR and statements == [] and dsql.sql == [] and meta.exists
     assert text == (admin_meta.DROP_FROZEN_WARNING + "\n"
-                    "dry run: nothing changed;\n"
+                    "dry run: nothing changed (no terminal to ask in)\n"
                     "admin state drop would drop _dfr_meta and the DSQL canary\n"
                     "  _dfr_meta on the target: the position of 3 shards, every watermark, the\n"
                     "    catalogs, the verification record and the rollback log (applies, dry\n"
@@ -259,7 +265,7 @@ def test_without_yes_it_previews_what_goes_and_the_command_with_every_flag(drop:
                     "  then the drop is recorded in state-dropped.json (the start of replication\n"
                     "    reads it)\n"
                     "\n"
-                    "next: drop all of it, confirmed:\n"
+                    "next: [host] drop all of it:\n"         # the offer alone: a dry run (G06)
                     "    dfr admin state drop --yes --drop-freeze --force\n")
     assert rendered_problems(text, strict_width=True) == []
     # S45: the rollback log holds the applies, the dry runs and the unfreezes.
@@ -289,36 +295,37 @@ def test_the_preview_of_a_canary_alone(drop: Any) -> None:
     code, text, _ = drop(Meta(exists=False), Dsql(), config(role="dfr_replicator"), yes=False)
     assert code == ExitCode.CONFIG_ERROR
     # With a dedicated role the drop prints the canary's statements: the verdict says so.
-    assert text == ("dry run: nothing changed;\n"
+    assert text == ("dry run: nothing changed (no terminal to ask in)\n"
                     "admin state drop would print the statements that drop the DSQL canary\n"
                     "  nothing on the target: _dfr_meta does not exist\n"
                     "  the DSQL canary: table dfr._dfr_canary and schema dfr\n"
                     "    (source.database_role is dfr_replicator: the statements for the DSQL\n"
                     "    admin role are printed)\n"
                     "\n"
-                    "next: print them, confirmed:\n"
+                    "next: [host] print them:\n"
                     "    dfr admin state drop --yes\n")
     # Nothing on the target is dropped: no drop marker either.
     assert "state-dropped.json" not in text
     code, text, _ = drop(Meta(), Dsql(), config(role="dfr_replicator"), yes=False)
-    assert text.startswith("dry run: nothing changed; admin state drop would drop _dfr_meta and print\n"
-                           "the statements that drop the DSQL canary\n")
+    assert text.startswith("dry run: nothing changed (no terminal to ask in)\n"
+                           "admin state drop would drop _dfr_meta and print the statements that drop the\n"
+                           "DSQL canary\n")
 
 
 @pytest.mark.parametrize("aws", [None, SimpleNamespace(cluster_exists=lambda cluster: True)])
 def test_dsql_out_of_reach_does_not_keep_meta_and_says_to_run_again(drop: Any, aws: Any) -> None:
     """The command to run again was in the middle of the screen, before _dfr_meta's line: it is
-    last, as the next: line (finding X13). AWS saying the cluster is there changes nothing."""
+    last, as the next: line (finding X13), under a stop at the canary and what is done (the
+    2026-12-18 skeleton). AWS saying the cluster is there changes nothing."""
     dsql = Dsql(down="connection timed out")
     meta = Meta()
     code, text, statements = drop(meta, dsql, aws=aws)
     assert code == ExitCode.RUNTIME_ERROR and statements == ["DROP DATABASE `_dfr_meta`"]
     # A person's command (S4): run again, it shows what is left and asks.
-    assert text == ("the DSQL canary was not checked: DSQL did not answer (cannot connect to\n"
-                    "  Aurora DSQL abc.dsql.ap-northeast-2.on.aws as admin)\n"
-                    "_dfr_meta dropped\n"
+    assert text == ("stopped at the DSQL canary: DSQL did not answer\n"
+                    "  done  _dfr_meta dropped\n"
                     "\n"
-                    "next: once DSQL answers, run this again (it drops only what is left):\n"
+                    "next: [host] once DSQL answers, run it again:\n"
                     "    dfr admin state drop\n")
     assert not parses(text.splitlines()[-1]).yes
     assert rendered_problems(text, strict_width=True, tolerate=()) == []
@@ -326,7 +333,7 @@ def test_dsql_out_of_reach_does_not_keep_meta_and_says_to_run_again(drop: Any, a
     dsql.down = None
     code, text, _ = drop(meta, dsql)
     assert code == ExitCode.OK and "dfr" not in dsql.schemas
-    assert text.endswith("_dfr_meta does not exist: nothing to drop on the target\n")
+    assert text == "done: the DSQL canary dropped\n"
 
 
 def test_the_canary_of_a_deleted_dsql_cluster_went_with_it(drop: Any) -> None:
@@ -339,29 +346,32 @@ def test_the_canary_of_a_deleted_dsql_cluster_went_with_it(drop: Any) -> None:
     seen: list[admin_meta.Dropped] = []
     code, text, statements = drop(meta, dsql, aws=gone, seen=seen.append)
     assert code == ExitCode.OK and statements == ["DROP DATABASE `_dfr_meta`"]
-    assert text == "the DSQL canary went with the deleted DSQL cluster abc\n_dfr_meta dropped\n"
+    assert text == "done: _dfr_meta dropped\n"
+    assert admin_meta.drop_record_lines(seen[0])[0] == "the DSQL canary went with the deleted DSQL cluster abc"
     assert [d.canary for d in seen] == ["gone"] and seen[0].canary_done and seen[0].cluster == "abc"
     code, text, _ = drop(meta, dsql, aws=gone)
     assert code == ExitCode.OK
-    assert text == ("nothing to drop: _dfr_meta does not exist and the DSQL canary went with the\n"
-                    "  deleted DSQL cluster abc\n")
+    # One line that never wraps (the 2026-12-18 skeleton): a shorter reason when the long one
+    # would not fit.
+    assert text == "nothing to do: _dfr_meta does not exist, nor does the DSQL canary\n"
     # AWS that does not answer either: not checked, as before.
     def unknown(cluster: str) -> bool:
         raise ReplicatorError("cannot read DSQL cluster abc", why="timed out")
 
     code, text, _ = drop(Meta(), Dsql(down="connection timed out"), aws=SimpleNamespace(cluster_exists=unknown))
-    assert code == ExitCode.RUNTIME_ERROR and text.startswith("the DSQL canary was not checked")
+    assert code == ExitCode.RUNTIME_ERROR and text.startswith("stopped at the DSQL canary: DSQL did not answer\n")
 
 
 def test_a_failed_canary_statement_is_reported_and_meta_still_goes(drop: Any) -> None:
     dsql = Dsql(fail_on="DROP SCHEMA")
     code, text, statements = drop(Meta(), dsql)
     assert code == ExitCode.RUNTIME_ERROR and statements == ["DROP DATABASE `_dfr_meta`"]
-    assert text == ("the DSQL canary is not dropped: DROP SCHEMA dfr failed: permission denied\n"
-                    "  for schema dfr\n"
-                    "_dfr_meta dropped\n"
+    # What DSQL said is the row that blocks (the 2026-12-18 skeleton).
+    assert text == ("stopped at the DSQL canary: its drop failed\n"
+                    "  ✗ DROP SCHEMA dfr failed: permission denied for schema dfr\n"
+                    "  done  _dfr_meta dropped\n"
                     "\n"
-                    "next: once the cause is fixed, run this again (it drops only what is left):\n"
+                    "next: [host] once the cause is fixed, run it again:\n"
                     "    dfr admin state drop\n")
     assert "dfr" in dsql.schemas and not dsql.schemas["dfr"]
 
@@ -424,11 +434,12 @@ def test_a_rollback_in_progress_refuses_the_drop_and_the_reset(drop: Any, monkey
 
 # --------------------------------------------------------------------------- a shared canary
 
-KEPT = ("the DSQL canary is kept: another replicator on this DSQL cluster writes\n"
-        "  dfr._dfr_canary (it changed 1s ago, while this replicator is stopped)\n")
-# One blank line before the next: (R-D of the 2026-12-08 output batch).
+KEPT = ("  ! the DSQL canary is kept: another replicator on this DSQL cluster writes\n"
+        "    dfr._dfr_canary (it changed 1s ago, while this replicator is stopped)\n")
+# One blank line before the next: (R-D of the 2026-12-08 output batch); its precondition opens it
+# (the 2026-12-18 skeleton).
 KEPT_NEXT = ("\n"
-             "next: the last replicator on this DSQL cluster drops it; to drop it anyway:\n"
+             "next: [host] once no other replicator writes it, drop the DSQL canary:\n"
              "    dfr admin state drop --drop-shared-canary\n")
 WATCHING = ("the DSQL canary was written 2s ago: watching it for 15s for the writes of\n"
             "  another replicator on this cluster\n")
@@ -443,13 +454,14 @@ def test_a_canary_another_replicator_writes_is_kept(drop: Any) -> None:
     code, text, statements = drop(meta, dsql)
     assert code == ExitCode.OK and dsql.sql == [] and dsql.schemas["dfr"] == {"_dfr_canary"}
     assert statements == ["DROP DATABASE `_dfr_meta`"]
-    assert text == WATCHING + KEPT + "_dfr_meta dropped\n" + KEPT_NEXT
+    assert text == WATCHING + "done: _dfr_meta dropped\n" + KEPT + KEPT_NEXT
     assert rendered_problems(text, strict_width=True, tolerate=()) == []
     # Run again while the other replicator still writes it: kept, nothing else to drop.
     dsql.readings, dsql.reads = [(8, 2.0), (9, 1.0)], 0
     code, text, _ = drop(meta, dsql)
     assert code == ExitCode.OK and dsql.sql == []
-    assert text == WATCHING + KEPT + "_dfr_meta does not exist: nothing to drop on the target\n" + KEPT_NEXT
+    assert text == (WATCHING + "nothing to do: the DSQL canary is kept (another replicator writes it)\n"
+                    + KEPT_NEXT)
     # The command as printed drops it without watching (it asks first: no --yes, S4).
     args = parses(text.splitlines()[-1])
     assert not args.yes and args.drop_shared_canary
@@ -465,7 +477,7 @@ def test_a_shared_canary_with_a_dedicated_role_prints_no_statements(drop: Any) -
     dsql = Dsql(readings=[(7, 2.0), (8, 1.0)])
     code, text, _ = drop(Meta(), dsql, config(role="dfr_replicator"))
     assert code == ExitCode.OK and dsql.sql == [] and "DROP" not in text
-    assert text == WATCHING + KEPT + "_dfr_meta dropped\n" + KEPT_NEXT
+    assert text == WATCHING + "done: _dfr_meta dropped\n" + KEPT + KEPT_NEXT
     code, text, _ = drop(Meta(exists=False), dsql, config(role="dfr_replicator"), drop_shared_canary=True)
     assert code == ExitCode.OK and dsql.sql == []
     assert "    DROP TABLE dfr._dfr_canary;\n    DROP SCHEMA dfr;\n" in text
@@ -477,7 +489,7 @@ def test_a_run_stopped_moments_ago_is_watched_for_one_interval_then_dropped(drop
     dsql = Dsql(readings=[(7, 2.0)])
     code, text, _ = drop(Meta(), dsql)
     assert code == ExitCode.OK and dsql.sql == ["DROP TABLE dfr._dfr_canary", "DROP SCHEMA dfr"]
-    assert text == WATCHING + "the DSQL canary dropped (table dfr._dfr_canary and schema dfr)\n_dfr_meta dropped\n"
+    assert text == WATCHING + "done: _dfr_meta and the DSQL canary dropped\n"
     assert dsql.reads == 1 + 15
     # The window follows evidence.canary_interval_seconds.
     cfg = config()
@@ -500,7 +512,7 @@ def test_the_preview_names_the_override_with_every_flag(drop: Any) -> None:
                          "  then the drop is recorded in state-dropped.json (the start of replication\n"
                          "    reads it)\n"
                          "\n"
-                         "next: drop all of it, confirmed:\n"
+                         "next: [host] drop all of it:\n"
                          "    dfr admin state drop --yes --drop-freeze --force\n")
     args = parses(text.split("to drop it anyway:\n")[1].splitlines()[0])
     assert args.drop_freeze and args.force and args.drop_shared_canary
@@ -526,8 +538,7 @@ def test_a_failed_watch_keeps_the_canary_and_says_to_run_again(drop: Any) -> Non
     dsql = Dsql(fail_on="SELECT seq")
     code, text, statements = drop(Meta(), dsql)
     assert code == ExitCode.RUNTIME_ERROR and dsql.sql == [] and statements == ["DROP DATABASE `_dfr_meta`"]
-    assert text.startswith("the DSQL canary was not checked: DSQL did not answer (could not serialize\n"
-                           "  access due to concurrent update)\n")
+    assert text.startswith("stopped at the DSQL canary: DSQL did not answer\n")
 
 
 @pytest.mark.parametrize("restore", [True, False])
@@ -549,15 +560,19 @@ def test_the_unrestored_trigger_hint_runs_as_printed(restore: bool) -> None:
         with pytest.raises(ReplicatorError) as caught:
             admin_meta.run_drop(cfg, services, yes=True, force=False, out=io.StringIO())  # type: ignore[arg-type]
     does = "re-creates it" if restore else "prints it for a DBA to create"
+    # The screen: line 1 and the one next:, its label on one line (the 2026-12-18 skeleton).
     assert format_error(caught.value).splitlines() == [
         "error: 1 saved trigger definition was never restored: app.orders_audit",
+        "",                                     # one blank line before next: (R-D)
+        "next: [host] if the target is taken down too, drop it for good, confirmed:",   # its flag typed: S4
+        "    dfr admin state drop --yes --force",
+    ]
+    # The why and the other way are the record's (--verbose).
+    assert format_error(caught.value, verbose=True).splitlines()[1:5] == [
         "  why: the drop loses its saved definition",       # not "only in _dfr_meta" (re-test P-27)
         "       if the application moves to this target instead, roll back, which",      # wrapped at 76
         f"         {does}:",                    # a wrapped half 2 columns in (E9)
         '       dfr rollback',
-        "",                                     # one blank line before next: (R-D)
-        "  next: if this target goes with the fallback, drop it for good, confirmed:",   # its flag typed: S4
-        "    dfr admin state drop --yes --force",
     ]
     assert isinstance(caught.value, admin_meta.PendingTriggers)
     assert caught.value.names == ("app.orders_audit",) and not caught.value.frozen
@@ -578,7 +593,7 @@ def test_reset_names_the_init_it_needs(monkeypatch: pytest.MonkeyPatch) -> None:
     out = io.StringIO()
     assert admin_meta.run_reset(config(), services, yes=True, out=out) == ExitCode.OK  # type: ignore[arg-type]
     lines = out.getvalue().splitlines()
-    assert lines[-2:] == ["next: a first init again, with the baseline check:",
+    assert lines[-2:] == ["next: [host] a first init again, with the baseline check:",
                           "    dfr init --confirm-migration-complete"]
     assert parses(lines[-1]).confirm_migration_complete
 
@@ -658,12 +673,19 @@ def test_the_teardown_is_dfr_teardown_then_the_aws_part() -> None:
     dfr teardown on the host (the final reports, stop and disable, the state drop that takes the
     canary), then the AWS part's one admin-shell line: ./dfr-run teardown gets the script itself,
     so no ./dfr-fetch line comes before it. The fetched script deletes in order and skips what is
-    gone, so no hand-written list of aws deletes is left, and no canary SQL."""
+    gone, so no hand-written list of aws deletes is left. The only canary SQL is runbook (m)'s, which
+    dfr help m shows when the host part could not drop the canary: read twice first, since another
+    replicator on the cluster may still write it (R2-1-SHARED-CANARY-DROP)."""
     for name, text in TEARDOWN.items():
         host, run = (text.index(c) for c in ("dfr teardown", "cd ~/dfr-setup && ./dfr-run teardown"))
         assert host < run, name
         assert "cd ~/dfr-setup && ./dfr-fetch teardown" not in text, name
-        assert "DROP TABLE" not in text and "DROP SCHEMA" not in text, name
+        drops = re.findall(r"DROP (?:TABLE|SCHEMA) [^`]+", text)
+        if name == "runbook.md":
+            assert drops == ["DROP TABLE <canary_schema>._dfr_canary", "DROP SCHEMA <canary_schema>"], drops
+            assert text.index("`SELECT written_at FROM <canary_schema>._dfr_canary` twice") < text.index("DROP"), name
+        else:
+            assert not drops, name
         listed = _aws_commands(text) + _inline_aws(text)
         assert not [c for c in listed if tuple(c.split()[1:3]) in _SCRIPT_DELETES], (name, listed)
         # Pasted into zsh, a '#' note is an argument: no comments on the admin shell's lines.
@@ -761,7 +783,7 @@ def test_a_marker_that_cannot_be_written_is_an_error_after_the_drop(monkeypatch:
     blocked.write_text("")
     code, text, statements = _drop(monkeypatch, Meta(frozen=True), Dsql(), state_dir=blocked, drop_freeze=True)
     assert statements == ["DROP DATABASE `_dfr_meta`"]
-    assert text.endswith("_dfr_meta dropped (with the freeze record)\n")
+    assert text.endswith("\ndone: _dfr_meta and the DSQL canary dropped (with the freeze record)\n")
     assert isinstance(code, ReplicatorError) and "the drop marker" in code.what and "could not be written" in code.what
     assert code.action is not None and "before a first init" in code.action and "while frozen" in code.action
 

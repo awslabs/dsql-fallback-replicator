@@ -7,19 +7,28 @@
 hook (``hatch_build.py`` at the repository's root) writes ``_build.py`` into the wheel with the
 commit. In a source checkout (an editable install, the tests) there is no ``_build.py`` to trust,
 and git is asked when ``build()`` is first called, with ``-c safe.directory`` as the hook runs it.
-Anything else is a build nobody recorded: ``(build unknown)``.
+Anything else is a build nobody recorded: ``(commit not recorded)``.
 
-    dsql-fallback-replicator 0.1.0 (build 7f3e2a1c9b04, 2026-12-02)
-    dsql-fallback-replicator 0.1.0 (build unknown)
+    dsql-fallback-replicator 0.1.0 (commit 7f3e2a1)
+    dsql-fallback-replicator 0.1.0 (commit 7f3e2a1+dirty)
+    dsql-fallback-replicator 0.1.0 (commit not recorded)
 
-The module imports nothing heavy: install.sh reads ``text()`` through the venv's python before
-and after an upgrade.
+The line names the commit by its first 7 digits, as git log and GitHub show it (decision 1 of the
+2026-12-18 screen redesign); the day it was built is the ``built`` row of the detail, since it is
+the build's day, not the commit's. The 12 digits stay in ``build_id()``: the init records, every
+JSON document's ``replicator_build``, the crash files (``report_text``), and install.sh's
+comparisons, which read ``build_id()`` itself: a build before this form has 12 digits in its text
+and this one 7, and the same commit still compares equal.
+
+The module imports nothing heavy: install.sh reads ``text()`` and ``build_id()`` through the
+venv's python before and after an upgrade.
 
 ``dfr --version --verbose`` prints ``detail()``: that line, then what a bug report needs, read
 from local files and local programs only, each program with ``CLIENT_TIMEOUT`` (other24 of the
 2026-12-09 CLI benchmark). No target, no AWS, no network: it answers when nothing else does.
 
-    dsql-fallback-replicator 0.1.0 (build 7f3e2a1c9b04, 2026-12-02)
+    dsql-fallback-replicator 0.1.0 (commit 7f3e2a1)
+      built     2026-12-02
       python    3.11.9
       platform  Linux 6.1.115-126.197.amzn2023.aarch64 aarch64
       psql      16.4
@@ -29,10 +38,11 @@ from local files and local programs only, each program with ``CLIENT_TIMEOUT`` (
       wrapper   /usr/local/bin/dfr: as installed
       unit      dsql-fallback-replicator.service: as installed
 
-The wrapper and the unit are compared with ``INSTALL_RECORD``, which install.sh writes (two
-``sha256  path`` lines, as sha256sum prints them): ``as installed``, ``changed since the
-install``, ``missing``, or ``not recorded (installed before this version)``; the unit adds its
-drop-ins (``; drop-ins: override.conf``). The tools are the admin shell's: the version this host
+The ``built`` row is there only when the build recorded its day (a wheel's ``_build.py``; a
+source checkout has none). The wrapper and the unit are compared with ``INSTALL_RECORD``, which
+install.sh writes (two ``sha256  path`` lines, as sha256sum prints them): ``as installed``,
+``changed since the install``, ``missing``, or ``not recorded (installed before this version)``;
+the unit adds its drop-ins (``; drop-ins: override.conf``). The tools are the admin shell's: the version this host
 prints (``cli.surface.TOOLS_VERSION``) and the one the activity log's newest preparation or tools
 line wrote.
 """
@@ -156,13 +166,32 @@ def build_id(info: Optional[BuildInfo] = None) -> Optional[str]:
     return chosen.commit + ("+dirty" if chosen.dirty else "")
 
 
-def text(info: Optional[BuildInfo] = None) -> str:
-    """``dsql-fallback-replicator 0.1.0 (build 7f3e2a1c9b04, 2026-12-02)``, or ``(build unknown)``."""
+# How many digits of the commit ``text()`` shows: git log's and GitHub's short form.
+SHORT = 7
+
+
+def commit_text(info: Optional[BuildInfo] = None) -> str:
+    """``commit 7f3e2a1``, ``commit 7f3e2a1+dirty``, or ``commit not recorded``."""
     chosen = info or build()
-    ident = build_id(chosen)
-    if ident is None:
-        return f"{NAME} {chosen.version} (build unknown)"
-    return f"{NAME} {chosen.version} (build {ident}{', ' + chosen.built if chosen.built else ''})"
+    if not chosen.commit:
+        return "commit not recorded"
+    return f"commit {chosen.commit[:SHORT]}{'+dirty' if chosen.dirty else ''}"
+
+
+def text(info: Optional[BuildInfo] = None) -> str:
+    """``dsql-fallback-replicator 0.1.0 (commit 7f3e2a1)``, ``(commit 7f3e2a1+dirty)``, or
+    ``(commit not recorded)``: ``dfr --version``. The day goes to ``detail()``'s ``built`` row."""
+    chosen = info or build()
+    return f"{NAME} {chosen.version} ({commit_text(chosen)})"
+
+
+def report_text(info: Optional[BuildInfo] = None) -> str:
+    """A crash file's ``version:`` line: the whole id and the day the build was built,
+    ``dsql-fallback-replicator 0.1.0 (build 7f3e2a1c9b04, built 2026-12-02)``; ``(build
+    7f3e2a1c9b04+dirty)`` from a checkout; ``(build not recorded)``."""
+    chosen = info or build()
+    ident = build_id(chosen) or "not recorded"
+    return f"{NAME} {chosen.version} (build {ident}{', built ' + chosen.built if chosen.built else ''})"
 
 
 # --------------------------------------------------------------------------- dfr --version --verbose
@@ -291,7 +320,10 @@ def tools_line(now: Optional[datetime] = None) -> str:
 def detail(info: Optional[BuildInfo] = None, *, record: Optional[str] = None, docs: Optional[str] = None,
            now: Optional[datetime] = None) -> str:
     """``dfr --version --verbose`` (the module docstring)."""
-    lines = [text(info)]
+    chosen = info or build()
+    lines = [text(chosen)]
+    if chosen.built:
+        lines += _row("built", chosen.built)
     lines += _row("python", platform.python_version())
     lines += _row("platform", " ".join(part for part in (platform.system(), platform.release(), platform.machine())
                                        if part))

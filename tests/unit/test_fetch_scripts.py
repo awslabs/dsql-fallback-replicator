@@ -39,7 +39,8 @@ from dsql_fallback_replicator.runnable import (BINARY, BLOCK_WIDTH, FETCH_ALIASE
                                                run_command)
 
 from .runnable_checks import printed_problems, problems, rendered_problems
-from .setup_harness import INSTANCE, PREPARE, SERVICE_CONFIG, bash_or_skip, clone_config, run_script
+from .setup_harness import (INSTANCE, PREPARE, SERVICE_CONFIG, STS, bash_or_skip, clone_config, run_script,
+                            run_typing)
 
 REGION = "ap-northeast-2"
 REHEARSAL = "/etc/dsql-fallback-replicator/rehearsal.yaml"
@@ -117,7 +118,7 @@ def _stub(tmp_path: Path, arms: Sequence[str]) -> Path:
     body = "".join(f"  {arm}\n" for arm in arms)
     packed = f"{tmp_path}/asked-packed"
     (stub / "aws").write_text(
-        f'#!/bin/sh\necho "$*" >> {tmp_path}/calls\ncase "$*" in\n{body}'
+        f'#!/bin/sh\necho "$*" >> {tmp_path}/calls\ncase "$*" in\n{body}  {STS}\n'
         '  "ssm send-command"*)\n'
         '    case "$*" in *file://dfr-fetch.json*) asked=$(cat dfr-fetch.json);; *) asked="$*";; esac\n'
         f'    printf \'%s\\n\' "$asked" >> {tmp_path}/asked\n'
@@ -175,6 +176,8 @@ def host_command(home: Path) -> str:
 # The line dfr-run writes into NAME.log before each run's output: which run, and when (qw18 of the
 # benchmark review of 2026-12-09: the log keeps every run, after a blank line from the second on).
 LOG_STAMP = r"# \./dfr-run [\w-]+, \d{4}-\d\d-\d\d \d\d:\d\d UTC"
+# dfr-run's last line in NAME.log after a script that asks itself (G05-clone-ready), {} its exit status.
+LOG_ENDED = r"# ended \d{{4}}-\d\d-\d\d \d\d:\d\d UTC, exit {}"
 
 
 def logged(path: Path) -> str:
@@ -401,25 +404,31 @@ def in_terminal(shell: str, tmp_path: Path, home: Path, line: str, typed: str,
     stub_first(stub, environment)
     main_fd, terminal = pty.openpty()
     try:
-        os.write(main_fd, typed.encode())
-        return subprocess.run([shell, "-c", line], cwd=tmp_path, stdin=terminal, capture_output=True, text=True,
-                              timeout=60, env=environment)
+        return run_typing([shell, "-c", line], terminal, main_fd, typed, cwd=tmp_path, timeout=60, env=environment)
     finally:
         os.close(terminal)
         os.close(main_fd)
 
 
-def ran_marker(script: str) -> str:
+def ran_marker(script: str, *, asks: bool = False) -> str:
     """The clone's script with a line after its values (and the helpers' first line, where
     dfr-run's view of them stops) that says it ran, with the values it got, and stops: the stub aws
-    answers Session Manager only."""
-    marked = 'exec 3>&2\necho "RAN REGION=$REGION HOST_GROUPS=$HOST_GROUPS"; exit 0\n'
-    assert script.count("\nexec 3>&2\n") == 1
+    answers Session Manager only. Without its dfr-asks mark (``asks=False``), as a host before the
+    2026-12-18 redesign printed it: dfr-run shows its own view and asks first (tools 5's way, kept
+    for such a script and the forms that do not ask themselves); with it, dfr-run lets the script
+    preview and ask (G05), and the line says how it was run."""
+    said = "RAN REGION=$REGION HOST_GROUPS=$HOST_GROUPS"
+    if asks:
+        said += " DFR_TOOLS=${DFR_TOOLS-} DFR_SCREEN=${DFR_SCREEN-} DFR_YES=${DFR_YES-} DFR_LOCAL=${DFR_LOCAL-}"
+    marked = f'exec 3>&2\necho "{said}"; exit 0\n'
+    assert script.count("\nexec 3>&2\n") == 1 and script.count(f"\n{setup_cmd.ASKS_MARK}\n") == 1
+    if not asks:
+        script = script.replace(f"\n{setup_cmd.ASKS_MARK}\n", "\n", 1)
     return script.replace("\nexec 3>&2\n", "\n" + marked, 1)
 
 
 CLONE_TITLE = ["# dsql-fallback-replicator 0.1.0: the fallback target for",
-               "# /etc/dsql-fallback-replicator/config.yaml, once the migration finished"]
+               "# /etc/dsql-fallback-replicator/config.yaml"]
 
 
 def shown_values(out: str) -> list[str]:
@@ -460,6 +469,36 @@ def test_dfr_run_clone_gets_shows_asks_and_runs_on_yes(tmp_path: Path, shell_nam
     assert logged(home / "dfr-setup" / "clone.log") == out[-1] + "\n"
     assert printed_problems(done.stdout) == [] and rendered_problems(done.stdout, here="admin shell") == []
     assert [c for c in calls(tmp_path) if "StandardOutputContent" in c]          # it fetched
+
+
+@pytest.mark.parametrize("shell_name", SHELLS)
+def test_dfr_run_gets_the_clone_and_lets_it_preview_and_ask(tmp_path: Path, shell_name: str) -> None:
+    """The clone previews and asks itself (G05, its dfr-asks mark): dfr-run asks nothing of its
+    own, keeps where the script came from, its line 2 and the values in clone.log, and runs it
+    with DFR_TOOLS=6, its screen apart (DFR_SCREEN); without a terminal it is the script that
+    says the dry run, not dfr-run."""
+    shell = shell_or_skip(shell_name)
+    home = install(tmp_path)
+    (tmp_path / "host-out").write_text(ran_marker(clone_from_host(), asks=True))
+    done = in_terminal(shell, tmp_path, home, run_command("clone").text, "")
+    assert done.returncode == 0, done.stderr
+    assert "Type yes" not in done.stdout + done.stderr and "the values it runs with" not in done.stdout
+    log = (home / "dfr-setup" / "clone.log").read_text().splitlines()
+    assert re.fullmatch(LOG_STAMP, log[0]) and log[1] == f"dfr-run: got dfr-clone.sh from {INSTANCE} ({REGION})"
+    assert log[2:5] == [*CLONE_TITLE, ""]
+    assert log[5] == "the values it runs with (NAME=value in front of ./dfr-run changes one):"
+    assert shown_values("\n".join(log)) == [f"REGION={REGION}", "REPLICATOR_ROLE=dfr-host",
+                                            f"HOST_INSTANCE={INSTANCE}", "HOST_GROUPS=sg-0aaa1111bbbb2222c",
+                                            "SOURCE_CLUSTER=app", "FALLBACK_CLUSTER=app-fallback"]
+    # The script's last line, then dfr-run's, which says when it ended and how (the log only).
+    assert log[-2] == (f"RAN REGION={REGION} HOST_GROUPS=sg-0aaa1111bbbb2222c DFR_TOOLS=6 DFR_SCREEN=1 DFR_YES="
+                       " DFR_LOCAL=")
+    assert re.fullmatch(LOG_ENDED.format(0), log[-1]) and "# ended" not in done.stdout + done.stderr, log
+    piped = shell_line(shell, tmp_path, home, run_command("clone", yes=True, local=True).text)
+    assert piped.returncode == 0, piped.stderr
+    said = (home / "dfr-setup" / "clone.log").read_text().splitlines()[-2:]
+    assert said[0].endswith("DFR_TOOLS=6 DFR_SCREEN=1 DFR_YES=1 DFR_LOCAL=1") and "dry run" not in piped.stdout
+    assert re.fullmatch(LOG_ENDED.format(0), said[1]) and "# ended" not in piped.stdout + piped.stderr, said
 
 
 @pytest.mark.parametrize("shell_name", SHELLS)
@@ -950,13 +989,16 @@ EARLIER_BLOCK = [
 def test_an_earlier_bootstrap_block_still_works_against_this_host(tmp_path: Path, shell_name: str) -> None:
     """The block of the release before the 2026-12-07 rename, as an older guide, a note or the
     shell's history has it, pasted against this version's host: it saves dfr-setup.sh, writes this
-    version's tools from it (tools 4), and its last line's ./dfr-run setup --local finds that copy,
-    shows it and, without a terminal, names its confirmed command (exit 2)."""
+    version's tools from it, and its last line's ./dfr-run setup --local finds that copy and runs
+    it: without a terminal, the dry run, whose confirmed command runs that copy under the name it
+    was run with (DFR_NAME), setup (exit 2)."""
     shell = shell_or_skip(shell_name)
     home = tmp_path / "home"
     home.mkdir()
+    # What the host prints for dfr setup (the bootstrap's form, not the tools'): its tools step says
+    # nothing on the screen (G03, G04), so the screen starts at the dry run.
     (tmp_path / "host-out").write_text(setup_cmd.render_cli(clone_config(), SERVICE_CONFIG, role="dfr-host",
-                                                            instance_id=INSTANCE))
+                                                            instance_id=INSTANCE, tools_line=False))
     done = paste(shell, tmp_path, home, EARLIER_BLOCK)
     out = [line for line in done.stdout.splitlines() if line]
     assert out[-1] == "status 2", done.stdout + done.stderr
@@ -965,9 +1007,12 @@ def test_an_earlier_bootstrap_block_still_works_against_this_host(tmp_path: Path
     assert (directory / "dfr-fetch").read_text() == setup_cmd.fetch_script(INSTANCE, REGION, SERVICE_CONFIG)
     [send] = [call for call in calls(tmp_path) if call.startswith("ssm send-command")]       # one fetch
     assert 'commands=["/usr/local/bin/dfr setup"]' in send
-    assert re.fullmatch(r"dfr-run: dfr-setup\.sh, the copy fetched at \d\d:\d\d UTC", out[1]), out
-    assert out[-4:-1] == ["dry run: nothing ran", "next: run dfr-setup.sh, confirmed:",
+    assert out[0] == "dry run: nothing changed (no terminal to ask in)", out
+    assert "written in ~/dfr-setup" not in done.stdout
+    assert out[-3:-1] == ["next: [admin shell] create them in ap-northeast-2, account 111122223333:",
                           "    cd ~/dfr-setup && ./dfr-run setup --yes --local"]
+    log = (directory / "setup.log").read_text()
+    assert re.search(r"(?m)^dfr-run: dfr-setup\.sh, the copy fetched at \d\d:\d\d UTC$", log), log
     assert SETUP_NOTE in done.stderr.splitlines()
     assert sorted(p.name for p in directory.glob("dfr-*.sh")) == ["dfr-setup.sh"]
 
@@ -1040,7 +1085,10 @@ def test_tools_only_writes_them_and_nothing_else(tmp_path: Path, family: bool) -
     assert (ran.code, ran.calls, ran.err) == (0, [], "")
     assert ran.out == "dfr-fetch and dfr-run written in ~/dfr-setup\n"
     directory = tmp_path / "home" / "dfr-setup"
-    assert sorted(p.name for p in directory.iterdir()) == ["dfr-fetch", "dfr-run"]
+    # The line goes into the preparation's log too, with its time: its first line (G04).
+    assert sorted(p.name for p in directory.iterdir()) == ["dfr-fetch", "dfr-run", "prepare.log"]
+    assert re.fullmatch(r"dfr-fetch and dfr-run written in ~/dfr-setup \(\d\d:\d\d UTC\)\n",
+                        (directory / "prepare.log").read_text())
     assert (directory / "dfr-run").read_text() == setup_cmd.run_script()
 
 
@@ -1072,11 +1120,15 @@ def test_dfr_run_prepare_survives_the_script_rewriting_dfr_run(tmp_path: Path, s
                           text=True, timeout=120,
                           env={**os.environ, "HOME": str(home), "PATH": f"{stub}{os.pathsep}{os.environ['PATH']}"})
     assert done.returncode == 0, done.stdout + done.stderr
-    assert done.stdout.splitlines()[-1] == "preparation done"
-    assert "command not found" not in done.stdout
+    assert done.stdout.splitlines()[-2:] == ["next: [admin shell] once the migration's replication has stopped:",
+                                             "    cd ~/dfr-setup && ./dfr-run clone"], done.stdout
+    assert "command not found" not in done.stdout + logged(directory / "prepare.log")
     assert (directory / "dfr-run").read_text() == setup_cmd.run_script()
-    log = logged(directory / "prepare.log")
-    assert done.stdout.endswith(log) and log.startswith("dfr-prepare.sh: AWS preparation of DSQL cluster ")
+    # The screen is the preview, line 1 and next: (G04); the log has the run, its steps and its end.
+    log, ended = logged(directory / "prepare.log").rstrip("\n").rsplit("\n", 1)
+    assert "\ndfr-prepare.sh: AWS preparation of DSQL cluster " in log and "  ✓ the CDC stream " in log
+    assert (log + "\n").endswith(done.stdout[done.stdout.index("done: the AWS resources are "):])
+    assert re.fullmatch(LOG_ENDED.format(0), ended), ended
 
 
 # --------------------------------------------------------------------------- the forms named in src
@@ -1247,48 +1299,60 @@ def paste(shell: str, tmp_path: Path, home: Path, lines: Sequence[str], arms: Se
     return subprocess.run([shell, "-s"], input=pasted, capture_output=True, text=True, timeout=120, env=environment)
 
 
+# The preparation's preview rows for clone_config.
+PREVIEW_ROWS = ["  Kinesis stream   dfr-cdc", "  CDC role         dfr-dsql-cdc-c3611d53",
+                "  CDC stream       from DSQL cluster exampleclusterid0123456789",
+                "  host policy      dsql-fallback-replicator-c3611d53 on dfr-host",
+                "  parameter group  dfr-c3611d53"]
+
+
 @pytest.mark.parametrize("config", [None, LONG])
 @pytest.mark.parametrize("shell_name", SHELLS)
 def test_the_bootstrap_block_writes_the_tools_and_shows_the_real_script(tmp_path: Path, shell_name: str,
                                                                        config: Optional[str]) -> None:
-    """The host's real preparation script: the block writes the tools without an AWS call of its
-    own (Session Manager's four calls only), then ./dfr-run prepare --local shows the copy it got, its
-    values and what it creates, without a second fetch; without a terminal it runs nothing (exit 2)
-    and names the confirmed command."""
+    """The host's real preparation script, as it prints it for the bootstrap block (``dfr setup
+    --packed``): the block writes the tools without an AWS call of its own (Session Manager's four
+    calls only) and without a word on the screen (G03, G04: the tools' line is prepare.log's),
+    then ./dfr-run prepare --local runs the copy it got without a second fetch: it checks the
+    shell's account, and without a terminal it is the dry run (G04-prepare-dry-run): what it
+    would create, nothing changed (exit 2), and the confirmed command for the copy shown. The
+    copy, its values, the account and the full preview are in prepare.log, after the tools' line."""
     shell = shell_or_skip(shell_name)
     home = tmp_path / "home"
     home.mkdir()
     path = config or SERVICE_CONFIG
     (tmp_path / "host-out").write_text(setup_cmd.render_cli(clone_config(), path, role="dfr-host",
-                                                            instance_id=INSTANCE))
+                                                            instance_id=INSTANCE, tools_line=False))
     lines = admin_shell_setup(INSTANCE, REGION, "prepare", config)
     done = paste(shell, tmp_path, home, lines)
     out = [line for line in done.stdout.splitlines() if line]   # the block shows the host's empty stderr
     assert out[-1] == "status 2", done.stdout + done.stderr
-    # That empty line is the one blank line before the output, not two (R-B).
-    assert done.stdout.splitlines()[:2] == ["", f"dfr-fetch{_stem(config)} and dfr-run written in ~/dfr-setup"]
+    # That empty line is the one blank line before the output, not two (R-B): the paste, then
+    # the dry run's line 1.
+    assert done.stdout.splitlines()[:2] == ["", "dry run: nothing changed (no terminal to ask in)"], done.stdout
     directory = home / "dfr-setup"
     stem = _stem(config)
     assert (directory / f"dfr-fetch{stem}").read_text() == setup_cmd.fetch_script(INSTANCE, REGION, path)
     assert (directory / "dfr-run").read_text() == setup_cmd.run_script()
-    assert _called(tmp_path) == _session("prepare")
-    assert out[0] == f"dfr-fetch{stem} and dfr-run written in ~/dfr-setup"
-    title = next(i for i, line in enumerate(out) if line.startswith("# dsql-fallback-replicator "))
-    assert re.fullmatch(rf"dfr-run: dfr-prepare{stem}\.sh, the copy fetched at \d\d:\d\d UTC",
-                        " ".join(out[1:title])), out
-    assert "the AWS preparation for" in out[title]
-    assert [v.split("=", 1)[0] for v in shown_values(done.stdout)] == ["REGION", "DSQL_CLUSTER", "REPLICATOR_ROLE",
-                                                                       "SOURCE_CLUSTER"]
-    assert " ".join(out).count(setup_cmd.RUN_SUMMARIES["prepare"]) == 1
-    # What it creates or updates (re-test Q-26), in dfr-run's 2 lines of at most 76 columns.
-    creates = out.index(next(line for line in out if line.startswith("it creates")))
-    assert out[creates:creates + 2] == ["it creates or updates: the Kinesis stream, the CDC role and stream, the",
-                                        "host's base policy and, for a MySQL clone, its parameter group"]
-    # The confirmed command runs the copy shown (--local), not a new fetch.
-    said = out.index("dry run: nothing ran")
-    assert out[said + 1] == f"next: run dfr-prepare{stem}.sh, confirmed:"
-    assert _joined(out[said + 2:-1]) == [run_command("prepare", config, yes=True, local=True).text]
-    assert not (directory / f"prepare{stem}.log").exists() and done.stderr.count("note:") == 0
+    assert _called(tmp_path) == [*_session("prepare"), "sts get-caller-identity"]
+    assert "written in ~/dfr-setup" not in done.stdout
+    # What it would create, by kind, then the confirmed command, which runs the copy shown
+    # (--local), not a new fetch.
+    assert out[:7] == ["dry run: nothing changed (no terminal to ask in)", *PREVIEW_ROWS,
+                       "next: [admin shell] create them in ap-northeast-2, account 111122223333:"], out
+    assert _joined(out[7:-1]) == [run_command("prepare", config, yes=True, local=True).text]
+    assert done.stderr.count("note:") == 0
+    log = (directory / f"prepare{stem}.log").read_text().splitlines()
+    assert re.fullmatch(rf"dfr-fetch{stem} and dfr-run written in ~/dfr-setup \(\d\d:\d\d UTC\)", log[0])
+    assert re.fullmatch(LOG_STAMP, log[1]) and log[1].startswith(f"# ./dfr-run prepare{stem}, "), log
+    assert re.fullmatch(rf"dfr-run: dfr-prepare{stem}\.sh, the copy fetched at \d\d:\d\d UTC", log[2]), log
+    assert log[3].startswith("# dsql-fallback-replicator ") and "the AWS preparation for" in log[3]
+    values = log.index("the values it runs with (NAME=value in front of ./dfr-run changes one):")
+    assert [v.strip().split("=", 1)[0] for v in log[values + 1:values + 5]] == ["REGION", "DSQL_CLUSTER",
+                                                                            "REPLICATOR_ROLE", "SOURCE_CLUSTER"]
+    assert log[values + 5] == "this shell's AWS account: 111122223333 (checked)"
+    assert log[values + 7:values + 13] == ["would create in ap-northeast-2, account 111122223333 (billed from now on):",
+                                           *PREVIEW_ROWS]
     assert printed_problems(done.stdout) == [] and rendered_problems(done.stdout, here="admin shell") == []
 
 
@@ -1306,7 +1370,8 @@ def test_an_incomplete_preparation_script_in_the_bootstrap_says_one_line_and_run
     shell = shell_or_skip(shell_name)
     home = install(tmp_path) if earlier_tools else tmp_path / "home"
     home.mkdir(exist_ok=True)
-    whole = setup_cmd.render_cli(clone_config(), SERVICE_CONFIG, role="dfr-host", instance_id=INSTANCE)
+    whole = setup_cmd.render_cli(clone_config(), SERVICE_CONFIG, role="dfr-host", instance_id=INSTANCE,
+                                 tools_line=False)
     (tmp_path / "host-out").write_text("" if cut == "empty" else whole[:len(whole) // 2])
     done = paste(shell, tmp_path, home, admin_shell_setup(INSTANCE, REGION, "prepare"))
     out = [line for line in done.stdout.splitlines() if line]
@@ -1446,7 +1511,8 @@ def test_a_host_that_did_not_answer_in_time_runs_nothing(tmp_path: Path, shell_n
     shell = shell_or_skip(shell_name)
     home = tmp_path / "home"
     directory = _admin_shell(tmp_path, home, "prepare")
-    whole = setup_cmd.render_cli(clone_config(), SERVICE_CONFIG, role="dfr-host", instance_id=INSTANCE)
+    whole = setup_cmd.render_cli(clone_config(), SERVICE_CONFIG, role="dfr-host", instance_id=INSTANCE,
+                                 tools_line=False)
     (tmp_path / "host-out").write_text(whole[:len(whole) // 2] if so_far == "half" else "")
     done = paste(shell, tmp_path, home, _block("prepare"), [WAIT_TIMEOUT])
     assert done.stderr == ""
@@ -1493,7 +1559,8 @@ def test_an_aws_cli_without_dsql_create_stream_is_said_before_the_fetch(tmp_path
     done = paste(shell, tmp_path, home, _block(form), [NO_DSQL])
     assert done.stderr == "", done.stderr           # the CLI's own error is not shown: the two lines say it
     if form in runnable.PROBE_FORMS:
-        assert done.stdout.splitlines() == [*runnable.OLD_CLI, NOTHING_CAME, "status 1"]
+        # One line 1 in place of NOTHING_CAME (canonical 2: W).
+        assert done.stdout.splitlines() == [runnable.OLD_CLI, "status 1"]
         assert calls(tmp_path) == [f"{PROBED} --generate-cli-skeleton"]
         assert _nothing_ran(tmp_path) and not (directory / _script(form)).exists()
     else:
@@ -1508,7 +1575,7 @@ def test_the_cli_probe_asks_no_request_and_reads_as_one_command() -> None:
     assert " ".join(part.strip().removesuffix(" \\") for part in runnable.CLI_PROBE) == (
         "elif ! aws dsql create-stream --generate-cli-skeleton > /dev/null 2>&1; then")
     assert "--region" not in " ".join(runnable.CLI_PROBE) and "$R" not in " ".join(runnable.CLI_PROBE)
-    assert runnable.OLD_CLI[0].endswith("aws dsql create-stream:") and "update the AWS CLI v2" in runnable.OLD_CLI[1]
+    assert runnable.OLD_CLI == "refused: this AWS CLI has no aws dsql create-stream; update it"
     assert set(runnable.PROBE_FORMS) < set(FETCH_FORMS) and "clone" not in runnable.PROBE_FORMS
 
 
@@ -1627,18 +1694,18 @@ def test_every_block_has_the_shape_that_stops_at_its_first_failure(config: Optio
                 start = len(line) - len(line.lstrip())
         assert _block_commands(lines)[0] == f"mkdir -p ~/dfr-setup && cd ~/dfr-setup && rm -f {script}"
         guard = lines.index(f"if [ -d {runnable.HOST_MARK} ]; then")
-        assert lines[guard + 1:guard + 3] == [f'  echo "{line}"' for line in runnable.ON_THE_HOST]
+        assert lines[guard + 1] == f'  W="{runnable.ON_THE_HOST}"'
         fetch = next(number for number, line in enumerate(lines) if line.startswith("elif C=$(aws ssm send-command "))
         end = lines.index("fi")
         # The forms that call aws dsql: the CLI probe's arm between the host's and the fetch (other34).
-        probe = [*runnable.CLI_PROBE, *(f'  echo "{line}"' for line in runnable.OLD_CLI)]
+        probe = [*runnable.CLI_PROBE, f'  W="{runnable.OLD_CLI}"']
         asks = probe if form in runnable.PROBE_FORMS else []
-        assert lines[guard + 3:fetch] == asks, (form, lines[guard + 3:fetch])
-        assert lines.count("fi") == 1 and guard + 3 + len(asks) == fetch < end
+        assert lines[guard + 2:fetch] == asks, (form, lines[guard + 2:fetch])
+        assert lines.count("fi") == 1 and guard + 2 + len(asks) == fetch < end
         assert not any(line.startswith(("if C=", "else")) for line in lines[:end])
         assert not any("bash " in line or "./dfr-run" in line for line in lines[:end])
         assert _block_commands(lines[end + 1:])[0] == f"if grep -qs 'dfr-end$' {script}; then"
-        assert lines[-1] == f'else echo "{NOTHING_CAME}"; false; fi'
+        assert lines[-1] == f'else echo "${{W:-{NOTHING_CAME}}}"; false; fi'
 
 
 @pytest.mark.parametrize("shell_name", SHELLS)
@@ -1662,9 +1729,9 @@ def test_a_block_pasted_on_the_replicator_host_says_so_and_asks_aws_nothing(
     assert f"if [ -d {mark} ]; then" in lines
     done = paste(shell, tmp_path, home, lines)
     assert done.stderr == "", done.stderr
-    assert done.stdout.splitlines() == [*runnable.ON_THE_HOST, NOTHING_CAME, "status 1"]
+    assert done.stdout.splitlines() == [runnable.ON_THE_HOST, "status 1"]
     assert calls(tmp_path) == [] and _nothing_ran(tmp_path) and not (directory / _script(form)).exists()
-    assert "AWS CloudShell" in runnable.ON_THE_HOST[1] and "admin shell" in runnable.ON_THE_HOST[0]
+    assert runnable.ON_THE_HOST == "refused: this is the replicator host; paste it in the admin shell"
     mark.rmdir()
     again = paste(shell, tmp_path, home, lines)
     assert _called(tmp_path) == _session(form) and "replicator host" not in again.stdout
@@ -1690,7 +1757,7 @@ def test_the_host_s_mark_is_the_install_directory_and_the_blocks_test_it_first()
             lines = _block(form, config)
             guard = lines.index(f"if [ -d {runnable.HOST_MARK} ]; then")
             first = runnable.CLI_PROBE[0] if form in runnable.PROBE_FORMS else "elif C=$(aws "
-            assert lines[guard - 1] == runnable.GUNZIP_CHECK and lines[guard + 3].startswith(first)
+            assert lines[guard - 1] == runnable.GUNZIP_CHECK and lines[guard + 2].startswith(first)
             assert not any("aws " in line for line in lines[:guard])
 
 
@@ -2103,7 +2170,7 @@ def test_tools_4_against_the_refusal_keep_the_older_copy_and_offer_it(tmp_path: 
     for name in ("dfr-fetch", "dfr-run"):
         shutil.copy(TOOLS4 / name, directory / name)
         (directory / name).chmod(0o755)
-    assert (directory / "dfr-run").read_text().splitlines()[1] == f"# dfr-tools {TOOLS_VERSION - 1}"
+    assert (directory / "dfr-run").read_text().splitlines()[1] == "# dfr-tools 4"
     earlier = ran_marker(script)
     (directory / "dfr-prepare.sh").write_text(earlier)
     done = shell_line(shell, tmp_path, home, "cd ~/dfr-setup && ./dfr-run prepare")
@@ -2210,19 +2277,43 @@ def _assignments(line: str) -> dict[str, str]:
     return {found.group(1): found.group(2) or "" for found in re.finditer(r"(\w+)(=\S*)?", line.split("local ", 1)[1])}
 
 
+# Tools 6 (the screen redesign of 2026-12-18, G04): dfr-fetch's live line names the form, and its
+# line under dfr-run is one dfr-run shows or logs, with no blank line of its own; dfr-run runs a
+# script that asks itself (ASKS_MARK) with its own view in the log, and keeps tools 5's for the rest.
+TOOLS6_FETCH = {
+    'live "asking $I for $NAME, up to 1m 40s"': 'live "getting the $FORM script from the host, up to 1m 40s"',
+    """[[ -z ${DFR_RUN-} ]] || { say $'\\n'"dfr-run: got $NAME from $I ($R)"; exit 0; }""":
+        '[[ -z ${DFR_RUN-} ]] || { echo "dfr-run: got $NAME from $I ($R)"; exit 0; }',
+}
+
+
 def test_the_tools_differ_from_tools_5_in_their_names_only() -> None:
-    """Batch E's rename (STYLE rule 45) changed the tools' source and nothing else: line for line the
-    same text between the identifiers, each pair that differs in TOOLS_RENAMED and each of its pairs
-    there; dfr-run's local line the same names renamed, with what each is set to (``esc`` unset and
-    ``cut=''`` before it, ShellCheck's SC1007 and COPY-2), and the values' loop's value, color and
-    by_you declared now (v, k and b were globals); the version line, TOOLS_VERSION and every name
-    the pieces pass each other as they were, so a shell that holds tools 5 of 1be2857 needs no new
-    tools."""
+    """Batch E's rename (STYLE rule 45) changed dfr-fetch's source and nothing else but tools 6's
+    two lines (TOOLS6_FETCH): line for line the same text between the identifiers, each pair that
+    differs in TOOLS_RENAMED and each of its pairs there. dfr-run, whose flow tools 6 changed (a
+    script that asks itself), keeps its local line's names, renamed, with what each is set to
+    (``esc`` unset and ``cut=''`` before it, ShellCheck's SC1007 and COPY-2), and every name the
+    pieces pass each other (``asks`` is tools 6's: the script asks itself, so its log gets the
+    ended line; ``tint=''`` before it, SC1007); the version line is TOOLS_VERSION, 6."""
     before, now = _tools("before"), _tools("now")
-    assert TOOLS_VERSION == 5
-    for tool in ("dfr-fetch", "dfr-run"):
+    assert TOOLS_VERSION == 6
+    run = now["dfr-run"].split("\n")
+    assert run[1] == "# dfr-tools 6"
+    [local] = [line for line in run if line.startswith(_RUN_LOCALS)]
+    assert _assignments(local) == {"name": "=''", "yes": "=''", "here": "=''", "arg": "", "count": "=0",
+                                   "once": "", "state": "", "line": "", "key": "", "value": "", "color": "",
+                                   "by_you": "", "answer": "", "summary": "=''", "own": "=()", "code": "=0",
+                                   "cut": "=''", "esc": "", "off": "=''", "got": "=''", "tint": "=''",
+                                   "asks": "="}, local
+    for name in TOOLS_PROTOCOL:
+        assert (name in _IDENT.findall(before["dfr-run"])) <= (name in _IDENT.findall(now["dfr-run"])), name
+    for tool in ("dfr-fetch",):
         old, new = before[tool].split("\n"), _without_added(now[tool]).split("\n")
-        assert old[1] == new[1] == "# dfr-tools 5" and len(old) == len(new), tool
+        assert (old[1], new[1]) == ("# dfr-tools 5", "# dfr-tools 6") and len(old) == len(new), tool
+        old[1] = new[1]
+        changed = [(x, y) for x, y in zip(old, new) if x in TOOLS6_FETCH]
+        assert changed == list(TOOLS6_FETCH.items()), changed
+        old = [y if x in TOOLS6_FETCH else x for x, y in zip(old, new)]
         allowed: dict[str, set[str]] = {}
         for kind in ("both", tool):
             for name, renamed in TOOLS_RENAMED[kind].items():
@@ -2231,15 +2322,6 @@ def test_the_tools_differ_from_tools_5_in_their_names_only() -> None:
         for x, y in zip(old, new):
             if x == y:
                 continue
-            if x.startswith(_RUN_LOCALS):
-                assert tool == "dfr-run" and y.startswith(_RUN_LOCALS)
-                assert _assignments(x) == {"name": "=''", "yes": "=''", "here": "=''", "a": "", "n": "=0",
-                                           "t": "=''", "own": "=()", "status": "=0", "c": "=''", "e": "", "z": "="}
-                assert _assignments(y) == {"name": "=''", "yes": "=''", "here": "=''", "arg": "", "count": "=0",
-                                           "once": "", "state": "", "line": "", "key": "", "value": "", "color": "",
-                                           "by_you": "", "answer": "", "summary": "=''", "own": "=()",
-                                           "code": "=0", "cut": "=''", "esc": "", "off": "="}, y
-                continue
             assert _IDENT.split(x) == _IDENT.split(y), (x, y)
             for p, q in zip(_IDENT.findall(x), _IDENT.findall(y)):
                 if p != q:
@@ -2247,7 +2329,7 @@ def test_the_tools_differ_from_tools_5_in_their_names_only() -> None:
                     pairs.setdefault(p, set()).add(q)
         assert pairs == allowed, (tool, pairs)                  # the map is the rename, no more, no less
         for name in TOOLS_PROTOCOL:
-            assert _IDENT.findall(before[tool]).count(name) == _IDENT.findall(now[tool]).count(name), (tool, name)
+            assert _IDENT.findall("\n".join(old)).count(name) == _IDENT.findall(now[tool]).count(name), (tool, name)
 
 
 @dataclass(frozen=True)
@@ -2286,6 +2368,15 @@ def _stream_answers() -> tuple[str, ...]:
             "*\"dsql get-stream\"*\"--query status\"*) echo ACTIVE;;", *_account())
 
 
+def _unmarked(script: str) -> str:
+    """``script`` without its dfr-asks mark, as a host before the 2026-12-18 redesign printed it
+    (the teardown's, G11; the clone's in ran_marker): with it, dfr-run 6 lets the script preview
+    and ask, tools 5 show their own view."""
+    mark = f"\n{setup_cmd.ASKS_MARK}\n"
+    assert script.count(mark) == 1
+    return script.replace(mark, "\n", 1)
+
+
 def _tools5_case(name: str) -> _Tools5Case:
     from dsql_fallback_replicator.cli import setup_forms
 
@@ -2300,8 +2391,8 @@ def _tools5_case(name: str) -> _Tools5Case:
             "./dfr-run stream --yes", 0, "CDC stream ready: newstream1", _stream_answers(), stream,
             env=(("DELETE_FAILED", "yes"),)),
         "the teardown without a terminal": lambda: _Tools5Case(
-            "./dfr-run teardown", 2, "without a terminal it asks nothing", (*ACCOUNT, *_account()),
-            setup_forms.render_teardown(clone_config(), SERVICE_CONFIG, record=record())),
+            "./dfr-run teardown", 2, "dry run: nothing changed (no terminal to ask in)", (*ACCOUNT, *_account()),
+            _unmarked(setup_forms.render_teardown(clone_config(), SERVICE_CONFIG, record=record()))),
         "a whole fetch, dfr-fetch alone": _Tools5Case("./dfr-fetch clone", 0, "saved as dfr-clone.sh (complete)",
                                                       host_out=clone),
         "a host before --packed": _Tools5Case("./dfr-fetch clone", 0, "saved as dfr-clone.sh", host_out=clone,
@@ -2581,22 +2672,27 @@ def forms_step(tool: str, stem: str = "") -> list[str]:
     return [f"next: run one of its forms, {setup_cmd._LISTED}:", f"    cd ~/dfr-setup && ./dfr-run clone{stem}"]
 
 
-# What the render check finds on the whole screen of a form the host refused: only the host's own
-# error's next:, which names dfr setup --help, a host command (the guides' row says that line does
-# not apply in the admin shell); dfr-fetch's and dfr-run's own lines add nothing.
-HOST_HELP = ["'dfr setup --help': dfr runs on the host, not in the admin shell"]
+# What the render check finds on the whole screen of a form the host refused: nothing. The host's
+# own error's next: names dfr setup --help, a host command, and since the screen redesign says so
+# itself ("next: [host] see its options:", HOST_NEXT), so the admin shell's check takes it as the
+# host's; dfr-fetch's and dfr-run's own lines add nothing.
+HOST_HELP: list[str] = []
+HOST_NEXT = "next: [host] see its options:"
 
 
 def host_help(config: Optional[str]) -> list[str]:
     """``HOST_HELP`` for the host's refusal of ``config``: a rehearsal's file next to the service's
     is that name's context, so its next: is ``dfr --config NAME setup --help`` (the review of batch
-    D, D-C3), the one host command on the screen as the service's is."""
+    D, D-C3), the one host command on the screen as the service's is, tagged [host] as it is."""
+    return HOST_HELP
+
+
+def host_next(config: Optional[str]) -> list[str]:
+    """The host's own next: in its refusal of ``config``: tagged [host], with its command."""
     from dsql_fallback_replicator import runnable
 
     name = runnable.file_context(config) if config else None
-    if name is None:
-        return HOST_HELP
-    return [f"'dfr --config {name} setup --help': dfr runs on the host, not in the admin shell"]
+    return [HOST_NEXT, f"    dfr {'' if name is None else f'--config {name} '}setup --help"]
 # A whole text a later host's form could print that is no script (as dfr setup sql's is).
 NOT_A_SCRIPT = "-- the database roles and grants, for its owner\nGRANT SELECT ON app.orders TO dfr;\n"
 
@@ -2662,6 +2758,8 @@ def test_a_form_the_host_does_not_have_saves_nothing_and_names_the_forms_it_know
     assert printed_problems(done.stderr) == []
     assert rendered_problems(refusal, here="admin shell") == host_help(config)
     assert rendered_problems(done.stderr, here="admin shell") == host_help(config)
+    lines = refusal.splitlines()
+    assert lines[lines.index(HOST_NEXT):lines.index(HOST_NEXT) + 2] == host_next(config), refusal
     assert (home / "dfr-setup" / name).read_text() == earlier
     assert sorted(p.name for p in (home / "dfr-setup").glob("dfr-*.sh")) == [name]
     assert [json.loads(line)["commands"] for line in asked(tmp_path)] == [[f"{_remote(config)} setup {form} --packed"]]

@@ -65,12 +65,21 @@ def test_a_running_resync_fails_and_force_accepts_it(monkeypatch: pytest.MonkeyP
 def test_an_interrupted_resync_fails_with_the_resync_that_resumes_it(monkeypatch: pytest.MonkeyPatch) -> None:
     code, text = cutback(monkeypatch, interrupted())
     assert code == 1
+    # The row and its step (G10): next: is the resync that resumes it.
+    assert text == ("dry run: a rollback now would be refused (1 check fails)\n"
+                    "  ✗ an interrupted resync left 1 table half-reloaded\n"
+                    "\n"
+                    "next: [host] run it again (it resumes):\n"
+                    "    dfr admin resync --tables app.orders\n")
     started = NOW - timedelta(hours=2) + timedelta(seconds=30)
+    _, verbose = cutback(monkeypatch, interrupted(), verbose=True)
     assert f"✗ resync an interrupted resync left 1 table half-reloaded: app.orders (upsert phase since " \
-           f"{at(started)}, 1.2 M rows copied) → run it again (it resumes when that is still correct), or " \
-           "accept it with --force: dfr admin resync --tables app.orders" in flat(text)
-    assert "\n    dfr admin resync --tables app.orders\n" in text
-    assert "not verified since its reload: app.orders" not in text     # the resync check names it
+           f"{at(started)}, 1.2 M rows copied)" in flat(verbose)
+    assert "not verified since its reload: app.orders" not in verbose     # the resync check names it
+    _, raw = cutback(monkeypatch, interrupted(), as_json=True)
+    [resync] = [c for c in json.loads(raw)["checks"] if c["label"] == "resync"]
+    assert resync["action"] == ("run it again (it resumes when that is still correct), or accept it with --force")
+    assert resync["commands"] == ["dfr admin resync --tables app.orders"]
     s = interrupted()
     assert cutback(monkeypatch, s, "apply", force=True, reason="DSQL incident INC-1")[0] == 0 and s.freezes == 1
     s = interrupted()
@@ -163,11 +172,10 @@ def test_tables_left_out_on_purpose_are_a_note_and_a_cut_list_ends_with_its_coun
     code, text = cutback(monkeypatch, s)
     assert code == 0 and "excluded" not in text and "  ! tables" not in text
     _, verbose = cutback(monkeypatch, Scenario(tables=[*Scenario().tables, *excluded]), verbose=True)
+    # The note in the full rendering (the log), without its remedy (the command is in --json).
     assert ("  · tables        7 tables are excluded from replication: app.audit_0,\n"
             "                  app.audit_1, app.audit_2, app.audit_3, app.audit_4 …\n"      # … is 2 cells
-            "                  2 more\n"
-            "                  → to list every table:\n"
-            "    dfr status --tables --verbose\n") in verbose
+            "                  2 more\n") in verbose
     assert "more: tables" not in verbose
     _, raw = cutback(monkeypatch, Scenario(tables=[*Scenario().tables, *excluded]), as_json=True)
     [note] = [c for c in json.loads(raw)["checks"] if c["label"] == "tables"]

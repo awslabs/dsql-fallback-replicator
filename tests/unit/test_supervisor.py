@@ -919,9 +919,9 @@ def test_data_a_rollback_would_lose_notifies_although_the_verdict_stays_degraded
     # Each reason with its code, then next: with its note and its commands, as status prints them.
     lines = body.splitlines()
     at = lines.index("- 2 tables differed from DSQL at their last verification [verify_mismatch]")
-    assert lines[at + 1:at + 3] == [f"  next: {ACTIONS['verify_mismatch']}:",
+    assert lines[at + 1:at + 3] == [f"  next: [host] {ACTIONS['verify_mismatch']}:",
                                     '    dfr verify --tables "<table>"']     # the document names them in run
-    assert f"  next: {ACTIONS['dry_run_overdue']}:" in lines and "    dfr rollback --dry-run" in lines
+    assert f"  next: [host] {ACTIONS['dry_run_overdue']}:" in lines and "    dfr rollback --dry-run" in lines
     assert "- no rollback dry run for 45 days [dry_run_overdue]" in lines and "drill" not in body
     assert "→" not in body and "action:" not in body
     # Once known, or for reasons that lose nothing, there is nothing new to say.
@@ -935,7 +935,7 @@ def test_a_verdict_change_lists_each_reason_with_what_to_do() -> None:
     lines = body.splitlines()
     assert lines[:4] == ["Verdict changed from READY to BROKEN.",
                          "- 12 dead-letter records are pending [dlq_threshold]",
-                         f"  next: {ACTIONS['dlq_threshold']}:", "    dfr admin dlq"]
+                         f"  next: [host] {ACTIONS['dlq_threshold']}:", "    dfr admin dlq"]
     from .runnable_checks import rendered_problems
 
     assert rendered_problems("\n".join(line[2:] if line.startswith("  next:") else line for line in lines)) == []

@@ -232,7 +232,7 @@ def test_the_bootstrap_block_s_first_fi_is_the_one_the_docs_name(config: Optiona
     assert not any("bash " in line or "./dfr-run" in line for line in block[:end])
     assert block[end + 1].startswith("if grep -qs 'dfr-end$' ")
     assert any(line.lstrip().startswith("DFR_TOOLS_ONLY=yes bash ") for line in block[end + 1:])
-    assert block[-1] == 'else echo "nothing ran: no whole script came from the host"; false; fi'
+    assert block[-1] == 'else echo "${W:-stopped: no whole script came from the host}"; false; fi'
 
 
 @pytest.mark.parametrize("answer", [

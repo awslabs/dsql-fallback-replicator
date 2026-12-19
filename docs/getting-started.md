@@ -79,17 +79,16 @@ attach it before step 3 ([runbook, The admin shell's policy](runbook.md#the-admi
 | **[admin shell]** | AWS CloudShell or your workstation, with admin AWS credentials | bash in CloudShell; often zsh on a Mac |
 | **[host]** | the replicator host (EC2), over Session Manager (or SSH) | bash. Session Manager starts `sh`: type `bash` first |
 
-The screens use the same marks. To read a section a screen cites, such as
-`(getting started, Create the clone)`, type `dfr help 'Create the clone'` on the host. A runbook
-letter or code works too: `dfr help m`, `dfr help no_clone`.
+The screens use the same marks. To read a section of this guide on the host, type
+`dfr help 'Create the clone'`. A runbook letter or code works too: `dfr help m`, `dfr help no_clone`.
 
 **A new admin shell.** The tools `dfr-fetch` and `dfr-run` live in `~/dfr-setup` on one machine
 only. In CloudShell they are in one Region only, and CloudShell deletes them after 120 days without
 a session. Never use a CloudShell VPC environment: it keeps nothing. For another PC or
 person, or another Region, run `dfr setup tools` on the host, then paste the block it prints in the
 new admin shell. `dfr setup clone`, `dfr setup stream` and `dfr setup teardown` print a block that
-writes the tools first, then runs the step (`./dfr-run clone` and the others).
-`More: on this host, dfr setup tools` means: type it on the host.
+writes the tools first, then runs the step (`./dfr-run clone` and the others). When such a block
+cannot run, it says what the bootstrap block of step 3 says (step 3's table).
 
 ### Your values
 
@@ -123,28 +122,28 @@ one. Then install:
 sudo sh ~/dfr/deploy/install.sh
 ```
 
-It installs the replicator, the `dfr` command and the service, and starts nothing.
+For a MySQL target, add `--with-mysql-client` (the MariaDB client the SQL shells use). It installs
+the replicator, the `dfr` command and the service, and starts nothing.
 
 **You see:**
 
 ```
-installing the replicator and its dependencies (pip)
-installing psql (dnf)
-installed: dsql-fallback-replicator 0.1.0 (build 7f3e2a1c9b04, 2026-12-02)
+done: installed 0.1.0, commit 7f3e2a1
 
-next: write the configuration (getting started, Write the configuration):
+next: [host] write the configuration:
     dfr configure
 ```
 
-**If it fails:** it says `install.sh stopped at <step>: <why>; nothing was started`, and its last
-lines say what to do and give the line that runs it again: do that. `git clone` cannot connect:
-give the host outbound HTTPS to github.com and PyPI (or a mirror), or install from a bundle built
-elsewhere.
+**If it fails:** it says `stopped at <step>: <why>`, what is done and what is left; `next:` says
+what to do and gives the line that runs it again: do that. `details:` gives the command that
+shows the install's log (pip's output, for one). `git clone` cannot connect: give the host
+outbound HTTPS to github.com and PyPI (or a mirror), or install from a bundle built elsewhere.
 Details: [runbook, (a) Infrastructure](runbook.md#a-infrastructure).
 
 ### Step 2. Write the configuration [host]
 
-On a host whose fallback was taken down, first move `config.yaml` and `config.d` away (Part F, 4).
+On a host whose fallback was taken down, it refuses and prints the block that moves `config.yaml`
+and `config.d` away first (Part F, 4).
 
 ```bash
 dfr configure
@@ -157,42 +156,48 @@ step 3b follows step 3.
 
 ```
 $ dfr configure
-Answers in [brackets] are the defaults: press Enter to take them.
+a new configuration: Enter takes the answer in [brackets]
 Target engine (aurora-mysql or aurora-postgresql): aurora-mysql
-…
-  target.engine                  aurora-mysql
-  target.host
-    app-fallback.cluster-c1a2b3c4d5e6.us-east-1.rds.amazonaws.com
-  target.clone_of                app
-  target.credentials.secret_arn
-    arn:aws:secretsmanager:us-east-1:111122223333:secret:rds!cluster-0a1b2c3d-AbC123
-  source.cluster_id              exampleclusterid0123456789
-  source.kinesis_stream_arn
-    arn:aws:kinesis:us-east-1:111122223333:stream/dfr-cdc
-  source.database_role           admin
-  mapping.include_schemas        [app]
-  policy.fractional_seconds      round
-  observability.sns_topic_arn    (none: nobody is told)
+AWS Region [us-east-1]:
+AWS account id [111122223333]:
+Aurora DSQL cluster id: exampleclusterid0123456789
+Kinesis stream for the CDC records [dfr-cdc]:
+Where does the replicator write?
+  1) a clone of the original Aurora cluster, made on the cut over day
+  2) a database that exists now, used as it is (no clone)
+Type 1 or 2 [1]:
+Writer endpoint of the original Aurora cluster: app.cluster-c1a2b3c4d5e6.us-
+east-1.rds.amazonaws.com
+Name for the clone [app-fallback]:
+Where should the replicator read the target's password?
+  1) the admin user's Secrets Manager secret: its ARN comes next
+  2) the env file /etc/dsql-fallback-replicator/env
+Type 1 or 2 [1]:
+ARN of the original cluster's admin user secret: arn:aws:secretsmanager:us-e
+ast-1:111122223333:secret:rds!cluster-0a1b2c3d-AbC123
+DSQL schemas to replicate, comma-separated (empty: all): app
+SNS topic ARN for alerts (empty: no alerts):
 
-Type yes to write config.yaml (nothing changes in AWS), or no to stop: yes
-✓ configuration written: /etc/dsql-fallback-replicator/config.yaml
+done: the configuration is written, for a clone made on the cut over day
 
-next: [admin shell] create the AWS resources, with admin AWS credentials, on
-your PC or in CloudShell (getting started, Create the AWS resources):
-  -- copy from here: 28 lines ----------------------------------------------
+next: [admin shell] create the AWS resources:
+  -- copy from here: 26 lines ----------------------------------------------
     mkdir -p ~/dfr-setup && cd ~/dfr-setup && rm -f dfr-prepare.sh
     …
   -- to here ---------------------------------------------------------------
 ```
 
+It writes `config.yaml` after the last answer and asks nothing more: the file changes nothing in
+AWS. The terminal breaks a long answer at the screen's edge, as above.
+
 The tool puts each block of two or more lines to copy between `-- copy from here: <n> lines` and
 `-- to here`: copy the lines between the two markers. A command that asks is always the last line of
-its block. Paste the block, answer, then paste the block under `then:`. In a terminal the commands
-are bold, and `next:`, the machine tags and the marks are in color.
+its block: paste the block, then answer. In a terminal the commands are bold, and `next:`, the
+machine tags and the marks are in color.
 
 To change a value later, use `dfr config set KEY=VALUE`, not an editor.
 
-**If it fails:** its last lines say what to do: do that.
+**If it fails:** its `next:` says what to do: do that.
 Details: [runbook, Configuration files (config.d)](runbook.md#configuration-files-configd).
 
 ### Step 3. Create the AWS resources [admin shell]
@@ -211,15 +216,13 @@ read `~/dfr-setup/dfr-prepare.sh`, then paste the rest of the block (from `if gr
 
 ```bash
 mkdir -p ~/dfr-setup && cd ~/dfr-setup && rm -f dfr-prepare.sh
-I=<instance-id> R=<region>
+I=<instance-id> R=<region> W=
 command -v gunzip > /dev/null || echo "gunzip is missing: install gzip"
 if [ -d /opt/dsql-fallback-replicator ]; then
-  echo "this is the replicator host: paste the block in the admin shell"
-  echo "(AWS CloudShell, or a PC with AWS credentials), not here"
+  W="refused: this is the replicator host; paste it in the admin shell"
 elif ! aws dsql create-stream \
   --generate-cli-skeleton > /dev/null 2>&1; then
-  echo "this shell has no aws dsql create-stream:"
-  echo "install or update the AWS CLI v2, then paste the block again"
+  W="refused: this AWS CLI has no aws dsql create-stream; update it"
 elif C=$(aws ssm send-command --region $R --instance-ids $I \
   --document-name AWS-RunShellScript \
   --parameters 'commands=["/usr/local/bin/dfr setup --packed"]' \
@@ -237,51 +240,33 @@ elif C=$(aws ssm send-command --region $R --instance-ids $I \
 fi
 if grep -qs 'dfr-end$' dfr-prepare.sh; then
   DFR_TOOLS_ONLY=yes bash dfr-prepare.sh && ./dfr-run prepare --local
-else echo "nothing ran: no whole script came from the host"; false; fi
+else echo "${W:-stopped: no whole script came from the host}"; false; fi
 ```
 
-It writes `dfr-fetch` and `dfr-run`, which get and run every later script, then shows the
-preparation script and asks:
-
-```
-dfr-fetch and dfr-run written in ~/dfr-setup
-
-dfr-run: dfr-prepare.sh, the copy fetched at 05:02 UTC
-# dsql-fallback-replicator 0.1.0: the AWS preparation for
-# /etc/dsql-fallback-replicator/config.yaml
-
-the values it runs with (NAME=value in front of ./dfr-run changes one):
-  REGION=us-east-1
-  DSQL_CLUSTER=exampleclusterid0123456789
-  REPLICATOR_ROLE=dfr-host
-  SOURCE_CLUSTER=app
-
-it creates or updates: the Kinesis stream, the CDC role and stream, the
-host's base policy and, for a MySQL clone, its parameter group
-
-Type yes to run dfr-prepare.sh: yes
-dfr-run: running dfr-prepare.sh (logged to ~/dfr-setup/prepare.log)
-```
-
-A red `<placeholder>` is a value to fill in: put its `NAME=value` in front of `./dfr-run`, as in
-`cd ~/dfr-setup && REPLICATOR_ROLE='<role>' ./dfr-run prepare`.
+It writes `dfr-fetch` and `dfr-run` in `~/dfr-setup`, which get and run every later script. Then
+the preparation checks this shell's AWS account, shows what it creates, each by its kind and name,
+and asks; one line shows each step while it runs, and `~/dfr-setup/prepare.log` keeps the values,
+the steps and their times.
 
 **You see:**
 
 ```
-dfr-prepare.sh: AWS preparation of DSQL cluster exampleclusterid0123456789
-in us-east-1, for /etc/dsql-fallback-replicator/config.yaml
+would create in us-east-1, account 111122223333 (billed from now on):
+  Kinesis stream   dfr-cdc
+  CDC role         dfr-dsql-cdc-fcfbe198
+  CDC stream       from DSQL cluster exampleclusterid0123456789
+  host policy      dsql-fallback-replicator-fcfbe198 on dfr-host
+  parameter group  dfr-fcfbe198
 
-  ✓ the Kinesis stream dfr-cdc: created; records up to 10 MiB, kept 168h,
-    encrypted
-  …
+Type yes to create them (Enter cancels): yes
+done: the AWS resources are created (2m 14s)
 
-next: on the cut over day, once the migration's replication has stopped,
-create the clone here (getting started, Create the clone):
+next: [admin shell] once the migration's replication has stopped:
     cd ~/dfr-setup && ./dfr-run clone
-
-preparation done
 ```
+
+Anything but `yes` creates nothing. Run it again any time: it shows what it would create or update,
+and asks again.
 
 Leave the forward CDC running until the cut over day (Part C). Before then, you can rehearse
 Part C with a second clone
@@ -292,31 +277,38 @@ Part C with a second clone
 > original's now, except its binlog and GTID settings, `max_allowed_packet` and `log_bin_trust_function_creators`.
 > PostgreSQL: it keeps the original's parameter group (`rds.logical_replication` on); init names a replication slot.
 
-**If it fails:** it ends `preparation not done:`, and its last lines say what to do and give the
-line that runs it again: do that. For example, when this shell's AWS credentials have expired:
+**If it fails:** its first line says where it stopped and why, its rows what is in place and what
+is left, and `next:` what to do and the line that runs it again: do that. For example, when this
+shell's AWS credentials have expired:
 
 ```
-  ✗ could not ask AWS about dfr-cdc (this step changed nothing):
-    An error occurred (ExpiredTokenException) when calling the
-    DescribeStreamSummary operation: The security token included in the
-    request is expired
+stopped at the Kinesis stream: this shell's AWS credentials expired
+  done   nothing yet
+  to do  Kinesis stream, CDC role, CDC stream, host policy, parameter group
 
-next: renew this shell's AWS credentials, then run it again
-(it continues from there):
+next: [admin shell] renew this shell's AWS credentials, then run it again:
     cd ~/dfr-setup && ./dfr-run prepare
 
-preparation not done: stopped at the Kinesis stream
+details: ~/dfr-setup/prepare.log
 ```
+
+After a stop with some steps done, a run again shows only what is left (`would finish the
+preparation started 05:02 UTC (3 of 5 done):`). AWS's own words are in the log that `details:`
+names. Before it shows anything, it checks the account of this shell's credentials: `refused: this
+shell's AWS credentials are for account 444455556666` means that they are another account's; sign in
+to the one its `next:` names.
 
 What the block, `./dfr-run` or `./dfr-fetch` can print in place of a script:
 
 | You see | Meaning and action |
 |---|---|
-| `nothing ran: no whole script came from the host` | fix the error above it, if any (with none, the host did not answer in time, or this shell's `base64 --decode` failed: use CloudShell), then paste the block again |
+| `stopped: no whole script came from the host` | fix the error above it, if any (with none, the host did not answer in time, or this shell's `base64 --decode` failed: use CloudShell), then paste the block again |
+| `refused: this is the replicator host; paste it in the admin shell` | you pasted it on the host: paste it in the admin shell (AWS CloudShell, or a PC with AWS credentials) |
+| `refused: this AWS CLI has no aws dsql create-stream; update it` | install or update the AWS CLI v2, then paste the block again |
 | `gunzip is missing: install gzip` (from `./dfr-fetch`: `dfr-fetch needs base64 --decode and gunzip, which this shell lacks`) | install gzip, or use CloudShell, then paste the block again |
 | `error: unrecognized arguments: --packed` | the host is older than the block: copy the block from the host's own `dfr configure` output, or upgrade the host ([runbook (j)](runbook.md#j-upgrading-the-replicator)); ignore the host's `next:` line |
 | `error: the <form> script is N bytes, too long to come unpacked through Session Manager` | this shell's tools are older than the host: paste the block it prints, then the command under its `then:` if it has one |
-| `next: set this shell's clock right (it reads 09:41 UTC), then run it again` | this shell's clock is more than 5 minutes off: set it (WSL2: `sudo hwclock -s`; macOS: `sudo sntp -sS time.apple.com`; Linux: `sudo chronyc makestep` or `sudo timedatectl set-ntp true`), then run it again |
+| `this shell's clock is off (it reads 09:41 UTC)`, with `next: [admin shell] set this shell's clock right, then run it again` | this shell's clock is more than 5 minutes off: set it (WSL2: `sudo hwclock -s`; macOS: `sudo sntp -sS time.apple.com`; Linux: `sudo chronyc makestep` or `sudo timedatectl set-ntp true`), then run it again |
 
 Details: [runbook, (a) Infrastructure](runbook.md#a-infrastructure).
 
@@ -357,7 +349,7 @@ Details: [runbook, Using an existing database](runbook.md#using-an-existing-data
 ## Part C. Cut over day
 
 Keep this order: 4 stop the writes and the forward CDC → 5 clone → 6 application to DSQL
-(from step 5's `✓ cutover_at` on) and 7 start replication, in either order → 8 READY.
+(from step 5's `! cutover_at` on) and 7 start replication, in either order → 8 READY.
 With `target.existing`, skip step 5: 6 follows 4.
 
 ### Step 4. Stop the old writes and the forward CDC
@@ -373,67 +365,60 @@ With `target.existing`, skip step 5: 6 follows 4.
 
 ### Step 5. Create the clone [admin shell]
 
-Use the admin shell of step 3. For a first run, another one works too: paste the block that
-`dfr setup clone` prints on the host. If the host was upgraded since step 3, run `dfr` on the host
-first. If this shell's tools are older, it gives a block that writes them again.
+After step 4, once the migration's replication has stopped, run it in the admin shell of step 3.
+For a first run, another one works too: paste the block that `dfr setup clone` prints on the host.
+If the host was upgraded since step 3, run `dfr` on the host first. If this shell's tools are
+older, it gives a block that writes them again.
 
 ```bash
 cd ~/dfr-setup && ./dfr-run clone
 ```
 
-It shows the values the script runs with and what it creates, and asks:
-
-```
-dfr-run: got dfr-clone.sh from i-0abc1234def567890 (us-east-1)
-# dsql-fallback-replicator 0.1.0: the fallback target for
-# /etc/dsql-fallback-replicator/config.yaml, once the migration finished
-
-the values it runs with (NAME=value in front of ./dfr-run changes one):
-  REGION=us-east-1
-  REPLICATOR_ROLE=dfr-host
-  HOST_INSTANCE=i-0abc1234def567890
-  HOST_GROUPS='sg-0aaa1111bbbb2222c sg-0ddd3333eeee4444f'
-  SOURCE_CLUSTER=app
-  FALLBACK_CLUSTER=app-fallback
-
-it creates: the clone and its instance (they cost from now on), its own
-admin user secret if a configured one is RDS-managed, the host's target
-policy for a secret or IAM, a security group if the host cannot reach the
-clone; it pins cutover_at and writes the host's config.d/50-clone.yaml
-
-Type yes to run dfr-clone.sh: yes
-dfr-run: running dfr-clone.sh (logged to ~/dfr-setup/clone.log)
-```
-
-Before it creates anything, it pins `cutover_at`, the time of its first run. Once `✓ cutover_at …`
-shows, the application may move to DSQL (step 6) while the clone is created (10 to 20 minutes).
+It shows what it creates, each by its kind and name, the two facts of the cut over, and asks. Your
+`yes` pins `cutover_at` to that moment, before it creates anything. Once `! cutover_at …` shows,
+the application may move to DSQL (step 6) while the clone is created (10 to 20 minutes). The values
+it runs with and every step are in `~/dfr-setup/clone.log`.
 
 **You see:**
 
 ```
-  ✓ written to the host's config.d/50-clone.yaml: target.host,
-    target.credentials.secret_arn, baseline.start, baseline.cutover_at
+$ cd ~/dfr-setup && ./dfr-run clone
+would create in us-east-1, account 111122223333 (billed from now on):
+  clone            app-fallback of app
+  instance         app-fallback-1 (db.r7g.large)
+  admin secret     app-fallback's own, managed by RDS
+  host policy      dsql-fallback-replicator-target-fcfbe198
+  security group   dfr-fallback-db-app-fallback (if needed)
 
-next: [host] start replication (getting started, Start replication):
+  ! the application must have stopped writing to app
+  ! yes pins cutover_at: move the application to DSQL after it, not before
+
+Type yes once the migration's replication has stopped (Enter cancels): yes
+  ! cutover_at 04:59 UTC: the application may write to DSQL from now on
+
+done: clone app-fallback is ready (12m 3s)
+
+next: [host] start replication before 2026-12-10 04:53 UTC:
     dfr start
-
-clone ready: app-fallback
 ```
 
-If it says `clone created; 1 item needs you:`, do each item on the machine it names.
+Start replication before the time its `next:` names: after it, the first changes the replicator
+must read expire from Kinesis. If it says `clone created; 1 item needs you:`, do each item on the
+machine it names.
 
 > [!WARNING]
 > `cutover_at` must be before the application's first write to DSQL (earlier is safe). If the
 > application wrote to DSQL before the script's first run, run it again with an earlier time:
 > `cd ~/dfr-setup && CUTOVER_AT=2026-12-03T04:59:00Z ./dfr-run clone`.
 
-**If it fails:** it ends `clone not ready:`, and its last lines say what to do and give the line
-that runs it again: do that. It goes on where it stopped, with the same `cutover_at`. After Ctrl-C
-or a closed session, run the same line again in the same admin shell: its `~/dfr-setup` keeps the
-pin. In another admin shell, paste the block that `dfr setup tools` prints on the host, then the
-box's line above with the first run's time. What `./dfr-run` can print in place of the script: see
-the table in step 3. A host screen that says `this host may not read the target's secret` sends you
-here: run `cd ~/dfr-setup && ./dfr-run clone` again, which lets the host's role read it.
+**If it fails:** its first line says `stopped at …` and why, its rows what is done and what is
+left, and `next:` the line that runs it again: do that. It goes on where it stopped, with the same
+`cutover_at`. After Ctrl-C or a closed session, run the same line again in the same admin shell:
+its `~/dfr-setup` keeps the pin. In another admin shell, paste the block that `dfr setup tools`
+prints on the host, then the box's line above with the first run's time. What `./dfr-run` can print
+in place of the script: see the table in step 3. A host screen that says
+`this host may not read the target's secret` sends you here: run `cd ~/dfr-setup && ./dfr-run clone`
+again, which lets the host's role read it.
 Details: [runbook, (b) Start order around the cut over](runbook.md#b-start-order-around-the-cut-over).
 
 ### Step 6. Move the application to DSQL
@@ -450,50 +435,40 @@ row counts match exactly.
 dfr start
 ```
 
-At its question, type `yes` only when the items under it are true (step 4); any other answer
-changes nothing. With `target.existing` it asks for the database's name instead of `yes`.
+The first time, it shows what it changes in DSQL and on the clone, which cannot be undone, and
+asks: read the list, then type `yes`; any other answer changes nothing. With `target.existing`
+the question is `Type yes once the migration's replication has stopped (Enter cancels)`: type
+`yes` only once step 4 is done.
 
 **You see:**
 
 ```
 $ dfr start
-start: the target is not prepared yet: init prepares it first
+would prepare the clone app-fallback for replication (one way):
+  new schema       dfr in DSQL, with the table dfr._dfr_canary
+  new database     _dfr_meta on the clone
+  dropped trigger  app.trg_audit
+  dropped trigger  app.trg_stock
+  dropped trigger  app.trg_total
+  saved            the 3 triggers' definitions (a rollback restores them)
 
-init would change:
-  in DSQL
-    create the schema dfr and its canary table dfr._dfr_canary
-  on the clone app-fallback of app
-    create _dfr_meta (schema version 2)
-    record the stream identity
-    save and drop 3 MySQL triggers (a rollback creates them again):
-      app.trg_audit, app.trg_stock, app.trg_total
+Type yes to prepare it and replicate 12 tables (Enter cancels): yes
+done: replication is on
 
-once init passes: the check, a 30s sample of the conversion, then run starts
-(also at boot) and reads from 5m before cutover_at 2026-12-03 04:59 UTC
-
-Has the migration from Aurora to DSQL finished? The target is the clone
-app-fallback of app in us-east-1.
-  - the application no longer writes to the original Aurora cluster
-  - the migration's replication into DSQL (a DMS task or an MSK Connect
-    connector) applied its last change and is stopped
-
-Type yes to confirm the migration has finished, make the changes above and
-start replication of 12 tables, or press Enter to stop: yes
-  ✓ init passed
-  ✓ the check passed
-  ✓ 1,204 records of 12 tables converted, none failed
-started: run is running (pid 41234, since 05:12 UTC)
-
-next: wait until replication is current (READY):
+next: [host] wait until every table is verified:
     dfr status --wait
 ```
 
-**If it fails:** it says `not started:`, and each item that blocks it (`✗`) says what to do after
-`→`, with its command: do that, then `dfr start` again. Once the application writes to DSQL
-(step 6), expect `✗ baseline  N of M tables differ, each by a few rows more in DSQL`: run the
-command under it, `dfr start --accept-row-count-mismatch`.
-When the 30-second sample finds records that do not convert, it asks for `force`. Type it only if
-you accept those records as dead letters; otherwise press Enter and fix what the item names.
+While it checks, prepares and samples the conversion, one line shows the step; the steps and the
+times are in its record (`dfr logs --activity -n 1 --output`).
+
+**If it fails:** its first line says `refused:` or `stopped at …` and why, each blocker is a `✗`
+row, and `next:` gives the command that clears it: do that, then `dfr start` again. Once the
+application writes to DSQL (step 6), expect a `✗` row that N of M tables differ, each by a few rows
+more in DSQL: run the command under `next:`, `dfr start --accept-row-count-mismatch`. When the
+30-second sample finds records that do not convert, it stops and says how many records of which
+table: read `dfr help conversion_failed`, and run `dfr start --force` only to accept those records
+as dead letters.
 Details: [runbook, Why run does not start](runbook.md#why-run-does-not-start).
 
 ### Step 8. Wait until a rollback is possible [host]
@@ -502,17 +477,18 @@ Details: [runbook, Why run does not start](runbook.md#why-run-does-not-start).
 dfr status --wait
 ```
 
-Ctrl-C ends only the wait; the service keeps running.
+It waits until every table has a verification result: the first verification compares every
+table row by row (hours on a large database). Meanwhile one line shows how far it is, such as
+`◌ verifying tables (3 of 12 done), 2m 10s · safe to Ctrl-C`; Ctrl-C ends only the wait.
 
-**You see:** within minutes `READY  replication is current; N of M tables not verified yet: …`,
-which ends the wait. Then do what its `next:` says while the first verification compares every
-table row by row (hours on a large database). The step is done at
-`READY  replication is current (lag 1.8s): safe to roll back`.
+**You see:** `READY  replication is current; every table matches DSQL` (exit 0): a rollback is
+possible from now on.
 
-**If it fails:** the wait ends without READY, and each reason on the last screen says what to do.
-`verify_mismatch` right after the start usually means DSQL and Aurora already differed at the cut
-over: read [When verification reports differences](#when-verification-reports-differences) before
-you "fix" it.
+**If it fails:** it ends with another verdict, and its `next:` says what to do.
+`DEGRADED  N tables differ from DSQL, only in rows replication never wrote` (exit 1) right after
+the start usually means DSQL and Aurora already differed at the cut over: read
+[When verification reports differences](#when-verification-reports-differences) before you "fix"
+it.
 Details: [runbook, Reading status](runbook.md#reading-status).
 
 ---
@@ -521,25 +497,20 @@ Details: [runbook, Reading status](runbook.md#reading-status).
 
 ### Reading `status`
 
-`dfr status` says whether a rollback is safe now.
+`dfr status` says whether replication is current and every table matches DSQL.
 
-**You see:** the verdict first, then each reason with its code in brackets:
+**You see:** the verdict and the state on line 1, a `✗` row under it for each problem, and `next:`
+when something is yours to do:
 
 ```
 $ dfr status
-READY  replication is current (lag 1.8s): safe to roll back
-  · notices  no SNS topic: nobody is told when the verdict changes
-More: dfr status --verbose
+READY  replication is current; every table matches DSQL
 $ dfr status
-DEGRADED  replication running; check 2 items before a rollback
-  ! holds         3 records wait on a UNIQUE conflict [hold]
-                  → wait a few minutes; for one that stays, see the holds:
-    dfr status --verbose
-  ! dead letters  1 dead-letter record is pending [dlq_pending]
-                  → see the dead letters:
-    dfr admin dlq
+DEGRADED  2 tables differ from DSQL, only in rows replication never wrote
+  ✗ app.customers and app.orders
 
-More: dfr status --verbose
+next: [host] decide which side is right; read how:
+    dfr help verify_mismatch
 ```
 
 The exit code is the verdict, for scripts and your own monitoring:
@@ -555,13 +526,14 @@ The exit code is the verdict, for scripts and your own monitoring:
 `run` recovers by itself from an EC2 restart or a crash, a target failover or short outage, a
 rotated secret, a DSQL outage, and Kinesis throttling or resharding: these need nothing from you.
 
-**If it is not READY:** do what each reason's `→` line says. `dfr help process_down` shows a
-code's row in the runbook. The most common reasons:
+**If it is not READY:** do what its `next:` says. `dfr status --verbose` adds the figures and
+every reason's code; `dfr help process_down` shows a code's row in the runbook. The most common
+reasons:
 
 | Reason | Verdict | First action |
 |---|---|---|
 | `process_down` | BROKEN | `dfr start`, then `dfr logs`; `dfr check` says what stops it |
-| `starting` | DEGRADED | `run` has just started and judges replication within a minute: `dfr status --wait` ends once it is READY |
+| `starting` | DEGRADED | `replication is starting`: `run` has just started; `dfr status --wait` waits until every table is verified |
 | `verify_mismatch` | DEGRADED | see "When verification reports differences" below |
 | `dry_run_overdue` | note (READY) | no rollback dry run for 30 days: `dfr rollback --dry-run` |
 
@@ -569,16 +541,19 @@ Details: [runbook, Status reasons](runbook.md#status-reasons).
 
 ### When verification reports differences
 
-`dfr verify --tables app.orders` compares one table with DSQL now and shows the columns that
-differ. Decide **which side is right** before you change anything:
+`dfr verify --tables app.orders` compares one table with DSQL now and says in which rows it
+differs. Decide **which side is right** before you change anything:
 
-- **Rows changed since the cut over differ:** a replication problem. Wait five minutes without
-  DSQL writes, then check again with `dfr verify --tables app.orders --wait-for-replication`. If
-  it stays, follow [runbook, Verification](runbook.md#verification).
-- **Only rows nobody changed since the cut over differ**, in the same columns, and verify's item
-  ends `; none on a row the replicator wrote`. DSQL and Aurora started with different data, for
-  example a column the migration left out (NULL in DSQL). Replication is fine. Fix the data where
-  it is wrong.
+- **It says `including N rows replication wrote`**, or `in rows replication may have written`: a
+  replication problem. Wait five minutes without DSQL writes, then check again with
+  `dfr verify --tables app.orders --wait-for-replication`. If it stays, follow
+  [runbook, Verification](runbook.md#verification).
+- **It says `only in rows replication never wrote`**, as `status` does: DSQL and Aurora started
+  with different data, for example a column the migration left out (NULL in DSQL). Replication is
+  fine. Fix the data where it is wrong.
+
+A rollback refuses such tables until they match. On the rollback day, `force` accepts them, and
+the answer is recorded with the rollback.
 
 > [!CAUTION]
 > `dfr admin resync --tables ...` makes the target equal to DSQL: it **replaces the target's rows
@@ -601,13 +576,13 @@ cut over:
 dfr rollback --dry-run
 ```
 
-It runs every check of a real rollback and shows the plan. It asks nothing and changes nothing but
-its record.
+It runs every check of a real rollback. It asks nothing and changes nothing but its record.
 
-**You see:** `dry run recorded: rollback would proceed` (exit 0).
+**You see:** `dry run: a rollback would go ahead (every table matches DSQL)` (exit 0).
 
-**If it fails:** it says `dry run recorded: rollback would refuse` (exit 1), and its last lines say
-what to do: do that.
+**If it fails:** it says `dry run: a rollback now would be refused (…)` (exit 1), with a `✗` row
+for each check that fails, and its `next:` says what to do: do that. The checks, the trust report
+and the plan are in `dfr rollback --dry-run --verbose`, and in its record.
 Details: [runbook, (l) Rollback dry run](runbook.md#l-rollback-dry-run).
 
 ### The real rollback
@@ -617,10 +592,10 @@ It cannot be undone: from then on the target belongs to the application.
 **1. Stop the application's writes to DSQL**, if DSQL still takes them. Every change committed in
 DSQL after the freeze stays there.
 
-**2. Wait for the lag to drop** [host]: `dfr status --wait --verbose` ends once it says `READY`. If
-DSQL is down, `Lag` reads `not measured` and `READY` never comes: watch
-`dfr status --watch --verbose` instead until every open shard shows `behind 0.0s`, with `run`
-running. The rollback then needs `force`.
+**2. Wait for the lag to drop** [host]: `dfr status --wait --verbose` ends once every table is
+verified; its `Lag` row says how far replication is behind. If DSQL is down, `Lag` reads
+`not measured` and `READY` never comes: watch `dfr status --watch --verbose` instead until every
+open shard shows `behind 0.0s`, with `run` running. The rollback then needs `force`.
 
 **3. Roll back** [host]:
 
@@ -628,17 +603,14 @@ running. The rollback then needs `force`.
 dfr rollback
 ```
 
-It shows its checks, each `✗` with what to do, then asks one question at a time:
+It runs the checks, shows what it changes and where, which cannot be undone, then asks two things:
 
-- `verify`, when tables are not verified since their reload or their match is old: it compares
-  them with DSQL now;
-- `force`, when a check fails that you may accept: your answer is recorded, and what that check
-  covers is no longer guaranteed;
 - the reason, recorded with the rollback;
-- `rollback`, after a question that names the target (its cluster id, Region and account): check
-  that it is the one you mean.
+- one word: `rollback`, or `force` when the screen shows `✗` rows of checks that fail and that you
+  may accept: your answer is recorded, and what those checks cover is no longer guaranteed.
 
-Anything other than the word stops it, and nothing changes.
+Check that the Region and the account on its first line are the ones you mean. Anything other than
+the word stops it, and nothing changes.
 
 > [!WARNING]
 > Run `dfr rollback` in a terminal, without a pipe: otherwise it is only the dry run. Once you have
@@ -648,33 +620,26 @@ Anything other than the word stops it, and nothing changes.
 
 ```
 $ dfr rollback
-rollback would proceed (checks took 4s)
-trust report: 4 tables verified, the oldest match 11:24 UTC
-
-plan:
-  · first, freeze replication: run stops (exit code 4) and app-fallback
-    (us-east-1, account 111122223333) belongs to the application
-  · nothing to change in the target's sequences or triggers
+would change in us-east-1, account 111122223333 (cannot be undone):
+  database     app-fallback becomes the application's
+  replication  frozen; what DSQL commits after that stays in DSQL
+  trigger      app.trg_audit created again
+  trigger      app.trg_stock created again
+  trigger      app.trg_total created again
 
 Why do you roll back? (recorded with the rollback): DSQL incident INC-1234
-Type rollback to freeze replication and hand app-fallback
-(us-east-1, account 111122223333) to the application,
-or press Enter to stop: rollback
-rollback complete: the target is the application's database now
-  ! target  app-fallback.cluster-c1a2b3c4d5e6.us-east-1.rds.amazonaws.com:
-            deletion protection is on (dfr setup clone); before it takes the
-            load: backup retention, readers, monitoring
-            (runbook, Rolling back to Aurora)
+Type rollback to hand the database over (Enter cancels): rollback
+done: app-fallback is the application's database now
+  ! before it takes the load, set backup retention, readers, monitoring
 
-next: keep the replicator off at boot, make the target production-ready (the
-target item above), then point the application at it:
-    dfr stop --disable
-
-More: dfr rollback --verbose
+next: once it is ready, point the application at this writer endpoint:
+    app-fallback.cluster-c1a2b3c4d5e6.us-east-1.rds.amazonaws.com
 ```
 
-**If it fails:** it says `rollback refused: …; nothing changed`, and its last lines say what to do:
-do that.
+The trust report, the plan and the steps are in its record only: `dfr logs --activity -n 1 --output`.
+
+**If it fails:** it says `refused: …` and why, and nothing changed; its `next:` says what to do: do
+that.
 
 **4. Confirm** [host]: `dfr status` says `FROZEN  rollback completed at <time>`. If it says
 `rollback not finished`, a step after the freeze failed: run `dfr rollback` again before you move
@@ -687,7 +652,8 @@ dfr stop --disable
 ```
 
 **6. Make the target production-ready, then move the application to its writer endpoint**
-(`target.host`): do what the `! target` item on the rollback's last screen says.
+(`target.host`): do what the `!` row of the rollback's last screen says, then point the application
+at the endpoint under its `next:`.
 
 Keep `_dfr_meta`: its freeze record stops a `run` started by mistake from writing DSQL's changes
 over the application's data. To go back to DSQL later:
@@ -708,26 +674,35 @@ policies the AWS part deletes.
 dfr teardown
 ```
 
-Without a rollback it first asks whether to delete the clone too. After a rollback the clone is
-the application's database and stays.
+Without a rollback it first asks whether to delete the clone too: `delete` deletes it in the AWS
+part, with a final snapshot; Enter keeps it. After a rollback the clone is the application's
+database and stays. Then it shows what it changes, which cannot be undone, and asks for `teardown`.
 
 **You see:**
 
 ```
-host part done: run is off, _dfr_meta and the DSQL canary are dropped;
-the final reports are in /var/lib/dsql-fallback-replicator
+$ dfr teardown
+the clone app-fallback: keep it, or delete it with the fallback?
+Type delete to delete it too (Enter keeps it): delete
 
-next: [admin shell] take the AWS part down; it shows what it deletes, then
-asks (getting started, Taking the fallback down):
+would take the fallback down (cannot be undone):
+  stop    replication, and keep it off at boot
+  drop    _dfr_meta on the clone, with 3 saved trigger definitions
+  drop    the DSQL canary
+  delete  the clone app-fallback, in the AWS part
+  stays   the original app, the DSQL cluster
+
+Type teardown to take the host part down (Enter cancels): teardown
+done: the host part is taken down
+
+next: [admin shell] delete the AWS resources:
     cd ~/dfr-setup && ./dfr-run teardown
-
-More: on this host, dfr setup tools (the block that writes ~/dfr-setup on a
-      new admin shell: another PC or person, or CloudShell in
-      another Region)
 ```
 
-**If it fails:** do what its last lines say before the AWS part, even when that is `dfr teardown`
-again.
+The saved trigger definitions go with `_dfr_meta`: a clone you keep stays without those triggers.
+
+**If it fails:** do what its `next:` says before the AWS part, even when that is `dfr teardown`
+again. Until the AWS part is done, `dfr` says `not yet: the AWS part of the teardown is not done`.
 
 **2. The AWS part** [admin shell]:
 
@@ -735,14 +710,42 @@ again.
 cd ~/dfr-setup && ./dfr-run teardown
 ```
 
-**You see:** `teardown done: …`, with what `stays (not touched)`; 3 below says what to do with each.
+It shows what it deletes in AWS, which cannot be undone, and asks for `teardown`.
 
-**If it fails:** it ends `teardown not done: stopped at …`, and its last lines say what to do and
-give the line that runs it again (it skips what is gone): do that.
+**You see:**
 
-`teardown not done: another preparation uses these names`: this script is an older copy, and it
-deleted nothing. Nothing is left to do for it. To take the later deployment down too, run its own
-host part first, then a fresh `cd ~/dfr-setup && ./dfr-run teardown`. Never run an older copy with
+```
+$ cd ~/dfr-setup && ./dfr-run teardown
+would delete in us-east-1, account 111122223333 (cannot be undone):
+  DSQL CDC stream  wxyz2345abcd6789efgh0ijklm
+  Kinesis stream   dfr-cdc
+  CDC role         dfr-dsql-cdc-fcfbe198
+  host policy      dsql-fallback-replicator-fcfbe198
+  host policy      dsql-fallback-replicator-target-fcfbe198
+  clone            app-fallback (deletion protection off first)
+  final snapshot   app-fallback-dfr-final-20270104 (kept, billed)
+  parameter group  dfr-fcfbe198
+  stays            the original app, the DSQL cluster
+
+Type teardown to delete them (Enter cancels): teardown
+done: the fallback is taken down (14m 47s)
+  left  final snapshot app-fallback-dfr-final-20270104 (billed)
+  left  the host i-0abc1234def567890 (running)
+```
+
+Each `left` row is yours now; 3 below says what to do with each. A clone you kept is one too:
+`left  the clone app-fallback (running, deletion protection on)`.
+
+**If it fails:** its first line says `stopped at …` and why, its `done` and `to do` rows what is
+deleted and what is left, and `next:` gives the line that runs it again: do that. AWS goes on
+deleting what it had started to delete. Run again, it shows
+`would finish the teardown started 05:02 UTC (5 of 7 done):` with only the rows left, and asks
+again. `~/dfr-setup/teardown.log` keeps the steps.
+
+`refused: another preparation uses these names`, with a `! kept:` row and no `next:`: this script
+is an older copy, and it deleted nothing. Nothing is left to do for it. To take the later
+deployment down too, run its own host part first, then a fresh
+`cd ~/dfr-setup && ./dfr-run teardown`. Never run an older copy with
 `./dfr-run teardown --local`. `may use these names` means it could not read when one of them was
 made. Either an RDS instance is still being created (run it again once it is available), or
 `~/.aws/config` sets a `cli_timestamp_format` other than `iso8601` or `wire` (set it to one of them).
@@ -758,38 +761,40 @@ Details: [runbook, (m) Taking the fallback down](runbook.md#m-taking-the-fallbac
   an RDS instance's:
   `aws rds delete-db-snapshot --db-snapshot-identifier <clone>-dfr-final-<yyyymmdd> --region <region>`);
 - `~/dfr-setup` in the admin shell;
-- dfr on the host, once `dfr` says both parts are done
+- dfr on the host, once the AWS part in the admin shell ended with
+  `done: the fallback is taken down`
   ([runbook (m), step 5](runbook.md#m-taking-the-fallback-down)), or the host itself;
 - the SNS topic of `run`'s notices, if you made one;
 - the database roles and accounts you made for dfr
   ([runbook (m), step 4](runbook.md#m-taking-the-fallback-down));
-- the DSQL canary, if the host part did not drop it: do what the AWS part's item on it says.
+- the DSQL canary, if the host part did not drop it: do what `dfr help m` says.
 
-**4. A new fallback on the same host** [host]. Once both parts are done, `dfr` says so:
+**4. A new fallback on the same host** [host]. Once the AWS part ended with
+`done: the fallback is taken down`, `dfr` gives the block that moves the configuration's files
+into a dated directory beside them and writes a new configuration:
 
 ```
-taken down: both parts are done; nothing is left to do
+$ dfr
+done: the fallback is taken down
 
-More: a new fallback: move config.yaml and config.d away, then dfr configure
+next: [host] for a new fallback, move its files away and configure again:
+  -- copy from here: 5 lines -----------------------------------------------
+    E=/etc/dsql-fallback-replicator
+    D=$E/taken-down-$(date -u +%Y%m%d-%H%M)
+    sudo mkdir "$D"
+    sudo mv $E/config.yaml $E/config.d "$D"/
+    dfr configure
+  -- to here ---------------------------------------------------------------
 ```
 
-Move them away, then write a new configuration. If a clone you kept has the new clone's name, the
-clone's script would use it: give the new clone another name in `dfr configure`, or delete the old
-clone if nothing uses it.
+Paste the block. If a clone you kept has the new clone's name, the clone's script would use it:
+give the new clone another name in `dfr configure`, or delete the old clone if nothing uses it.
 
 > [!WARNING]
 > Run `dfr configure` again only once both parts are done: the AWS part reads the configuration
 > and refuses another one.
 
-```bash
-D=/etc/dsql-fallback-replicator/taken-down-$(date -u +%Y%m%d-%H%M)
-sudo mkdir "$D"
-sudo mv /etc/dsql-fallback-replicator/config.yaml /etc/dsql-fallback-replicator/config.d "$D"/
-dfr configure
-```
-
-It asks as in step 2, and `dfr` then says `not yet: the AWS preparation is not done (…)`: go on
-from step 3.
+It asks as in step 2 and ends with the block of step 3: go on from there.
 
 ---
 
@@ -813,16 +818,16 @@ The full list: [runbook, Known limitations](runbook.md#known-limitations).
 
 ## Commands at a glance
 
-The rows down to the mapping only read. A command that changes something shows what it would
-change and asks first.
+The rows down to the mapping only read. A command that cannot be undone shows what it changes and
+asks first.
 
 | When | Command |
 |---|---|
 | what to do next | `dfr` |
-| state | `dfr status` (`--watch`, `--wait` until READY, `--verbose`) |
+| state | `dfr status` (`--watch`, `--wait` until every table is verified, `--verbose`) |
 | would replication start, and why not | `dfr check` |
 | logs | `dfr logs` (`-f` follows, `--errors`) |
-| what was run on this host, and when | `dfr logs --activity` |
+| what was run on this host, and when | `dfr logs --activity` (`--output`: the last one in full) |
 | see the configuration | `dfr config`, `dfr config KEY` |
 | the mapping | `dfr status --tables` |
 | an SQL shell on the target or on DSQL | `dfr shell target`, `dfr shell dsql`: opened with read-only session settings, a guard against mistakes, not a security boundary; `--write` to change something |

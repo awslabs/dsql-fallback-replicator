@@ -62,19 +62,16 @@ def test_the_end_screen_shows_only_the_tables_with_rows_not_on_the_target() -> N
     equal = TableResult("app.orders", upserted=1_000_004, written=1_000_004, kept=12, seconds=182)
     held = TableResult("app.users", upserted=10, written=7, held=3, dead_letters=1, seconds=1)
     report = admin_tables.resync_report([equal, held], every=True)
+    # Line 1 the state that matters, on one line (the 2026-12-18 skeleton); no [code]; the table
+    # one row; next: its first step, one command (the dead letter's list says how to replay it).
     assert screen(report) == [
-        "resync done: 1 table equals DSQL as of its read;",
-        "1 table has rows not on the target yet",
-        "  ! app.users  3 rows held (a UNIQUE value is still taken on the target; run",
-        "               retries them) · 1 dead letter [resync_incomplete]",
-        "               → see them, fix the cause, then replay the dead letter:",
-        copy_marker(2, indent=2),                       # one block to copy (R-A)
-        "    dfr status --verbose",
-        "    dfr admin dlq",
-        copy_marker(None, indent=2)]
+        "done: 1 of 2 tables has rows not on the target yet",
+        "  ! app.users: 3 rows held · 1 dead letter",
+        "",
+        "next: [host] see them:",
+        "    dfr status --verbose"]
     assert screen(report, verbose=True) == [
-        "resync done: 1 table equals DSQL as of its read;",
-        "1 table has rows not on the target yet",
+        "done: 1 of 2 tables has rows not on the target yet",
         "  ✓ app.orders  1,000,004 rows copied · 0 deleted · 12 kept (run changed",
         "                them later) · 3m 2s",
         "  ! app.users   3 rows held (a UNIQUE value is still taken on the target;",
@@ -94,10 +91,10 @@ def test_the_end_screen_shows_only_the_tables_with_rows_not_on_the_target() -> N
 def test_the_end_screen_of_equal_tables_names_the_verification() -> None:
     equal = TableResult("app.orders", upserted=1_000_004, written=1_000_004, seconds=182)
     assert admin_tables.resync_summary([equal], every=False) == [
-        "resync done: 1 table equals DSQL as of its read", "", "next: check it:",      # a blank before next: (R-D)
+        "done: 1 table equals DSQL as of its read", "", "next: [host] check it:",     # a blank before next: (R-D)
         "    dfr verify --tables app.orders"]
     two = [equal, TableResult("app.lines", written=3, seconds=1)]
-    assert admin_tables.resync_summary(two, every=True)[-2:] == ["next: check them:", "    dfr verify"]
+    assert admin_tables.resync_summary(two, every=True)[-2:] == ["next: [host] check them:", "    dfr verify"]
     # Tables the interrupted resync had finished count as equal, and are named with --verbose.
     report = admin_tables.resync_report([equal], every=False, skipped=["app.lines"])
     assert report.verdict_line == "resync done: 2 tables equal DSQL as of their read"
@@ -138,23 +135,21 @@ def test_the_preview_of_one_table_says_what_it_replaces_and_hides_the_counts() -
     report = admin_tables.preview_report(plan(orders()), Words("app.orders"), config="/etc/dsql-fallback-replicator/"
                                                                                        "config.yaml")
     # The overwrite on the default screen, where the guide's caution box is (CRIT-05); the
-    # counts with --verbose.
+    # counts and the guide's section with --verbose (no citation on a default screen).
     assert screen(report) == [
         "resync would replace app.orders with DSQL's rows (about 1,000,004 rows);",
         "run keeps running",
         "  ! overwrites  every column takes DSQL's value, NULLs included, and the",
         "                target rows DSQL lacks are deleted: only when DSQL holds the",
         "                right data",
-        "                (getting started, When verification reports differences)",
         "",
-        "next: overwrite app.orders on the target, confirmed:",
-        "    dfr admin resync --tables app.orders --yes",
-        "",
-        "More: dfr admin resync --tables app.orders --verbose"]
+        "next: [host] overwrite app.orders on the target, confirmed:",
+        "    dfr admin resync --tables app.orders --yes"]
     verbose = screen(report, verbose=True)
-    assert verbose[:2] == ["dfr 0.1.0 admin resync: /etc/dsql-fallback-replicator/config.yaml",
-                           "resync would replace app.orders with DSQL's rows (about 1,000,004 rows);"]
+    # No title for the service's configuration (the 2026-12-18 skeleton).
+    assert verbose[0] == "resync would replace app.orders with DSQL's rows (about 1,000,004 rows);"
     assert "  · app.orders  DSQL 1,000,004 rows · target 999,990 rows" in verbose
+    assert "  guide         getting started, When verification reports differences" in verbose
     assert any(line.startswith("  what it does  for each table it replaces") for line in verbose)
     assert "  reads         5,000 DSQL rows at a time, written 1,000 per target transaction" in " ".join(
         line.strip() if line.startswith("                ") else line for line in verbose)   # wrapped at 76
@@ -185,7 +180,7 @@ def test_the_preview_re_types_every_option_given() -> None:
 
 def test_a_table_it_resumes_is_an_item_with_the_command_to_start_it_over() -> None:
     report = admin_tables.preview_report(plan(orders(interrupted(), resume=True)), Words(None), config="")
-    assert screen(report)[6:10] == [
+    assert screen(report)[5:9] == [
         "  ! app.orders  an interrupted resync (started 2026-12-01 05:12 UTC by",
         "                ssm-user, upsert phase) is resumed after key 500000",
         "                → to reload it from the start instead:",
@@ -198,7 +193,7 @@ def test_a_table_it_resumes_is_an_item_with_the_command_to_start_it_over() -> No
 def test_a_table_it_reloads_from_the_start_says_why() -> None:
     reasons = ["a checkpoint reset at 2026-12-02 01:10 UTC happened since"]
     report = admin_tables.preview_report(plan(orders(interrupted(), blockers=reasons)), Words(None), config="")
-    assert screen(report)[6:9] == [
+    assert screen(report)[5:8] == [
         "  ! app.orders  an interrupted resync (2026-12-01 05:12 UTC, upsert phase)",
         "                is not resumed: a checkpoint reset at 2026-12-02 01:10 UTC",
         "                happened since; app.orders is reloaded from the start"]
@@ -251,7 +246,7 @@ def test_a_composite_key_table_without_an_index_on_the_target_key_gets_the_optio
                                                         dsql_count=200_000, target_count=200_000,
                                                         composite=check)), Words("app.audit"), config="")
     # S39: the read-only DSQL shell refuses the index, so the remedy is printed with --write.
-    assert screen(report)[6:16] == [
+    assert screen(report)[5:15] == [
         "  ! app.audit   its DSQL key starts with tenant_id, so the delete phase",
         "                reads the whole DSQL table for each 5,000 target keys (about",
         "                40 reads)",
@@ -261,7 +256,7 @@ def test_a_composite_key_table_without_an_index_on_the_target_key_gets_the_optio
         '      "CREATE INDEX ASYNC dfr_audit_id ON app.audit (id)"',
         copy_marker(None, indent=2),
         "",
-        "next: overwrite app.audit on the target, confirmed:"]
+        "next: [host] overwrite app.audit on the target, confirmed:"]
     # It passes the shell-write check with no tolerance line (S39, §3.9), and the screen fits 76.
     assert [c.text for c in check.commands] == ['dfr shell dsql --write -c "CREATE INDEX ASYNC dfr_audit_id ON '
                                                 'app.audit (id)"']

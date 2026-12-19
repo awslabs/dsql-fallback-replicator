@@ -26,13 +26,16 @@ it matters. Sources:
 The verdict comes from the same rules ``run`` uses (``supervisor/health.py``). Exit codes:
 READY 0, DEGRADED 1, BROKEN 2, FROZEN 4, status unavailable 3 (21-7).
 
-By default the screen is the verdict, the reasons with what to do (each command on a line of its
-own) and the More line (D34); ``--verbose`` adds the title and the rows, ``--json`` has everything.
+By default the screen is the 2026-12-18 redesign's skeleton (G07): line 1 is the verdict word and
+one state (``state_forms``), then a ``✗`` row for each problem line 1 does not say and a ``!`` row
+for a command in progress elsewhere, then one ``next:`` with one command (``_next``): no codes, no
+notes, no More line. ``--verbose`` adds the figure rows (a ``Reasons`` row with every code first)
+and the lists, with next: last; ``--json`` has everything and is unchanged. Status is a view: its
+activity record keeps its line 1 only, and no status screen prints ``details:``.
 """
 
 from __future__ import annotations
 
-import contextvars
 import dataclasses
 import json
 import os
@@ -44,7 +47,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Optional, TextIO
+from typing import Any, Optional, TextIO, Union
 
 from .. import __version__, activity, eta, host_state, systemd
 from ..config.digest import all_digests, changed as changed_sections
@@ -58,6 +61,7 @@ from ..meta.trust import VERIFY_CURRENT
 from ..redact import redact
 from ..runnable import HOST_CONFIG, Command, dfr, logs_command, shown
 from ..sentinel import state_dir
+from ..startup import tables_text
 from ..services import Services
 from ..supervisor import canary as canary_mod
 from ..supervisor.catalog_refresh import EXCLUDED_AT_INIT, excluded_on_purpose
@@ -79,28 +83,24 @@ from ..target import identity as target_identity
 from ..target.credentials import (HOST_CREDENTIALS, ORIGIN_SUBJECT, SECRETS_MANAGER, CachingResolver,
                                   CredentialResolver)
 from ..target.db import TargetDb, as_utc
+from . import prompt
 from .output import (
     GLUE,
-    MARK_COLORS,
     Role,
-    apart,
+    blocker_row,
     cells,
-    cited,
-    coded,
-    command_lines,
     count,
     format_duration,
     format_error,
     glued,
+    look_row,
     marked,
+    next_block,
     over_cap,
     padded,
     paint,
-    prose_lines,
     quiet,
-    role_color,
-    step_note,
-    steps,
+    status_line,
     title_lines,
     unglued,
     when,
@@ -109,10 +109,9 @@ from .output import (
 from .report import error_json, json_header
 
 STATUS_SCHEMA_VERSION = 1
-MAX_REASONS = 5
+MAX_REASONS = 5             # the ✗ rows of the default screen at most
 WIDTH = 76                  # every line of the screen (S27)
 SCREEN_LINES = 30           # status without --verbose reads on one screen (21-4)
-MAX_LABEL = 14              # the widest label a reason's text waits for (R3)
 UNAVAILABLE = "UNAVAILABLE"
 
 # Under the oldest holds in --verbose: when a hold will not clear by itself, and what to do.
@@ -134,53 +133,85 @@ RUN_DOWN = "not measured (run down)"
 # when the target does not answer and planned before the clone (render_not_yet).
 _TINT: dict[Verdict, Role] = {Verdict.READY: "ok", Verdict.DEGRADED: "look", Verdict.BROKEN: "fail",
                               Verdict.FROZEN: "fail"}
-# READY: a note (listed without lowering the verdict). FROZEN has no mark of its own (V2-06, V2-16:
-# ■ was a sixth mark, of ambiguous width and never in MARK_COLORS): a rollback not finished blocks
-# (✗), and the frozen state is a note (·).
-_MARK = {Verdict.BROKEN: "✗", Verdict.DEGRADED: "!", Verdict.READY: "·"}
-_FROZEN_MARKS = {"cutback_unfinished": "✗", "frozen": "·"}
-
-
-def _mark(reason: Reason) -> str:
-    """A reason's mark, of the five (V2-16): FROZEN's by its code (``_FROZEN_MARKS``), else the
-    verdict's. A mark keeps its own color whatever the verdict (V2-02, ``MARK_COLORS``)."""
-    if reason.verdict is Verdict.FROZEN:
-        return _FROZEN_MARKS.get(reason.code, "✗")
-    return _MARK.get(reason.verdict, "!")
-
-# The label of each reason on the screen: the topic it is about (R3).
-LABELS: dict[str, str] = {
-    "frozen": "frozen", "cutback_unfinished": "rollback", "process_down": "run", "sentinel": "sentinel",
-    "stream_failed": "CDC stream", "incomplete_tx": "transactions", "dlq_threshold": "dead letters",
-    "dlq_pending": "dead letters", "canary_stalled": "canary", "record_balance": "records",
-    "infeasible": "tables", "headroom_expired": "safety margin", "headroom_critical": "safety margin",
-    "headroom_low": "safety margin", "canary_lag": "lag", "canary_writer": "canary",
-    "canary_unmeasured": "canary", "shard_behind": "lag", "hold": "holds", "unmapped_new": "tables",
-    "columns_not_replicated": "columns", "stream_impaired": "CDC stream", "verify_mismatch": "verify",
-    "verify_stale": "verify", "verify_failing": "verify", "verify_incomplete": "verify", "verify_down": "verify",
-    "dry_run_overdue": "dry run", "table_warnings": "tables", "lww_anomaly": "records", "inactive_slots": "target",
-    "status_stale": "status", "starting": "run", "baseline_not_loaded": "baseline", "resync_running": "resync",
-    "resync_unfinished": "resync", "resync_required": "resync", "config_not_applied": "configuration",
-    "target_changed": "target", "target_unsure": "target",
-}
-# Said by the verdict line itself when it is the only reason; its commands go under next:.
+# Said by line 1 itself when it is the only reason (``replication is starting``).
 _LIFTED = ("starting",)
 
-# As init's notices note (NS3): the host may publish to the topic only once the preparation ran
-# with it in the file (the 2026-12-07 output review; aligned at the merge of K2 and K3).
-NOTICES_NOTE = "to be told, set one, then run the preparation again (runbook, Infrastructure)"
-# READY with tables not verified since their reload (or yet): what it means, and what verifies them
-# (the 2026-12-07 output review, finding S6).
+# The screen's next: of each reason (the 2026-12-18 redesign, G07; conventions §3): the imperative
+# phrase for the reason's first command (``health.commands_for``'s first), one line with ``next:
+# [host] ``, no citation and no second step: the next screen gives that. ``health.ACTIONS`` stays
+# the notes of --json and run's notices. ``_step`` fills in what depends on the document, waits on
+# ``dfr status --wait`` (``_WAITS``) and sends a reason no command clears to ``dfr help <code>``.
+STEPS: dict[str, str] = {
+    "frozen": "once the application is back on DSQL, read how to return",
+    "cutback_unfinished": "finish the rollback before the application writes",
+    "process_down": "start replication",
+    "sentinel": "read the error that stopped replication",
+    "stream_failed": "create a new CDC stream",
+    "incomplete_tx": "see which transactions miss records",
+    "dlq_threshold": "see the dead letters",
+    "canary_stalled": "see what run logs",
+    "record_balance": "keep the errors for a bug report",
+    "infeasible": "see which tables cannot be replicated and why",
+    "headroom_expired": "read again from the oldest record",
+    "headroom_critical": "start replication now",
+    "headroom_low": "start replication soon",
+    "canary_lag": "wait until replication catches up",
+    "canary_writer": "decide on the shard lag while DSQL is down",
+    "canary_unmeasured": "wait for the first canary",
+    "shard_behind": "wait until the shard catches up",
+    "columns_not_replicated": "once the columns are on the target, read both catalogs again",
+    "hold": "see the holds",
+    "dlq_pending": "see the dead letters",
+    "unmapped_new": "once the table is on the target, read both catalogs again",
+    "stream_impaired": "read what to do",
+    "verify_mismatch": "read what to do",
+    "verify_stale": "verify the tables while DSQL is up",
+    "verify_failing": "compare it again to see the whole error",
+    "verify_incomplete": "read what to do",
+    "verify_down": "see why verification stops",
+    "dry_run_overdue": "rehearse the rollback",
+    "table_warnings": "see each table's warnings",
+    "lww_anomaly": "see what ran on this host",
+    "inactive_slots": "once the forward CDC is gone, drop the slot",
+    "status_stale": "see what run logs",
+    "starting": "wait until every table is verified",
+    "baseline_not_loaded": "load every table from DSQL",
+    "resync_running": "wait until every table is verified",
+    "resync_unfinished": "run the resync again",
+    "resync_required": "rebuild the target from DSQL",
+    "config_not_applied": "restart replication to apply the changed configuration",
+    "target_changed": "see which file sets target.host",
+    "target_unsure": "check where target.host points",
+}
+# The reasons whose next step is to wait: dfr status --wait, which a watch already is (no next:).
+_WAITS = frozenset({"starting", "resync_running", "canary_lag", "shard_behind", "canary_unmeasured"})
+# The goal of every wait (decision 2 of 2026-12-18): each table has a verification result.
+WAIT_LABEL = "wait until every table is verified"
+WAIT = dfr("status", "--wait")
+# Line 1 of a reason whose message passes 76 cells with the verdict word: the short form, and the
+# message as a ✗ row under it.
+_SHORT: dict[str, str] = {
+    "columns_not_replicated": "a rollback would lose DSQL columns the target lacks",
+    "unmapped_new": "a rollback would lose DSQL tables the target lacks",
+    "verify_failing": "tables cannot be verified",
+    "verify_incomplete": "tables cannot be searched for extra rows",
+    "canary_writer": "the canary cannot be written to DSQL",
+    "target_unsure": "cannot tell which cluster target.host reaches",
+    "verify_down": "continuous verification is not running",
+    "lww_anomaly": "more records than usual were skipped as older",
+    "inactive_slots": "inactive replication slots retain WAL",
+    "verify_stale": "a table's last verification is too old",
+    "status_stale": "run has not refreshed its status",
+}
+
+# --verbose's Notices row without a topic (D48): the row alone, a choice made at configure (G07);
+# configure and init keep the note and the command that set one.
+NO_TOPIC = "no SNS topic: nobody is told when the verdict changes"
+# --json's headline of READY with tables not verified since their reload, or yet (``headline``, the
+# 2026-12-07 output review's S6): kept word for word, as the JSON is (the screen's line 1 is G07's).
 REFUSED = "a rollback refuses them until they match"
 REFUSED_ONE = "a rollback refuses it until it matches"
 REFUSED_ALL = "a rollback refuses the tables until they match"
-VERIFY_ON_NOTE = "continuous verification compares them now; to follow it"
-# Its time left, once the round can tell (other6 of the 2026-12-09 CLI benchmark, D22), before
-# "; to follow it": "…compares them now, about 2h 10m left (around 17:40 UTC); to follow it".
-VERIFY_ON_SPLIT = "; to follow it"
-VERIFY_OFF_NOTE = "continuous verification is off: verify them while DSQL is up"
-NOTICES_COMMAND = dfr("config", "set", "observability.sns_topic_arn=<sns-topic-arn>")
-NO_TOPIC = "no SNS topic: nobody is told when the verdict changes"
 
 
 @dataclass
@@ -202,6 +233,10 @@ class StatusReport:
     # (the screen only).
     exclude_tables: tuple[str, ...] = ()
     include_schemas: tuple[str, ...] = ()
+    # When the first init passed (``meta_version.installed_at``): the watermarks are complete only
+    # within verify's WATERMARK_HORIZON of it, so status says "only in rows replication never
+    # wrote" only then (G07, canonical 4).
+    first_init_at: Optional[datetime] = None
 
     @property
     def exit_code(self) -> int:
@@ -428,7 +463,7 @@ def assemble(cfg: ReplicatorConfig, inputs: Inputs, *, config_label: str, now: d
     return StatusReport(config_label, now, doc, assessment, retention, dict(progress), headroom, inputs.details,
                         verify_enabled=cfg.verify.enabled, existing=getattr(cfg.target, "existing", None),
                         exclude_tables=tuple(cfg.mapping.exclude_tables),
-                        include_schemas=tuple(cfg.mapping.include_schemas))
+                        include_schemas=tuple(cfg.mapping.include_schemas), first_init_at=inputs.installed_at)
 
 
 def _unit_doc(unit: Optional[systemd.UnitState], now: datetime) -> Optional[dict[str, Any]]:
@@ -529,9 +564,6 @@ def _packed(label: str, parts: list[str], *, max_lines: Optional[int] = None) ->
                        subsequent_indent=indent if number == 0 else indent + "  ")
     return lines
 
-
-# The status document of the screen being drawn: notes and commands are filled from it.
-report_doc: contextvars.ContextVar[dict[str, Any]] = contextvars.ContextVar("report_doc", default={})
 
 # A time as _when writes it is not cut, its age included: `14:32 UTC (4s ago)`, `2026-10-30 09:15
 # UTC (2d 5h ago)`, and a `since` before it stays with it: `since 14:19:03 UTC (13m 7s ago)` (the
@@ -641,211 +673,388 @@ def _verdict_role(report: StatusReport) -> Role:
     return _TINT[verdict]
 
 
-def _verdict_lines(report: StatusReport, color: bool) -> list[str]:
-    """``READY  replication is current (lag 1.8s): safe to roll back``, at column 0, wrapped at 76
-    under its text (``READY  `` wide): a word alone at column 0 read as a line of its own (the
-    2026-12-07 output review, finding S6: ``reload``). Only the verdict word is painted, in its
-    role (``_verdict_role``; V2-01)."""
-    verdict = report.assessment.verdict
-    lines = prose_lines(f"{verdict.value}  {headline(report)}", indent=0, hang=len(verdict.value) + 2, width=WIDTH,
-                        clauses=True)
-    if color:
-        lines[0] = paint(verdict.value, role_color(_verdict_role(report)), enabled=True) + \
-            lines[0][len(verdict.value):]
-    return lines
-
-
 def _unverified(report: StatusReport) -> bool:
-    """READY with tables a rollback refuses (not verified since their reload, or yet): the
-    headline says so and next: what verifies them (S6)."""
+    """READY with tables a rollback refuses (not verified since their reload, or yet)."""
     if report.assessment.verdict is not Verdict.READY:
         return False
-    verify = report.doc.get("verify") or {}
-    return not isinstance(verify.get("tables"), int) or bool(int(verify.get("unverified") or 0))
+    verify = _verify(report)
+    return not isinstance(verify.get("tables"), int) or bool(_number(verify.get("unverified")))
 
 
 def _lifted(report: StatusReport) -> Optional[Reason]:
-    """The reason the verdict line says by itself (``starting``), whose commands go under next:."""
-    reasons = [r for r in report.assessment.reasons if r.verdict is not Verdict.READY]
+    """The reason line 1 says by itself (``starting``) when it is the only one."""
+    reasons = _problems(report)
     if len(reasons) == 1 and reasons[0].code in _LIFTED and report.assessment.reasons[0] is reasons[0]:
         return reasons[0]
     return None
 
 
-def _reason_tint(reason: Reason) -> str:
-    return MARK_COLORS[_mark(reason)]
-
-
-# The sentinel's line quotes run's error after dfr's own words (``sentinel.Sentinel.detail``):
-# that error goes on lines of its own (V2-06).
-_QUOTED = {"sentinel": re.compile(r"(?P<said>.*? consecutive fatal exits?, the last at [^:]+:\d\d(?::\d\d)? UTC:) "
-                                  r"(?P<quoted>\S.*)")}
-
-
-def _quoted(reason: Reason) -> tuple[str, Optional[str]]:
-    """The reason's own sentence, and the text it quotes from another system (the error in the
-    sentinel's line) or None."""
-    found = _QUOTED[reason.code].fullmatch(reason.message) if reason.code in _QUOTED else None
-    return (found["said"], found["quoted"]) if found else (reason.message, None)
-
-
-def _item_lines(reason: Reason, *, label_width: int, color: bool, doc: dict[str, Any],
-                existing: Optional[str] = None) -> list[str]:
-    """R3 and R4: the mark, the label padded (in cells), the reason wrapped at the text column and
-    its code last (``output.coded``: alone on its line when it does not fit, V2-06); text quoted
-    from another system (run's error in the sentinel's line) on lines of its own, 2 columns
-    further in, after dfr's own sentence (V2-06); then ``→ <note>:`` and each command on a line of
-    its own at indent 4."""
-    mark = _mark(reason)
-    label = LABELS.get(reason.code, reason.code.split("_")[0])
-    column = 4 + label_width + 2
-    said, quoted = _quoted(reason)
-    if cells(label) > label_width:
-        lines = [f"  {mark} {label}"] + _wrap(said, WIDTH, initial_indent=" " * column, subsequent_indent=" " * column)
-    else:
-        lines = _wrap(said, WIDTH, initial_indent=f"  {mark} {padded(label, label_width)}  ",
-                      subsequent_indent=" " * column)
-    if quoted:
-        lines += _wrap(quoted, WIDTH, initial_indent=" " * (column + 2), subsequent_indent=" " * (column + 2))
-    lines = coded(lines, reason.code, column=column + (2 if quoted else 0), width=WIDTH, color=color)
-    if color:
-        lines[0] = f"  {paint(mark, _reason_tint(reason), enabled=True)}{lines[0][3:]}"
-    # The host's commands after the admin shell's go under then: (stream_failed): a bare "→" read
-    # as more admin shell commands (the 2026-12-07 output review, finding S3). Tagged, as in init
-    # and check (NS5: ``then: [host]:``, report._item_lines; the review of 2026-12-08, R5-E). So do
-    # the commands after one that asks (``output.steps``: it is the last line of its block).
-    groups = steps(commands_for(reason.code, doc, existing=existing))
-    lines += command_lines(action_for(reason.code, doc, existing=existing), groups[0][1] if groups else (),
-                           here="host", label="→",
-                           label_indent=column, width=WIDTH, color=color)
-    for (_, done), (_, group) in zip(groups, groups[1:]):
-        lines += command_lines(step_note(done[-1], group[0]), group, here=None, label="then:", label_indent=column,
-                               width=WIDTH, color=color)
-    return lines
-
-
-def _label_width(labels: list[str], *, fixed: bool = False) -> int:
-    """The widest label shown, in cells, up to ``MAX_LABEL``; ``fixed`` (``--watch``): always
-    ``MAX_LABEL``, so that the columns do not move between refreshes (V2-07)."""
-    return MAX_LABEL if fixed else min(MAX_LABEL, max((cells(label) for label in labels), default=0))
-
-
-def in_progress_items(doc: Mapping[str, Any], now: datetime) -> list[tuple[str, str, str]]:
-    """The commands in progress a screen shows (``meta/operation``; STYLE rule 31), each with its
-    mark and label: ``·`` ``in progress`` while its lock proves it, ``!`` ``left over`` for a row
-    whose process ended without taking it away, for ``operation.LEFT_OVER`` after its start (the
-    JSON keeps it after that). The resync's is left out while the Resync row shows it running. One
-    in progress says what it refuses until it ends (batch B's review, B-UX-1): a READY verdict
-    above it cannot be acted on while a rollback is at its questions."""
-    found: list[tuple[str, str, str]] = []
-    resync_running = bool((doc.get("resync") or {}).get("running"))
-    for entry in operation.entries(doc.get("in_progress")):
-        if not entry.shown(now) or entry.kind == "resync" and not entry.stale and resync_running:
-            continue
-        found.append(("!", "left over", entry.text(now)) if entry.stale
-                     else ("·", "in progress", entry.text(now, refusing=True)))
+def _problems(report: StatusReport) -> list[Reason]:
+    """The reasons that are not notes (a note leaves the verdict READY), in the verdict's order,
+    except that changes that may have expired come before run being down: started again, run stops
+    on them (exit 2), so the step that clears the first is the read from the oldest record."""
+    found = [r for r in report.assessment.reasons if r.verdict is not Verdict.READY]
+    codes = [r.code for r in found]
+    if "headroom_expired" in codes and "process_down" in codes and codes.index("process_down") < codes.index(
+            "headroom_expired"):
+        expired = found.pop(codes.index("headroom_expired"))
+        found.insert(codes.index("process_down"), expired)
     return found
 
 
-def _notices_item(report: StatusReport) -> Optional[tuple[str, str]]:
-    """The ``·`` line when no SNS topic is set (D48): not a reason, the verdict stays. On READY's
-    default screen only (D34): under DEGRADED or BROKEN reasons a setup reminder is noise the
-    operator cannot act on during an incident, and --verbose's Notices row keeps it with its
-    command (the 2026-12-07 output review, finding S11)."""
-    if report.assessment.verdict is not Verdict.READY or (report.doc.get("notifications") or {}).get("sns_topic_arn"):
-        return None
-    return "notices", NO_TOPIC
+def _verify(report: StatusReport) -> dict[str, Any]:
+    found = report.doc.get("verify")
+    return found if isinstance(found, dict) else {}
 
 
-def verdict_block(report: StatusReport, *, verbose: bool = False, color: bool = False,
-                  max_lines: Optional[int] = None) -> list[str]:
-    """The verdict line and its reasons, each with its note and commands (21-1, 21-2); ``rollback``
-    prints it too (21-12).
-
-    Without ``verbose``, at most ``MAX_REASONS`` reasons, and only as many as fit in ``max_lines``
-    (the first one always); ``hidden_reasons`` counts the rest for the More line."""
-    lines, _ = _block(report, verbose=verbose, color=color, cap=max_lines)
-    return lines
+def _number(value: Any) -> int:
+    return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
 
 
-def _block(report: StatusReport, *, verbose: bool, color: bool, cap: Optional[int],
-           room: Optional[tuple[int, int]] = None, notices: bool = False, above: Sequence[str] = (),
-           below: Sequence[str] = (), fixed: bool = False) -> tuple[list[str], int]:
-    """The verdict line and the reasons (the notices line too when ``notices``): the lines, and how
-    many reasons were left out. The reasons shown fit, with the lines ``above`` (the title) and
-    ``below`` them (next:, More), in ``cap`` lines and ``room``'s terminal rows (``over_cap``; the
-    first one always). ``fixed``: the labels ``MAX_LABEL`` wide (--watch, V2-07)."""
-    doc = report.doc
-    report_doc.set(doc)
-    lines = _verdict_lines(report, color)
-    lifted = _lifted(report)
-    reasons = [r for r in report.assessment.reasons if r is not lifted]
-    # One cause, one item: with the sentinel's item (fix the error, then start), process_down's
-    # (start it) is left to --verbose and --json, which keep both (the 2026-12-07 output review,
-    # finding S7). It counts on the More line.
-    folded = {"process_down"} if not verbose and "sentinel" in report.assessment.codes else set()
-    shown_reasons = reasons if verbose else [r for r in reasons if r.code not in folded][:MAX_REASONS]
-    extra = _notices_item(report) if notices else None
-    running = in_progress_items(doc, report.now) if notices else []
-    width = _label_width([LABELS.get(r.code, r.code) for r in shown_reasons] + ([extra[0]] if extra else [])
-                         + [label for _, label, _ in running], fixed=fixed)
-    notice_lines: list[str] = []
-    if extra is not None:
-        # Wrapped plain, its mark painted after (F8 of the review of 2026-12-08): the color's bytes
-        # counted toward the width, and broke its first line 8 columns early.
-        notice_lines = _wrap(f"{extra[1]}", WIDTH, initial_indent=f"  · {padded(extra[0], width)}  ",
-                             subsequent_indent=" " * (4 + width + 2))
-        notice_lines[:1] = [marked(line, color=color) for line in notice_lines[:1]]
-    for mark, label, text in running:
-        # A command in progress (STYLE rule 31): a line as the notices', under the reasons.
-        item = _wrap(text, WIDTH, initial_indent=f"  {mark} {padded(label, width)}  ",
-                     subsequent_indent=" " * (4 + width + 2))
-        notice_lines += [marked(item[0], color=color), *item[1:]]
-    # The notices line comes after the reasons, so its lines are kept free too.
-    shown = 0
-    for reason in shown_reasons:
-        block = _item_lines(reason, label_width=width, color=color, doc=doc, existing=report.existing)
-        if not verbose and shown and over_cap([*above, *lines, *block, *notice_lines, *below], cap, room):
-            break
-        lines += block
-        shown += 1
-    return lines + notice_lines, len(reasons) - shown
+def _verification_on(report: StatusReport) -> bool:
+    """Continuous verification compares the tables: run's word when its document says, else the
+    configuration's (run's first document has no verify block)."""
+    enabled = _verify(report).get("enabled")
+    return (report.verify_enabled if enabled is None else enabled) is not False
 
 
-def _next_lines(report: StatusReport, *, color: bool = False, watch: bool = False) -> list[str]:
-    """``next:`` for the reason the verdict line says (run starting: a watch follows it, S18), or
-    for READY with tables a rollback refuses: what verifies them (S6), continuous verification
-    (follow it) or, when it is off, ``dfr verify`` while DSQL is up. Off is run's word when its
-    document says, else the configuration's (run's first document has no verify block). In a
-    watch, which already follows it, the sentence alone (the hands-on re-test, Q-57). One blank
-    line before it (R-D of the 2026-12-08 output batch), counted in the screen's lines as its copy
-    markers are."""
-    lifted = _lifted(report)
-    if lifted is not None:
-        note, commands = (action_for(lifted.code, report.doc, existing=report.existing),
-                          commands_for(lifted.code, report.doc, existing=report.existing))
-        if watch and lifted.code == "starting":     # this screen waits for READY too (the review's F3)
-            return ["", *_wrap(note.partition("; ")[0], WIDTH)]
-    elif _unverified(report):
-        enabled = (report.doc.get("verify") or {}).get("enabled")
-        one = int((report.doc.get("verify") or {}).get("unverified") or 0) == 1
-        if (report.verify_enabled if enabled is None else enabled) is False:
-            note, commands = VERIFY_OFF_NOTE, (dfr("verify"),)
-        else:
-            note, commands = VERIFY_ON_NOTE, (dfr("status", "--watch"),)
-            left = round_left(report.doc, report.now)
-            if left is not None:
-                note = note.replace(VERIFY_ON_SPLIT, f", {time_left(left, report.now)}{VERIFY_ON_SPLIT}")
-            if watch:       # this screen follows it: no next:, no command to start the watch it is in
-                note, commands = note.replace(VERIFY_ON_SPLIT, ""), ()
-        if one:
-            note = note.replace(" them ", " it ")
-        if not commands:
-            return ["", *_wrap(note, WIDTH)]
+def _differing(verify: Mapping[str, Any]) -> int:
+    """The tables that differ from DSQL: ``by_state['differs']`` (the trust's count, so that line 1's
+    counts agree), else ``mismatching``."""
+    by_state = verify.get("by_state") if isinstance(verify.get("by_state"), dict) else {}
+    return _number(by_state.get("differs")) or _number(verify.get("mismatching"))
+
+
+def _left(verify: Mapping[str, Any]) -> int:
+    """The tables still to compare: the unverified ones less those that differ (they have their
+    result) and those no pass can record a match for (``failing_tables``, ``extra_rows_not_checked``:
+    the wait would never end on them)."""
+    unverified = _number(verify.get("unverified"))
+    if not unverified:
+        return 0
+    by_state = verify.get("by_state") if isinstance(verify.get("by_state"), dict) else None
+    differ = _number(by_state.get("differs")) if by_state else min(_number(verify.get("mismatching")), unverified)
+    mismatching = {str(t) for t in verify.get("mismatching_tables") or []}
+    failing = verify.get("failing_tables") if isinstance(verify.get("failing_tables"), dict) else {}
+    unsearched = verify.get("extra_rows_not_checked") if isinstance(verify.get("extra_rows_not_checked"), dict) else {}
+    stuck = {str(t) for t in (*failing, *unsearched)} - mismatching
+    names = {str(t) for t in verify.get("unverified_tables") or []}
+    if len(names) >= unverified:
+        stuck_count = len(stuck & names)
+    else:           # the list is cut: the tables named, and those it counts without a name
+        stuck_count = len(stuck) + max(0, _number(verify.get("extra_rows_not_checked_count")) - len(unsearched))
+    return max(0, unverified - differ - stuck_count)
+
+
+def _never_wrote(report: StatusReport) -> bool:
+    """Whether every difference is on a row replication never wrote (canonical 4), as verify claims
+    it: each differing table's differences outside its watermarks (``mismatching_unwritten``), no
+    hold or dead letter pending (they leave no watermark), and the first init less than verify's
+    ``WATERMARK_HORIZON`` ago (watermark GC cannot have removed any yet)."""
+    from .verify_cmd import WATERMARK_HORIZON
+
+    verify, counts = _verify(report), report.doc.get("counts") or {}
+    mismatching, unwritten = _number(verify.get("mismatching")), verify.get("mismatching_unwritten")
+    if not mismatching or isinstance(unwritten, bool) or not isinstance(unwritten, int) or unwritten != mismatching:
+        return False
+    if _number(counts.get("hold")) or _number(counts.get("dlq_pending")):
+        return False
+    first = report.first_init_at
+    return first is not None and report.now - first < WATERMARK_HORIZON
+
+
+def _differ_word(k: int) -> str:
+    return "differs" if k == 1 else "differ"
+
+
+def _names_text(names: Sequence[str], total: int, *, width: int = WIDTH, lead: str = "  ✗ ") -> str:
+    """``a, b, c and 2 more``: as many of ``names`` as fit after ``lead`` within ``width`` cells, then
+    how many more of ``total``; all of them ``a, b and c``. At least one name: one too long for the
+    row stands alone at its text column (``blocker_row`` wraps it)."""
+    for shown in range(len(names), 0, -1):
+        rest = max(0, total - shown)
+        kept = list(names[:shown])
+        text = (", ".join(kept) + f" and {rest} more" if rest else
+                ", ".join(kept[:-1]) + f" and {kept[-1]}" if len(kept) > 1 else kept[0])
+        if cells(lead + text) <= width:
+            return text
+    return f"{names[0]} and {total - 1} more" if total > 1 else names[0]
+
+
+def _cut(message: str) -> Optional[str]:
+    """``message`` up to its first clause that explains (`` (``, ``: ``, `` — ``, ``, e.g. ``,
+    ``, so ``): line 1's short form of a reason whose message passes 76 cells."""
+    found = sorted(at for at in (message.find(mark) for mark in (" (", ": ", " — ", ", e.g. ", ", so ")) if at > 0)
+    return next((message[:at] for at in found if len(message[:at].split()) >= 3), None)
+
+
+def _pick(word: str, forms: Sequence[str]) -> str:
+    """The first of ``forms`` (longest first) whose line 1 fits 76 cells, else the last."""
+    for form in forms:
+        if cells(f"{word}  {form}") <= WIDTH:
+            return form
+    return forms[-1]
+
+
+# Line 1 of a reason that says it in other words than its message (the message goes on its ✗ row).
+_GENERIC = {Verdict.BROKEN: "replication cannot be trusted now", Verdict.DEGRADED: "replication has a problem to clear"}
+
+
+def _reason_forms(reason: Reason) -> list[str]:
+    forms = [reason.message]
+    for form in (_cut(reason.message), _SHORT.get(reason.code), _GENERIC.get(reason.verdict)):
+        if form and form not in forms:
+            forms.append(form)
+    return forms
+
+
+def _ready_forms(report: StatusReport) -> list[str]:
+    """READY's line 1: every table matches DSQL once each has matched since its last reload (D44,
+    H20); before, the first round's progress (``verifying tables (1 of 7 done)``, the time left in it
+    when the line has room), or with verification off how many are not verified."""
+    verify = _verify(report)
+    total = verify.get("tables")
+    if not isinstance(total, int):
+        return ["replication is current; " + ("verifying tables" if _verification_on(report) else
+                                              "no table verified yet")]
+    unverified = _number(verify.get("unverified"))
+    if not unverified:
+        return ["replication is current; every table matches DSQL"]
+    if not _verification_on(report):
+        return [f"replication is current; {unverified} of {count(total, 'table')} not verified yet"]
+    base = f"replication is current; verifying tables ({total - _left(verify)} of {total} done"
+    left = round_left(report.doc, report.now)
+    timed = [f"{base}, about {format_duration(eta.rounded(left))} left)"] if left is not None else []
+    return [*timed, f"{base})"]
+
+
+def _mismatch_forms(report: StatusReport) -> tuple[list[str], list[str]]:
+    """verify_mismatch's line 1 and rows: the round's progress while tables are left to compare
+    (``verifying tables (4 of 7 done, 3 differ from DSQL)``); once none is, canonical 4's fact
+    (``5 tables differ from DSQL, only in rows replication never wrote``, or ``5 of 7 tables differ
+    from DSQL`` when that cannot be claimed) with the tables on a ✗ row."""
+    verify = _verify(report)
+    k = _differing(verify) or 1
+    total = verify.get("tables")
+    left = _left(verify)
+    if left and _verification_on(report) and isinstance(total, int):
+        base = f"verifying tables ({total - left} of {total} done, {k} {_differ_word(k)} from DSQL"
+        eta_left = round_left(report.doc, report.now)
+        timed = [f"{base}, about {format_duration(eta.rounded(eta_left))} left)"] if eta_left is not None else []
+        return [*timed, f"{base})", f"verifying tables ({total - left} of {total} done)"], []
+    from .verify_cmd import NEVER_WROTE      # verify's own words (canonical 4); lazy: no import cycle
+
+    forms = [f"{count(k, 'table')} {_differ_word(k)} from DSQL, {NEVER_WROTE}"] if _never_wrote(report) else []
+    forms.append(f"{k} of {count(total, 'table')} {_differ_word(k)} from DSQL" if isinstance(total, int)
+                 else f"{count(k, 'table')} {_differ_word(k)} from DSQL")
+    names = sorted(str(t) for t in verify.get("mismatching_tables") or [])
+    return forms, [_names_text(names, max(k, len(names)))] if names else []
+
+
+def _resync_forms(report: StatusReport) -> list[str]:
+    resync = report.doc.get("resync") or {}
+    tables = list(resync.get("tables") or [])
+    done = len(resync.get("done") or [])
+    left = resync.get("eta_seconds")
+    timed = isinstance(left, (int, float)) and not isinstance(left, bool) and left > 0
+    return ([f"a resync is reloading tables ({done} of {len(tables)} done, about "
+             f"{format_duration(eta.rounded(left))} left)"] if tables and timed else []) + \
+        ([f"a resync is reloading tables ({done} of {len(tables)} done)"] if tables else []) + \
+        ["a resync is reloading tables"]
+
+
+def _fixed_forms(report: StatusReport, code: str) -> Optional[list[str]]:
+    """Line 1 of a BROKEN reason that says the state in fewer words than its message."""
+    if code == "baseline_not_loaded":
+        return ["the target is not a copy of DSQL yet"]
+    if code == "resync_unfinished":
+        left = len((report.doc.get("resync") or {}).get("unfinished") or []) or 1
+        return [f"an interrupted resync left {count(left, 'table')} half-reloaded"]
+    if code == "resync_required":
+        return ["the target needs a full resync from DSQL"]
+    if code == "target_changed":
+        return ["target.host reaches another cluster"]
+    return None
+
+
+def screen_state(report: StatusReport, *, verbose: bool = True) -> tuple[str, list[str]]:
+    """Line 1's state after the verdict word (one state, within 76 cells with it: conventions §1)
+    and the facts of the ✗ rows under it: each problem line 1 does not say, in its own words. A
+    shortened line 1 puts what it left off on the first row. FROZEN's line says the freeze; a
+    row only for an apply that stopped after it (what the application's writes would meet).
+    Not ``verbose``: a row of another reason keeps to one line (its message up to the clause
+    that explains, ``_cut``), as conventions §2 has them; --verbose's rows are whole."""
+    verdict = report.assessment.verdict
+    word = verdict.value
+    problems = _problems(report)
+    if verdict is Verdict.FROZEN:
+        return _pick(word, [headline(report)]), [r.message for r in problems if r.code == "cutback_unfinished"]
+    if verdict is Verdict.READY or not problems:
+        return _pick(word, _ready_forms(report)), []
+    first, rest = problems[0], problems[1:]
+    facts: list[str] = []
+    if first.code == "sentinel" and "process_down" in report.assessment.codes:
+        # One cause, one row: the error that stopped it (its start clears the stop).
+        forms, facts = ["replication is not running: it stopped after repeated errors"], [first.message]
+        rest = [r for r in rest if r.code != "process_down"]
+    elif first.code == "process_down":
+        forms = ["replication is not running"]
+        # The cause of a stop systemd does not restart (exit 2): its row, as the sentinel's.
+        note = action_for("process_down", report.doc) or ""
+        if note.startswith("run stopped with exit "):
+            facts = [note.split("; see what stops it", 1)[0]]
+    elif first.code == "starting":
+        forms = ["replication is starting"]
+    elif first.code == "resync_running":
+        forms = _resync_forms(report)
+    elif first.code == "verify_mismatch":
+        forms, facts = _mismatch_forms(report)
+    elif first.code in ("verify_failing", "verify_incomplete"):
+        # A fact told once (conventions §2): line 1 says what, the ✗ row which tables (--wait ends
+        # on these too, G07); the whole message, its example and error, is --verbose's row.
+        v = _verify(report)
+        key = "failing_tables" if first.code == "verify_failing" else "extra_rows_not_checked"
+        names = sorted(str(t) for t in (v.get(key) or {}))
+        forms = [f for f in (_cut(first.message), _SHORT.get(first.code)) if f] or [first.message]
+        total = (max(len(names), _number(v.get("extra_rows_not_checked_count"))) if key == "extra_rows_not_checked"
+                 else len(names))
+        facts = [first.message] if verbose else ([_names_text(names, total)] if names else [])
+    elif (fixed := _fixed_forms(report, first.code)) is not None:
+        forms, facts = fixed, [first.message]
     else:
-        return []
-    return ["", *command_lines(note, commands, here="host", label="next:", label_indent=0, width=WIDTH,
-                                color=color)]
+        forms = _reason_forms(first)
+    said = _pick(word, forms)
+    if not facts and first.code not in ("process_down", "starting", "resync_running", "verify_mismatch",
+                                        "verify_failing", "verify_incomplete") and said != first.message:
+        facts = [_rest_of(first.message, said)]
+    return said, facts + [r.message if verbose else _one_line(r.message) for r in rest]
+
+
+def _one_line(message: str) -> str:
+    """A ✗ row's text that keeps to one line: the message when it does, else up to its first
+    clause that explains."""
+    if cells(message) <= WIDTH - 4:
+        return message
+    return _cut(message) or message
+
+
+def _rest_of(message: str, said: str) -> str:
+    """The first ✗ row of a reason line 1 shortened: what the cut left off when it is a clause of
+    its own (after `` — `` or ``: ``: ``rollback would lose it``, the names), past a parenthesis
+    the clause after it (its example is --verbose's), else the message."""
+    tail = message[len(said):] if message.startswith(said) else ""
+    if tail.startswith(" (") and ")" in tail:
+        inside, tail = tail[2:tail.index(")")], tail[tail.index(")") + 1:]
+        if not tail:
+            return inside
+    for mark in (" — ", ": ", "; "):
+        if tail.startswith(mark) and tail[len(mark):]:
+            return tail[len(mark):]
+    return message
+
+
+def state_forms(report: StatusReport) -> list[str]:
+    """Line 1's state as ``output.status_line`` takes it (its forms; one here, already fitted)."""
+    return [screen_state(report)[0]]
+
+
+def _running(doc: Mapping[str, Any], now: datetime) -> list[operation.InProgress]:
+    """The commands in progress a screen shows (``meta/operation``): one whose lock proves it, and a
+    row left over by one that ended without taking it away, for ``operation.LEFT_OVER`` after its
+    start. The resync's is left out while the resync's own words show it running."""
+    resync_running = bool((doc.get("resync") or {}).get("running"))
+    return [entry for entry in operation.entries(doc.get("in_progress"))
+            if entry.shown(now) and not (entry.kind == "resync" and not entry.stale and resync_running)]
+
+
+def in_progress_items(doc: Mapping[str, Any], now: datetime) -> list[tuple[str, str, str]]:
+    """The commands in progress, each with its mark and label: ``·`` ``in progress`` while its lock
+    proves it (with what it refuses until it ends: B-UX-1), ``!`` ``left over`` for a row whose
+    process ended without taking it away. --verbose's rows and the rollback's checks use them; the
+    default screen has one ``!`` row each (``render``)."""
+    return [("!", "left over", entry.text(now)) if entry.stale else ("·", "in progress", entry.text(now, refusing=True))
+            for entry in _running(doc, now)]
+
+
+def _step(report: StatusReport, *, watch: bool = False, waited_out: bool = False) -> Optional[tuple[str, Command]]:
+    """The one next: (conventions §3): its label and its command, for the first problem (decision
+    4); a wait is ``dfr status --wait`` (none in a watch, which is one: G07); READY's only when
+    tables wait for a verification, or a note asks for an action and nothing else does (G07)."""
+    doc, verdict = report.doc, report.assessment.verdict
+
+    def waiting(label: str = WAIT_LABEL) -> Optional[tuple[str, Command]]:
+        if watch:
+            return None
+        return (label.replace("wait until", "wait again until", 1) if waited_out else label), WAIT
+
+    if verdict is Verdict.FROZEN:
+        if "cutback_unfinished" in report.assessment.codes:
+            return STEPS["cutback_unfinished"], dfr("rollback")
+        return STEPS["frozen"], dfr("help", "frozen")
+    problems = _problems(report)
+    if problems:
+        first = problems[0].code
+        if first == "verify_mismatch":
+            if _left(_verify(report)) and _verification_on(report):
+                return waiting()
+            if _never_wrote(report):
+                # verify's own step (canonical 4); lazy: no import cycle.
+                from .verify_cmd import DECIDE, DECIDE_HELP
+
+                return DECIDE, DECIDE_HELP
+            return STEPS["verify_mismatch"], dfr("help", "verify_mismatch")
+        if first in _WAITS:
+            return waiting(WAIT_LABEL if first in ("starting", "resync_running") else STEPS[first])
+        return _reason_step(report, first)
+    verify = _verify(report)
+    unverified = _number(verify.get("unverified"))
+    if not isinstance(verify.get("tables"), int) or unverified:
+        if _verification_on(report):
+            return waiting()
+        return f"verify {'it' if unverified == 1 else 'them'} while DSQL is up (verification is off)", dfr("verify")
+    for note in report.assessment.reasons:
+        if note.code in ("dry_run_overdue", "config_not_applied"):
+            return _reason_step(report, note.code)
+    return None
+
+
+def _reason_step(report: StatusReport, code: str) -> tuple[str, Command]:
+    """A reason's label (``STEPS``) and its first command (``health.commands_for``); a reason no
+    command clears: ``read what to do`` with ``dfr help <code>``."""
+    doc = report.doc
+    commands = commands_for(code, doc, existing=report.existing)
+    if not commands:
+        return "read what to do", dfr("help", code)
+    command = commands[0]
+    label = STEPS.get(code, "read what to do")
+    if code == "process_down":
+        label = _down_label(action_for(code, doc) or "", command)
+    elif code in ("headroom_critical", "headroom_low") and (doc.get("process") or {}).get("alive"):
+        label = "see what slows replication"
+    elif code == "dry_run_overdue":
+        days = (doc.get("dry_run") or {}).get("days_ago")
+        if isinstance(days, int) and not isinstance(days, bool):
+            label = f"{label} (none for {count(days, 'day')})"
+    return label, command
+
+
+def _down_label(note: str, command: Command) -> str:
+    """process_down's label, by its command (``health._process_down`` picks it by how run stopped)."""
+    words = shown(command.text).split()
+    if words[-1:] == ["run"]:           # a rehearsal's: in the foreground, its log on its terminal
+        return "start replication in a terminal of its own"
+    if words[:2] == ["dfr", "start"]:
+        return STEPS["process_down"]
+    if words[:2] == ["dfr", "check"]:
+        return "see what stops replication"
+    if note.startswith("systemd restarts"):
+        return "see why replication stops"
+    return "see why replication has not begun"
+
+
+def _next(report: StatusReport, *, color: bool = False, watch: bool = False, waited_out: bool = False) -> list[str]:
+    step = _step(report, watch=watch, waited_out=waited_out)
+    return next_block(step[0], step[1], color=color) if step is not None else []
 
 
 def round_left(doc: Mapping[str, Any], now: datetime) -> Optional[float]:
@@ -861,55 +1070,55 @@ def round_left(doc: Mapping[str, Any], now: datetime) -> Optional[float]:
     return left if left > 0 else None
 
 
-def time_left(seconds: float, now: datetime) -> str:
-    """``about 2h 10m left (around 17:40 UTC)``: both rounded up to 5 minutes (``eta``), the
-    clock's date when it is another day; ``(around`` stays with its time (``GLUE``), so that a
-    wrap never ends a line with it."""
-    return (f"about {format_duration(eta.rounded(seconds))} left "
-            f"(around{GLUE}{when(eta.around(now, seconds), now, ago=False)})")
-
-
-# The More line of a configuration other than the service's with no context (the program run
-# directly, an alias of an earlier batch): ``dfr status --verbose`` would show the service's
-# (the benchmark review of 2026-12-09, other1).
-SAME_VERBOSE = "the same command with --verbose"
-
-
-def _more_line(hidden: int, config_label: str = HOST_CONFIG) -> str:
-    """R9: the rows and every reason are one ``--verbose`` away: ``dfr status --verbose``, under a
-    rehearsal's context ``dfr --config NAME status --verbose`` (``runnable.shown``); for another
-    file without one, ``the same command with --verbose``."""
-    command = shown("dfr status --verbose")
-    if command == "dfr status --verbose" and os.path.abspath(config_label) != HOST_CONFIG:
-        command = SAME_VERBOSE
-    return f"More: {command}" + (f" ({_count(hidden, 'more item')})" if hidden else "")
-
-
 def render(report: StatusReport, *, verbose: bool = False, color: bool = False, watch: bool = False,
-           room: Optional[tuple[int, int]] = None) -> str:
-    """The default screen (D34): the verdict, the reasons with what to do, the notices line and
-    More, within 30 lines; the title too for a configuration other than the service's (a
-    rehearsal). With ``verbose``: the title, every reason, then the rows. Sections one blank line
-    apart (``output.apart``, V2-04): one after a command line that is not between copy markers
-    before More:, which goes first when the screen is at its cap.
+           room: Optional[tuple[int, int]] = None, waited_out: bool = False) -> str:
+    """The screen (the 2026-12-18 redesign, G07): line 1 (the verdict word and one state), a ``✗``
+    row for each problem it does not say (``MAX_REASONS`` at most) and a ``!`` row for each command
+    in progress, then one next: (``_step``). Status is a view: line 1 is its activity record's (no
+    rendering kept). A configuration other than the service's (a rehearsal) is named above it.
 
-    ``watch`` (``--watch``): the labels ``MAX_LABEL`` wide, so that the columns stay put between
-    refreshes (V2-07); ``room``: the terminal's (rows, columns) for the frame, which it fits in
-    terminal rows as well as in 30 lines (V2-14)."""
-    header = _title(report.config_label, color=color)
-    if not verbose:
-        title = header if report.config_label != HOST_CONFIG else []
-        nexts = _next_lines(report, color=color, watch=watch)
-        lines, hidden = _block(report, verbose=False, color=color, cap=SCREEN_LINES, room=room, notices=True,
-                               above=title, below=[*nexts, _more_line(MAX_REASONS, report.config_label)],
-                               fixed=watch)
-        screen = apart([*title, *lines, *nexts, quiet(_more_line(hidden, report.config_label), color=color)],
-                       cap=SCREEN_LINES, room=room)
-        return "\n".join(cited(line, color=color) for line in screen)
-    lines, _ = _block(report, verbose=True, color=color, cap=None, fixed=watch)
-    nexts = _next_lines(report, color=color, watch=watch)
-    return "\n".join(cited(line, color=color) for line in apart([*header, *lines, *nexts, "",
-                                                                  *_figures(report, color=color)]))
+    ``verbose``: every ✗ row, the figure rows (``Reasons`` first) and the lists, next: last.
+    ``watch`` (``--watch``): no next: for a wait (the frame is one); ``room``: the terminal's (rows,
+    columns), which a frame fits by losing ✗ rows from its end. ``waited_out``: ``--wait`` reached
+    its limit first (``wait again until every table is verified``)."""
+    title = _title(report.config_label, color=color) if report.config_label != HOST_CONFIG else []
+    said, facts = screen_state(report, verbose=verbose)
+    first = _line_one(report, color=color, said=said)
+    marks = [blocker_row(fact, color=color) for fact in (facts if verbose else facts[:MAX_REASONS])]
+    from .next_cmd import in_progress_text   # G02's one-line left-over row; lazy: no import cycle
+
+    left = _left_at_freeze(report)
+    # One line each (conventions §2): a left-over row as bare dfr says it (``… ended without
+    # finishing (13:32 UTC)``), on the default screen and with --verbose (G07 code_changes).
+    looks = [look_row(text, color=color) for text in ([left] if left else []) + [
+        in_progress_text(entry, report.now) if entry.stale else entry.text(report.now)
+        for entry in _running(report.doc, report.now)]]
+    nexts = _next(report, color=color, watch=watch, waited_out=waited_out)
+    if verbose:
+        lines = [*title, first, *marks, *looks, "", *_figures(report, color=color)]
+        return "\n".join([*lines, *(["", *nexts] if nexts else [])])
+
+    def screen() -> list[str]:
+        lines = [*title, first, *marks, *looks, *(["", *nexts] if nexts else [])]
+        return "\n".join(lines).split("\n")
+
+    lines = screen()
+    while marks and over_cap(lines, SCREEN_LINES, room):
+        marks.pop()
+        lines = screen()
+    return "\n".join(lines)
+
+
+def _left_at_freeze(report: StatusReport) -> Optional[str]:
+    """FROZEN's ``!`` row: the records replication had not applied at the freeze, which the
+    application on the target does not have (they can only be reviewed by hand now)."""
+    if report.assessment.verdict is not Verdict.FROZEN:
+        return None
+    counts = report.doc.get("counts") or {}
+    left = [count(int(counts.get(key) or 0), noun) for key, noun in (
+        ("hold", "hold"), ("dlq_pending", "dead letter"), ("incomplete_tx", "incomplete transaction"))
+        if int(counts.get(key) or 0)]
+    return f"left at the freeze: {', '.join(left)}, listed with --verbose" if left else None
 
 
 def _title(config_label: str, *, color: bool = False) -> list[str]:
@@ -920,7 +1129,9 @@ def _title(config_label: str, *, color: bool = False) -> list[str]:
 
 def _figures(report: StatusReport, *, color: bool = False) -> list[str]:
     doc, now = report.doc, report.now
-    lines: list[str] = []
+    # Every reason's code, notes marked (G07): for ``dfr help <code>`` and the runbook's table.
+    codes = [r.code + (" (a note)" if r.verdict is Verdict.READY else "") for r in report.assessment.reasons]
+    lines: list[str] = _row("Reasons", " · ".join(codes)) if codes else []
     lag, counts, tables = doc.get("lag") or {}, doc["counts"], doc.get("tables") or {}
     frozen = bool(doc.get("frozen_at"))
     # run's last figures, from before it stopped, are not now's: the Lag row is what a rollback now
@@ -942,7 +1153,6 @@ def _figures(report: StatusReport, *, color: bool = False) -> list[str]:
     # What a rollback now could lose, and when a change last arrived: one line, one question.
     lines += _row("Lag", canary + (f" · last change applied {applied}" if applied else ""))
     throughput = doc.get("throughput") or {}
-    shards = doc["shards"]
     if down:
         # "(to 13:32 UTC)" is one word to the wrap: "(to" ended a line, the time began the next.
         until = _when(doc.get("updated_at"), now, ago=False)
@@ -959,14 +1169,9 @@ def _figures(report: StatusReport, *, color: bool = False) -> list[str]:
     lines += _row("Left at the freeze" if frozen else "Not applied yet",
                   _items([f"{counts['hold']} held{hold_age}", _plural(counts['dlq_pending'], 'dead letter'),
                           _plural(counts['incomplete_tx'], 'incomplete transaction')]))
-    if not frozen:
-        lines += _row("Shards", f"{shards['active']} of {shards['total']} active")
     if tables:
-        # Each count whole on its line, as the Not applied yet row's: "0 with" / "warnings" read as two.
-        lines += _row("Tables", _items([f"{tables.get('ok', 0)} ok", f"{tables.get('warnings', 0)} with warnings",
-                                        f"{tables.get('infeasible', 0)} infeasible",
-                                        f"{tables.get('excluded', 0)} excluded",
-                                        *([f"{tables['unmapped_new']} new"] if tables.get("unmapped_new") else [])]))
+        # In start's and init's words (G07): "1 ok" beside "1 of 7 tables verified" read as one count.
+        lines += _row("Tables", tables_text(tables))
     if not frozen:      # nothing is verified any more: the JSON keeps the last figures
         lines += _packed("Last verified", _verified_parts(doc.get("verify") or {}, now))
         resync = _resync_row(doc.get("resync") or {}, now)
@@ -979,16 +1184,17 @@ def _figures(report: StatusReport, *, color: bool = False) -> list[str]:
     lines += _row("Service", _service_text(report))
     target = doc.get("target") or {}
     if target.get("text") and not frozen:
-        lines += _row("Target", str(target["text"]))
+        # The clone and its original only; --json keeps the whole text (G07).
+        lines += _row("Target", str(target["text"]).removesuffix(", as the first init recorded"))
     if not frozen:
         lines += _row("Safety margin", _headroom_text(report))
     ledger_doc = doc.get("ledger") or {}
     if ledger_doc.get("untracked_records"):
         lines += _row("Transactions", "no completeness evidence: stream predates envelope 1.1")
     if not frozen:
-        lines += _notices_row(doc, color=color)
+        lines += _notices_row(doc)
     cache = doc["cache"]
-    lines += _row("Updated by run", (_when(cache.get("updated_at"), now) or "-") if cache.get("present")
+    lines += _row("Updated", (_when(cache.get("updated_at"), now) or "-") if cache.get("present")
                   else "not yet (run has not written its status)")
     lines += _verbose(report, color=color)
     return lines
@@ -1014,15 +1220,15 @@ def _service_text(report: StatusReport) -> str:
             "not running" + (f" ({format_duration(age)})" if age is not None else ""))
 
 
-def _notices_row(doc: dict[str, Any], *, color: bool = False) -> list[str]:
-    """Where run's notices of a verdict change go, or the note and the command to set a topic."""
+def _notices_row(doc: dict[str, Any]) -> list[str]:
+    """Where run's notices of a verdict change go, or that none is set (a choice made at configure:
+    the row alone, G07)."""
     topic = (doc.get("notifications") or {}).get("sns_topic_arn")
     if topic:
         parts = str(topic).split(":")
         name, region = (parts[5], parts[3]) if len(parts) >= 6 else (str(topic), None)
         return _row("Notices", f"verdict changes go to {name}" + (f" ({region})" if region else ""))
-    return _row("Notices", NO_TOPIC) + command_lines(NOTICES_NOTE, (NOTICES_COMMAND,), here="host", label="→",
-                                                     label_indent=22, width=WIDTH, color=color)
+    return _row("Notices", NO_TOPIC)
 
 
 def _resync_row(resync: dict[str, Any], now: datetime) -> Optional[str]:
@@ -1087,23 +1293,26 @@ PURGE_WORDS = "not verified since the dead-letter purge"
 
 def _verified_parts(verify: dict[str, Any], now: datetime) -> list[str]:
     """The ``Last verified`` row's parts: first what rollback's check of verified tables rests on
-    (the count, the oldest match, tables that differ), then progress (the table being compared, a
-    verification process that is down, the round, a re-check), then the unverified tables by name
-    (H25). Each table is said once (the hands-on re-test, P-12 (1), (3)): the one being re-checked
-    is not also "verifying", and the tables that differ, when the document lists them all, are not
-    also among the unverified names."""
+    (the count, the oldest match, the tables that differ, by name), then progress (the table being
+    compared, a verification process that is down, the round when it is not the count of the tables
+    not verified, a re-check), then the unverified tables by name (H25). Each table is said once (the
+    hands-on re-test, P-12 (1), (3)): the one being re-checked is not also "verifying" nor among the
+    never-verified names, and the tables that differ, when the document lists them all, are not also
+    among the unverified names."""
     total = verify.get("tables")
     unverified = int(verify.get("unverified") or 0)
-    # "Verified" is "has matched DSQL since its last reload"; "differ now" is the last
-    # verification's finding. Two counts of different things side by side read as one total.
     parts = [f"{(total - unverified) if isinstance(total, int) else '?'} of {_count(total, 'table')} verified"
-             + (f" · {verify['mismatching']} differ now" if verify.get("mismatching") else "")
              if isinstance(total, int) else "no table verified yet"]
     if verify.get("enabled") is False:
         parts.append("continuous verification off")
     verified = _when(verify.get("oldest_last_match_at"), now)
     if verified:
         parts.append(f"oldest match {verified}: {verify.get('oldest_table')}")
+    differ = sorted({str(t) for t in verify.get("mismatching_tables") or []})
+    mismatching = max(int(verify.get("mismatching") or 0), len(differ))
+    if differ:
+        more = f" … and {mismatching - len(differ)} more" if mismatching > len(differ) else ""
+        parts.append(f"{mismatching} {_differ_word(mismatching)}: {', '.join(differ)}{more}")
     rechecking = verify.get("rechecking") or {}
     again = rechecking.get("table")         # its re-check names it below: not "verifying" it as well
     current = verify.get(VERIFY_CURRENT)
@@ -1121,7 +1330,7 @@ def _verified_parts(verify: dict[str, Any], now: datetime) -> list[str]:
         parts.append(f"verify process down ({_count(int(child.get('restarts') or 0), 'restart')}, exit "
                      f"{child.get('last_exit_code')})")
     left = verify.get("round_tables_left")
-    if left:
+    if left and left not in (unverified, _left(verify)):     # the count of the tables not verified yet: said
         parts.append(f"round: {left} of {verify.get('tables')} left")
     if rechecking:      # a table with differences waits minutes before they are looked at again
         due = _parse_moment(rechecking.get("recheck_at"))
@@ -1136,16 +1345,20 @@ def _verified_parts(verify: dict[str, Any], now: datetime) -> list[str]:
     names = [str(t) for t in verify.get("unverified_tables") or []]
     by_state = {state: int(n) for state, n in (verify.get("by_state") or {}).items() if state != "verified"}
     unlisted = unverified - len(names)
-    differ = {str(t) for t in verify.get("mismatching_tables") or []}
-    if differ and len(differ) >= int(verify.get("mismatching") or 0) and by_state.get("differs") == len(differ):
-        # "K differ now" and the verify_mismatch item say them: the list is complete and they are
-        # the tables in state differs, so the rest is counted without them. Else they stay listed,
-        # and so they do when they fill the list and others are left (the review's B4-S1: those
-        # went unnamed and uncounted).
-        rest = [n for n in names if n not in differ]
-        left = {state: n for state, n in by_state.items() if state != "differs"}
-        if rest or not sum(left.values()):
-            names, by_state, unlisted = rest, left, sum(left.values()) - len(rest)
+    if differ:
+        # Named above with their count: the rest is listed and counted without them, and when
+        # they filled the list the others are still counted (the review's B4-S1: those went
+        # unnamed and uncounted).
+        others = {state: n for state, n in by_state.items() if state != "differs"}
+        left = sum(others.values()) if by_state else max(unverified - mismatching, 0)
+        listed, names, by_state = bool(names), [n for n in names if n not in differ], others
+        unlisted = left - len(names)
+        if listed and not names and left > 0:
+            states = list(by_state)
+            why = _STATE_WORDS.get(states[0], "not verified") if len(states) == 1 else "not verified"
+            parts.append(f"{why}: {_count(left, 'other table')}")
+    if again in names:      # its re-check says it (P-12): one table fewer listed, and fewer to list
+        names.remove(again)
     if names:
         states = list(by_state)
         why = _STATE_WORDS.get(states[0], "not verified") if len(states) == 1 else "not verified"
@@ -1204,7 +1417,9 @@ def _verbose(report: StatusReport, *, color: bool = False) -> list[str]:
     doc, now = report.doc, report.now
     # Kinesis's: "behind" is how far run's reading of each is (the Lag row is the canary's). The time
     # left is the Safety margin row's alone, the least of the shards' (the hands-on re-test, Q-65).
-    lines = _heading("Kinesis shards", color=color)
+    # How many are active is said once, in the heading (G07).
+    shards = doc.get("shards") or {}
+    lines = _heading(f"Kinesis shards ({shards.get('active', 0)} of {shards.get('total', 0)} active)", color=color)
     lag = (doc.get("lag") or {}).get("shard_millis_behind") or {}
     frozen = bool(doc.get("frozen_at"))
     for shard_id, state in sorted(report.shards.items()):
@@ -1220,9 +1435,13 @@ def _verbose(report: StatusReport, *, color: bool = False) -> list[str]:
             behind = None if frozen else lag.get(shard_id)      # run's figure from before the freeze
             where = f"behind {_seconds(behind / 1000)}" if behind is not None else "open"
         arrival = _when(state.last_arrival_at, now)
-        lines.append(f"    {padded(shard_id, 24)}{where}")
-        if arrival:
-            lines.append(f"    {'':<24}last record {arrival}")
+        line = f"    {padded(shard_id, 22)}{where}"
+        if arrival and cells(f"{line} · last record {arrival}") <= WIDTH:
+            lines.append(f"{line} · last record {arrival}")      # one line each when it fits (G07)
+        else:
+            lines.append(line)
+            if arrival:
+                lines.append(f"    {'':<22}last record {arrival}")
     tables = (doc.get("tables") or {}).get("listed") or []
     if tables:
         shown = [e for e in tables if e["classification"] != "excluded"]
@@ -1248,12 +1467,6 @@ def _verbose(report: StatusReport, *, color: bool = False) -> list[str]:
                          (at_init, "excluded at init (--exclude-unsupported-tables)"),
                          (by_policy, "excluded while running (mapping.on_infeasible: exclude-table)")) if names)):
             lines += _wrap(text, WIDTH, initial_indent="    ", subsequent_indent="      ")
-        counted = any(e["classification"] == "ok-with-warnings" and e["warnings"] for e in shown)
-        if counted and "table_warnings" not in report.assessment.codes:
-            # Where the counted warnings are: past the table_warnings note's first 30 days nothing
-            # else on the screen says (the review's F2); while it shows, its → does.
-            lines += command_lines(WARNINGS_NOTE, commands_for("table_warnings", doc), here="host", label="→",
-                                   label_indent=4, width=WIDTH, color=color)
     details = report.details
     if details.get("holds"):
         lines += _heading("Oldest holds", color=color)
@@ -1288,8 +1501,6 @@ def _verbose(report: StatusReport, *, color: bool = False) -> list[str]:
     return lines
 
 
-# Under the list of --verbose's tables when one is a count of warnings (``3 warnings``).
-WARNINGS_NOTE = "each table's warnings"
 # A listed table's state in the Tables row's words (`… · 2 new`), as dfr status --tables --verbose
 # says it (the review's F6: `unmapped-new` there, `new` here).
 _LISTED_WORDS = {"unmapped-new": "new"}
@@ -1367,6 +1578,10 @@ def to_json(report: StatusReport) -> dict[str, Any]:
         # The commands in progress and the rows left over (D8): only when there is one.
         **({"in_progress": doc["in_progress"]} if doc.get("in_progress") else {}),
     }
+    verify = doc.get("verify")
+    if isinstance(verify, dict) and "mismatching_unwritten" in verify:
+        # The screen's alone (canonical 4's claim, ``_never_wrote``): the schema does not change.
+        result["verify"] = {key: value for key, value in verify.items() if key != "mismatching_unwritten"}
     # "config" is the configuration's label: what run loaded, and what changed since, is this.
     result["configuration"] = doc.get("config")
     result["shards"] = {**doc["shards"], "list": shards}
@@ -1431,6 +1646,12 @@ _OUT: dict[Optional[str], tuple[str, str, str]] = {
     SECRETS_MANAGER: (SECRET_OUT, SECRET_NOTE, "Secrets Manager"),
     HOST_CREDENTIALS: (HOST_OUT, HOST_NOTE, "the AWS credentials"),
 }
+# Line 1 within 76 cells (the long forms pass it with UNAVAILABLE), and the one next: of each: run
+# retries without a limit, so the step is to see what it logs (G07's skeleton).
+_OUT_SHORT: dict[Optional[str], str] = {None: "the target does not answer",
+                                        SECRETS_MANAGER: ORIGIN_SUBJECT[SECRETS_MANAGER],
+                                        HOST_CREDENTIALS: ORIGIN_SUBJECT[HOST_CREDENTIALS]}
+UNAVAILABLE_STEP = "see the errors replication logs while it retries"
 
 
 def _origin(err: ReplicatorError) -> Optional[str]:
@@ -1438,6 +1659,37 @@ def _origin(err: ReplicatorError) -> Optional[str]:
     word this version does not know."""
     origin = getattr(err, "origin", None)
     return origin if origin in _OUT else None
+
+
+def _unavailable_said(err: ReplicatorError) -> str:
+    """Line 1's state when the target (or what signs in to it) does not answer (``render_unavailable``)."""
+    origin = _origin(err)
+    return _pick(UNAVAILABLE, [_OUT[origin][0], _OUT_SHORT[origin]])
+
+
+def _not_yet_said(err: host_state.NotYet) -> str:
+    """Line 1's state of a "not yet" screen (``render_not_yet``): the state, cut when it does not fit."""
+    return _pick(UNAVAILABLE, [err.state, *([cut] if (cut := _cut(err.state)) else [])])
+
+
+def _line_one(report: StatusReport, *, color: bool = False, said: Optional[str] = None) -> str:
+    """Line 1 of ``report`` (``status_line``), recorded as this command's said: the activity list's
+    row says the verdict (G09). ``render`` prints it; --json, which prints no line 1, records it
+    alone (``_record_line_one``)."""
+    said = said if said is not None else screen_state(report, verbose=False)[0]
+    return status_line(report.assessment.verdict.value, said, role=_verdict_role(report), color=color)
+
+
+def _record_line_one(found: Union[StatusReport, host_state.NotYet, ReplicatorError]) -> None:
+    """--json's record of what line 1 would say (G09: ``status --json`` lists ``DEGRADED`` in
+    ``dfr logs --activity``, not ``exit 1``), printed nowhere: a report's verdict and state, a
+    "not yet" state (without the Kinesis deadline its screen may read), or the target out of reach."""
+    if isinstance(found, StatusReport):
+        _line_one(found)
+    elif isinstance(found, host_state.NotYet):
+        status_line(UNAVAILABLE, _not_yet_said(found))
+    else:
+        status_line(UNAVAILABLE, _unavailable_said(found))
 
 
 def _secret_name(cfg: Optional[ReplicatorConfig]) -> Optional[str]:
@@ -1453,40 +1705,32 @@ def _secret_name(cfg: Optional[ReplicatorConfig]) -> Optional[str]:
 def render_unavailable(err: ReplicatorError, *, config_label: str, now: datetime, copy: Optional[dict[str, Any]],
                        unit: Optional[systemd.UnitState], verbose: bool = False, color: bool = False,
                        cfg: Optional[ReplicatorConfig] = None) -> str:
-    """The target does not answer (F57): what did not answer (the target, Secrets Manager or the
-    host's AWS credentials: ``_origin``; S8), what status could not read, what run last saw (its
-    copy on this host), and what to do. Exit 3. ``cfg`` names the secret on the cause line."""
-    lines = _title(config_label, color=color) if verbose or config_label != HOST_CONFIG else []
+    """The target does not answer (F57): line 1 says what did not answer (the target, Secrets
+    Manager or the host's AWS credentials: ``_origin``; S8), a ✗ row what that read said, and next:
+    the errors run logs while it retries. ``--verbose`` adds the service, what run last saw (its
+    copy on this host) and the safety margin it saw. Exit 3. ``cfg`` names the secret on the row."""
+    lines = _title(config_label, color=color) if config_label != HOST_CONFIG else []
     origin = _origin(err)
-    out, note, retried = _OUT[origin]
-    first = prose_lines(f"{UNAVAILABLE}  {out}", indent=0, hang=len(UNAVAILABLE) + 2, width=WIDTH, clauses=True)
-    if color:               # fail: the target does not answer (V2-02)
-        first[0] = paint(UNAVAILABLE, role_color("fail"), enabled=True) + first[0][len(UNAVAILABLE):]
-    lines += first
+    retried = _OUT[origin][2]
+    lines.append(status_line(UNAVAILABLE, _unavailable_said(err), role="fail", color=color))
     why = (err.why or "").splitlines()
     secret = _secret_name(cfg) if origin is not None else None
     what = f"secret {secret}" if secret else err.what
-    cause = redact(f"{what}: {why[0]}" if why else what) + f" ({when(now, now, ago=False)})"
-    lines += _wrap(cause, WIDTH, initial_indent="  ", subsequent_indent="    ")
-    seen = _last_seen(copy, now)
+    lines.append(blocker_row(redact(f"{what}: {why[0]}" if why else what) + f" ({when(now, now, ago=False)})",
+                             color=color))
     if verbose:
+        seen = _last_seen(copy, now)
         service = systemd.describe(unit, now) if unit is not None and unit.load == "loaded" else "not known"
         if unit is not None and unit.active == "active":
             service += " · " + _items([f"run retries {retried}"])
-        lines += _row("Service", service)
-        lines += _row("Last seen by run", _seen_text(seen, now) if seen else "no copy of run's status on this host")
+        lines += ["", *_row("Service", service),
+                  *_row("Last seen by run", _seen_text(seen, now) if seen else "no copy of run's status on this host")]
         headroom = seen.get("headroom_seconds") if seen else None
         if headroom is not None:
             lines += _row("Safety margin", f"{format_duration(headroom)} until unapplied changes expire, as of "
                                            f"{_when(seen.get('updated_at'), now) or '?'}")
-    else:
-        lines += _wrap(f"last seen by run {_seen_text(seen, now)}" if seen else "no copy of run's status on this host",
-                       WIDTH, initial_indent="  ", subsequent_indent="    ")
-    lines += command_lines(note, (logs_command(errors=True),), here="host", label="next:", label_indent=0,
-                           width=WIDTH, color=color)
-    if not verbose:
-        lines.append(quiet(_more_line(0, config_label), color=color))
-    return "\n".join(cited(line, color=color) for line in apart(lines))
+    lines += ["", *next_block(UNAVAILABLE_STEP, logs_command(errors=True), color=color)]
+    return "\n".join(lines)
 
 
 def unavailable_json(err: ReplicatorError, *, config_label: str, now: datetime,
@@ -1504,27 +1748,75 @@ NO_ACCESS_WHAT = f"{host_state.NO_ACCESS}: nothing replicates"
 
 
 def render_not_yet(err: host_state.NotYet, *, config_label: str, verbose: bool = False,
-                   color: bool = False) -> str:
-    """A "not yet" screen (STYLE rule 1; the 2026-12-07 output review, findings NS1, X2, NS7, S9,
-    CRIT-03): ``UNAVAILABLE  not yet: …`` (exit 3, the verdict word stays), the why's first line
-    (its further lines, the files or the schema numbers, with ``--verbose``), and the next step,
-    dfr's own (``output.next_lines``): the preparation before it is done, the clone's script, or
-    ``dfr start``. The 2026-12-07 hands-on test ran status after the preparation: it tried the
-    target and said the instance profile could not read the secret, when only the clone was
-    missing."""
-    lines = _title(config_label, color=color) if verbose or config_label != HOST_CONFIG else []
-    # Continued under the text after the verdict word, as _verdict_lines and render_unavailable
-    # do (V2-03): at 2 it ran into the why line below it.
-    first = prose_lines(f"{UNAVAILABLE}  {err.state}", indent=0, hang=len(UNAVAILABLE) + 2, width=WIDTH,
-                        clauses=True)
-    if color:               # planned: bold with no hue, a "not yet" is no failure (V2-02)
-        first[0] = paint(UNAVAILABLE, role_color("planned"), enabled=True) + first[0][len(UNAVAILABLE):]
-    lines += first
-    why = (err.why or "").splitlines()
-    for line in why if verbose else why[:1]:
+                   color: bool = False, deadline: Optional[datetime] = None) -> str:
+    """A "not yet" screen (STYLE rule 1; G05, G07): ``UNAVAILABLE  not yet: …`` (exit 3, the
+    verdict word stays, bold with no hue), the error's ✗ rows (``rows``, a fact that blocks), then
+    its next step, dfr's own (``NotYet.next_lines``): the preparation, the clone's script, or ``dfr
+    start``. The why's lines (what makes the clone, the files, the schema numbers) with ``--verbose``
+    only. ``deadline``: before the first start (``NOT_STARTED``), when the records it reads begin to
+    expire from Kinesis, which closes next:'s label (``start_deadline``). The title with
+    ``--verbose`` before the clone (G05) and for a configuration other than the service's; none
+    once the clone is there (G07). The 2026-12-07 hands-on test ran status after the preparation:
+    it tried the target and said the instance profile could not read the secret, when only the
+    clone was missing."""
+    started = _first_start(err)                 # for the deadline only
+    # Once the clone is there (NotStarted: not started, an older _dfr_meta, a recorded drop) no
+    # title, with --verbose too (G07-status-before-start); before it the title with --verbose (G05).
+    after_clone = isinstance(err, host_state.NotStarted)
+    lines = (_title(config_label, color=color) if config_label != HOST_CONFIG or (verbose and not after_clone)
+             else [])
+    said = _not_yet_said(err)
+    lines.append(status_line(UNAVAILABLE, said, role="planned", color=color))
+    rows = list(getattr(err, "rows", ()))
+    if said != err.state and (rest := _rest_of(err.state, said)) != err.state and rest not in rows:
+        rows.insert(0, rest)            # what the shortened line 1 left off (the CDC stream FAILED)
+    lines += [blocker_row(row, color=color) for row in rows]
+    for line in (err.why or "").splitlines() if verbose else ():
         lines += _wrap(line, WIDTH, initial_indent="  ", subsequent_indent="    ")
-    lines += err.next_lines(width=WIDTH, color=color)
-    return "\n".join(cited(line, color=color) for line in apart(lines))
+    if started and deadline is not None:
+        # The one deadline rule's label (conventions §3: a deadline closes it), as bare dfr and
+        # check say it (host_state.start_label).
+        nexts = next_block(host_state.start_label(deadline), err.commands[0], color=color)
+    else:
+        nexts = err.next_lines(width=WIDTH, color=color)
+    return "\n".join([*lines, *(["", *nexts] if nexts else [])])
+
+
+def _first_start(err: host_state.NotYet) -> bool:
+    """``_dfr_meta`` missing after the clone, the next step ``dfr start`` (``host_state.not_started``):
+    not a recorded drop, an older store or a rehearsal's init."""
+    return (isinstance(err, host_state.NotStarted) and err.state in (host_state.NOT_STARTED,
+                                                                      host_state.NOT_STARTED_TARGET)
+            and bool(err.commands) and err.commands[0].text == "dfr start")
+
+
+def start_deadline(cfg: ReplicatorConfig, aws: Any) -> Optional[datetime]:
+    """When the records the first start reads begin to expire from Kinesis, by the one rule bare
+    dfr and check use (``host_state.start_deadline``: the stream's floor, its creation or
+    ``baseline.cutover_at`` when later, plus its retention, less the clock margin). One
+    DescribeStreamSummary, in a daemon thread capped at ``host_state.AWS_READ_SECONDS``; None when
+    it cannot be told (no client, an error, no answer)."""
+    arn = getattr(getattr(cfg, "source", None), "kinesis_stream_arn", None)
+    if aws is None or not arn:
+        return None
+    found: dict[str, Any] = {}
+
+    def read() -> None:
+        try:
+            found["info"] = aws.kinesis_stream(arn)
+        except BaseException:  # noqa: BLE001 - no deadline then: the label is "start replication"
+            pass
+
+    reading = threading.Thread(target=read, name="dfr-status-kinesis", daemon=True)
+    reading.start()
+    reading.join(host_state.AWS_READ_SECONDS)
+    info = found.get("info")
+    if info is None:
+        return None
+    try:
+        return host_state.start_deadline(cfg.baseline.cutover_at, info.created_at, info.retention_hours)
+    except Exception:  # noqa: BLE001 - None, an odd answer: no deadline
+        return None
 
 
 # --------------------------------------------------------------------------- command
@@ -1534,8 +1826,8 @@ def render_not_yet(err: host_state.NotYet, *, config_label: str, verbose: bool =
 # that fills the width keeps its last character: the terminal's pending wrap), then the rest of
 # the screen below the frame cleared. No full-screen clear, which flickers over slow links.
 HOME, ERASE_LINE, ERASE_DOWN = "\x1b[H", "\x1b[K", "\x1b[J"
-# The rows a frame leaves free under it: the footer, the cursor's line and one to spare.
-WATCH_SPARE_ROWS = 3
+# The rows a frame leaves free under it: the blank line, the footer, the cursor's line and one to spare.
+WATCH_SPARE_ROWS = 4
 
 
 def redraw(text: str) -> str:
@@ -1678,6 +1970,17 @@ class SlowFooter:
         self.stop()
 
 
+def _deadline_once(found: list[Optional[datetime]], not_yet: host_state.NotYet, cfg: ReplicatorConfig,
+                   services: Services) -> Optional[datetime]:
+    """``start_deadline`` for the first start's screen, read once a command (a watch keeps it, as it
+    keeps the files as they loaded); None for every other not-yet screen."""
+    if not _first_start(not_yet):
+        return None
+    if not found:
+        found.append(start_deadline(cfg, getattr(services, "aws", None)))
+    return found[0]
+
+
 def _caching(services: Services) -> Services:
     """``services`` with a resolver that keeps the target's secret for the life of a watch or a
     wait (``target.credentials.CachingResolver``; other32, D23); a stand-in as it is."""
@@ -1738,6 +2041,7 @@ def run_status(cfg: ReplicatorConfig, services: Services, *, config_label: str, 
     changed: Optional[str] = None
     first: Optional[host_state.NoClone] = None
     access_first: Optional[host_state.NotYet] = None    # the access's step, its AWS read once a watch (F-8 e)
+    deadline: list[Optional[datetime]] = []    # before the first start: the Kinesis deadline, read once
     state_dir = getattr(services, "state_dir", None)
     last: Optional[datetime] = None          # the moment of the frame on the screen
     while True:
@@ -1784,6 +2088,8 @@ def run_status(cfg: ReplicatorConfig, services: Services, *, config_label: str, 
             except TargetUnavailable as err:
                 code = int(StatusExitCode.UNAVAILABLE)
                 copy = read_copy(cfg, services.state_dir)
+                if as_json:
+                    _record_line_one(err)
                 text = (json.dumps(unavailable_json(err, config_label=config_label, now=moment, copy=copy), default=str,
                                    separators=(",", ":") if watch is not None else None,
                                    indent=None if watch is not None else 2)
@@ -1800,20 +2106,29 @@ def run_status(cfg: ReplicatorConfig, services: Services, *, config_label: str, 
             else:
                 if not_yet is not None:
                     code = int(StatusExitCode.UNAVAILABLE)
+                    if as_json:
+                        _record_line_one(not_yet)
                     text = (json.dumps({**error_json(not_yet, command="status", config=config_label), "exit_code": code},
                                        default=str, separators=(",", ":") if watch is not None else None,
                                        indent=None if watch is not None else 2)
                             if as_json else render_not_yet(not_yet, config_label=config_label, verbose=verbose,
-                                                           color=color))
+                                                           color=color, deadline=_deadline_once(
+                                                               deadline, not_yet, cfg, services)))
                 else:
                     assert report is not None
                     code = report.exit_code
+                    # What a Ctrl-C says (G07): replication goes on when this look saw it running.
+                    prompt.replication_on = bool((report.doc.get("process") or {}).get("alive"))
+                    if as_json:
+                        _record_line_one(report)
                     text = (json.dumps(to_json(report), default=str, separators=(",", ":") if watch else None,
                                        indent=None if watch else 2)
                             if as_json else render(report, verbose=verbose, color=color, watch=watch is not None,
                                                    room=_less(room or (lambda: terminal_room(out)), changed)()
                                                    if watch is not None and clear_screen else None))
         last = moment
+        if framed:
+            text += "\n"            # one blank line between the frame and its footer (G07)
         if framed and changed is not None:
             text += "\n" + marked(changed, color=color)              # its ! yellow, the text plain (R-C)
         if framed:
@@ -1828,12 +2143,14 @@ def run_status(cfg: ReplicatorConfig, services: Services, *, config_label: str, 
         try:
             sleep(watch)
         except KeyboardInterrupt:
+            # The newline first (R-03: the ^C is on the footer's line), then what Ctrl-C left as it
+            # was; the verdict's code, as before. One during a read reaches main(), which says the same.
+            prompt.say_watch_stopped(sys.stderr if err is None else err, color=color)
             return code
 
 
-# status --wait (D13 of batch B): how often it looks, and the verdicts that end it.
+# status --wait (D13 of batch B): how often it looks (``wait_ended`` says when it ends).
 WAIT_EVERY = 10.0
-_WAIT_ENDS = (int(StatusExitCode.READY), int(StatusExitCode.FROZEN))
 # The reasons no wait heals: each needs a person's action first (batch B's review, B-UX-8). A
 # verdict whose every reason (notes aside) is one of them ends the wait at once, with its screen
 # and its next:; so does the sentinel with any other: run stopped after a fatal error and does not
@@ -1854,51 +2171,113 @@ def needs_action(report: StatusReport) -> tuple[str, ...]:
     return tuple(codes) if codes and all(code in WAIT_NEEDS_ACTION for code in codes) else ()
 
 
+def wait_ended(report: StatusReport) -> bool:
+    """Whether ``status --wait`` has reached its goal (decision 2 of 2026-12-18: every table has a
+    verification result) or can wait no more: FROZEN; a verdict no wait heals (``needs_action``);
+    READY with every table verified; tables unverified with verification off (nothing compares
+    them); or nothing left to compare (every unverified table differs, or no pass can record a match
+    for it: ``_left``). Any other verdict is waited for, as before: a lag, a hold, run restarting."""
+    verdict = report.assessment.verdict
+    if verdict is Verdict.FROZEN or needs_action(report):
+        return True
+    verify = _verify(report)
+    if not isinstance(verify.get("tables"), int):
+        # No figures yet: run's first document, or none with verification off (nothing will).
+        return verdict is Verdict.READY and not _verification_on(report)
+    unverified = _number(verify.get("unverified"))
+    if not unverified:
+        return verdict is Verdict.READY
+    return not _verification_on(report) or not _left(verify)
+
+
+def live_forms(report: Optional[StatusReport], said: str, elapsed: float, now: datetime) -> list[str]:
+    """``--wait``'s live line after its mark, longest first (conventions §5): ``<doing what>,
+    <elapsed>[ of about <estimate>] · safe to Ctrl-C``. Past 76 cells it drops, in this order, the
+    Ctrl-C hint, the estimate, then the count of tables that differ; it never cuts a word (G07).
+    ``said``: what it does without a report (before the first look, a target that does not answer)."""
+    from .live_line import SAFE
+
+    took = format_duration(max(elapsed, 0.0))
+    if report is None:
+        return [f"{said}, {took}{SAFE}", f"{said}, {took}"]
+    full, short, est = _doing(report, elapsed, now)
+    forms = [f"{full}, {took}{est}{SAFE}", f"{full}, {took}{est}", f"{full}, {took}", f"{short}, {took}"]
+    return list(dict.fromkeys(forms))
+
+
+def _doing(report: StatusReport, elapsed: float, now: datetime) -> tuple[str, str, str]:
+    """What the wait is doing, in line 1's counts: the phrase, its form without the tables that
+    differ, and `` of about <estimate>`` (the whole wait, rounded up: ``eta``) while it verifies."""
+    verify = _verify(report)
+    problems = _problems(report)
+    first = problems[0].code if problems else None
+    total, left = verify.get("tables"), _left(verify)
+    verifying = (isinstance(total, int) and left and _verification_on(report)
+                 and (first is None or first == "verify_mismatch"))
+    if verifying:
+        assert isinstance(total, int)
+        k = _differing(verify) if first == "verify_mismatch" else 0
+        short = f"verifying tables ({total - left} of {total} done)"
+        full = f"verifying tables ({total - left} of {total} done, {k} {_differ_word(k)})" if k else short
+        rest = round_left(report.doc, now)
+        est = f" of about {format_duration(eta.rounded(elapsed + rest))}" if rest is not None else ""
+        return full, short, est
+    if first is None and not isinstance(total, int):
+        doing = "verifying tables"
+    elif first == "starting":
+        doing = "waiting for replication to start"
+    elif first in ("canary_lag", "shard_behind"):
+        doing = "waiting for replication to catch up"
+    elif first == "canary_unmeasured":
+        doing = "waiting for the first canary"
+    elif first == "process_down":
+        doing = "waiting for replication to run again"
+    else:
+        doing = screen_state(report)[0]
+    return doing, doing, ""
+
+
 def _wait_ready(cfg: ReplicatorConfig, services: Services, *, config_label: str, out: TextIO, verbose: bool,
                 as_json: bool, color: bool, timeout: float, sleep: Callable[[float], None],
                 now: Callable[[], datetime], err: TextIO, ticks: Callable[[], float]) -> int:
-    """``status --wait``: the verdict every ``WAIT_EVERY`` seconds until it is READY (exit 0) or
-    FROZEN (4: it never heals by itself), or ``timeout`` (the last verdict's code), then the screen
-    or the JSON document once. A terminal's stderr shows the live line meanwhile (STYLE rules 7 and
-    33): ``waiting for READY: DEGRADED (lag 14.2s) · 2m of 30m · Ctrl-C stops``; at the timeout one
-    line after the screen, ``not READY after 30m: the wait ended (DEGRADED)``. A target that does
-    not answer is waited for too; a state no wait heals (no clone, the store not made yet) ends it on
-    its own screen, as status without --wait shows it, and so does a verdict whose every reason
-    needs an action first (``needs_action``: a failed resync, run stopped after a fatal error), with
-    ``not READY: the wait ended, BROKEN does not heal by waiting (resync_unfinished)`` after it. It
-    reads only, and judges no application write: the rollback's writes check does."""
-    from .live_line import MARK, LiveLine, fitted, terminal
+    """``status --wait``: the verdict every ``WAIT_EVERY`` seconds until every table has a
+    verification result (``wait_ended``: READY 0 when a rollback is possible, DEGRADED 1 when a
+    table differs) or ``timeout``, then the screen of that moment or the JSON document once; at the
+    limit its next: says to wait again. A terminal's stderr shows the live line meanwhile
+    (``live_forms``: ``verifying tables (3 of 7 done), 2m 10s · safe to Ctrl-C``), erased before
+    the screen; nothing else goes to stderr. A target that does not answer is waited for too; a
+    state no wait heals (no clone, the store not made yet) ends it on its own screen, as status
+    without --wait shows it, and so does a verdict whose every reason needs an action first
+    (``needs_action``). Each look sets what a Ctrl-C says (``prompt.replication_on``), which main()
+    prints. It reads only, and judges no application write: the rollback's writes check does."""
+    from .live_line import LiveLine, terminal
 
     began = ticks()
-    said = ["looking"]
+    said = ["reading the status"]
+    seen: list[Optional[StatusReport]] = [None]
 
-    def line() -> str:
-        # Measured in terminal cells (output.cells: '·' takes 2 on an ambiguous-wide terminal): the
-        # verdict's words are cut, never the Ctrl-C hint.
-        tail = f" · {format_duration(max(ticks() - began, 0.0))} of {format_duration(timeout)} · Ctrl-C stops"
-        room = WIDTH - cells(f"  {MARK} ") - cells("waiting for READY: ") - cells(tail)
-        return f"waiting for READY: {fitted(said[0], room)}{tail}"
+    def line() -> list[str]:
+        return live_forms(seen[0], said[0], ticks() - began, now())
 
     report: Optional[StatusReport] = None
     ended = False
-    stuck: tuple[str, ...] = ()
-    with LiveLine(err, enabled=not as_json and terminal(err), color=color, form=line):
+    with LiveLine(err, enabled=not as_json and terminal(err), color=color, form=line) as live:
         while True:
             try:
                 report = _once(cfg, services, config_label=config_label, verbose=verbose, now=now())
             except TargetUnavailable:
-                report, said[0] = None, "the target does not answer"
+                report, seen[0], said[0] = None, None, "waiting for the target to answer"
             except Exception:  # noqa: BLE001 - not a verdict: its own screen, below, says what it is
                 report = None
                 ended = True
                 break
             else:
-                verdict = report.assessment.verdict.value
-                said[0] = f"{verdict} ({headline(report)})"
-                stuck = needs_action(report)
-                if report.exit_code in _WAIT_ENDS or stuck:
+                seen[0] = report
+                prompt.replication_on = bool((report.doc.get("process") or {}).get("alive"))
+                if wait_ended(report):
                     ended = True
                     break
+            live.say(said[0])           # what this look found, at once rather than at the next tick
             left = timeout - (ticks() - began)
             if left <= 0:
                 break
@@ -1908,16 +2287,11 @@ def _wait_ready(cfg: ReplicatorConfig, services: Services, *, config_label: str,
         code = run_status(cfg, services, config_label=config_label, out=out, verbose=verbose, as_json=as_json,
                           color=color, now=now)
     else:
+        if as_json:
+            _record_line_one(report)
         out.write((json.dumps(to_json(report), default=str, indent=2) if as_json
-                   else render(report, verbose=verbose, color=color)) + "\n")
+                   else render(report, verbose=verbose, color=color, waited_out=not ended)) + "\n")
         code = report.exit_code
-    if not ended:
-        verdict = report.assessment.verdict.value if report is not None else UNAVAILABLE
-        err.write(f"not READY after {format_duration(timeout)}: the wait ended ({verdict})\n")
-    elif stuck and report is not None:
-        # No wait heals it: the screen's next: says what to do first (B-UX-8).
-        err.write(f"not READY: the wait ended, {report.assessment.verdict.value} does not heal by waiting "
-                  f"({', '.join(stuck)})\n")
     out.flush()
     return code
 
@@ -1945,5 +2319,6 @@ def _once(cfg: ReplicatorConfig, services: Services, *, config_label: str, verbo
         db.close()
 
 
-__all__ = ["ACTIONS", "LABELS", "STATUS_SCHEMA_VERSION", "StatusReport", "collect", "headline", "render",
-           "render_not_yet", "render_unavailable", "run_status", "to_json"]
+__all__ = ["ACTIONS", "STATUS_SCHEMA_VERSION", "STEPS", "StatusReport", "collect", "headline", "live_forms", "render",
+           "render_not_yet", "render_unavailable", "run_status", "screen_state", "start_deadline", "to_json",
+           "wait_ended"]

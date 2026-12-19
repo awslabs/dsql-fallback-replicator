@@ -74,6 +74,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -94,6 +95,7 @@ from ..mapping.model import Classification, MappingSet
 from ..redact import redact
 from ..meta import init_record, lease, schema, stream_identity
 from ..meta.init_record import INIT_KEY
+from ..meta.schema import MIGRATE_PREFIX
 from ..runnable import Command, check_command, config_set, config_show, config_unset, dfr, run_command
 from ..services import Services
 from ..source.aws import CdcStreamInfo, KinesisStreamInfo, find_cdc_stream
@@ -117,7 +119,7 @@ from ..target.server import (ServerFacts, denied_privilege, describe_missing, es
                              foreign_key_children, meta_tables, missing_privileges, read_account, read_server,
                              tables_with_rows)
 from . import init_checks, live, prompt
-from .output import Check, Checklist, count, listed, listed_lines, prose_lines
+from .output import Check, Checklist, cells, count, listed, listed_lines, prose_lines
 from .output import when as when_text
 from .prompt import GO, Ask, Gate, through
 from .report import Fact, Report, render_json, render_text, verdict_text
@@ -294,6 +296,118 @@ def would_change_section(changes: Sequence[Change], *, verbose: bool = False,
     if lines:
         return WOULD_CHANGE, lines
     return WOULD_CHANGE, ["  init's own records only (--verbose lists them)"] if changes else ["  nothing"]
+
+
+# A preview's rows (the 2026-12-18 redesign, G06): ``  <kind>  <exact name>``, the text at column 19.
+CHANGE_COLUMN = 19
+_CANARY_BOTH = re.compile(r"^create the schema (?P<schema>\S+) and its canary table (?P<table>\S+)$")
+_CANARY_TABLE = re.compile(r"^create the canary table (?P<table>\S+)$")
+_META_CREATE = re.compile(r"^create " + re.escape(META_SCHEMA) + r" \(schema version (?P<version>\d+)\)$")
+_META_MIGRATE = re.compile(re.escape(MIGRATE_PREFIX) + r"(?P<old>\d+) to (?P<new>\d+)\b")
+_GRANT = re.compile(r"^grant (?P<user>\S+) DML on (?P<on>\S+)$")
+_TRIGGER_DROP = re.compile(r"^save and drop \d+ MySQL triggers?\b")
+# init's records, as the ``records`` row names them (``record the stream identity``).
+_RECORD_WORDS = {"record the stream identity": "the stream identity", "record that init passed": "that init passed",
+            "record the target's identity": "the target's identity"}
+
+
+def target_names(target: Any) -> list[str]:
+    """How a preview's line 1 names the target, longest first: ``the clone dfr-handson-fallback``,
+    ``the database reporting-db`` (target.existing), else ``the target <host>``, then its first
+    part, then ``the target`` (G06-start-existing-preview; an RDS endpoint name is long)."""
+    if getattr(target, "clone_of", None) is not None:
+        return [f"the clone {target.host_label}", "the clone"]
+    if getattr(target, "existing", None) is not None:
+        return [f"the database {target.existing}", "the database"]
+    host = str(getattr(target, "host", "") or "")
+    label = host.split(".", 1)[0]
+    return [*([f"the target {host}"] if host else []), *([f"the target {label}"] if label != host else []),
+            "the target"]
+
+
+def target_name(target: Any, template: str = "{}", *, width: int = 76) -> str:
+    """The longest of ``target_names`` with which ``template`` (``would prepare {} for replication
+    (one way):``) fits ``width`` cells; the last one when none does."""
+    names = target_names(target)
+    for name in names:
+        if cells(template.format(name)) <= width:
+            return name
+    return names[-1]
+
+
+def _change_field(change: Any, key: str) -> Any:
+    return change.get(key) if isinstance(change, Mapping) else getattr(change, key, None)
+
+
+def change_rows(changes: Sequence[Any], target: Any, *, verbose: bool = False) -> list[tuple[str, str]]:
+    """init's would-change list as a preview's rows (G06): ``new schema  dfr in DSQL, with the table
+    dfr._dfr_canary``, ``new database  _dfr_meta on the clone`` (``new schema`` on PostgreSQL),
+    ``updated  _dfr_meta to schema 3 (older builds cannot read it)``, one ``dropped trigger`` row
+    per trigger (and one ``saved`` row for several). ``verbose`` (the record, --verbose, dfr check
+    --verbose): the schema version, the update's from-version and the ``records`` row of what init
+    records in _dfr_meta. ``changes``: ``Change`` or its document; the list and its digest are
+    unchanged (--json keeps them)."""
+    noun = target.noun() if hasattr(target, "noun") else "the target"
+    existing = getattr(target, "existing", None) is not None
+    meta_kind = "new schema" if getattr(target, "engine", "") == "aurora-postgresql" else "new database"
+    rows: list[tuple[str, str]] = []
+    records: list[str] = []
+    at: Optional[int] = None                    # where the records row goes: the first record's place
+    for change in changes:
+        what = str(_change_field(change, "what") or "")
+        names = [str(name) for name in _change_field(change, "names") or ()]
+        if found := _CANARY_BOTH.match(what):
+            rows.append(("new schema", f"{found['schema']} in DSQL, with the table {found['table']}"))
+        elif found := _CANARY_TABLE.match(what):
+            rows.append(("new table", f"{found['table']} in DSQL"))
+        elif found := _META_CREATE.match(what):
+            rows.append((meta_kind, f"{META_SCHEMA} on {noun}"
+                         + (f" (schema version {found['version']})" if verbose else "")))
+        elif found := _META_MIGRATE.match(what):
+            moved = f"from schema {found['old']} to {found['new']}" if verbose else f"to schema {found['new']}"
+            rows.append(("updated", f"{META_SCHEMA} {moved} (older builds cannot read it)"))
+        elif found := _GRANT.match(what):
+            rows.append(("granted", f"{found['user']} DML on {found['on']}"))
+        elif _TRIGGER_DROP.match(what):
+            restores = "a rollback or the teardown restores" if existing else "a rollback restores"
+            if len(names) == 1:
+                rows.append(("dropped trigger", f"{names[0]} ({restores} it)"))
+            else:
+                rows += [("dropped trigger", name) for name in names]
+                rows.append(("saved", f"the {count(len(names), 'trigger')}' definitions ({restores} them)"))
+        elif what in _RECORD_WORDS or what.startswith("record that the target is "):
+            if verbose:
+                at = len(rows) if at is None else at
+                records.append(_RECORD_WORDS.get(what) or what.removeprefix("record ").split(" (target.existing)")[0])
+        elif _change_field(change, "verbose"):
+            continue                            # init's own bookkeeping (the catalogs, the excluded tables)
+        elif what.startswith(("record the tables excluded", "clear the record of the tables")):
+            continue
+        else:
+            rows.append(("change", what + (f": {', '.join(names)}" if names else "")))
+    if records:
+        said = records[0] if len(records) == 1 else ", ".join(records[:-1]) + " and " + records[-1]
+        rows.insert(at if at is not None else len(rows), ("records", f"{said}, in {META_SCHEMA}"))
+    return rows
+
+
+def change_row_lines(rows: Sequence[tuple[str, str]], *, width: int = 76) -> list[str]:
+    """``change_rows`` laid out, the text at ``CHANGE_COLUMN``."""
+    from .output import labelled_rows
+
+    return labelled_rows(rows, width=width, column=CHANGE_COLUMN)
+
+
+def one_way_changes(changes: Sequence[Any]) -> bool:
+    """init's list holds a change a start asks before (G06): a schema, _dfr_meta, a trigger or a
+    grant, anything but its records."""
+    for change in changes:
+        what = str(_change_field(change, "what") or "")
+        if _change_field(change, "verbose") or what in _RECORD_WORDS or what.startswith(
+                ("record ", "clear the record of the tables")):
+            continue
+        return True
+    return False
 
 
 # The apply order (S14): each write of the check phase waits in it until the apply phase.
@@ -544,10 +658,19 @@ def _print_report(out: TextIO, report: Report, *, as_json: bool, verbose: bool =
     if as_json:
         out.write(json.dumps(render_json(report), default=str, indent=2) + "\n")
         return
-    if verbose and report.sections[:1] and report.sections[0][0] == WOULD_CHANGE:
+    from .. import activity
+    from .check_cmd import not_yet_labelled
+
+    report = replace(report, checks=not_yet_labelled(report, report.checks))
+    full = report
+    if report.sections[:1] and report.sections[0][0] == WOULD_CHANGE:
         changes = [Change.from_json(c) for c in report.data.get("would_change") or ()]
-        report = replace(report, sections=[would_change_section(changes, verbose=True), *report.sections[1:]])
-    out.write(render_text(report, verbose=verbose, color=color) + "\n")
+        full = replace(report, sections=[would_change_section(changes, verbose=True), *report.sections[1:]])
+    # The screen and, in the record, the full rendering (decision 1 of the 2026-12-18 redesign).
+    activity.said(report.screen_line)
+    screen = render_text(full if verbose else report, verbose=verbose, color=color)
+    kept = None if verbose else render_text(full, verbose=True) + "\n"
+    activity.show(out, screen + "\n", full=kept)
 
 
 def migration_lines(target: str, *, width: int = 76) -> list[str]:
@@ -655,8 +778,11 @@ def _drop_line(cfg: ReplicatorConfig, config_label: str, data: Mapping[str, Any]
 def init_report(cfg: ReplicatorConfig, services: Services, *, config_label: str,
                 options: InitOptions = InitOptions(), progress: Optional[TextIO] = None,
                 phase: Literal["check", "all"] = "all", expect: Optional[str] = None, counts: bool = True,
-                counted: Optional[Mapping[str, Any]] = None) -> Report:
+                counted: Optional[Mapping[str, Any]] = None, seen: Optional[dict[str, Any]] = None) -> Report:
     """Every check, the start judgement at the end, and what to do next, as a report (S14).
+
+    ``seen``: a dict the caller reads after (dfr check): ``kinesis``, the stream's summary init
+    read (its creation and retention give the first start's deadline before init, G06).
 
     ``phase``: ``check`` runs the checks and writes nothing (``dfr check``, init's preview); its
     report has the section ``init would change:`` and ``data["would_change"]`` and ``digest``.
@@ -693,6 +819,8 @@ def init_report(cfg: ReplicatorConfig, services: Services, *, config_label: str,
     _say(progress, "checking AWS…")
     kinesis, cdc = _check_aws(cfg, services, checks, options)
     found.kinesis, found.cdc = kinesis, cdc
+    if seen is not None:
+        seen["kinesis"] = kinesis
     if cdc is not None and cfg.source.cdc_stream_id is None:
         cfg = cfg.with_cdc_stream(cdc.stream_id)            # found by its Kinesis stream; recorded below
     found.cfg = cfg
@@ -705,7 +833,11 @@ def init_report(cfg: ReplicatorConfig, services: Services, *, config_label: str,
         db = services.open_target(cfg, admin=True)
         # The connection only: the clone and its original are the first init's identity item's and
         # the target fact's (re-test Q-45).
-        checks.add("ok", "target", f"connected to {db.description} (writer)")
+        # "connected as <user> (writer) to" and the endpoint (G06-check-before-init-verbose): the
+        # long name last, alone on its line when it does not fit.
+        where, _, user = db.description.rpartition(" as ")
+        checks.add("ok", "target", f"connected as {user} (writer) to {where}" if where
+                   else f"connected to {db.description} (writer)")
         found.target = db.description
     except ReplicatorError as err:
         # A database that exists now, its access not granted yet (batch F, NC-31): as before the
@@ -1040,7 +1172,7 @@ def _changed_report(config_label: str, checks: Checklist, seen: _Seen, found: _F
     return Report(command="init", config=config_label, checks=list(checks.items), facts=_facts(found, seen),
                   sections=[(heading[:-1] + " now:", lines)],
                   verdict="what init would change changed since it was shown; nothing was written",
-                  next_note="look again (it shows the new list, then asks)", next=(dfr(*options.rerun()),),
+                  next_note="see the new list", next=(dfr(*options.rerun()),),
                   subject="init", exit_code=2, data=data)
 
 
@@ -1195,7 +1327,7 @@ def _next_after_pass(seen: _Seen, found: _Found, running: bool) -> tuple[str, tu
                 configured, build=None).digests:
             return ("run is running with the configuration it started with; dfr start restarts it with this one "
                     "(it shows what changes, then asks)", (dfr("start"),))
-        return "run is running; to see how it is doing", (dfr("status"),)
+        return "see how it is doing", (dfr("status"),)
     if seen.started:
         return "start run", (dfr("start"),)
     start_before = plan.start_before if plan is not None else None
@@ -1327,10 +1459,11 @@ def _notices(cfg: ReplicatorConfig, checks: Checklist) -> None:
     if arn:
         checks.add("ok", "notices", f"verdict changes go to {arn.rsplit(':', 1)[-1]} ({cfg.observability.sns_region})")
         return
-    # NS3: the host may publish to the topic only once the preparation ran with it in the file.
-    # status_cmd.NOTICES_NOTE says the same (the 2026-12-07 output review).
+    # NS3: the host may publish to the topic only once the preparation ran with it in the file, so
+    # the note names the preparation after the setting (the 2026-12-07 output review). A note: the
+    # full rendering's only (--verbose and the record).
     checks.add("info", "notices", "no SNS topic: nobody is told when the verdict changes",
-               "to be told, set one, then run the preparation again (runbook, Infrastructure)",
+               "to be told, set one, then run the preparation again",
                commands=(dfr("config", "set", "observability.sns_topic_arn=<sns-topic-arn>"),))
 
 
@@ -1462,7 +1595,8 @@ def _check_dsql(cfg: ReplicatorConfig, services: Services, checks: Checklist,
     except ReplicatorError as err:
         checks.add_error("DSQL", err)
         return None
-    checks.add("ok", "DSQL", f"connected to {dsql.description}")
+    where, _, role = dsql.description.rpartition(" as ")
+    checks.add("ok", "DSQL", f"connected as {role} to {where}" if where else f"connected to {dsql.description}")
     if not cfg.evidence.canary:
         checks.add("warn", "canary", "evidence.canary is off: replication lag (RPO) is not measured")
         return dsql
@@ -1890,8 +2024,13 @@ def _check_mapping(cfg: ReplicatorConfig, services: Services, db: TargetDb, dsql
         # schema with no table the DSQL role can read is not seen either; the canary's own is not
         # named (the review of re-test batch 1, S4 and UX-5).
         theirs = sorted({k.split(".", 1)[0] for k, t in dsql_catalog.tables.items() if t.name != CANARY_TABLE})
-        checks.add("fail", "mapping", f"mapping.include_schemas names {_n(len(missing_schemas), 'schema')} the "
-                   f"replicator does not see in DSQL: {listed(missing_schemas, 10)}",
+        # Its first line is the screen's one-line row (conventions §2: ``✗ mapping: 1 schema of
+        # mapping.include_schemas is not in DSQL: Ecommerce``, 73 cells); why, the record's.
+        many = len(missing_schemas)
+        checks.add("fail", "mapping", f"{_n(many, 'schema')} of mapping.include_schemas {_be(many)} not in DSQL: "
+                   f"{listed(missing_schemas, 10)}\n"
+                   f"the replicator does not see {'it' if many == 1 else 'them'} in DSQL: a misspelt name, or no "
+                   "table the DSQL role can read",
                    "fix mapping.include_schemas, or let the DSQL role read its tables "
                    f"(it sees: {listed(theirs, 10) or 'no table'})")
         return None
@@ -2151,8 +2290,9 @@ def _resync(tables: Sequence[str]) -> Command:
 
 
 def _summary(found: Any) -> str:
-    return (f"{found['ok']} ok · {found['warnings']} with warnings · {found['infeasible']} infeasible · "
-            f"{found['excluded']} excluded" + (f" · {found['unmapped_new']} new" if found["unmapped_new"] else ""))
+    """The mapping item's counts in status's words (``tables_text``: ``7 replicated (6 with
+    warnings) · 29 excluded``; G06-check-before-init-verbose)."""
+    return tables_text(found)
 
 
 def _record_exclusions(db: TargetDb, recorded: tuple[str, ...], kept: list[Any]) -> None:

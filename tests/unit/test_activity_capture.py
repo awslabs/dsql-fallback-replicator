@@ -3,8 +3,9 @@
 
 """What ``main`` does around a handler (S2, S36): the read-only mode on for a read-only command
 (seen from its threads too), off for one that changes something; the activity line for every
-command but ``dfr logs --activity``; the screen kept for the verbose log only for a command that
-changes something, never a shell's, run's own or a read-only one's."""
+command but ``dfr logs --activity``; the screen kept for every command but the views (status,
+logs, shell), run's own, set-password's, a script printed for the admin shell and row values
+(the 2026-12-18 redesign, decision 1)."""
 
 from __future__ import annotations
 
@@ -83,7 +84,7 @@ def test_a_read_only_handler_runs_in_the_mode_and_so_do_its_threads(words: list[
     if words[:1] == ["logs"]:
         assert written == []                                # reading the log never grows it
     else:
-        assert len(written) == 1 and "\n  " not in written[0]   # the line, no screen
+        assert len(written) == 1 and "\n  " not in written[0]   # the line (the handler printed nothing)
 
 
 @pytest.mark.parametrize(("words", "handler"), [
@@ -114,15 +115,29 @@ def test_logs_activity_writes_no_line(monkeypatch: pytest.MonkeyPatch, written: 
     assert len(written) == 1
 
 
-def test_only_a_command_that_changes_something_keeps_its_screen(monkeypatch: pytest.MonkeyPatch,
-                                                                written: list[str]) -> None:
+def test_every_command_but_the_views_keeps_its_screen(monkeypatch: pytest.MonkeyPatch,
+                                                      written: list[str]) -> None:
     seen: list[Any] = []
-    for name in ("cmd_status", "cmd_verify", "cmd_init", "cmd_shell", "cmd_run"):
+    for name in ("cmd_status", "cmd_verify", "cmd_init", "cmd_shell", "cmd_run", "cmd_check", "cmd_config",
+                 "cmd_next", "cmd_dlq_list", "cmd_setup", "cmd_logs"):
         _handler(monkeypatch, name, seen, prints=f"screen of {name}")
-    for words in (["status"], ["verify", "--tables", "a.t", "--pk", "1", "--show-values"], ["run", "--check"],
-                  ["run", "--dry-run"]):
+    # The views, row values (verify's document with them, admin dlq --raw's, run --dry-run's
+    # records), a script for the admin shell (stdout no terminal here).
+    for words in (["status"], ["status", "--wait"], ["logs", "--activity"], ["shell", "target"],
+                  ["verify", "--tables", "a.t", "--pk", "1", "--show-values", "--json"],
+                  ["admin", "dlq", "--json", "--raw"], ["setup", "clone"], ["run", "--dry-run"]):
         assert main([CONFIG, *words]) == 0
-    assert all("screen of" not in line for line in written), written        # read-only: never
+    assert all("screen of" not in line for line in written), written
+    # The read-only ones too since the 2026-12-18 redesign: dfr alone, check, config, a verify of
+    # one row (with --show-values, its screen: the values are the terminal's only, as verify shows
+    # them, test_a_row_s_values_are_the_terminal_s_only), the dead letters' list.
+    for words, name in (([], "cmd_next"), (["check"], "cmd_check"), (["config"], "cmd_config"),
+                        (["verify", "--tables", "a.t", "--pk", "1"], "cmd_verify"),
+                        (["verify", "--tables", "a.t", "--pk", "1", "--show-values"], "cmd_verify"),
+                        (["admin", "dlq"], "cmd_dlq_list")):
+        written.clear()
+        assert main([CONFIG, *words]) == 0
+        assert len(written) == 1 and f"    | screen of {name}" in written[0], (words, written)
     written.clear()
     assert main([CONFIG, "init"]) == 0
     assert len(written) == 1 and "screen of cmd_init" in written[0]
@@ -130,9 +145,29 @@ def test_only_a_command_that_changes_something_keeps_its_screen(monkeypatch: pyt
     for words in (["shell", "target", "--write"], ["run"]):
         assert main([CONFIG, *words]) == 0
     assert all("screen of" not in line for line in written), written        # a shell's, run's own: never
-    written.clear()
-    assert main([CONFIG, "run", "--reset-crash-limit"]) == 0
-    assert "screen of cmd_run" in written[0]
+    # run --reset-crash-limit and run --check are a person's commands, not the service: kept.
+    for words in (["run", "--reset-crash-limit"], ["run", "--check"]):
+        written.clear()
+        assert main([CONFIG, *words]) == 0
+        assert "screen of cmd_run" in written[0], words
+
+
+def test_a_row_s_values_are_the_terminal_s_only(monkeypatch: pytest.MonkeyPatch, written: list[str],
+                                               capsys: pytest.CaptureFixture[str]) -> None:
+    """verify --pk --show-values keeps its screen in the record (decision 1), never the row's
+    values: the terminal gets them, and the record what ``activity.show`` gives in their place."""
+    import sys
+
+    def handler(args: argparse.Namespace) -> int:
+        activity.show(sys.stdout, "done: app.t key 1 matches\n    total  DSQL→target 12  target 12\n",
+                      full="done: app.t key 1 matches\n")
+        return 0
+
+    monkeypatch.setattr(commands, "cmd_verify", handler)
+    assert main([CONFIG, "verify", "--tables", "a.t", "--pk", "1", "--show-values"]) == 0
+    assert "DSQL→target 12" in capsys.readouterr().out
+    [record] = written
+    assert "    | done: app.t key 1 matches" in record and "DSQL→target" not in record, record
 
 
 def test_the_build_is_read_before_the_mode(monkeypatch: pytest.MonkeyPatch, written: list[str]) -> None:

@@ -12,6 +12,7 @@ import yaml
 from pydantic import BaseModel
 
 from dsql_fallback_replicator.config import ReplicatorConfig, load_config
+from dsql_fallback_replicator.config.layers import SEE_EACH_PROBLEM
 from dsql_fallback_replicator.config.model import (
     BaselineConfig,
     ConcurrencyConfig,
@@ -109,7 +110,7 @@ def test_each_missing_required_input_is_named(
     assert f"{section}.{key}: required value is missing" in (err.why or "")
     # E9: dfr config shows each problem with its line and the edit; the program with this file.
     assert err.commands == (program_command(str(tmp_path / "dfr.yaml"), "config"),)
-    assert err.action == "see each problem with its line and the edit that fixes it"
+    assert err.action == SEE_EACH_PROBLEM == "see each problem with its line and the edit that fixes it"
 
 
 def test_all_problems_are_reported_at_once(minimal: dict[str, Any], tmp_path: Path) -> None:
@@ -297,24 +298,52 @@ def test_an_override_error_names_the_override_not_the_file(minimal: dict[str, An
     with pytest.raises(ConfigError) as caught:
         load_config(path, environ={"DFR__CONCURENCY__WORKERS": "2"})
     assert caught.value.what == f"the configuration ({path} plus overrides) is invalid: 1 problem"
-    assert caught.value.why == "concurency: unknown key; did you mean concurrency? (set by environment variable " \
-                               "DFR__CONCURENCY__WORKERS)"
-    assert "fix it there, not in the file" in (caught.value.action or "")
+    # The advice that reads the problem lines follows them in the why (--verbose's and the
+    # record's); the default screen's one next: is dfr config, the same for every problem.
+    assert caught.value.why == ("concurency: unknown key; did you mean concurrency? (set by environment variable "
+                                "DFR__CONCURENCY__WORKERS)\n"
+                                'where a line says "set by", fix it there, not in the file')
+    assert caught.value.action == SEE_EACH_PROBLEM
     with pytest.raises(ConfigError) as caught:
         load_config(path, environ={"DFR__CONCURRENCY__WORKERS": "2"}, overrides=["concurrency.workers=hunter2"])
-    why = caught.value.why or ""
-    assert why.startswith("concurrency.workers: ") and why.endswith(" (set by --set concurrency.workers)")
-    assert "hunter2" not in why    # names and paths only, never a value
+    why = (caught.value.why or "").splitlines()
+    assert why[0].startswith("concurrency.workers: ") and why[0].endswith(" (set by --set concurrency.workers)")
+    assert why[1:] == ['where a line says "set by", fix it there, not in the file']
+    assert "hunter2" not in "\n".join(why)    # names and paths only, never a value
+
+
+def test_the_default_screen_of_an_override_s_problem_needs_no_problem_line(minimal: dict[str, Any],
+                                                                            tmp_path: Path) -> None:
+    """The 2026-12-18 skeleton: the problem lines are --verbose's (and the record's), so the default
+    screen's next: never points at one ("where a line says set by"): line 1 counts them and dfr
+    config shows each with its line and the edit. --verbose keeps the lines and the advice."""
+    from dsql_fallback_replicator.cli.output import format_error
+
+    path = write(tmp_path, minimal)
+    with pytest.raises(ConfigError) as caught:
+        load_config(path, environ={"DFR__CONCURENCY__WORKERS": "2"})
+    screen = format_error(caught.value)
+    assert "set by" not in screen and "includes" not in screen and "a line" not in screen, screen
+    lines = screen.splitlines()
+    head = " ".join(screen.split("\n\n", 1)[0].split())          # line 1, wrapped at a long path
+    assert head == f"error: the configuration ({path} plus overrides) is invalid: 1 problem", screen
+    assert f"next: [host] {SEE_EACH_PROBLEM}:" in lines, screen
+    assert [c.text for c in caught.value.commands] == [program_command(str(path), "config").text]
+    full = " ".join(format_error(caught.value, verbose=True).split())
+    assert "(set by environment variable DFR__CONCURENCY__WORKERS)" in full
+    assert 'where a line says "set by", fix it there, not in the file' in full
 
 
 def test_a_section_check_names_the_overrides_inside_it(minimal: dict[str, Any], tmp_path: Path) -> None:
     with pytest.raises(ConfigError) as caught:
         load_config(write(tmp_path, minimal), environ={"DFR__CONCURRENCY__WORKERS": "64"},
                     overrides=["concurrency.batch_bytes=100000000"])
-    why = caught.value.why or ""
-    assert why.startswith("concurrency: workers × batch_bytes exceeds half of memory_limit_bytes")
-    assert why.endswith("(includes values from environment variable DFR__CONCURRENCY__WORKERS and "
-                        "--set concurrency.batch_bytes)")
+    why = (caught.value.why or "").splitlines()
+    assert why[0].startswith("concurrency: workers × batch_bytes exceeds half of memory_limit_bytes")
+    assert why[0].endswith("(includes values from environment variable DFR__CONCURRENCY__WORKERS and "
+                           "--set concurrency.batch_bytes)")
+    assert why[1:] == ['a line that says "includes" checks the file and those overrides together: look at both']
+    assert caught.value.action == SEE_EACH_PROBLEM
 
 
 def test_an_override_only_inside_a_failing_section_is_not_blamed(minimal: dict[str, Any], tmp_path: Path) -> None:
@@ -323,11 +352,11 @@ def test_an_override_only_inside_a_failing_section_is_not_blamed(minimal: dict[s
     minimal["concurrency"] = {"workers": 64, "batch_bytes": 100_000_000}
     with pytest.raises(ConfigError) as caught:
         load_config(write(tmp_path, minimal), environ={"DFR__CONCURRENCY__WATCHDOG_SECONDS": "600"})
-    assert (caught.value.why or "").endswith(
-        "(includes a value from environment variable DFR__CONCURRENCY__WATCHDOG_SECONDS)")
-    action = caught.value.action or ""
-    assert "fix it there" not in action
-    assert 'a line that says "includes" checks the file and those overrides together: look at both; ' in action
+    why = (caught.value.why or "").splitlines()
+    assert why[0].endswith("(includes a value from environment variable DFR__CONCURRENCY__WATCHDOG_SECONDS)")
+    assert not any("fix it there" in line for line in why)
+    assert why[1:] == ['a line that says "includes" checks the file and those overrides together: look at both']
+    assert caught.value.action == SEE_EACH_PROBLEM
 
 
 def test_a_file_error_next_to_an_override_does_not_blame_the_override(minimal: dict[str, Any],
@@ -338,14 +367,14 @@ def test_a_file_error_next_to_an_override_does_not_blame_the_override(minimal: d
     with pytest.raises(ConfigError) as caught:
         load_config(tmp_path / "dfr.yaml", environ={"DFR__CONCURRENCY__WORKERS": "2"})
     assert caught.value.why == "policy.lossey: unknown key; did you mean policy.lossy?"
-    assert "fix it there" not in (caught.value.action or "")
+    assert caught.value.action == SEE_EACH_PROBLEM
 
 
 def test_a_value_where_a_section_belongs_is_named_in_plain_words(minimal: dict[str, Any], tmp_path: Path) -> None:
     with pytest.raises(ConfigError) as caught:
         load_config(write(tmp_path, minimal), environ={}, overrides=["target.credentials=foo"])
-    assert caught.value.why == "target.credentials: must be a section (a mapping of keys), not a single value " \
-                               "(set by --set target.credentials)"
+    assert (caught.value.why or "").splitlines()[0] == ("target.credentials: must be a section (a mapping of keys), "
+                                                        "not a single value (set by --set target.credentials)")
     minimal["policy"] = ["fail"]
     assert config_error(minimal, tmp_path).why == "policy: must be a section (a mapping of keys), not a list"
 
@@ -460,13 +489,13 @@ def test_a_missing_configuration_says_how_to_write_and_install_it(tmp_path: Path
         load_config(missing, environ={})
     action = caught.value.action or ""
     assert problems_in(action) == [], action
-    assert action == "check the path, or write it from a few questions (it shows the file, then asks)"
+    assert action == "check the path, or write it from a few questions"
     assert [c.text for c in caught.value.commands] == [
         f'/opt/dsql-fallback-replicator/bin/dsql-fallback-replicator "{missing}" configure']
     assert problems(caught.value.commands) == []
     hint = write_hint(missing)
     assert problems_in(hint) == [] or "config" not in parser_commands(), hint
-    assert hint.startswith("To write it from a few questions (it shows the file, then asks): "
+    assert hint.startswith("To write it from a few questions: "
                            "/opt/dsql-fallback-replicator/bin/dsql-fallback-replicator ")
     assert hint.endswith("Every setting, explained: dfr configure --example.")
 

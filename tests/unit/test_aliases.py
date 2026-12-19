@@ -182,7 +182,7 @@ def test_rollback_drill_is_a_usage_error_naming_the_dry_run(words: list[str], mo
     assert captured.out == "" and ran == []
     assert captured.err == ("error: rollback --drill is gone: the rehearsal is dfr rollback --dry-run\n"
                             "\n"
-                            "  next: run it so (it asks nothing):\n"
+                            "next: [host] run it so (it asks nothing):\n"
                             "    dfr rollback --dry-run\n")
     assert max(len(line) for line in captured.err.splitlines()) <= 76
 
@@ -207,7 +207,7 @@ def test_an_unknown_command_close_to_an_old_name_is_offered_its_new_form(
     with pytest.raises(SystemExit) as caught:
         main([CONFIG, typed])
     assert caught.value.code == ExitCode.CONFIG_ERROR
-    assert capsys.readouterr().err == f"error: unknown command {typed}\n\n  next: {note}:\n    {offered}\n"
+    assert capsys.readouterr().err == f"error: unknown command {typed}\n\nnext: [host] {note}:\n    {offered}\n"
 
 
 def test_a_rewritten_command_records_the_words_typed(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:

@@ -648,7 +648,9 @@ def test_admin_verify_does_not_recheck(monkeypatch: pytest.MonkeyPatch) -> None:
                           as_json=True)
     [(kind, detail, at)] = recorded
     assert kind == "mismatch" and detail["missing"] > 50
-    assert list(detail) == ["missing", "different", "extra", "columns", "samples", "ranges"]
+    # differences_on_written_rows: so that status says what verify said of it (G08).
+    assert list(detail) == ["missing", "different", "extra", "columns", "samples", "ranges",
+                            "differences_on_written_rows"]
     assert at - start < 60                                                # no re-check delay
     [result] = json.loads(out.getvalue())["tables"]
     assert list(result) == [*AS_JSON_KEYS, "seconds"]                     # the time the table took, added

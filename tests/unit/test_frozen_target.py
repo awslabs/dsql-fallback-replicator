@@ -11,6 +11,7 @@ init on a frozen target is tested in ``test_init_frozen.py``.
 from __future__ import annotations
 
 import io
+import json
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -148,8 +149,10 @@ def test_no_next_step_on_a_frozen_target_sends_the_operator_to_replicate(monkeyp
         for verbose in (False, True):
             code, text = cutback(monkeypatch, scenario(), mode, force=force, verbose=verbose)
             assert _REPLICATING.findall(text) == [], text
-            # Done: the application's database now, and run off at boot.
-            assert "    dfr stop --disable\n" in text or mode == "dry-run"
+            # Done: the application's database now, and its endpoint (G10-06); run off at boot is
+            # bare dfr's step (frozen_enabled), not the done screen's.
+            assert "next: once it is ready, point the application at this writer endpoint:\n" in text \
+                or mode == "dry-run"
 
 
 def test_a_dead_letter_replay_on_a_frozen_target_is_refused_as_frozen(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -198,9 +201,9 @@ def test_dead_letters_listed_on_a_frozen_target_are_not_sent_to_replay(monkeypat
     last = out.getvalue().splitlines()[-2:]
     if frozen:
         assert _REPLICATING.findall(out.getvalue()) == [], out.getvalue()
-        assert last == ["next: review them by hand; each record is in:", "    dfr admin dlq --json --raw"]
+        assert last == ["next: [host] review them by hand; each record is in:", "    dfr admin dlq --json --raw"]
     else:
-        assert last == ["next: fix the cause, then replay them:", "    dfr admin dlq replay --id 1"]
+        assert last == ["next: [host] fix the cause, then replay them:", "    dfr admin dlq replay --id 1"]
 
 
 @pytest.mark.parametrize("frozen", [True, False])
@@ -229,15 +232,16 @@ def test_a_mapping_refresh_on_a_frozen_target_does_not_suggest_a_snapshot(monkey
     out = io.StringIO()
     assert admin_mapping.run_refresh(config(), services, out=out) == 0  # type: ignore[arg-type]
     text = out.getvalue()
-    assert ("dfr admin resync" in text) is not frozen, text
+    # One next: unfrozen, the first table's first step (the 2026-12-18 skeleton); frozen, none.
+    assert ("\nnext: [host] " in text) is not frozen and ("dfr admin resync" not in text or not frozen), text
     # Asked of run only while it may replicate: a frozen target takes no new mapping (D42).
     asked = [s for s in target.sql if "status_cache" in s and s.startswith("INSERT")]
     assert bool(asked) is not frozen
     if frozen:
         assert _REPLICATING.findall(text) == [], text
-        # Nothing to run: a closing sentence, no next: (V2-10 a).
-        assert "\n\nnothing to start while replication is frozen by rollback\n(runbook, Returning to" in text
-        assert "next:" not in text
+        # Nothing to run: a closing sentence, no next: (V2-10 a), no guide citation (2026-12-18).
+        assert text.endswith("\n\nnothing to start while replication is frozen by rollback\n"), text
+        assert "next:" not in text and "(runbook" not in text
 
 
 # --------------------------------------------------------------------------- rollback on a frozen target
@@ -250,19 +254,22 @@ def test_a_finished_rollback_shows_who_and_why_and_a_second_apply_adds_no_row(mo
     assert code == 0
     from dsql_fallback_replicator.cli import output
     when = output.when(FROZEN_AT, FROZEN_AT + timedelta(minutes=5), ago=False)     # rollback's clock
-    assert " ".join(text.split("\nnext:", 1)[0].split()) == (f"rollback completed at {when} by ssm-user (reason: "
-                                                            "DSQL incident INC-1); replication is frozen")
-    assert "next: nothing to do now; to replicate into it again, see\n(runbook, Returning to DSQL after a " \
-           "rollback)" in text
+    assert text.splitlines()[0] == f"nothing to do: the rollback finished at {when} by ssm-user"
+    # Why, in the full rendering (the log); the way back to DSQL in --json's note (no citation on
+    # the default screen).
+    _, verbose = cutback(monkeypatch, completed(), verbose=True)
+    assert "  reason  DSQL incident INC-1" in verbose.splitlines()
+    _, raw = cutback(monkeypatch, completed(), as_json=True)
+    assert "(runbook, Returning to DSQL after a rollback)" in json.loads(raw)["next"]["note"]
     s = completed()
     code, text = cutback(monkeypatch, s, "apply")
     assert (code, len(s.applies), s.freezes) == (0, 1, 0)
-    assert text.startswith("rollback already complete at ")
+    assert text.startswith("nothing to do: the rollback already finished at ")
     s = Scenario(frozen=True, saved=[trigger("orders_bi")])                   # its apply did not finish
     code, text = cutback(monkeypatch, s, "apply")
     assert code == 0 and len(s.applies) == 2 and s.applies[-1][1] is not None
-    assert text.startswith("rollback complete: the target is the application's database now\n")
-    _, preview = cutback(monkeypatch, Scenario(frozen=True, saved=[trigger("orders_bi")]))
+    assert text.startswith("done: db is the application's database now\n")
+    _, preview = cutback(monkeypatch, Scenario(frozen=True, saved=[trigger("orders_bi")]), verbose=True)
     assert "left to do:\n  · restore trigger app.orders_bi on app.orders" in preview
     assert "  1. freeze replication" not in preview
 
@@ -309,10 +316,16 @@ def test_meta_drop_on_a_frozen_target_says_what_goes_and_needs_drop_freeze(monke
         assert "unfreeze" not in refused.action
     assert not [s for s in target.sql if s.startswith(("DROP", "UPDATE"))]
 
+    from dsql_fallback_replicator import activity
+
+    activity.kept_text()                                    # what the refusals kept
     refused, text = drop(target, monkeypatch, tmp_path, drop_freeze=True)
     assert refused is None and target.sql[-1] == "DROP DATABASE `_dfr_meta`"
-    assert text == (admin_meta.DROP_FROZEN_WARNING + "\nthe DSQL canary: nothing left to drop\n"
-                    "_dfr_meta dropped (with the freeze record)\n")
+    # Line 1 what it did (the 2026-12-18 skeleton); the canary's nothing-to-drop is the record's.
+    assert text == admin_meta.DROP_FROZEN_WARNING + "\ndone: _dfr_meta dropped (with the freeze record)\n"
+    kept = activity.kept_text()
+    assert kept.startswith("done: _dfr_meta dropped (with the freeze record)\n")
+    assert kept.endswith("\n_dfr_meta dropped (with the freeze record)\n") and "DSQL canary" in kept
 
 
 def test_meta_drop_on_a_frozen_target_names_every_flag_it_needs(monkeypatch: pytest.MonkeyPatch,
@@ -334,14 +347,15 @@ def test_meta_drop_on_a_frozen_target_names_every_flag_it_needs(monkeypatch: pyt
     assert [c.text for c in refused.commands] == ["dfr admin state drop --yes --drop-freeze --force"]
     refused, text = drop(target, monkeypatch, tmp_path, saved=saved, drop_freeze=True, force=True)
     assert refused is None
-    assert text.endswith("_dfr_meta dropped (with 1 unrestored trigger definition and the freeze record)\n")
+    # Line 1 never wraps: past 76 cells it is the short form; what went with it is the record's.
+    assert text.endswith("\ndone: _dfr_meta dropped\n")
 
 
 def test_meta_drop_on_an_unfrozen_target_is_unchanged(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     target = Target(states=[lease()])
     refused, text = drop(target, monkeypatch, tmp_path)
     assert refused is None and target.sql[-1] == "DROP DATABASE `_dfr_meta`"
-    assert text == "the DSQL canary: nothing left to drop\n_dfr_meta dropped\n"
+    assert text == "done: _dfr_meta dropped\n"
 
 
 # --------------------------------------------------------------------------- admin checkpoint reset
@@ -375,10 +389,11 @@ def test_checkpoint_reset_on_a_frozen_target_does_not_say_start_run(monkeypatch:
     text = out.getvalue()
     if frozen:
         assert _REPLICATING.findall(text) == [] and "snapshot" not in text and "resync" not in text, text
-        assert text.splitlines()[-3:] == ["", "nothing to start while replication is frozen by rollback",
-                                          "(runbook, Returning to DSQL after a rollback)"]
+        # A closing sentence, no guide citation (the 2026-12-18 skeleton).
+        assert text.splitlines() == ["done: 1 shard reset; it starts at the oldest record Kinesis holds", "",
+                                     "nothing to start while replication is frozen by rollback"]
         assert "next:" not in text
     else:
-        assert text.splitlines()[-2:] == ["next: start run:", "    dfr start"]
+        assert text.splitlines()[-2:] == ["next: [host] start run:", "    dfr start"]
     # The reset is noted, with whether replication had started (init and the start judgement read it).
     assert any(s.startswith("INSERT INTO `_dfr_meta`.`status_cache`") for s in target.sql)

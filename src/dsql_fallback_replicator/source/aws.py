@@ -58,18 +58,21 @@ KINESIS_TRANSIENT_CODES = frozenset({"InternalFailure", "InternalServerError", "
                                      "ServiceUnavailableException", "KMSInternalException"})
 
 # Neutral: aws_error serves init and admin commands too. run adds that systemd restarts it and
-# that the exit is not counted (errors.RUN_RESTARTS). Lowercase fragments (STYLE rule 2).
-OUTAGE_ACTION = "check this host's network path to AWS (a VPC endpoint or NAT) and its instance role, then run it again"
+# that the exit is not counted (errors.RUN_RESTARTS). Lowercase fragments (STYLE rule 2). The
+# note is next:'s label, on one line with "next: [host] " (the 2026-12-18 skeleton); what to look
+# at on that path is the why's last line (--verbose and the record).
+OUTAGE_ACTION = "check this host's network path to AWS, then run it again"
+OUTAGE_WHY = "the path is a VPC endpoint or a NAT; check this host's instance role too"
 THROTTLED_ACTION = "wait a minute and run it again: AWS is limiting the calls"
 # An HTTP 5xx or a server-side code: AWS's side, not the network's or the host's (E8).
 SERVER_ACTION = "this is on AWS's side: wait a minute and run it again"
 _SERVER_CODES = frozenset({"InternalServiceError", "InternalFailure", "InternalServerError", "ServiceUnavailable",
                            "ServiceUnavailableException", "KMSInternalException"})
 # No credentials on EC2 means the instance metadata service was out of reach, an outage; off EC2
-# none are configured.
-NO_CREDENTIALS_ACTION = ("on EC2, check that the instance role is attached and that this host reaches its "
-                         "instance metadata service, then run it again; off EC2, configure AWS credentials in "
-                         "this shell")
+# none are configured. next:'s label on one line; where they come from is the why's last line.
+NO_CREDENTIALS_ACTION = "check this host's AWS credentials, then run it again"
+NO_CREDENTIALS_WHY = ("on EC2, check that the instance role is attached and that this host reaches its instance "
+                      "metadata service; off EC2, configure AWS credentials in this shell")
 
 DENIED = "aws_denied"              # ReplicatorError.code of an AccessDenied
 KINESIS_DENIED = "kinesis_denied"  # its runbook code on the Kinesis stream (ReplicatorError.runbook_code)
@@ -84,7 +87,8 @@ CREDENTIALS_REFUSED = "AWS refused this host's credentials (expired or not valid
 _RENEW = "off EC2, renew this shell's credentials (aws sso login, or a new CloudShell tab)"
 _CREDENTIALS_ACTION = f"on EC2 the instance role's credentials renew themselves: run it again; {_RENEW}"
 _CLOCK_ACTION = f"check this host's clock (AWS refuses a request signed 5 minutes off), then run it again; {_RENEW}"
-_PREPARATION_GRANTS = "run the preparation again: it writes this host's policy (it shows what it creates, then asks)"
+# One line under next: (the 2026-12-18 skeleton): no "(it shows what it creates, then asks)".
+_PREPARATION_GRANTS = "run the preparation again: it writes this host's policy"
 
 
 @dataclass(frozen=True)
@@ -212,7 +216,7 @@ def find_cdc_stream(aws: AwsResources, cluster_id: str, kinesis_arn: str) -> Cdc
     raise ReplicatorError(
         f"no CDC stream of cluster {cluster_id} delivers to {kinesis}",
         why=("the cluster's CDC streams deliver to " + ", ".join(others)) if others else "the cluster has no CDC stream",
-        action="run the stream script: it creates one (it shows what it creates, then asks)",
+        action="run the stream script: it creates one",
         commands=(run_command("stream"),))
 
 
@@ -416,20 +420,28 @@ def aws_error(exc: Exception, subject: str, *, kinesis: bool = False, arn: Optio
         if throttled_aws_error(exc, kinesis=kinesis):
             error.action = THROTTLED_ACTION
         elif isinstance(exc, NoCredentialsError):
-            error.action = NO_CREDENTIALS_ACTION
+            error.action = NO_CREDENTIALS_ACTION        # its why says where they come from (_translate)
         elif server_error(exc):
             error.action = SERVER_ACTION
         else:
             error.action = OUTAGE_ACTION
+            error.why = _also(error.why, OUTAGE_WHY)
         error.commands = ()
     return error
+
+
+def _also(why: Optional[str], line: str) -> str:
+    """``why`` with ``line`` as its last line: what the one-line next: leaves out (the full
+    rendering's, --verbose and the record)."""
+    return f"{why}\n{line}" if why else line
 
 
 def _translate(exc: Exception, subject: str, *, arn: Optional[str] = None, context: Optional[str] = None,
                missing: Optional[tuple[str, tuple[Command, ...]]] = None) -> ReplicatorError:
     whole = str(exc) or type(exc).__name__
     if isinstance(exc, NoCredentialsError):
-        return ReplicatorError("this host has no AWS credentials", why=whole, action=NO_CREDENTIALS_ACTION)
+        return ReplicatorError("this host has no AWS credentials", why=_also(whole, NO_CREDENTIALS_WHY),
+                               action=NO_CREDENTIALS_ACTION)
     if isinstance(exc, NoRegionError):
         return ReplicatorError("no AWS Region is set", why=whole,
                                action="set source.region, or check the ARNs it comes from: which file sets it",
@@ -465,8 +477,7 @@ def _translate(exc: Exception, subject: str, *, arn: Optional[str] = None, conte
         # Not aws_denied: run's start still counts it (another Kinesis error). The preparation
         # grants kms:Decrypt on the stream's customer managed key.
         return ReplicatorError(f"this host may not decrypt {subject}", why=said,
-                               action="run the preparation again: it grants kms:Decrypt on the stream's key (it "
-                                      "shows what it creates, then asks)",
+                               action="run the preparation again: it grants kms:Decrypt",
                                commands=(run_command("prepare"),), detail=detail)
     refused = credentials_refused(exc)
     if refused is not None:

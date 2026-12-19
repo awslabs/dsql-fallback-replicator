@@ -27,7 +27,7 @@ from dsql_fallback_replicator.cli.output import cells, copy_marker
 from dsql_fallback_replicator.errors import ConfigError
 
 from .test_cutback_output import (FakeDb, Scenario, at, completed, config, cutback, dsql_down, flat, install,
-                                  problems, services, FROZEN_AT)
+                                  logged, problems, services, FROZEN_AT)
 
 
 class Tty(io.StringIO):
@@ -102,21 +102,64 @@ def test_a_long_live_line_is_cut_to_the_screen_and_a_short_step_says_no_time() -
 def test_the_rollback_checks_say_each_phase_on_a_terminal_and_the_screen_is_unchanged(
         monkeypatch: pytest.MonkeyPatch) -> None:
     """Minutes of silence in an incident looked like a hung terminal: each phase on stderr's live
-    line, erased before the screen, which is the one a pipe gets."""
+    line, erased before the screen, which is the one a pipe gets (G10-04). The phases before the
+    word only read: they say they are safe to Ctrl-C; the two after it never do."""
     err = Tty()
     code, text = run(monkeypatch, Scenario(), err=err)
     _, piped = cutback(monkeypatch, Scenario())
     assert code == 0 and text == piped
     painted = err.getvalue()
-    for phase in ("reading the replication state", "checking replication", "planning the sequences and triggers",
-                  "making the trust report"):
-        assert f"{CLEAR}  {MARK} {phase}, " in painted, phase
-    assert painted.endswith(CLEAR) and "foreign keys" not in painted        # none to scan here
+    for phase in ("checking replication", "reading the sequences and triggers"):
+        assert f"{CLEAR}  {MARK} {phase}, 0s · safe to Ctrl-C" in painted, phase
+    for gone in ("reading the replication state", "planning", "trust report", "foreign keys"):  # none to scan
+        assert gone not in painted, gone
+    assert painted.endswith(CLEAR)
     err = Tty()
     run(monkeypatch, Scenario(), "apply", err=err)
-    for phase in ("checking replication again, right before the freeze",
-                  "freezing replication, then the sequences and the triggers"):
-        assert f"{CLEAR}  {MARK} {phase}, " in err.getvalue(), phase
+    after = err.getvalue().split("reading the sequences and triggers, 0s · safe to Ctrl-C", 1)[1]
+    for phase in ("checking replication once more, before the freeze",
+                  "freezing replication, then the sequences and triggers"):
+        assert f"{CLEAR}  {MARK} {phase}, 0s{CLEAR}" in after, phase
+    assert "safe to Ctrl-C" not in after
+
+
+def test_rollback_verify_s_live_line_gives_the_compare_s_time_and_its_estimate(monkeypatch: pytest.MonkeyPatch) -> None:
+    """G10-04 (F10): ``comparing every table with DSQL, 2m 10s of about 6m · safe to Ctrl-C`` when
+    the target's statistics give an estimate, within 76 cells; the time is the compare's; past
+    the estimate, the time alone. Without a terminal the statistics are not read."""
+    from dsql_fallback_replicator.cli import verify_cmd
+    from dsql_fallback_replicator.mapping.model import Classification
+
+    from .test_cutback_output import mapping
+
+    monkeypatch.setattr(verify_cmd, "estimate", lambda db, tables, **kw: (2_100_000, 372.0))
+
+    def compared(cfg: Any, services: Any, *, tables: Any, out: Any, **kwargs: Any) -> int:
+        out.write(json.dumps({"tables": [{"table": k, "ok": True} for k in sorted(Scenario().entries)]}))
+        return 0
+
+    monkeypatch.setattr(verify_cmd, "run_verify", compared)
+    err = Tty()
+    code, _ = run(monkeypatch, Scenario(), err=err, verify=True)
+    assert code == 0
+    painted = err.getvalue()
+    assert f"{CLEAR}  {MARK} comparing every table with DSQL, 0s of about 6m · safe to Ctrl-C" in painted
+    # The phase after it says itself again, without the compare's estimate.
+    after = painted.split("of about 6m · safe to Ctrl-C", 1)[1]
+    assert f"{CLEAR}  {MARK} reading the sequences and triggers, " in after and "of about" not in after
+    now = [0.0]
+    live = LiveLine(Tty(), ticks=lambda: now[0], enabled=True)
+    mappings = SimpleNamespace(tables={"app.orders": mapping("app.orders", Classification.OK)})
+    cutback_cmd._comparing(config(), FakeDb(True), mappings, live)
+    now[0] = 130.0
+    assert live.text() == "  ◌ comparing every table with DSQL, 2m 10s of about 6m · safe to Ctrl-C"
+    assert cells(live.text()) <= 76
+    now[0] = 400.0
+    assert live.text() == "  ◌ comparing every table with DSQL, 6m 40s · safe to Ctrl-C"
+    monkeypatch.setattr(verify_cmd, "estimate", lambda db, tables, **kw: pytest.fail("read without a terminal"))
+    quiet = LiveLine(io.StringIO(), enabled=False)
+    cutback_cmd._comparing(config(), FakeDb(True), mappings, quiet)
+    assert quiet.form is None and quiet.what == "comparing every table with DSQL"
 
 
 def test_json_and_a_pipe_get_no_live_line(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -147,17 +190,18 @@ def test_a_refusal_offers_to_check_again_first_then_to_accept_on_purpose(monkeyp
     refusal is a script's (no terminal, --json, --yes: --apply asked nothing): its forced line
     carries --yes and is confirmed, so it rolls back without asking wherever it runs, as the
     --json document's ``confirmed: true`` always said (A-S1 of batch A's review). In a terminal's
-    flow it is a person's line, which asks: test_rollback_terminal."""
+    flow it is a person's line, which asks: test_rollback_terminal. On the screen (G10): the ✗
+    rows and one next:, the first row's step; the forced line is in the full rendering (the log)."""
     code, text = cutback(monkeypatch, problems(), "apply", reason="DSQL incident INC-1")
     assert code == 1
-    assert text.startswith("rollback refused: 16 checks fail; nothing changed\n")
-    assert text.endswith("next: fix the items above, then check again:\n"
-                         "    dfr rollback --dry-run\n"
-                         "\n"                         # after a command, before another section (V2-04)
-                         "Or, accept all 16 on purpose, confirmed:\n"
-                         '    dfr rollback --apply --yes --force --reason "DSQL incident INC-1"\n'
-                         "\n"
-                         "More: dfr rollback --verbose (3 checks passed)\n")
+    assert text.startswith("refused: 15 checks fail, and --force was not given\n"
+                           "  ✗ 1 table is not verified yet (verification is running)\n")
+    assert len([line for line in text.splitlines() if line.startswith("  ✗ ")]) == 15
+    assert text.endswith("next: [host] wait until every table is verified:\n    dfr status --wait\n")
+    assert "Or," not in text and "More:" not in text and "--force" not in text.split("\n", 1)[1]
+    _, full = cutback(monkeypatch, problems(), "apply", reason="DSQL incident INC-1", verbose=True)
+    assert ("\n\nOr, accept all 16 on purpose, confirmed:\n"
+            '    dfr rollback --apply --yes --force --reason "DSQL incident INC-1"\n\n') in full
     _, raw = cutback(monkeypatch, problems(), "apply", reason="DSQL incident INC-1", as_json=True)
     document = json.loads(raw)
     # The document names both ways on, the forced one last: it had lost the second (S1).
@@ -165,7 +209,7 @@ def test_a_refusal_offers_to_check_again_first_then_to_accept_on_purpose(monkeyp
     assert [(c["text"], c.get("confirmed", False)) for c in document["next"]["commands"]] == [
         ("dfr rollback --dry-run", False),
         ('dfr rollback --apply --yes --force --reason "DSQL incident INC-1"', True)]
-    _, one = cutback(monkeypatch, Scenario(dlq=(1, 1)), "apply")
+    _, one = cutback(monkeypatch, Scenario(dlq=(1, 1)), "apply", verbose=True)
     assert "Or, accept it on purpose, confirmed:\n" \
            '    dfr rollback --apply --yes --force --reason "<why you roll back>"\n' in one
 
@@ -189,8 +233,14 @@ def test_the_json_refusal_s_next_keeps_base_s_keys_and_confirmed_mark(monkeypatc
 
 def test_the_done_screen_puts_what_needs_action_first_and_the_accepted_checks_below(
         monkeypatch: pytest.MonkeyPatch) -> None:
-    code, text = cutback(monkeypatch, problems(), "apply", force=True)
+    code, screen = cutback(monkeypatch, problems(), "apply", force=True)
     assert code == 0
+    # The screen (G10-06, G10-08): what force accepted, then what needs action, in words.
+    rows = [line for line in screen.splitlines() if line.startswith("  ")]
+    assert rows[0] == "  ✗ accepted with force: 15 failing checks"
+    assert all(row.startswith("  ! before ") for row in rows[1:-1]) and "→" not in screen
+    _, text = cutback(monkeypatch, problems(), "apply", force=True, verbose=True)
+    # The full rendering (the log) keeps the two groups and the commands.
     head, accepted = text.split("accepted with --force (recorded with the rollback):\n", 1)
     # Before the application writes: the target, the records to review, the settings, the triggers.
     for label in ("! target", "! holds", "! dead letters", "! transactions", "! settings", "! triggers"):
@@ -201,7 +251,7 @@ def test_the_done_screen_puts_what_needs_action_first_and_the_accepted_checks_be
            "    dfr status --verbose\n    dfr admin dlq\n    dfr admin transactions\n" \
            f"{copy_marker(None, indent=2)}\n" in head
     # The accepted checks with nothing left to do: one per item, no remedy, no suffix (F20).
-    rest = accepted.split("next:", 1)[0]
+    rest = accepted.split("\ndone:\n", 1)[0]
     assert not [line for line in rest.splitlines() if line.lstrip().startswith("→")]
     assert "(accepted with --force)" not in rest
     accepted, noted = rest.split("noted, nothing to do:\n", 1)
@@ -216,7 +266,8 @@ def test_the_done_screen_puts_what_needs_action_first_and_the_accepted_checks_be
     items = json.loads(raw)["items"]
     shown = flat(text)
     for item in items:
-        said = item["text"].replace(" (accepted with --force)", "")
+        # The target item names the writer endpoint first in the full rendering (F2).
+        said = logged(item["text"].replace(" (accepted with --force)", ""))
         assert flat(said) in shown, item
     assert len([i for i in items if i["label"] in ("tables", "columns", "verified")]) == 5
     marked = [i["label"] for i in items if i["text"].endswith("(accepted with --force)")]

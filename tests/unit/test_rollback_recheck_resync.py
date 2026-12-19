@@ -32,7 +32,9 @@ from .test_cutback_output import (NOW, RESYNC_AT, RESYNC_UNIT, Scenario, at, che
 from .test_rollback_terminal import FORCE, REASON, ROLLBACK, terminal
 
 REASON_TEXT = "DSQL incident INC-1"
-REFUSED = "rollback refused: 1 check got worse during the checks; nothing changed"
+REFUSED = "refused: 1 check got worse during the checks"
+# The row of the check right before the freeze (its detail, with who and when, in --json and the log).
+STARTED_ROW = "  ✗ a resync started since the checks: it is running"
 WHY = "a rollback now freezes a half-reloaded table"
 STARTED = f"a resync started since the checks: by bob at {at(RESYNC_AT)}"
 # The first look's resync, kim's: reloading app.items when it looked.
@@ -79,12 +81,13 @@ def test_a_resync_started_between_the_look_and_the_freeze_refuses(monkeypatch: p
     s = resync_started()
     code, text = cutback(monkeypatch, s, "apply", force=force, reason=REASON_TEXT)
     assert code == 1 and s.freezes == 0
-    assert text.splitlines()[0] == REFUSED
-    assert (f"✗ resync now: {STARTED}, reloading app.orders; {WHY} → wait for it to end: dfr status --wait --timeout 24h"
-            in flat(text))
-    assert text.endswith("next: check again, and decide on what it finds now:\n    dfr rollback\n"
-                         "\nMore: dfr rollback --verbose (7 checks passed)\n")
+    assert text == (f"{REFUSED}\n{STARTED_ROW}\n"
+                    "\n"
+                    "next: [host] check again, and decide on what it finds now:\n"
+                    "    dfr rollback\n")
     assert "--force" not in text and screen_problems(text) == []
+    _, verbose = cutback(monkeypatch, resync_started(), "apply", force=force, reason=REASON_TEXT, verbose=True)
+    assert f"✗ resync now: {STARTED}, reloading app.orders; {WHY}" in flat(verbose)
 
 
 def test_a_resync_that_started_and_ended_between_the_looks_refuses(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -139,10 +142,13 @@ def test_force_refuses_a_resync_started_after_the_one_it_accepted(monkeypatch: p
                                           ("fail", f"now: {STARTED}, reloading app.orders; {WHY}")]
     s = resync_started(first=KIMS, first_running=True, first_rows=(KIMS_ROW,))
     _, text = cutback(monkeypatch, s, "apply", force=True, reason=REASON_TEXT)
-    assert text.splitlines()[0] == REFUSED
-    shown = flat(text)
-    assert f"! resync {KIMS_RELOAD} (accepted with --force) ✗ resync now: {STARTED}, reloading app.orders" in shown
+    assert text.splitlines()[:2] == [REFUSED, STARTED_ROW]
     assert screen_problems(text) == []
+    # The full rendering shows the first look's item as accepted, the new one below it.
+    s = resync_started(first=KIMS, first_running=True, first_rows=(KIMS_ROW,))
+    _, verbose = cutback(monkeypatch, s, "apply", force=True, reason=REASON_TEXT, verbose=True)
+    shown = flat(verbose)
+    assert f"! resync {KIMS_RELOAD} (accepted with --force) ✗ resync now: {STARTED}, reloading app.orders" in shown
 
 
 def test_the_interrupted_resync_taken_over_since_refuses(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -194,18 +200,17 @@ def test_a_resync_started_during_the_questions_refuses_the_terminal_rollback(mon
     code, text = terminal(monkeypatch, s, f"{REASON_TEXT}\nrollback\n")
     assert code == 1 and s.freezes == 0 and s.applies == []
     after = text.split(REASON + ROLLBACK, 1)[1]
-    assert after.splitlines()[0] == REFUSED
-    assert f"now: {STARTED}, reloading app.orders; {WHY}" in flat(after)
+    assert after.splitlines()[:2] == [REFUSED, STARTED_ROW]
 
 
 def test_force_typed_for_one_resync_does_not_accept_the_next(monkeypatch: pytest.MonkeyPatch) -> None:
     """force typed for kim's running resync; bob's replaced it while the questions were asked."""
     s = resync_started(first=KIMS, first_running=True, first_rows=(KIMS_ROW,))
-    code, text = terminal(monkeypatch, s, f"force\n{REASON_TEXT}\nrollback\n")
+    code, text = terminal(monkeypatch, s, f"{REASON_TEXT}\nforce\n")
     assert code == 1 and s.freezes == 0
-    assert FORCE in text
-    after = text.split(ROLLBACK, 1)[1]
-    assert after.splitlines()[0] == REFUSED and f"now: {STARTED}" in flat(after)
+    assert "  ✗ a resync is running: a rollback now freezes a half-reloaded table\n\n" + REASON + FORCE in text
+    after = text.split(FORCE, 1)[1]
+    assert after.splitlines()[:2] == [REFUSED, STARTED_ROW] and ROLLBACK not in text
 
 
 # --------------------------------------------------------------------------- the comparison and the reads

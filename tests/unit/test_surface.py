@@ -55,18 +55,21 @@ def test_every_leaf_has_a_class_a_short_help_and_a_word_when_it_writes() -> None
         assert leaf.help and "\n" not in leaf.help and len(leaf.help) <= 66, leaf.help
         assert leaf.reads, leaf
         may_write = leaf.cls != "read-only" or leaf.path == ("shell",)
-        if leaf.path in (("rollback",), ("config", "set-password")):
-            # rollback asks its own words in its terminal flow (and verify for --verify; the dry
-            # run asks nothing); set-password takes the password twice.
+        if leaf.path in (("rollback",), ("config", "set-password"), ("verify",), ("shell",)):
+            # rollback asks its own words in its terminal flow (the reason, then rollback or force:
+            # decision 3 of 2026-12-18; --verify compares without asking and the dry run asks
+            # nothing); set-password takes the password twice; verify and shell --write ask
+            # nothing since the 2026-12-18 redesign (G08, G12).
             assert leaf.word is None, leaf
         elif may_write:
-            assert leaf.word in ("yes", "verify", "teardown", "purge"), leaf
+            assert leaf.word in ("yes", "teardown", "purge"), leaf
         else:
             assert leaf.word is None, leaf
 
 
 def test_the_words_previewed_exits_and_root() -> None:
-    assert by_path(("verify",)).word == "verify"
+    assert by_path(("verify",)).word is None and by_path(("verify",)).previewed_exit == PREVIEWED_EXIT
+    assert by_path(("shell",)).word is None
     assert by_path(("teardown",)).word == "teardown"
     assert by_path(("start",)).word == by_path(("init",)).word == by_path(("config", "set")).word == "yes"
     # A purge deletes dead letters, which may be changes the target never got: its own word
@@ -80,6 +83,21 @@ def test_the_words_previewed_exits_and_root() -> None:
     assert {leaf.path for leaf in LEAVES if leaf.root} == ROOT
 
 
+def test_which_rollback_forms_hold_the_terminal() -> None:
+    """Decision 3 of 2026-12-18 (G10): the terminal's flow asks the reason and one word, --apply
+    the word unless --yes or --json; the dry run asks nothing in any form, --verify included (it
+    compares without asking), so a line pasted after it is no answer. verify never asks (G08)."""
+    for words in (["rollback", "--dry-run"], ["rollback", "--dry-run", "--verify"],
+                  ["rollback", "--dry-run", "--verify", "--yes"], ["rollback", "--dry-run", "--json"],
+                  ["rollback", "--dry-run", "--verify", "--json", "--verbose"], ["rollback", "--apply", "--yes"],
+                  ["rollback", "--apply", "--reason", "x", "--json"], ["verify"], ["verify", "--yes"]):
+        assert not surface.holds_terminal(words), words
+    for words in (["rollback"], ["rollback", "--verify"], ["rollback", "--verify", "--yes"],
+                  ["rollback", "--wait", "5m"], ["rollback", "--apply", "--reason", "x"],
+                  ["rollback", "--apply", "--force", "--verify", "--reason", "x"]):
+        assert surface.holds_terminal(words), words
+
+
 def test_the_classes() -> None:
     read_only = {(), ("status",), ("check",), ("logs",), ("config",), ("shell",), ("setup",),
                  ("admin", "checkpoint"), ("admin", "mapping", "export"), ("admin", "dlq"), ("admin", "transactions")}
@@ -91,8 +109,10 @@ def test_the_classes() -> None:
 def test_the_tools_version() -> None:
     """3 since the 2026-12-07 hands-on test: ./dfr-run prepare, and dfr-run's fd 4 (S35); 4 since
     the review of 2026-12-08: dfr-run's values paste as shown, colored by whose they are (V1-V3);
-    5 since the packed transport (benchmark rank 15): dfr-fetch asks --packed and unpacks."""
-    assert TOOLS_VERSION == 5
+    5 since the packed transport (benchmark rank 15): dfr-fetch asks --packed and unpacks; 6 since
+    the 2026-12-18 redesign (G04): the preview, the question, the live line and the end screen,
+    the steps in ~/dfr-setup/<form>.log."""
+    assert TOOLS_VERSION == 6
 
 
 def test_find_reads_hidden_actions_and_old_paths() -> None:

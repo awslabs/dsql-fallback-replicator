@@ -18,19 +18,21 @@ import io
 import itertools
 import json
 import re
+import sys
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 import pytest
 
+from dsql_fallback_replicator import activity
 from dsql_fallback_replicator.cli import cutback_cmd, status_cmd
 from dsql_fallback_replicator.cli.cutback_cmd import CutbackOptions, run_cutback
-from dsql_fallback_replicator.cli.output import is_copy_marker, plain
+from dsql_fallback_replicator.cli.output import cells, is_copy_marker, plain
 from dsql_fallback_replicator.config import ReplicatorConfig
 from dsql_fallback_replicator.mapping.model import Classification, MappingSet, TableMapping
 from dsql_fallback_replicator.meta import cutback_log, snapshot_progress
@@ -404,11 +406,12 @@ def services() -> Any:
 def cutback(monkeypatch: pytest.MonkeyPatch, s: Scenario, mode: str = "dry-run", *, as_json: bool = False,
             restore_triggers: bool = True, verbose: bool = False, stdin: Optional[io.StringIO] = None,
             gate: Any = None, out: Optional[io.StringIO] = None, color: bool = False,
-            margin: Optional[int] = None, **options: Any) -> tuple[int, str]:
+            margin: Optional[int] = None, clock: Optional[Callable[[], float]] = None,
+            **options: Any) -> tuple[int, str]:
     """``run_cutback`` on the scenario, without a terminal (stdin a pipe) unless ``stdin`` is one;
-    the checks take 4 s. ``gate``: the CLI's (``--verify``'s question); ``out``: a terminal's;
-    ``color``: the CLI's color decision; ``margin``: ``rollback.sequence_margin`` (None: its
-    default)."""
+    the checks take 4 s (``clock``: another clock). ``gate``: the CLI's (``--verify``'s question);
+    ``out``: a terminal's; ``color``: the CLI's color decision; ``margin``:
+    ``rollback.sequence_margin`` (None: its default)."""
     install(monkeypatch, s)
     monkeypatch.setenv("DFR_BY", "ssm-user")
     cfg = config(s.engine, restore_triggers=restore_triggers,
@@ -420,7 +423,8 @@ def cutback(monkeypatch: pytest.MonkeyPatch, s: Scenario, mode: str = "dry-run",
     ticks = itertools.chain([0.0], itertools.repeat(4.0))
     code = run_cutback(cfg, found, config_label="/etc/dsql-fallback-replicator/config.yaml", out=out,
                        as_json=as_json, options=CutbackOptions(mode=mode, **options),  # type: ignore[arg-type]
-                       clock=lambda: next(ticks), verbose=verbose, stdin=stdin or io.StringIO(), color=color,
+                       clock=clock or (lambda: next(ticks)), verbose=verbose, stdin=stdin or io.StringIO(),
+                       color=color,
                        **({"gate": gate} if gate is not None else {}))
     return code, out.getvalue()
 
@@ -593,6 +597,16 @@ def flat(text: str) -> str:
     return " ".join(re.sub(r" \((?:in )?\d[^()]*?(?: ago)?\)", "", " ".join(text.split())).split())
 
 
+def logged(text: str) -> str:
+    """An item's text as the full rendering words it (G10-09): the target's match with its endpoint
+    after the words, which then stands alone on its line."""
+    same = ", as the first init recorded"
+    if text.startswith(f"{HOST}: "):
+        # The done screen's target item: the endpoint alone on its line after its label (F2).
+        return f"writer endpoint: {HOST} {text[len(HOST) + 2:]}"
+    return f"as the first init recorded: {text[:-len(same)]}" if text.endswith(same) else text
+
+
 def command_texts(document: dict[str, Any]) -> list[str]:
     found = [c["text"] for item in document["items"] for c in item["commands"]]
     return found + [c["text"] for c in document["next"]["commands"]]
@@ -600,8 +614,11 @@ def command_texts(document: dict[str, Any]) -> list[str]:
 
 @pytest.mark.parametrize("case", CASES)
 def test_each_line_is_printed_once_and_nothing_is_left_out(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
-    """With --verbose every check, remedy and step of the JSON report is on the screen, each line
-    once (a command may follow two items); every command line runs as printed (R4, R5, D108)."""
+    """With --verbose (the log's full rendering, G10-09) every check and step of the JSON report is
+    on the screen, each line once (a command may follow two items); every command line runs as
+    printed (R4, R5, D108). The items' remedies and their commands stay in --json: the full
+    rendering's one next: is the first row's step (G10-09), except the done screen's to-dos, which
+    keep their remedies there."""
     scenario, mode, options = CASES[case]
     _, text = cutback(monkeypatch, scenario(), mode, verbose=True, **options)
     # A first line (a verdict, an item, a heading) once; a command may follow two items, and a long
@@ -617,13 +634,9 @@ def test_each_line_is_printed_once_and_nothing_is_left_out(monkeypatch: pytest.M
     shown = flat(text)
     for item in document["items"]:
         # An item --force accepted says so in the document; on the screen its heading says it (S2).
-        said = item["text"].replace(" (accepted with --force)", "").replace("(accepted with --force; ", "(")
+        said = logged(item["text"].replace(" (accepted with --force)", "").replace("(accepted with --force; ", "("))
         assert flat(said) in shown, item
-        assert not item["note"] or flat(item["note"]) in shown, item
-        for command in item["commands"]:
-            assert "\n".join(wrap_command(command["text"])) in text, command
-    for command in document["next"]["commands"]:
-        assert "\n".join(wrap_command(command["text"])) in text, command
+    assert "→" not in cutback(monkeypatch, scenario(), mode, **options)[1].replace(" → ", " ")
     from dsql_fallback_replicator.runnable import Command
     # A command marked confirmed in the document (a refusal's fix of the --apply typed, S4) carries it.
     marked = [c for item in document["items"] for c in item["commands"]] + document["next"]["commands"]
@@ -634,7 +647,7 @@ def test_each_line_is_printed_once_and_nothing_is_left_out(monkeypatch: pytest.M
             # After the rollback the passed checks are in the JSON report only, and so is the sequence
             # warning: what it says was for the advance, which is done.
             continue
-        assert flat(check["detail"]) in shown, check
+        assert flat(logged(check["detail"])) in shown, check
     for action in document["actions"]:
         assert flat(cutback_cmd._action_text(action)) in shown, action
         if action["action"] == "trigger for a DBA":
@@ -671,13 +684,12 @@ def test_no_screen_and_no_document_says_drill(monkeypatch: pytest.MonkeyPatch, c
 
 
 @pytest.mark.parametrize(("case", "painted"), [
-    ("dry run", "dry run recorded: \x1b[1;31mrollback would refuse\x1b[0m: "),
-    ("dry run, the application still writes", "dry run recorded: \x1b[1mrollback would proceed\x1b[0m"),
+    ("dry run", "\x1b[1mdry run:\x1b[0m a rollback now would be refused ("),
+    ("dry run, the application still writes", "\x1b[1mdry run:\x1b[0m a rollback would go ahead"),
 ])
 def test_the_rehearsal_s_outcome_is_painted(monkeypatch: pytest.MonkeyPatch, case: str, painted: str) -> None:
-    """The line that answers "can I roll back?" carries its outcome's paint, as the real
-    rollback's does: would refuse bold red, would proceed a plan, bold (V2-02; the review of the
-    visual style v2, F2); the rest of the line, and the plain text, as they were."""
+    """Line 1's ``dry run:`` lead is painted bold as a closed-list lead (G10-01, rule 15): a plan,
+    whatever it would do; the ✗ rows below carry the red; the plain text is the same."""
     scenario, mode, options = CASES[case]
     _, text = cutback(monkeypatch, scenario(), mode, color=True, **options)
     _, plain_text = cutback(monkeypatch, scenario(), mode, **options)
@@ -687,6 +699,37 @@ def test_the_rehearsal_s_outcome_is_painted(monkeypatch: pytest.MonkeyPatch, cas
 
 def test_the_command_module_says_dry_run_not_drill() -> None:
     assert "drill" not in Path(cutback_cmd.__file__).read_text(encoding="utf-8").lower()
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_the_record_keeps_the_full_rendering(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    """Decision 1 (2026-12-18): the short default screen on the terminal, and in the activity record
+    the full rendering, what --verbose prints, with the same line 1."""
+    scenario, mode, options = CASES[case]
+    activity.kept_text()
+    _, full = cutback(monkeypatch, scenario(), mode, verbose=True, **options)
+    activity.kept_text()
+    _, screen = cutback(monkeypatch, scenario(), mode, **options)
+    kept = activity.kept_text()
+    assert kept == full, case
+    assert screen.splitlines()[0] == kept.splitlines()[0]
+    assert len(screen.splitlines()) <= len(kept.splitlines())
+
+
+@pytest.mark.parametrize("case", ["apply, a step fails", "dry run", "apply refused", "apply --force",
+                                  "dry run, a clean target"])
+def test_a_details_line_follows_a_failed_step_only(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    """The dim ``details:`` line points to the record after a failure only (canonical 3): a step
+    that failed after the freeze. A refusal is the answer, and a forced rollback that finished is no
+    failure (G10-08). The line is on the terminal only, never in the record it points to."""
+    monkeypatch.setattr(activity, "holds_detail", lambda settings=None: True)
+    scenario, mode, options = CASES[case]
+    activity.kept_text()
+    _, screen = cutback(monkeypatch, scenario(), mode, **options)
+    kept = activity.kept_text()
+    failed = case == "apply, a step fails"
+    assert screen.endswith("\n\ndetails: dfr logs --activity -n 1 --output\n") == failed, screen
+    assert ("details:" in screen) == failed and "details:" not in kept
 
 
 @pytest.mark.parametrize("case", CASES)
@@ -866,80 +909,66 @@ class _TerminalIn(io.StringIO):
 
 def test_a_clean_rollback_under_a_pipe_says_why_it_was_the_dry_run(monkeypatch: pytest.MonkeyPatch) -> None:
     """``dfr rollback | tee`` at a terminal: D35 keeps asking only when both ends are one, so it is the
-    dry run, recorded (S44); "nothing to do now" gives way to why, and to dfr rollback without the
-    pipe (the benchmark review of 2026-12-09, rank 10). --json and the --dry-run typed say nothing."""
+    dry run, recorded (S44); its next: says to run it without the pipe, only on a rollback day
+    (G10-02). The rehearsal typed as one, and a pipe without a terminal, keep the plain step."""
     monkeypatch.delenv("DFR_NO_PROMPT", raising=False)
     s = Scenario()
     code, text = cutback(monkeypatch, s, "rollback", stdin=_TerminalIn(""))
     assert code == 0 and [kind for kind, _ in s.recorded] == [cutback_log.DRY_RUN]
-    assert text.endswith(
-        "\n"
-        "next: stdout is not a terminal (a pipe?); on the day of a real rollback,\n"
-        "stop the application's writes to DSQL first, then run it without the pipe,\n"
-        "which asks before each step (getting started, The real rollback):\n"
-        "    dfr rollback\n"
-        "\n"
-        "More: dfr rollback --dry-run --verbose (7 checks passed)\n")
-    assert "nothing to do now" not in text and screen_problems(text) == []
-    assert rendered_problems(text, strict_width=True) == []
-    # The rehearsal typed as one, and a pipe without a terminal, keep their words.
+    assert text == ("dry run: a rollback would go ahead (every table matches DSQL)\n"
+                    "\n"
+                    "next: [host] only on a rollback day, run it without the pipe:\n"
+                    "    dfr rollback\n")
+    assert screen_problems(text) == [] and rendered_problems(text, strict_width=True) == []
     for mode, stdin in (("dry-run", _TerminalIn("")), ("rollback", None)):
-        assert "next: nothing to do now;" in cutback(monkeypatch, Scenario(), mode, stdin=stdin)[1], mode
+        assert "next: [host] only on a rollback day, once the application stops writing:\n" in \
+            cutback(monkeypatch, Scenario(), mode, stdin=stdin)[1], mode
 
 
 def test_a_clean_dry_run_is_recorded_and_names_no_command_to_confirm(monkeypatch: pytest.MonkeyPatch) -> None:
-    """§7.4: the verdict says it was recorded and that nothing else changed; it asks nothing, so no
-    command carries a confirmation (S4, S44)."""
+    """G10-02: line 1 says it would go ahead and why; the one next: is the real rollback, only on its
+    day (it previews and asks). The record, the checks' time, the trust report and the plan are in
+    the full rendering (--verbose, the log), which starts with the same line 1 (G10-09) and ends
+    with the config line and the same next:."""
     s = Scenario()
     code, text = cutback(monkeypatch, s)
     assert code == 0
-    oldest = at(NOW - timedelta(hours=4))
     assert text == (
-        "dry run recorded: rollback would proceed (checks took 4s);\n"
-        "nothing changed on the target\n"
-        f"trust report: 4 tables verified, the oldest match {oldest}\n"
+        "dry run: a rollback would go ahead (every table matches DSQL)\n"
         "\n"
-        "plan:\n"
-        # The target named (qw11 of the 2026-12-09 CLI benchmark): its id, Region and account.
-        "  · first, freeze replication: run stops (exit code 4) and db\n"
-        "    (ap-northeast-2, account 111122223333) belongs to the application\n"
-        "  · nothing to change in the target's sequences or triggers\n"
-        # What the real rollback needs, in place of no next at all (the 2026-12-07 output
-        # review, findings F10 and NS15): no command, as a dry run that passed has none. One
-        # blank line before it (R-D of the 2026-12-08 output batch).
-        "\n"
-        "next: nothing to do now; on the day of a real rollback, stop the\n"
-        "application's writes to DSQL first, then roll back in a terminal, which asks\n"
-        "before each step (getting started, The real rollback)\n"
-        "\n"
-        "More: dfr rollback --dry-run --verbose (7 checks passed)\n")
+        "next: [host] only on a rollback day, once the application stops writing:\n"
+        "    dfr rollback\n")
     assert [kind for kind, _ in s.recorded] == [cutback_log.DRY_RUN] and s.freezes == 0
     assert screen_problems(text) == [] and rendered_problems(text, strict_width=True) == []
     _, verbose = cutback(monkeypatch, Scenario(), verbose=True)
     lines = verbose.splitlines()
-    assert lines[:3] == ["dfr 0.1.0 rollback: /etc/dsql-fallback-replicator/config.yaml",
-                         "dry run recorded: rollback would proceed (checks took 4s);",
-                         "nothing changed on the target"]
+    assert lines[:3] == ["dry run: a rollback would go ahead (every table matches DSQL)", "",
+                         "checks (4s; this dry run is recorded on the target):"]
     assert "  ✓ holds         none" in lines and "trust report:" in lines
     assert lines[lines.index("trust report:") + 1].split() == ["table", "last", "verified", "changed", "since",
                                                                "warnings"]
     assert "  transactions    9 complete · 0 open · 0 incomplete (no completeness" in lines
-    assert "More:" not in verbose
+    assert "plan:" in lines and "  · nothing to change in the target's sequences or triggers" in lines
+    assert lines[-4:] == ["config: /etc/dsql-fallback-replicator/config.yaml (dfr 0.1.0)", "",
+                          "next: [host] only on a rollback day, once the application stops writing:",
+                          "    dfr rollback"]
+    assert "More:" not in verbose and "dfr 0.1.0 rollback:" not in verbose
 
 
 def test_a_dry_run_given_set_says_so_on_its_screen_and_its_row(monkeypatch: pytest.MonkeyPatch) -> None:
     """``rollback --dry-run --set rollback.lag_threshold_seconds=86400`` said "would proceed" on
     stdout and in its row with nothing of the value: the note is on stderr, which a ``| tee`` copy
-    loses (the review of the safety batch, W13). The verdict says it, the row and --json keep the
-    values (redacted, as the note); without --set neither has the key."""
+    loses (the review of the safety batch, W13). A ! row says it, and its step (the dry run
+    without it) is next: (G10-02); the row and --json keep the values (redacted, as the note);
+    without --set neither has the key."""
     s = Scenario()
     code, text = cutback(monkeypatch, s, overrides=("rollback.lag_threshold_seconds=86400",))
     assert code == 0
-    assert text.splitlines()[:4] == [
-        "dry run recorded: rollback would proceed (checks took 4s); nothing changed",
-        "on the target; rehearsed with --set rollback.lag_threshold_seconds=86400",
-        "(this command only; a rollback runs without it)",
-        f"trust report: 4 tables verified, the oldest match {at(NOW - timedelta(hours=4))}"], text
+    assert text == ("dry run: a rollback would go ahead (every table matches DSQL)\n"
+                    "  ! judged with --set rollback.lag_threshold_seconds=86400, this run only\n"
+                    "\n"
+                    "next: [host] check it without --set:\n"
+                    "    dfr rollback --dry-run\n"), text
     assert screen_problems(text) == [] and rendered_problems(text, strict_width=True) == []
     [(kind, row)] = s.recorded
     assert kind == cutback_log.DRY_RUN and row["overrides"] == ["rollback.lag_threshold_seconds=86400"]
@@ -951,28 +980,26 @@ def test_a_dry_run_given_set_says_so_on_its_screen_and_its_row(monkeypatch: pyte
     s = Scenario()
     code, raw = cutback(monkeypatch, s, as_json=True)
     assert "overrides" not in json.loads(raw) and "overrides" not in s.recorded[0][1]
-    assert "rehearsed with" not in cutback(monkeypatch, Scenario())[1]
+    assert "--set" not in cutback(monkeypatch, Scenario())[1]
 
 
 def test_a_refusing_dry_run_is_recorded_and_exits_1(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Recorded whatever the verdict (S44); the items carry their commands, none confirmed."""
+    """Recorded whatever the verdict (S44); one ✗ row of a kind other than the tables' proof is line
+    1's reason, without its parenthesis (G10-01); next: is that row's step, a command that only
+    reads; no 'Or,' line and no More (force is asked only at the real rollback). --verbose keeps
+    every check."""
     s = Scenario(dlq=(1, 1))
     code, text = cutback(monkeypatch, s)
     assert code == 1 and s.dry_runs == 1
-    lines = text.splitlines()
-    assert lines[:2] == ["dry run recorded: rollback would refuse: 1 check fails (checks took 4s);",
-                         "nothing changed on the target"]
-    assert lines[2] == "  ✗ dead letters  1 record was not applied"
-    assert lines[3] == "                  → see it, fix the cause, then replay it:"
-    assert "--apply" not in text and "--yes" not in text
-    # Rehearse again once fixed: a text-only next, the JSON's stays empty (finding F10); the other
-    # way out, accepting on the day, is a line of prose with no command to copy (S12).
-    assert text.endswith("next: fix the items above, then rehearse again:\n    dfr rollback --dry-run\n"
-                         "\n"                       # a command not between markers (V2-04)
-                         "Or, on the day of a real rollback, accept it on purpose: in a terminal, the\n"
-                         "rollback asks before it accepts it\n"
-                         "\n"
-                         "More: dfr rollback --dry-run --verbose (6 checks passed)\n")
+    assert text == ("dry run: a rollback now would be refused (1 record was not applied)\n"
+                    "  ✗ 1 record was not applied (dead letters)\n"
+                    "\n"
+                    "next: [host] see it:\n"
+                    "    dfr admin dlq\n")
+    assert "--apply" not in text and "--yes" not in text and "Or," not in text and "More:" not in text
+    _, raw = cutback(monkeypatch, Scenario(dlq=(1, 1)), as_json=True)
+    [item] = [i for i in json.loads(raw)["items"] if i["label"] == "dead letters"]
+    assert [c["text"] for c in item["commands"]] == ["dfr admin dlq", "dfr admin dlq replay --all"]
     _, verbose = cutback(monkeypatch, Scenario(dlq=(1, 1)), verbose=True)
     assert "  ✓ lag           1.2s (threshold 5s; last canary 3s ago), shards up to\n                  1,200 ms" \
         in verbose
@@ -987,14 +1014,17 @@ def test_a_dry_run_names_the_commands_in_progress(monkeypatch: pytest.MonkeyPatc
     alice = operation.InProgress("rollback", command="rollback", by="alice", pid=4242, host="ip-10-0-1-5",
                                  session=7, phase="at its questions", since=NOW - timedelta(minutes=3))
     code, text = cutback(monkeypatch, Scenario(in_progress=[alice]))
-    assert code == 0 and text.startswith("dry run recorded: rollback would proceed")
-    flat = " ".join(text.split())
-    at = cutback_cmd.when(alice.since, NOW, ago=False)              # type: ignore[arg-type]
-    assert (f"· in progress dfr rollback by alice since {at}, at its questions; a rollback, resync or teardown is "
-            "refused until it ends → it waits for an answer and has changed nothing: ask alice to answer it or "
-            "press Ctrl-C in its terminal, or stop pid 4242 on ip-10-0-1-5 once you know it was left there (its "
-            "lock ends with it); then see where it stands: dfr status") in flat, text
+    # A ! row, whose step is next: (G10-02: a ! row with a remedy takes next: from the rollback day).
+    assert code == 0 and text == ("dry run: a rollback would go ahead (every table matches DSQL)\n"
+                                  "  ! dfr rollback by alice is in progress, so a rollback now is refused\n"
+                                  "\n"
+                                  "next: [host] see where it stands:\n"
+                                  "    dfr status\n")
     assert rendered_problems(text, strict_width=True) == []
+    at = cutback_cmd.when(alice.since, NOW, ago=False)              # type: ignore[arg-type]
+    _, full = cutback(monkeypatch, Scenario(in_progress=[alice]), verbose=True)
+    assert (f"· in progress dfr rollback by alice since {at}, at its questions; a rollback, resync or teardown is "
+            "refused until it ends") in " ".join(full.split()), full
     # One left over: --verbose only.
     left = replace(alice, stale=True)
     _, quiet = cutback(monkeypatch, Scenario(in_progress=[left]))
@@ -1045,35 +1075,107 @@ def test_a_frozen_target_records_nothing(monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 def test_the_done_screen_says_what_to_do_now_and_nothing_else(monkeypatch: pytest.MonkeyPatch) -> None:
-    """H31: the verdict, what the application's database still needs, and dfr stop --disable. No
+    """H31, G10-06, G10-08: the done line names the database; a ✗ row says what force accepted (too
+    many to name: how many); the ! rows say what the database needs before the load, in words;
+    next: is the writer endpoint, a value with no tag (canonical 8), not dfr stop --disable. No
     alarm block, no internal names (``_dfr_meta.lease: not frozen → …``), no tables item."""
     code, text = cutback(monkeypatch, problems(), "apply", force=True)
     assert code == 0
-    assert text.startswith("rollback complete (--force: 16 checks accepted):\n"         # at its clause (V2-03)
-                           "the target is the application's database now\n"
-                           "  ! target        db.cluster-x.ap-northeast-2.rds.amazonaws.com: before it\n")
-    # The steps in the order the target item gives them, the one command for the first (F18).
-    assert text.endswith("next: keep the replicator off at boot, make the target production-ready (the\n"
-                         "target item above), then point the application at it:\n    dfr stop --disable\n"
-                         "\n"
-                         "More: dfr rollback --verbose\n")
+    assert text == ("done: db is the application's database now\n"
+                    "  ✗ accepted with force: 15 failing checks\n"
+                    "  ! before the load, set deletion protection, backups, readers, monitoring\n"
+                    "  ! before the application writes, review the held records\n"
+                    "  ! before the application writes, review the dead letters\n"
+                    "  ! before the application writes, review the incomplete transactions\n"
+                    "  ! before the application writes, fix the server settings\n"
+                    "  ! before the application writes, fix the triggers not created again\n"
+                    "  ! before the application writes, check the triggers' privileges\n"
+                    "\n"
+                    "next: once it is ready, point the application at this writer endpoint:\n"
+                    f"    {HOST}\n")
     assert "_dfr_meta." not in text and "  · tables" not in text and "excluded" not in text
-    assert text.count("review them before the application writes") == 1      # one remedy for the three
     code, clean = cutback(monkeypatch, Scenario(), "apply")
     assert code == 0 and clean == (
-        "rollback complete: the target is the application's database now\n"
-        f"  ! target  {HOST}: before it takes\n"
-        "            the load: deletion protection, backup retention, readers,\n"
-        "            monitoring (runbook, Rolling back to Aurora)\n"
+        "done: db is the application's database now\n"
+        "  ! before the load, set deletion protection, backups, readers, monitoring\n"
         "\n"
-        "next: keep the replicator off at boot, make the target production-ready (the\n"
-        "target item above), then point the application at it:\n"
-        "    dfr stop --disable\n"
-        "\n"
-        "More: dfr rollback --verbose\n")
+        "next: once it is ready, point the application at this writer endpoint:\n"
+        f"    {HOST}\n")
+    assert "dfr stop --disable" not in clean and "More:" not in clean
     _, verbose = cutback(monkeypatch, Scenario(), "apply", verbose=True)
     assert f"  ✓ replication frozen at {at(FROZEN_AT)}" in verbose.splitlines()
+    # The target item with its endpoint and to-dos stays in the full rendering (the log).
+    assert f"writer endpoint: {HOST} before it takes the load: deletion protection, backup retention" in flat(verbose)
     assert "_dfr_meta." not in verbose
+
+
+# The hands-on clone's writer endpoint: 74 characters, too long for a line with its label.
+LONG_HOST = "dfr-handson-fallback.cluster-example0hash.ap-northeast-2.rds.amazonaws.com"
+
+
+def test_the_done_screen_s_full_rendering_keeps_the_endpoint_alone_on_its_line(monkeypatch: pytest.MonkeyPatch) -> None:
+    """F2 (G10-06 / G10-08's log record and --verbose): the target item says ``writer endpoint:``
+    first, so that the 74-character endpoint stands alone on its line (a one-word line, nothing
+    glued to it) instead of running to 87 cells with its colon; too long for the text column, at
+    indent 4 (G06-F10). The other items keep their remedies; --json keeps the item's own words."""
+    assert len(LONG_HOST) == 74
+    monkeypatch.setattr(sys.modules[__name__], "HOST", LONG_HOST)
+    code, text = cutback(monkeypatch, Scenario(), "apply", verbose=True, reason="INC-1")
+    assert code == 0 and rendered_problems(text, strict_width=True) == []
+    lines = text.splitlines()
+    at_target = lines.index("  ! target  writer endpoint:")
+    assert lines[at_target + 1] == f"    {LONG_HOST}"                  # alone: nothing glued to it
+    assert lines[at_target + 2].startswith("            before it takes the load:")
+    assert f"{LONG_HOST}:" not in text and f"{LONG_HOST};" not in text
+    # The record keeps the same full rendering (decision 1).
+    kept = activity.kept_text() or ""
+    assert "  ! target  writer endpoint:" in kept.splitlines() and f"{LONG_HOST}:" not in kept
+    _, raw = cutback(monkeypatch, Scenario(), "apply", as_json=True, reason="INC-1")
+    [target] = [i for i in json.loads(raw)["items"] if i["label"] == "target"]
+    assert target["text"].startswith(f"{LONG_HOST}: before it takes the load")
+    _, late_text = cutback(monkeypatch, late(), "apply", verbose=True, reason="INC-1")
+    assert "dfr admin dlq" in late_text
+
+
+def test_triggers_left_for_a_dba_are_a_row_that_points_at_their_statements(monkeypatch: pytest.MonkeyPatch) -> None:
+    """F4 (G10-06 with rollback.restore_triggers: false): nothing failed, the trigger was left by
+    configuration: the ! row points at the DBA's block under the rows, and never says to fix it."""
+    code, text = cutback(monkeypatch, Scenario(saved=[trigger("orders_bi")]), "apply", restore_triggers=False,
+                         reason="INC-1")
+    assert code == 0
+    lines = text.splitlines()
+    assert "  ! before the application writes, create the trigger below" in lines
+    assert "fix the triggers not created again" not in text
+    assert "for a DBA, before the application writes:" in lines
+    _, two = cutback(monkeypatch, Scenario(saved=[trigger("orders_bi"), trigger("orders_bu")]), "apply",
+                     restore_triggers=False, reason="INC-1")
+    assert "  ! before the application writes, create the triggers below" in two.splitlines()
+    assert all(cells(line) <= 76 for line in [*lines, *two.splitlines()])
+
+
+def test_a_trigger_left_for_a_dba_is_one_preview_row() -> None:
+    """F5 (G10-05 / G10-06 with rollback.restore_triggers: false): one row, one line; the done
+    screen's block holds its statement."""
+    from dsql_fallback_replicator.cli.output import preview_rows
+
+    left = SimpleNamespace(trigger="ecommerce.trg_update_inventory", definer="`app`@`%`")
+    found = SimpleNamespace(generators=[], existing=None, trigger_checks=[left], restore_triggers=False)
+    rows = cutback_cmd._left_rows(found)  # type: ignore[arg-type]
+    assert rows == [("trigger", "ecommerce.trg_update_inventory left for a DBA")]
+    assert [cells(line) <= 76 for line in preview_rows(rows)] == [True]
+    owned = SimpleNamespace(**{**vars(found), "existing": "orders-db"})
+    assert cutback_cmd._left_rows(owned) == [  # type: ignore[arg-type]
+        ("trigger", "ecommerce.trg_update_inventory left for orders-db's owner")]
+
+
+def test_a_dry_run_of_a_minute_or_more_gives_its_total_on_line_1(monkeypatch: pytest.MonkeyPatch) -> None:
+    """F6 (conventions §1): line 1 shows the total from 60s on, as the real rollback's done line
+    does; under 60s nothing (the 4s screens above)."""
+    ticks = itertools.chain([0.0], itertools.repeat(125.0))
+    code, text = cutback(monkeypatch, Scenario(), clock=lambda: next(ticks))
+    first = text.splitlines()[0]
+    assert code == 0 and first.endswith(" (2m 5s)") and cells(first) <= 76
+    assert first == "dry run: a rollback would go ahead (every table matches DSQL) (2m 5s)"
 
 
 def test_the_done_screen_of_a_clone_says_deletion_protection_is_on(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1081,24 +1183,23 @@ def test_the_done_screen_of_a_clone_says_deletion_protection_is_on(monkeypatch: 
 
     monkeypatch.setattr(startup, "_made_by_clone", lambda cfg: True)
     _, text = cutback(monkeypatch, Scenario(), "apply")
+    assert "  ! before it takes the load, set backup retention, readers, monitoring\n" in text
+    _, verbose = cutback(monkeypatch, Scenario(), "apply", verbose=True)
     assert "deletion protection is on (dfr setup clone); before it takes the load: backup retention, readers, " \
-           "monitoring (runbook, Rolling back to Aurora)" in flat(text)
+           "monitoring (runbook, Rolling back to Aurora)" in flat(verbose)
 
 
 def test_a_step_that_fails_leaves_the_rollback_unfinished(monkeypatch: pytest.MonkeyPatch) -> None:
     code, text = cutback(monkeypatch, failing_step(), "apply", reason="DSQL incident INC-1")
     assert code == 1
-    lines = text.splitlines()
-    assert lines[0] == "rollback not finished: 1 step failed; replication stays frozen"
-    assert flat(lines[1] + lines[2]) == ("✗ step trigger app.orders_bi not restored: 1359 (HY000): Trigger already "
-                                         "exists")
-    assert "steps:" not in lines
-    # Every "finish it" is dfr rollback (S4): in a terminal it shows what is left and asks.
-    assert text.endswith("next: fix the cause, then finish it in a terminal (it shows what is left,\n"
-                         "then asks):\n"
-                         "    dfr rollback\n"
-                         "\n"
-                         "More: dfr rollback --verbose\n")
+    # Line 1 says where it stopped (a fail lead), the ✗ row what failed; every "finish it" is dfr
+    # rollback (S4): in a terminal it shows what is left and asks.
+    assert text == ("stopped at the triggers: replication stays frozen\n"
+                    "  ✗ trigger app.orders_bi not restored: 1359 (HY000): Trigger already exists\n"
+                    "  ! before the application writes, check the triggers' privileges\n"
+                    "\n"
+                    "next: [host] fix the cause, then finish it:\n"
+                    "    dfr rollback\n")
     _, verbose = cutback(monkeypatch, failing_step(), "apply", reason="DSQL incident INC-1", verbose=True)
     steps = verbose.split("\nsteps:\n", 1)[1].splitlines()
     assert steps[:3] == [f"  ✓ replication frozen at {at(FROZEN_AT)}",
@@ -1110,37 +1211,36 @@ def test_a_frozen_target_says_who_rolled_back_and_why(monkeypatch: pytest.Monkey
     """§3.11: the last apply from cutback_log; its trust report with --verbose; nothing to do."""
     code, text = cutback(monkeypatch, completed())
     assert code == 0
-    verdict, rest = text.split("next: ", 1)
-    assert flat(verdict) == f"rollback completed at {at(FROZEN_AT)} by ssm-user (reason: DSQL incident INC-1); " \
-                            "replication is frozen"
-    # What to do then, with its command, in place of a colon that led to a citation (F16, NS16).
-    assert rest == ("nothing to do now; to replicate into it again, see\n"
-                    "(runbook, Returning to DSQL after a rollback); once the fallback is no\n"
-                    "longer needed, take it down (it shows what it removes, then asks):\n"
-                    "    dfr teardown\n"
+    # Nothing to do; then the teardown once the fallback is no longer needed (it asks).
+    assert text == (f"nothing to do: the rollback finished at {at(FROZEN_AT)} by ssm-user\n"
                     "\n"
-                    "More: dfr rollback --verbose\n")
+                    "next: [host] once the fallback is no longer needed, take it down:\n"
+                    "    dfr teardown\n")
     _, verbose = cutback(monkeypatch, completed(), verbose=True)
+    # Who and why, and the trust report at the freeze, in the full rendering (the log).
     assert "  baseline        row counts matched in 4 tables at first init" in verbose.splitlines()
+    assert "  by      ssm-user" in verbose.splitlines() and "  reason  DSQL incident INC-1" in verbose.splitlines()
     s = Scenario(frozen=True)
     _, unfinished = cutback(monkeypatch, s)
-    # What is left, counted (finding F17).
-    assert unfinished.startswith("rollback not finished: replication is frozen; 1 step is left\n")
-    assert "left to do:\n  · record the rollback as finished (nothing to change in the target's\n" \
-           "    sequences or triggers)\n" in unfinished
-    assert "next: finish it in a terminal (it shows what is left, then asks):\n" \
-           "    dfr rollback\n" in unfinished
+    # What is left, counted (finding F17); nothing recorded; finish it in a terminal (S4).
+    assert unfinished == ("dry run: the rollback is not finished: replication is frozen, 1 step is left\n"
+                          "\n"
+                          "next: [host] finish it in a terminal:\n"
+                          "    dfr rollback\n")
     assert "--apply" not in unfinished and s.recorded == []
-    # Its More is the dry run: in a terminal, dfr rollback --verbose would ask to finish it.
-    assert unfinished.endswith("    dfr rollback\n\nMore: dfr rollback --dry-run --verbose\n")
+    _, full = cutback(monkeypatch, Scenario(frozen=True), verbose=True)
+    assert "left to do:\n  · record the rollback as finished (nothing to change in the target's\n" \
+           "    sequences or triggers)\n" in full
 
 
 def test_apply_again_after_a_finished_rollback_writes_no_row(monkeypatch: pytest.MonkeyPatch) -> None:
     s = completed()
     code, text = cutback(monkeypatch, s, "apply")
     assert code == 0 and len(s.applies) == 1 and s.freezes == 0
-    assert text.splitlines()[0] == f"rollback already complete at {at(FROZEN_AT)}: nothing changed"
-    assert text.endswith("take it down (it shows what it removes, then asks):\n    dfr teardown\n")
+    assert text == (f"nothing to do: the rollback already finished at {at(FROZEN_AT)}\n"
+                    "\n"
+                    "next: [host] once the fallback is no longer needed, take it down:\n"
+                    "    dfr teardown\n")
     _, raw = cutback(monkeypatch, completed(), "apply", as_json=True)
     document = json.loads(raw)
     assert document["already_complete"] and document["actions"] == [] and document["exit_code"] == 0
@@ -1153,14 +1253,18 @@ def test_apply_again_after_a_finished_rollback_writes_no_row(monkeypatch: pytest
 
 
 def test_the_trust_report_lists_only_the_tables_to_look_at(monkeypatch: pytest.MonkeyPatch) -> None:
-    """D34, H29: by default the tables that are not verified, each with its command; the others
-    with --verbose only, in the per-table rows."""
+    """D34, H29, G10-01: by default one row for the tables not verified yet, counted; their names
+    and the per-table rows in the full rendering (--verbose, the log), the command in --json."""
     s = Scenario(entries={"app.customers": matched(2), "app.items": matched(3), "app.payments": matched(4)})
     _, text = cutback(monkeypatch, s)
-    assert "app.customers" not in text and "app.payments" not in text and "trust report" not in text
-    assert "  ✗ verified  1 table has never been verified against DSQL: app.orders\n" in text
-    assert "    dfr verify --tables app.orders\n" in text
+    assert "app." not in text and "trust report" not in text
+    assert text.startswith("dry run: a rollback now would be refused (1 of 4 tables not proven equal)\n"
+                           "  ✗ 1 table is not verified yet (verification is running)\n")
+    _, raw = cutback(monkeypatch, s, as_json=True)
+    [never] = [c for c in json.loads(raw)["checks"] if c["label"] == "verified"]
+    assert never["commands"] == ["dfr verify --tables app.orders"]
     _, verbose = cutback(monkeypatch, s, verbose=True)
+    assert "  ✗ verified      1 table has never been verified against DSQL: app.orders" in verbose.splitlines()
     rows = verbose.split("trust report:\n", 1)[1].split("plan:", 1)[0].splitlines()
     # The table's rows, then the facts under it (finding F21).
     assert [row.split()[0] for row in rows[1:5]] == ["app.customers", "app.items", "app.orders", "app.payments"]
@@ -1171,21 +1275,29 @@ def test_the_trust_report_lists_only_the_tables_to_look_at(monkeypatch: pytest.M
 
 
 def test_checks_with_one_remedy_print_it_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """G10-01: the two settings are one row; each blocking FK is one row, and the FK whose orphans
+    DSQL has too (a look without a remedy) is in the log only. No remedy on the screen or in the
+    log (next: is the one step); the remedies stay in --json."""
     _, text = cutback(monkeypatch, problems())
     lines = text.splitlines()
 
-    def where(part: str) -> int:
-        return next(i for i, line in enumerate(lines) if part in line)
+    def where(part: str, within: Sequence[str]) -> int:
+        return next(i for i, line in enumerate(within) if part in line)
 
-    assert where("@@GLOBAL.unique_checks is 0") == where("@@GLOBAL.foreign_key_checks is 0") + 1
-    at = where("@@GLOBAL.unique_checks is 0") + 1
-    assert lines[at].strip() == "→ fix these settings before the application writes"
-    assert text.count("fix these settings") == 1
-    # The two blocking FKs of app.orders are listed together, above their one remedy; the FK whose
-    # orphans DSQL has too follows.
-    assert where("app.orders.fk_customer") < where("app.orders.fk_product") < where("→ orphans are normal") \
-        < where("app.orders.fk_store")
-    assert text.count("orphans are normal") == 1
+    assert "  ✗ 2 server settings need a fix before the application writes" in lines
+    assert text.count("server settings") == 1 and "@@GLOBAL" not in text
+    assert not [line for line in lines if line.lstrip().startswith("→")]
+    assert where("app.orders.fk_customer", lines) < where("app.orders.fk_product", lines)
+    assert "fk_store" not in text and "orphans are normal" not in text
+    _, verbose = cutback(monkeypatch, problems(), verbose=True)
+    full = verbose.splitlines()
+    assert where("@@GLOBAL.unique_checks is 0", full) == where("@@GLOBAL.foreign_key_checks is 0", full) + 1
+    assert "fk_store" in verbose and not [line for line in full if line.lstrip().startswith("→")]
+    _, raw = cutback(monkeypatch, problems(), as_json=True)
+    remedies = {c["action"] for c in json.loads(raw)["checks"] if c["label"] == "orphans" and c["state"] == "fail"
+                and c["action"]}
+    assert remedies == {"orphans are normal while changes are in flight: check that the lag is 0 and run it again; "
+                        "if they remain, verify the table"}
 
 
 @pytest.mark.parametrize("engine", [MYSQL, POSTGRESQL])
@@ -1209,17 +1321,27 @@ def test_the_margin_advice_for_a_generator_the_rollback_moves(monkeypatch: pytes
     moved = Generator("app.orders", "id", "sequence", "app.orders_id_seq", 12, 5, 12 + margin, dsql_identity=True)
     above = Generator("app.payments", "id", "sequence", "app.payments_id_seq", 9, 10, None, dsql_identity=True)
     _, text = cutback(monkeypatch, Scenario(engine=POSTGRESQL, generators=[moved, above]), margin=margin)
-    assert ("! sequences DSQL generates 1 key column itself (app.orders.id (app.orders_id_seq)):" in flat(text)) \
-        is warned
-    assert ("    dfr config set rollback.sequence_margin=65536" in text.splitlines()) is warned
-    assert "app.payments.id" not in flat(text).split("plan:", 1)[0]
+    # A warn with a remedy is a ! row, and its step is next: when nothing fails (G10, the warns).
+    assert (f"  ! rollback.sequence_margin {margin} may be under the keys DSQL has cached\n" in text) is warned
+    assert ("next: [host] raise rollback.sequence_margin to the DSQL cache size:\n"
+            "    dfr config set rollback.sequence_margin=65536\n" in text) is warned
+    _, verbose = cutback(monkeypatch, Scenario(engine=POSTGRESQL, generators=[moved, above]), margin=margin,
+                         verbose=True)
+    assert ("! sequences DSQL generates 1 key column itself (app.orders.id (app.orders_id_seq)):"
+            in flat(verbose)) is warned
+    assert "app.payments.id" not in flat(verbose).split("plan:", 1)[0]
 
 
 def test_records_that_arrived_before_the_freeze_share_one_remedy(monkeypatch: pytest.MonkeyPatch) -> None:
     code, text = cutback(monkeypatch, late(), "apply")
     assert code == 0
-    assert text.count("appeared between the last check and the freeze") == 3
-    assert text.count("review them before the application writes") == 1
+    # One ! row each, in words; the commands go to the log (G10-06).
+    for noun in ("held records", "dead letters", "incomplete transactions"):
+        assert text.count(f"  ! before the application writes, review the {noun}\n") == 1
+    assert "appeared between" not in text and "dfr admin" not in text
+    _, verbose = cutback(monkeypatch, late(), "apply", verbose=True)
+    assert verbose.count("appeared between the last check and the freeze") == 3
+    assert verbose.count("review them before the application writes") == 1
 
 
 def test_a_table_that_differed_is_not_also_never_verified(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1250,6 +1372,119 @@ def test_a_baseline_accepted_on_the_cut_over_day_says_whether_verification_match
     assert f"{accepted} 0 of 1" in flat(text)
 
 
+ECOMMERCE = ["ecommerce.categories", "ecommerce.inventory", "ecommerce.order_items", "ecommerce.orders",
+             "ecommerce.product_media", "ecommerce.products", "ecommerce.users"]
+NEVER_WROTE_TABLES = ["ecommerce.inventory", "ecommerce.order_items", "ecommerce.orders", "ecommerce.products",
+                      "ecommerce.users"]
+
+
+def never_wrote(**written: Any) -> Scenario:
+    """The walkthrough's 7 tables, 5 of them differing; each mismatch as ``TableReport.detail``
+    records it, with ``written`` (``differences_on_written_rows``: none, or another count)."""
+    detail = {"missing": 0, "different": 572, "extra": 0, "columns": {"shipping_address": 572}, "samples": [],
+              "ranges": [], **written}
+    entries = {k: Entry(k, None, None, NOW - timedelta(hours=1), dict(detail)) if k in NEVER_WROTE_TABLES
+               else matched(1) for k in ECOMMERCE}
+    return Scenario(tables=[mapping(k, Classification.OK) for k in ECOMMERCE], entries=entries)
+
+
+def test_tables_that_differ_only_in_rows_replication_never_wrote_are_one_named_row(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Canonical 4 on the dry run (walkthrough step 19): line 1 counts the tables not proven equal,
+    one ✗ row says they differ only in rows replication never wrote and names them, and next: is
+    verify's own (verify_cmd.DECIDE, DECIDE_HELP). The row reads the key verify records
+    (``differences_on_written_rows``); no resync and no details: line (nothing failed)."""
+    from dsql_fallback_replicator.cli import verify_cmd
+
+    monkeypatch.setattr(cutback_cmd, "_origin_known", lambda db, keys: set(keys))
+    code, text = cutback(monkeypatch, never_wrote(differences_on_written_rows=0))
+    assert code == 1
+    assert text.splitlines() == [
+        "dry run: a rollback now would be refused (5 of 7 tables not proven equal)",
+        "  ✗ 5 tables differ from DSQL, only in rows replication never wrote:",
+        "    ecommerce.inventory, ecommerce.order_items, ecommerce.orders and 2 more",
+        "",
+        "next: [host] decide which side is right; read how:",
+        "    dfr help verify_mismatch"]
+    assert cutback_cmd.NEVER_WROTE == verify_cmd.NEVER_WROTE
+    assert cutback_cmd.DECIDE_NEXT == (verify_cmd.DECIDE, (verify_cmd.DECIDE_HELP,))
+    assert rendered_problems(text, strict_width=True) == []
+    # A record from before the count was kept, or one with a written difference: not claimed.
+    plain_rows = ["dry run: a rollback now would be refused (5 of 7 tables not proven equal)",
+                  "  ✗ 5 tables differ from DSQL", "", "next: [host] read what to do:",
+                  "    dfr help verify_mismatch"]
+    assert cutback(monkeypatch, never_wrote())[1].splitlines() == plain_rows
+    _, wrote = cutback(monkeypatch, never_wrote(differences_on_written_rows=3))
+    assert wrote.splitlines()[1] == "  ✗ 5 tables differ from DSQL, including rows replication wrote"
+    assert "never wrote" not in wrote
+    # Nor when the target cannot tell that the watermarks are complete.
+    monkeypatch.setattr(cutback_cmd, "_origin_known", lambda db, keys: set())
+    assert cutback(monkeypatch, never_wrote(differences_on_written_rows=0))[1].splitlines() == plain_rows
+
+
+def test_long_names_of_the_tables_that_differ_keep_the_row_to_two_lines(monkeypatch: pytest.MonkeyPatch) -> None:
+    """F7 (walkthrough step 19 / G10-01b with long names): the names line names as many tables as
+    fit on it, then how many more; the row is one line and the names line, never a third."""
+    monkeypatch.setattr(cutback_cmd, "_origin_known", lambda db, keys: set(keys))
+    names = ["shop.customer_addresses", "shop.customer_payment_methods", "shop.customer_preferences",
+             "shop.customer_wishlists"]
+    detail = {"missing": 0, "different": 3, "extra": 0, "columns": {"note": 3}, "samples": [], "ranges": [],
+              "differences_on_written_rows": 0}
+    s = Scenario(tables=[mapping(k, Classification.OK) for k in names],
+                 entries={k: Entry(k, None, None, NOW - timedelta(hours=1), dict(detail)) for k in names})
+    code, text = cutback(monkeypatch, s)
+    lines = text.splitlines()
+    at = lines.index("  ✗ 4 tables differ from DSQL, only in rows replication never wrote:")
+    assert lines[at + 1] == "    shop.customer_addresses, shop.customer_payment_methods and 2 more"
+    assert lines[at + 2] == "" and code == 1
+    assert rendered_problems(text, strict_width=True) == []
+
+
+def test_one_table_never_verified_with_verification_off_reads_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """F8: continuous verification off, 1 table never verified: next: says ``it``, not ``them``."""
+    entries = {k: v for k, v in Scenario().entries.items() if k != "app.items"}
+    code, text = cutback(monkeypatch, Scenario(verify={"enabled": False}, entries=entries))
+    assert code == 1 and "  ✗ 1 table was never verified against DSQL" in text.splitlines()
+    assert "next: [host] compare it with DSQL:\n    dfr verify\n" in text
+    entries = {k: v for k, v in entries.items() if k != "app.orders"}
+    _, text = cutback(monkeypatch, Scenario(verify={"enabled": False}, entries=entries))
+    assert "next: [host] compare them with DSQL:\n    dfr verify\n" in text
+
+
+class OriginDb:
+    """What ``_origin_known`` reads: the first init's time, then each table's pending dead letters
+    and holds."""
+
+    def __init__(self, installed: Any, letters: int = 0, held: int = 0) -> None:
+        self.dialect = SimpleNamespace(meta=lambda name: f"_dfr_meta.{name}")
+        self.installed, self.letters, self.held = installed, letters, held
+
+    def fetchone(self, sql: str, params: Any = None) -> Any:
+        if "meta_version" in sql:
+            return (self.installed,)
+        return (self.letters if "dlq" in sql else self.held,)
+
+    def rollback(self) -> None:
+        pass
+
+
+def test_the_rows_replication_never_wrote_are_known_only_while_the_watermarks_are_complete(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """verify's ``_never_wrote`` rule: the first init within WATERMARK_HORIZON (watermark GC has
+    removed none yet) and nothing pending for the table (a dead letter or a hold leaves no
+    watermark). The target cannot say: nothing is claimed."""
+    from dsql_fallback_replicator.cli.verify_cmd import WATERMARK_HORIZON
+
+    monkeypatch.setattr(cutback_cmd, "_now", lambda: NOW)
+    keys = ["ecommerce.orders"]
+    assert cutback_cmd._origin_known(OriginDb(NOW - timedelta(hours=1)), keys) == {"ecommerce.orders"}
+    assert cutback_cmd._origin_known(OriginDb((NOW - timedelta(hours=1)).replace(tzinfo=None)), keys) == set(keys)
+    assert cutback_cmd._origin_known(OriginDb(NOW - WATERMARK_HORIZON), keys) == set()
+    assert cutback_cmd._origin_known(OriginDb(NOW - timedelta(hours=1), letters=1), keys) == set()
+    assert cutback_cmd._origin_known(OriginDb(NOW - timedelta(hours=1), held=2), keys) == set()
+    assert cutback_cmd._origin_known(OriginDb(None), keys) == set()
+
+
 def test_a_table_that_only_differed_is_one_blocker(monkeypatch: pytest.MonkeyPatch) -> None:
     scenario = Scenario(entries={**Scenario().entries,
                                  "app.orders": Entry("app.orders", None, None, NOW, {"missing": 3})})
@@ -1274,8 +1509,12 @@ def test_a_table_that_can_never_be_verified_says_why(monkeypatch: pytest.MonkeyP
     trust = {t["table"]: t["extra_rows_not_checked"] for t in document["trust"]["tables"]}
     assert trust == {"app.customers": None, "app.items": CHAR_KEY, "app.orders": None, "app.payments": CHAR_KEY}
     _, text = cutback(monkeypatch, unsearchable())
-    assert "never been verified" not in text and "differed" not in text
-    assert flat(text).count(cutback_cmd.UNSEARCHABLE_ACTION) == 1                  # one remedy for both lines
+    assert "never been verified" not in text and "differ" not in text
+    # One row for both, counted on line 1 too; verifying again does not help, so next: is the help.
+    assert text.startswith("dry run: a rollback now would be refused (2 of 4 tables not proven equal)\n"
+                           "  ✗ 2 tables cannot be verified (their key does not map back to DSQL)\n")
+    assert text.endswith("next: [host] read what to do:\n    dfr help verify_mismatch\n")
+    assert cutback_cmd.UNSEARCHABLE_ACTION not in flat(text)
     _, verbose = cutback(monkeypatch, unsearchable(), verbose=True)
     [items] = [line for line in verbose.splitlines() if line.strip().startswith("app.items")]
     assert "never (extra rows unchecked)" in items
@@ -1330,9 +1569,13 @@ def test_a_partial_restore_names_the_triggers_not_re_created_yet(monkeypatch: py
 
     code, text = cutback(monkeypatch, scenario(), "apply", reason="DSQL incident INC-1")
     assert code == 1
-    assert ("1 trigger was re-created as dfr_admin@%, not as its definer (`app`@`%`): its body runs with "
-            "dfr_admin@%'s privileges; app.orders_bu is not re-created yet (the failed step above)") in flat(text)
+    assert text.startswith("stopped at the triggers: replication stays frozen\n"
+                           "  ✗ trigger app.orders_bu not restored: ")
+    assert "  ! before the application writes, check the triggers' privileges\n" in text
     assert screen_problems(text) == [], text
+    _, verbose = cutback(monkeypatch, scenario(), "apply", reason="DSQL incident INC-1", verbose=True)
+    assert ("1 trigger was re-created as dfr_admin@%, not as its definer (`app`@`%`): its body runs with "
+            "dfr_admin@%'s privileges; app.orders_bu is not re-created yet (the failed step above)") in flat(verbose)
     _, raw = cutback(monkeypatch, scenario(), "apply", reason="DSQL incident INC-1", as_json=True)
     [look] = [item for item in json.loads(raw)["items"] if item["label"] == "triggers"]
     assert look["text"].endswith("; app.orders_bu is not re-created yet (the failed step above)")
@@ -1352,14 +1595,16 @@ def test_a_forced_lag_does_not_accept_run_stopping_before_the_freeze(monkeypatch
         ("fail", "replication lag is at least 6.0s (threshold 5s), shards up to 1,200 ms behind"),
         ("fail", "now: run is not running: changes still in Kinesis are not being applied")]
     _, text = cutback(monkeypatch, run_stopped(), "apply", force=True)
-    # The verdict says when it changed; the check says "now:" (finding F4); the first look's
-    # failure is shown as accepted, above it.
-    assert text.splitlines()[:3] == ["rollback refused: 1 check got worse during the checks; nothing changed",
-                                     "  ! lag  replication lag is at least 6.0s (threshold 5s), shards up to 1,200",
-                                     "         ms behind (accepted with --force)"]
-    assert text.endswith("next: check again, and decide on what it finds now:\n    dfr rollback\n"
-                         "\nMore: dfr rollback --verbose (6 checks passed)\n")
-    assert "would proceed" not in text and "rollback complete" not in text
+    # The verdict says when it changed; the row says what is true now (finding F4).
+    assert text == ("refused: 1 check got worse during the checks\n"
+                    "  ✗ run is not running: changes still in Kinesis are not applied\n"
+                    "\n"
+                    "next: [host] check again, and decide on what it finds now:\n"
+                    "    dfr rollback\n")
+    # The full rendering keeps the first look's failure as accepted, above the one of now.
+    _, verbose = cutback(monkeypatch, run_stopped(), "apply", force=True, verbose=True)
+    assert "! lag replication lag is at least 6.0s (threshold 5s), shards up to 1,200 ms behind " \
+           "(accepted with --force) ✗ lag now: run is not running" in flat(verbose)
 
 
 def test_a_lag_forced_the_same_way_stays_accepted_and_the_rpo_is_the_last_one(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1381,8 +1626,10 @@ def test_forced_dead_letters_that_grew_while_checking_refuse(monkeypatch: pytest
         ("fail", "1 record was not applied"),
         ("fail", "now: 250 records were not applied")]
     _, text = cutback(monkeypatch, dead_letters_grew("recheck"), "apply", force=True)
-    assert text.count("see them, fix the cause, then replay them") == 1     # one remedy for both
-    assert "    dfr admin dlq replay --all\n" in text
+    assert text.startswith("refused: 1 check got worse during the checks\n"
+                           "  ✗ 250 records were not applied (dead letters)\n")
+    assert [c["commands"] for c in document["checks"] if c["label"] == "dead letters"][-1] == [
+        "dfr admin dlq", "dfr admin dlq replay --all"]
 
 
 def test_forced_dead_letters_that_grew_before_the_freeze_are_reported(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1418,7 +1665,7 @@ def test_a_check_that_fails_only_right_before_the_freeze_is_not_sent_to_force(mo
     --force" would lead to a forced run that accepts run being down at its first look."""
     code, text = cutback(monkeypatch, Scenario(heartbeat=(5.0, 3600.0), changes_at="recheck"), "apply")
     assert code == 1
-    assert text.splitlines()[0] == "rollback refused: 1 check got worse during the checks; nothing changed"
+    assert text.splitlines()[0] == "refused: 1 check got worse during the checks"
     assert "--force" not in text.split("next:", 1)[1]
 
 
@@ -1429,20 +1676,25 @@ def test_a_forced_apply_says_what_is_true_after_the_freeze(monkeypatch: pytest.M
     right above "Do not start run again"."""
     code, text = cutback(monkeypatch, dsql_down(), "apply", force=True)
     assert code == 0
-    assert text.startswith("rollback complete (--force: 2 checks accepted):\n")
-    # What is left to do: nothing that replicates (start, replay); disabling the unit is advice.
+    assert text.startswith("done: db is the application's database now\n"
+                           "  ✗ accepted with force: 2 failing checks\n")
+    # What is left to do: nothing that replicates (start, replay); in words, what the target needs.
     assert "dfr start" not in text and "systemctl" not in text and "start run" not in text \
         and "dlq replay" not in text, text
+    assert "  ! before the application writes, review the dead letters\n" in text
+    assert "  ! before the application writes, check the triggers' privileges\n" in text
+    _, verbose = cutback(monkeypatch, dsql_down(), "apply", force=True, verbose=True)
+    assert "dfr start" not in verbose and "dlq replay" not in verbose
     # An accepted check with nothing left to do is in its own section, under what it is (F20).
     assert "accepted with --force (recorded with the rollback): ! lag run is not running: changes still in " \
-           "Kinesis are not being applied" in flat(text)
+           "Kinesis are not being applied" in flat(verbose)
     assert "1 record was not applied (accepted with --force) → review them before the application writes: " \
-           "dfr admin dlq" in flat(text)
+           "dfr admin dlq" in flat(verbose)
     # A check about the target keeps its remedy: it still matters for the application's writes,
     # said in the past once the triggers are re-created (finding F5).
-    assert "1 trigger was re-created as dfr_admin@%" in flat(text)
-    assert "before the application writes, grant dfr_admin@% only what the trigger body needs" in flat(text)
-    assert "will be re-created" not in text and "restore_triggers" not in text
+    assert "1 trigger was re-created as dfr_admin@%" in flat(verbose)
+    assert "before the application writes, grant dfr_admin@% only what the trigger body needs" in flat(verbose)
+    assert "will be re-created" not in verbose and "restore_triggers" not in verbose
     # The report keeps the checks as found, and its verdict is the first look's, which they were made on.
     _, raw = cutback(monkeypatch, dsql_down(), "apply", force=True, as_json=True)
     document = json.loads(raw)
@@ -1491,10 +1743,17 @@ def test_writes_still_arriving_refuse_the_rollback(monkeypatch: pytest.MonkeyPat
     assert document["writes"] == {"last_change_at": last, "rows_1m": 1204, "status_updated_at": STATUS_AT.isoformat(),
                                   "window_seconds": 20, "canary_seconds": 1.8}
     assert document["trust"]["last_application_change_at"] == last
+    _, screen = cutback(monkeypatch, Scenario(quiet=(4.0, 4.0)), "apply")
+    assert screen == ("refused: 1 check fails, and --force was not given\n"
+                      "  ✗ the application still writes to DSQL (its last change 16s ago)\n"
+                      "\n"
+                      "next: [host] stop the application's writes to DSQL, then check again:\n"
+                      "    dfr rollback\n")
+    [writes] = [c for c in document["checks"] if c["label"] == "writes"]
+    assert writes["action"].startswith("stop the application's writes to DSQL (getting started, Rolling back to "
+                                       "Aurora) and check again once it passes")
     _, text = cutback(monkeypatch, Scenario(quiet=(4.0, 4.0)), "apply", verbose=True)
-    assert "→ stop the application's writes to DSQL (getting started, Rolling back to Aurora) and check " \
-           "again once it passes" in flat(text)
-    # When it passes, under the text (D11), the screen's only: the JSON has no such key.
+    # When it passes, under the text (D11), the full rendering's only: the JSON has no such key.
     assert "→ passes from about " in flat(text) and "passes from about" not in raw
     [rpo] = [line for line in text.splitlines() if line.startswith("  at risk")]
     assert rpo.startswith("  at risk         up to 1.2s of DSQL changes (canary lag); the last")
@@ -1510,10 +1769,14 @@ def test_a_dry_run_while_the_application_writes_passes_with_a_look(monkeypatch: 
     s = Scenario(quiet=(4.0, 4.0))
     code, text = cutback(monkeypatch, s)
     assert code == 0 and s.dry_runs == 1
-    assert text.splitlines()[:2] == ["dry run recorded: rollback would proceed (checks took 4s);",
-                                     "nothing changed on the target"]
-    assert "  ! writes  the application changed DSQL 16s ago: a rollback now would leave\n" \
-           "            those changes in DSQL (--apply refuses while they arrive)\n" in text
+    # G10-03: the look goes to the log; next: says when to roll back.
+    assert text == ("dry run: a rollback would go ahead (every table matches DSQL)\n"
+                    "\n"
+                    "next: [host] only on a rollback day, once the application stops writing:\n"
+                    "    dfr rollback\n")
+    _, verbose = cutback(monkeypatch, Scenario(quiet=(4.0, 4.0)), verbose=True)
+    assert "! writes the application changed DSQL 16s ago: a rollback now would leave those changes in " \
+           "DSQL (--apply refuses while they arrive)" in flat(verbose)
     code, raw = cutback(monkeypatch, Scenario(quiet=(4.0, 4.0)), as_json=True)
     document = json.loads(raw)
     assert code == 0 and document["would_apply"] and document["exit_code"] == 0
@@ -1534,13 +1797,17 @@ def test_writes_accepted_with_force_are_said_after_the_freeze(monkeypatch: pytes
     """DSQL half down and the application cannot be stopped: --force accepts the writes it saw."""
     code, text = cutback(monkeypatch, Scenario(quiet=(4.0, 4.0)), "apply", force=True)
     assert code == 0
-    # In the accepted section (finding F20), with what accepting it means.
-    assert "accepted with --force (recorded with the rollback): ! writes the application still writes to DSQL" \
-        in flat(text)
-    assert "1,204 rows applied in the last minute (changes committed in DSQL after the freeze stay there)" \
-        in flat(text)
+    # G10-08: the ✗ row says what force accepted.
+    assert text.startswith("done: db is the application's database now\n"
+                           "  ✗ accepted with force: the application's last writes to DSQL\n")
     assert "stop the application's writes" not in text          # no remedy once the target is frozen
     _, verbose = cutback(monkeypatch, Scenario(quiet=(4.0, 4.0)), "apply", force=True, verbose=True)
+    # In the accepted section (finding F20), with what accepting it means.
+    assert "accepted with --force (recorded with the rollback): ! writes the application still writes to DSQL" \
+        in flat(verbose)
+    assert "1,204 rows applied in the last minute (changes committed in DSQL after the freeze stay there)" \
+        in flat(verbose)
+    assert "stop the application's writes" not in verbose
     assert "last application change applied at" in flat(verbose.split("  at risk", 1)[1])
 
 
@@ -1563,12 +1830,20 @@ def test_another_cluster_refuses_even_with_force(monkeypatch: pytest.MonkeyPatch
     --force does not accept it."""
     code, text = cutback(monkeypatch, Scenario(target="other"))
     assert code == 2
-    assert text.startswith("dry run recorded: rollback would refuse: target.host is not the cluster the\n"
-                           "first init recorded (checks took 4s); nothing changed on the target\n"
-                           "  ✗ target  not the cluster the first init recorded:")
-    assert "[target_changed]" in text and "    dfr config target.host\n" in text
-    assert "next: point target.host at the clone, then rehearse again:\n    dfr rollback --dry-run\n" in text
-    assert "--force" not in text.split("next:", 1)[1]           # no --force to offer
+    assert text == ("dry run: a rollback now would be refused (1 check fails)\n"
+                    "  ✗ target.host is not the cluster the first init recorded\n"
+                    "\n"
+                    "next: [host] point target.host at the clone, then check again:\n"
+                    "    dfr rollback --dry-run\n")
+    assert "--force" not in text and "[target_changed]" not in text      # no --force to offer
+    _, verbose = cutback(monkeypatch, Scenario(target="other"), verbose=True)
+    assert "not the cluster the first init recorded: recorded app-fallback (app-fallback-1), now app-1, app-2" \
+        in flat(verbose)
+    code, text = cutback(monkeypatch, Scenario(target="other"), "apply", force=True, reason="DSQL incident")
+    assert code == 2 and text == ("refused: target.host is not the cluster the first init recorded\n"
+                                  "\n"
+                                  "next: [host] point target.host at the clone, then roll back again:\n"
+                                  "    dfr rollback\n")
     for force in (False, True):
         s = Scenario(target="other")
         code, raw = cutback(monkeypatch, s, "apply", as_json=True, force=force,
@@ -1586,7 +1861,11 @@ def test_a_target_the_server_cannot_name_fails_and_force_accepts_it(monkeypatch:
     the command that shows where target.host points; --apply refuses without --force, and --force
     accepts it (the check is there to stop a rollback into the wrong database)."""
     code, text = cutback(monkeypatch, Scenario(target="unknown"))
-    assert code == 1 and "  ✗ target  cannot tell whether this is the cluster" in text
+    assert code == 1 and text.endswith(
+        "  ✗ cannot tell whether target.host is the cluster the first init recorded\n"
+        "\n"
+        "next: [host] see where target.host points:\n"
+        "    dfr config target.host\n")
     for force in (False, True):
         s = Scenario(target="unknown")
         code, _ = cutback(monkeypatch, s, "apply", force=force)

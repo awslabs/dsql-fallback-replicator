@@ -18,7 +18,7 @@ from typing import Any
 import mysql.connector
 import pytest
 
-from dsql_fallback_replicator import host_state
+from dsql_fallback_replicator import activity, host_state
 from dsql_fallback_replicator.cli import check_cmd, init_cmd, start_cmd
 from dsql_fallback_replicator.cli.init_cmd import (BASELINE_KEY, CHANGED_SINCE_SHOWN, IN_DSQL, Change, change_lines,
                                                    changes_digest, would_change_section)
@@ -176,13 +176,16 @@ def test_the_preview_without_a_terminal_writes_nothing_and_names_the_confirmed_c
     text = out.getvalue()
     assert code == 2
     assert target_writes(target) == [] and target.outcomes == [] and written.log == [] and target.dropped == []
-    assert text.splitlines()[0] == "dry run: nothing changed; init would pass; dfr start would start run"
+    # The 2026-12-18 redesign: line 1 says why nothing changed; the verdict follows it.
+    assert text.splitlines()[:2] == ["dry run: nothing changed (no terminal to ask in)",
+                                     "init would pass; dfr start would start run"]
     assert "init would change:" in text and "      app.orders_audit" in text.splitlines()
     assert "Has the migration from Aurora to DSQL finished? The target is" in text
-    # F18 (the 2026-12-07 output review): the changes are the ones shown above.
-    assert text.splitlines()[-5:-1] == ["next: confirm the migration has finished and make the changes",
-                                        "above, confirmed:", "    dfr init --confirm-migration-complete --yes",
-                                        ""]                 # no lone "confirmed:" (V2-03); blank before More:
+    # F18 (the 2026-12-07 output review): the changes are the ones shown above; no More: line.
+    # A dry run's next: gives the question's offer alone (no ", confirmed": line 1 says it is a dry run).
+    assert text.splitlines()[-3:] == ["", "next: [host] confirm the migration has finished and make the changes above:",
+                                      "    dfr init --confirm-migration-complete --yes"]
+    assert "More:" not in text                              # no lone "confirmed:" (V2-03) either
     assert rendered_problems(text, strict_width=True) == []
 
 
@@ -210,23 +213,27 @@ def test_enter_at_the_question_changes_nothing(init: Any, written: Written) -> N
     assert "save and drop 1 MySQL trigger (a rollback creates it again)" in shown
     assert ("Type yes to confirm the migration has finished and make the changes above, or press Enter to "
             "stop:") in shown
-    assert screen.getvalue().endswith("nothing changed: yes was not typed\n")
+    assert screen.getvalue().endswith("cancelled: nothing changed (got an empty line, not yes)\n")
 
 
-def test_in_a_terminal_a_note_shows_once(init: Any, written: Written) -> None:
-    """F3 (the 2026-12-07 output review): the preview above the question leaves the notes to the
-    result after the word, so the terminal shows the notices note and its command once."""
+def test_in_a_terminal_a_note_shows_once(init: Any, written: Written, monkeypatch: pytest.MonkeyPatch) -> None:
+    """F3 (the 2026-12-07 output review), then rule 55 of the 2026-12-18 redesign: a note with a
+    command shows on no screen, neither the preview nor the result; the record holds each screen's
+    full rendering, the preview's and the result's."""
+    monkeypatch.setattr(activity, "_kept", [])
     gate, screen = ask("yes")
     code, text = init(Target(consumed=False, triggers=()), clean(), label=HOST_CONFIG, gate=gate,
                       forward_cdc_stopped=True)
     assert code == 0, text
     assert "· notices" not in screen.getvalue() and "sns_topic_arn" not in screen.getvalue()
-    assert text.count("· notices  no SNS topic") == 1
-    # Without a terminal the preview is the only screen: it keeps the note.
+    assert "· notices" not in text and "sns_topic_arn" not in text
+    assert activity.kept_text().count("· notices         no SNS topic") == 2
+    # Without a terminal the preview is the only screen: the record keeps the note, not the screen.
     out = io.StringIO()
     init(Target(consumed=False, triggers=()), clean(), label=HOST_CONFIG, gate=Gate("preview", out=out),
          forward_cdc_stopped=True)
-    assert "· notices  no SNS topic" in out.getvalue()
+    assert "· notices" not in out.getvalue()
+    assert activity.kept_text().count("· notices         no SNS topic") == 1
 
 
 def test_yes_applies_what_was_shown_without_counting_again(init: Any, written: Written) -> None:
@@ -269,8 +276,8 @@ def test_after_a_drop_of_this_target_the_preview_says_so_first(init: Any, tmp_pa
     out = io.StringIO()
     init(Target(consumed=False, triggers=()), clean(), label=HOST_CONFIG, gate=Gate("preview", out=out))
     assert " ".join(out.getvalue().split()).startswith(
-        "dry run: nothing changed; the replication state of this target was dropped at "
-        f"{when(dropped, NOW, ago=False)}: init prepares it from scratch init would pass")
+        "dry run: nothing changed (no terminal to ask in) the replication state of this target was dropped "
+        f"at {when(dropped, NOW, ago=False)}: init prepares it from scratch init would pass")
     out = io.StringIO()                         # an init that passed after the drop ends it
     later = Target(consumed=False, triggers=(), record=InitRecord(NOW - timedelta(minutes=5), "0.1.0", None, {}))
     init(later, clean(), label=HOST_CONFIG, gate=Gate("preview", out=out))

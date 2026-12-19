@@ -92,7 +92,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from itertools import groupby
-from typing import Literal, Optional, TextIO
+from typing import Any, Literal, Optional, TextIO, Union
 
 from .. import __version__
 from ..errors import ReplicatorError
@@ -226,18 +226,32 @@ def role_color(role: Role, *, look: bool = False, preview: bool = False) -> str:
     return ROLE_COLORS[role]
 
 
-# The leads that open a line (V2-01): painted with their colon, in their role. ``stopped:`` is not
-# among them: dfr stop's result (ok) and configure's decline (planned) both open with it, and each
-# paints its own (``own_lead``).
+# The leads that open a line (V2-01): painted with their colon, in their role. The closed list of
+# the 2026-12-18 redesign (``LEADS``, conventions §1) is among them: done green; not yet, waiting,
+# running, nothing to do, cancelled, dry run and a bare or Ctrl-C stop bold; refused, cannot tell
+# and error bold red; ``stopped at <step>:`` (a stop by an error) bold red and ``stopped (Ctrl-C)
+# at <step>`` bold (``_STEP_LEADS``). A bare ``stopped:`` is a state the user chose (bold); a
+# command whose ``stopped:`` means more paints its own first (``own_lead``). The older leads stay
+# for the screens that still print them.
 _LEADS: dict[str, Role] = {
-    "error:": "fail", "cannot tell:": "fail",
-    "not yet:": "planned", "no clone yet:": "planned", "no clone was made:": "planned",
+    "error:": "fail", "cannot tell:": "fail", "refused:": "fail",
+    "done:": "ok",
+    "not yet:": "planned", "waiting:": "planned", "running:": "planned", "nothing to do:": "planned",
+    "cancelled:": "planned", "cancelled (Ctrl-C):": "planned", "stopped (Ctrl-C):": "planned",
+    "stopped:": "planned",
+    "no clone yet:": "planned", "no clone was made:": "planned",
     "no configuration yet:": "planned", "taken down:": "planned",
     "teardown in progress:": "planned", "not started yet:": "planned",
     "dry run:": "planned", "nothing changed:": "planned", "nothing ran:": "planned",
     "started:": "ok", "restarted:": "ok", "unfrozen:": "ok", "not started:": "fail", "not restarted:": "fail",
 }
 _LEAD = re.compile("|".join(re.escape(lead) for lead in sorted(_LEADS, key=len, reverse=True)))
+# The leads that name a step (conventions §6): ``stopped at the clone:`` (an error stopped it) and
+# ``stopped (Ctrl-C) at the conversion check`` (with or without a colon, a total after it).
+_STEP_LEADS: tuple[tuple[re.Pattern[str], Role], ...] = (
+    (re.compile(r"stopped \(Ctrl-C\) at [^:(]*[^:( ]:?"), "planned"),
+    (re.compile(r"stopped at [^:]*[^: ]:"), "fail"),
+)
 # The outcome phrases after a verdict's subject (``init passed``, ``resync done``), first match
 # first: a longer phrase before the shorter one it holds. ``would <verb>`` is a preview's plan;
 # ``would start`` is ok in check (no question follows) and planned in start's preview (``preview``).
@@ -272,6 +286,10 @@ _OUTCOME = re.compile(r"(?P<command>(?:check|init|start|dry run recorded): )?(?:
 def lead_span(line: str, *, phrases: bool = True) -> Optional[tuple[int, int, Role]]:
     """Where ``line``'s lead is (start, end) and its role, or None: a lead that opens it with its
     colon, else (``phrases``) the outcome phrase after its subject. ``line`` is plain."""
+    for pattern, step_role in _STEP_LEADS:
+        stepped = pattern.match(line)
+        if stepped is not None:
+            return 0, stepped.end(), step_role
     found = _LEAD.match(line)
     if found is not None:
         return 0, found.end(), _LEADS[found.group(0)]
@@ -434,6 +452,11 @@ class Check:
     # time alone heals passes (rollback's ``→ passes from about 14:35 UTC if no write arrives``;
     # STYLE rule 33). Never in a JSON document.
     hint: Optional[str] = None
+    # Screen-only, never in a JSON document (the 2026-12-18 redesign, conventions §2): the one-line
+    # row a short screen prints for it (``✗ 3 tables are not verified yet``), and the step that
+    # clears it (next:'s phrase and its commands) when it is the first blocker.
+    short: Optional[str] = None
+    step: Optional[tuple[str, tuple[Command, ...]]] = None
 
     def __post_init__(self) -> None:
         # A list given for the commands would make the item unhashable, and the renderer keys
@@ -442,6 +465,8 @@ class Check:
             object.__setattr__(self, "commands", tuple(self.commands))
         object.__setattr__(self, "alternatives", tuple((note, tuple(commands))
                                                        for note, commands in self.alternatives))
+        if self.step is not None and not isinstance(self.step[1], tuple):
+            object.__setattr__(self, "step", (self.step[0], tuple(self.step[1])))
 
     @property
     def remedies(self) -> tuple[tuple[Optional[str], tuple[Command, ...]], ...]:
@@ -782,7 +807,7 @@ def prose_lines(text: str, *, indent: int, hang: int, width: Optional[int], lead
     clause (``wrap``). ``width`` None: as it is (today's layout)."""
     lead = " " * indent if lead is None else lead
     if width is None:
-        return [lead + text]
+        return [unglued(lead + text)]
     lines: list[str] = []
     for number, paragraph in enumerate(text.splitlines() or [""]):
         first = lead if number == 0 else " " * hang
@@ -1017,9 +1042,16 @@ def apart(lines: Sequence[str], *, cap: Optional[int] = None, room: Optional[tup
     return shown
 
 
+def _inner_colons_glued(said: str) -> str:
+    """A label's words with the space after each colon inside it made ``GLUE``: a wrapped label's
+    line never ends at an inner colon, which would read as the label's end (the line under it is
+    no command; ``runnable_checks``). Only its last colon ends a line."""
+    return said.replace(": ", ":" + GLUE)
+
+
 def command_lines(note: Optional[str], commands: Sequence[Command], *, here: Optional[Where], label: str,
                   label_indent: int, width: Optional[int] = WIDTH, then_label: Optional[str] = None,
-                  color: bool = False, markers: bool = True) -> list[str]:
+                  color: bool = False, markers: bool = True, say_confirmed: bool = True) -> list[str]:
     """A remedy or a ``next:`` block (R4, R5, R8): ``<label> [tag] <note>:`` at ``label_indent``,
     then each command on a line of its own at indent 4, wrapped with `` \\`` past 76 columns.
 
@@ -1033,9 +1065,11 @@ def command_lines(note: Optional[str], commands: Sequence[Command], *, here: Opt
     is ``<label> <note>``.
 
     A block whose commands are all ``Command.confirmed`` (they carry their flag: a refusal's fix
-    of a command typed with it, S4) says so as the non-terminal preview's does: its note ends in
-    ``, confirmed`` (``confirmed`` alone without a note), so that a pasted line is known not to
-    ask.
+    of a command typed with it, S4) says so: its note ends in ``, confirmed`` (``confirmed`` alone
+    without a note), so that a pasted line is known not to ask. ``say_confirmed`` False leaves the
+    word out: a dry run's screen (``dry run: nothing changed (…)``, the non-terminal preview) gives
+    its question's offer alone (G06: ``next: [host] prepare it and start replication:``); a
+    ``refused:`` screen keeps it.
 
     The note wraps as ``prose_lines`` wraps (``glued``): at ``label_indent`` 0 it continues at
     column 0 (hang 0, F16/S10), a date stays with its time, and a citation such as ``(getting
@@ -1068,16 +1102,19 @@ def command_lines(note: Optional[str], commands: Sequence[Command], *, here: Opt
         # A later group says what its step does when its first command has a note (step_note).
         words = [label if number == 0 else then_label or (label if where != before else "then:")]
         before = where
-        if here is None or where != here:
+        # next: always carries its tag (the 2026-12-18 redesign, conventions §3: where to run it);
+        # → and then: as before, when the machine is not ``here``.
+        if here is None or where != here or words[0] == "next:":
             words.append(tag(where))
         said = note.rstrip().removesuffix(":") if number == 0 and note else ""    # an action written with its colon
         if number and last is not None:
             said = step_note(last, group[0]) or ""
         last = group[-1]
-        if all(command.confirmed for command in group) and not (said == "confirmed" or said.endswith(", confirmed")):
+        if say_confirmed and all(command.confirmed for command in group) and not (
+                said == "confirmed" or said.endswith(", confirmed")):
             said = f"{said.rstrip('. ')}, confirmed" if said else "confirmed"
         if said:
-            words.append(said)
+            words.append(_inner_colons_glued(said) if words[0] == "next:" else said)
         head = prose_lines(" ".join(words) + (":" if len(words) > 1 else ""), indent=label_indent, hang=hang,
                            width=width)
         lines += [cited(line, color=color) for line in (labelled(head[0], color=color), *head[1:])]
@@ -1088,18 +1125,21 @@ def command_lines(note: Optional[str], commands: Sequence[Command], *, here: Opt
 
 def next_lines(note: Optional[str], commands: Sequence[Command], *, here: Optional[Where] = "host",
                block: Sequence[str] = (), then_note: Optional[str] = None, then: Sequence[Command] = (),
-               width: Optional[int] = WIDTH, color: bool = False, markers: bool = True) -> list[str]:
+               width: Optional[int] = WIDTH, color: bool = False, markers: bool = True,
+               block_where: Where = "admin shell") -> list[str]:
     """A screen's ``next:`` step at column 0, as ``dfr`` alone prints it: the note with its
-    commands (``command_lines``), or the admin shell's ``block`` (the bootstrap or tools-only
-    block: lines already wrapped for a paste, each at indent 4) under ``next: [admin shell]
-    <note>:``; then ``then:`` with its commands, always tagged. Status, init and check print a
-    "not yet" step with it too (``host_state.NotYet``). The block is one to copy (``copy_block``:
-    between copy markers, bold with ``color``); ``markers`` False leaves the markers out."""
+    commands (``command_lines``: next: always tagged), or ``block`` (the bootstrap or tools-only
+    block, the taken-down host's move-away block: lines already wrapped for a paste, each at indent
+    4) under ``next: [<block_where>] <note>:`` (``admin shell`` by default; ``host`` for a host's
+    block); then ``then:`` with its commands, always tagged. Status, init and check print a "not
+    yet" step with it too (``host_state.NotYet``). The block is one to copy (``copy_block``:
+    between copy markers, bold with ``color``); ``markers`` False leaves the markers out. The new
+    screens' one next: is ``next_block``."""
     if block:
         # A colon inside the note keeps the word after it: the heading's only line end at a colon
         # is its last (runnable_checks: a line ending in ":" has the commands below it).
         inner = (note or "").replace(": ", ":" + GLUE)
-        head = prose_lines(f"next: [admin shell] {inner}:", indent=0, hang=0, width=width)
+        head = prose_lines(f"next: {tag(block_where)} {inner}:", indent=0, hang=0, width=width)
         lines = [cited(line, color=color) for line in (labelled(head[0], color=color), *head[1:])]
         lines += copy_block([f"    {line}" for line in block], color=color, markers=markers)
     else:
@@ -1129,44 +1169,100 @@ def trace_lines(text: str, *, width: Optional[int] = WIDTH, color: bool = False,
     return [label + shown[0][indent + len(TRACE_LEAD) - 1:], *shown[1:]]
 
 
+def _error_rows(err: ReplicatorError, keep: Callable[[str], str]) -> tuple[list[str], list[str]]:
+    """The error's rows (conventions §2: ``  ✗ <what blocks>``, ``  ! <what to see>``) and the rest
+    of its why. A row is an ``err.rows`` entry (each ``✗ text`` or ``! text``; a plain text is a
+    ``✗``), or a why line that starts with ``✗ `` or ``! ``: those stay on the screen, the other
+    why lines go to the full rendering only."""
+    rows: list[str] = []
+    for row in getattr(err, "rows", ()) or ():
+        said = keep(str(row)).strip()
+        rows.append(said if said[:2] in ("✗ ", "! ") else f"✗ {said}")
+    rest: list[str] = []
+    for line in keep(err.why).splitlines() if err.why else []:
+        (rows if line.lstrip()[:2] in ("✗ ", "! ") else rest).append(line.strip() if line.lstrip()[:2] in ("✗ ", "! ")
+                                                                    else line)
+    return rows, rest
+
+
+# ``<command> refused: <why>[; nothing changed]``: a refusal in the words of before the skeleton
+# (``teardown refused: …``, ``checkpoint reset refused: …``, ``dfr configure refused: …``). An
+# option's (``--delete-clone refused: the clone stays``) keeps its words: it names what is refused.
+_REFUSAL = re.compile(r"(?:dfr )?[a-z][a-z -]*? refused: (?P<why>.+?)(?:; nothing changed)?\Z", re.S)
+
+
+def _opens_with_lead(text: str) -> bool:
+    """``text`` opens with a lead of its own (``not yet:``, ``refused:``, ``cannot tell:``, a
+    ``stopped at <step>:``): no ``error:`` before it."""
+    return lead_span(text, phrases=False) is not None
+
+
 def format_error(err: ReplicatorError, *, color: bool = False, here: Optional[Where] = "host",
                  width: int = WIDTH, verbose: bool = False, screen: bool = True,
                  mask: Optional[Callable[[str], str]] = None) -> str:
-    """What happened, why, and what to do next (21-13): the note, and the commands each on a line
-    of its own; the commands for the other machine under ``then:`` with its tag. ``here`` None
-    tags every command (``dfr setup <form>``: read in the admin shell as often as on the host).
-    Every line is wrapped at ``width`` (S27): the error at column 0, why's lines at its text
-    column (a why of several lines continues each 2 columns further in, E9), the note after
-    ``next:``. A "not yet" (``host_state.NotYet``, and a fresh host's ``no configuration yet``,
-    ``config.layers.ConfigMissing`` of the service's file: STYLE rule 1, finding CFG-1) has no
-    ``error:``; ``verbose`` adds AWS's whole answer (``err.detail``) under ``detail:``.
+    """An error in the skeleton of every screen (the 2026-12-18 redesign, conventions §1-§3, §7):
+    line 1, the rows, one ``next:``, and the dim ``details:`` line after a failure.
 
-    A bug (``crash.bug``, STYLE rule 32) names its crash file under ``why:`` as ``  trace: <path>``
-    (``trace_lines``), and its ``then:`` step (``err.then_note``, ``err.then_commands``) follows
-    its ``next:`` block, with no blank line between them.
+    - **Line 1**: ``error: <what>``; ``refused: <what>`` for a refusal (``err.kind`` refused: a
+      command that refused before anything ran); the what alone when it opens with a lead of its
+      own (``not yet: …``, ``cannot tell: …``) or is a "not yet" (``host_state.NotYet``, and a
+      fresh host's ``config.layers.ConfigMissing``: STYLE rule 1, a planned state is no error).
+      It is recorded as the command's line 1 (``activity.said``).
+    - **Rows**: ``err.rows`` and the why lines that start with ``✗ ``/``! `` (``_error_rows``),
+      at indent 2. A bug's crash file stays: ``  trace: <path>`` (STYLE rule 32).
+    - **next:** at column 0, always with its tag (``[host]`` / ``[admin shell]``), one command
+      block; a bug's ``then:`` step (attach the trace) right under it.
+    - The rest of the why, AWS's whole answer (``err.detail``) and the other way
+      (``err.alternative``) are the full rendering's: ``verbose`` (``--verbose``, and what
+      ``main`` keeps in the record) shows them, the why under ``  why:`` as before. A default
+      screen that left them out ends with ``details: dfr logs --activity -n 1 --output`` (dim)
+      when the record holds them (``activity.holds_detail``), never after a "not yet" or a
+      refusal.
 
-    On a screen (``screen``) one blank line goes before ``next:`` and its commands are a block to
-    copy (``command_lines``); ``screen`` False (the journal) has neither. ``mask`` (``redact``) masks
+    ``here`` is kept for the callers; next: carries its tag whatever it is. On a screen
+    (``screen``) one blank line goes before ``next:`` and its commands are a block to copy;
+    ``screen`` False (the journal, a log: foundation §6) has neither, and no ``details:``, and is
+    the full rendering whatever ``verbose`` says (the why, AWS's answer, every step, the other
+    way): no screen is left for them to be read on. ``mask`` (``redact``) masks
     the error's words before they are laid out and painted: a mask applied after the color could
-    take a color's end along with a secret (``password=...`` runs to the end of its word) and leave
-    the rest of the terminal bold."""
+    take a color's end along with a secret and leave the rest of the terminal bold."""
+    del here
+    from .. import activity
+
+    verbose = verbose or not screen         # the journal is a log: the full rendering
+
     # Looked up, not imported: host_state loads the configuration's model (pydantic, yaml), which
     # a usage error never needs; a NotYet exists only once it is loaded (the review of K1), and a
     # ConfigMissing once the configuration's layers are.
     state = sys.modules.get("dsql_fallback_replicator.host_state")
     layers = sys.modules.get("dsql_fallback_replicator.config.layers")
     fresh = layers is not None and isinstance(err, layers.ConfigMissing) and err.host
+    planned = bool(fresh or state is not None and isinstance(err, state.NotYet))
     keep = mask or str
     what = keep(err.what)
-    if fresh or state is not None and isinstance(err, state.NotYet):
-        lines = prose_lines(what, indent=0, hang=0, width=width, clauses=True)
+    # A refusal says so once (the phrases: ``refused: <why>``, never ``(nothing changed)``, never
+    # the command's name): a what written before the skeleton, ``teardown refused: dfr rollback by
+    # alice is in progress …; nothing changed`` (meta.operation.refusal and the commands' own), is
+    # line 1 ``refused: dfr rollback by alice is in progress …``. The document keeps the what.
+    worded = None if planned else _REFUSAL.match(what)
+    if worded is not None:
+        what = worded.group("why")
+    refused = not planned and (err.kind == "refused" or worded is not None or what.startswith("refused: "))
+    if refused:
+        what = what.removesuffix(f"; {NOTHING_CHANGED}")
+    if planned or _opens_with_lead(what):
+        head = what
     else:
-        lines = prose_lines(f"error: {what}", indent=0, hang=0, width=width, clauses=True)
-    # Only the lead is painted (V2-01, V2-02): error: bold red, a "not yet:" or "no configuration
-    # yet:" bold (planned, no hue); the rest of the line stays plain.
+        head = f"{'refused' if refused else 'error'}: {what}"
+    activity.said(head)
+    lines = prose_lines(head, indent=0, hang=0, width=width, clauses=True)
+    # Only the lead is painted (V2-01, V2-02): error: and refused: bold red, a "not yet:" or "no
+    # configuration yet:" bold (planned, no hue); the rest of the line stays plain.
     lines[0] = lead(lines[0], color=color, phrases=False)
-    if err.why:
-        why_lines = keep(err.why).splitlines()
+    rows, why_lines = _error_rows(err, keep)
+    for row in rows:
+        lines += [marked(line, color=color) for line in prose_lines(row, indent=2, hang=4, width=width)]
+    if verbose and why_lines:
         hang = 9 if len(why_lines) > 1 else 7
         lines += prose_lines(why_lines[0], indent=0, hang=hang, width=width, lead="  why: ")
         for line in why_lines[1:]:
@@ -1185,18 +1281,355 @@ def format_error(err: ReplicatorError, *, color: bool = False, here: Optional[Wh
         lines += ["  " + paint("detail:", "dim", enabled=color) + shown[0][len("  detail:"):], *shown[1:]]
     lines = [cited(line, color=color) for line in lines]
     commands = tuple(Command(keep(c.text), c.where, c.confirmed) for c in err.commands)
-    lines += command_lines(keep(err.action) if err.action else err.action, commands, here=here, label="next:",
-                           label_indent=2, width=width, then_label="then:", color=color, markers=screen)
+    if not verbose:
+        # One next: (conventions §3): the first step's commands; the later steps (the other
+        # machine's, the one after a command that asks) are the full rendering's.
+        groups = steps(commands)
+        commands = tuple(groups[0][1]) if groups else ()
+    lines += command_lines(keep(err.action) if err.action else err.action, commands, here=None, label="next:",
+                           label_indent=0, width=width, then_label="then:", color=color, markers=screen)
     # The step after it (a bug's "attach the trace file"), right under its block (R-D: no blank line).
     # Only with its commands, as error_json reads it: host_state.NotYet's then_note pairs with its
     # ``then`` (the next: note says it already), and printed alone it repeated that step.
     if err.then_commands:
         then = tuple(Command(keep(c.text), c.where, c.confirmed) for c in err.then_commands)
-        lines += command_lines(keep(err.then_note) if err.then_note else None, then, here=here, label="then:",
-                               label_indent=2, width=width, then_label="then:", color=color, markers=screen)
-    # The other way, a block of its own under a second next: whose note says "or" (CRIT-08).
+        lines += command_lines(keep(err.then_note) if err.then_note else None, then, here=None, label="then:",
+                               label_indent=0, width=width, then_label="then:", color=color, markers=screen)
     other = tuple(Command(keep(c.text), c.where, c.confirmed) for c in err.alternative)
-    lines += command_lines(keep(err.alternative_note) if err.alternative_note else None, other, here=here,
-                           label="next:", label_indent=2, width=width, then_label="then:", color=color,
-                           markers=screen)
+    if verbose:
+        # The other way, a block of its own under a second next: whose note says "or" (CRIT-08):
+        # the full rendering's, never the default screen's (one next:, conventions §3).
+        lines += command_lines(keep(err.alternative_note) if err.alternative_note else None, other, here=None,
+                               label="next:", label_indent=0, width=width, then_label="then:", color=color,
+                               markers=screen)
+    left_out = bool(why_lines or err.detail or other or err.alternative_note)
+    if screen and not verbose and not planned and not refused and left_out and activity.holds_detail():
+        lines += ["", details_line(HOST_DETAILS, color=color)]
     return "\n".join(apart(lines) if screen else lines)
+
+
+# --------------------------------------------------------------------------- the skeleton (2026-12-18)
+#
+# One skeleton for every screen (the user's approval of 2026-12-18; /tmp spec conventions.json):
+#
+#     <line 1: the state>                    state_line / status_line
+#       <rows>                               blocker_row, look_row, labelled_rows
+#                                            (one blank line)
+#     next: [host|admin shell] <label>:      next_block
+#         <one command>
+#                                            (one blank line)
+#     details: <the log>                     details_line (dim; after a failure, a stop, cannot tell)
+#
+# A preview ends at its question instead of next: (preview_header, preview_rows; prompt.ask).
+# ``skeleton`` puts the parts together with one blank line between them.
+
+# The closed list of line 1's leads (conventions §1). ``stopped`` is followed by `` at <step>`` (an
+# error stopped it) or `` (Ctrl-C)`` (`` at <step>`` after it when something changed).
+LEADS: tuple[str, ...] = ("not yet", "waiting", "running", "done", "nothing to do", "refused", "cancelled",
+                          "stopped", "cannot tell", "dry run", "error")
+# The paint of each lead (conventions §1): done green; refused, cannot tell, error and a stop at a
+# step (by an error) red; the others bold (a planned state, no hue).
+LEAD_ROLES: dict[str, Role] = {"not yet": "planned", "waiting": "planned", "running": "planned", "done": "ok",
+                               "nothing to do": "planned", "refused": "fail", "cancelled": "planned",
+                               "stopped": "planned", "cannot tell": "fail", "dry run": "planned", "error": "fail"}
+
+# The phrases every screen shares (conventions' phrases).
+NOTHING_CHANGED = "nothing changed"
+CANCELLED_CTRL_C = "cancelled (Ctrl-C): nothing changed"           # Ctrl-C at a question, after a newline
+STOPPED_CTRL_C = "stopped (Ctrl-C)"
+REPLICATION_GOES_ON = "stopped (Ctrl-C): replication goes on"      # Ctrl-C in status --wait / --watch
+READ_STOPPED = "stopped (Ctrl-C): nothing changed"                # the same when replication is not on
+RUN_AGAIN = "to go ahead after all, run it again"                 # next: after a cancel
+GO_ON_AGAIN = "to go on from there, run it again"                 # next: after a Ctrl-C that changed something
+NO_TERMINAL = "dry run: nothing changed (no terminal to ask in)"  # a preview without a terminal
+PREVIEW_NOTES = ("billed from now on", "cannot be undone", "one way")
+# The host's pointer to a command's record (conventions §7): the dim details: line names it.
+HOST_DETAILS = "dfr logs --activity -n 1 --output"
+DETAILS = "details: "
+# A run this long or longer ends line 1 with its total (conventions §1): ``(11m 0s)``.
+TOTAL_FROM = 60.0
+
+
+def _lead_word(lead_text: str) -> Optional[str]:
+    """The closed-list lead ``lead_text`` is or starts with (``stopped at the clone`` is
+    ``stopped``), or None."""
+    for word in sorted(LEADS, key=len, reverse=True):
+        if lead_text == word or lead_text.startswith(word + " "):
+            return word
+    return None
+
+
+def lead_role(lead_text: str) -> Role:
+    """The role of a line 1's lead: ``LEAD_ROLES``'s, and fail for ``stopped at <step>`` (an error
+    stopped it; ``stopped (Ctrl-C) at <step>`` stays bold)."""
+    word = _lead_word(lead_text)
+    if word is None:
+        raise ValueError(f"line 1's lead is one of {', '.join(LEADS)}, not {lead_text!r}")
+    if word == "stopped" and lead_text.startswith("stopped at "):
+        return "fail"
+    return LEAD_ROLES[word]
+
+
+def total(seconds: Optional[float]) -> str:
+    """`` (11m 0s)`` for a run of a minute or more (conventions §1), else nothing."""
+    return f" ({format_duration(seconds)})" if seconds is not None and seconds >= TOTAL_FROM else ""
+
+
+def _fitting(head: str, reason: Union[str, Sequence[str]], tail: str, width: int) -> str:
+    """``head`` + the first of ``reason``'s forms (longest first) whose line fits ``width`` cells,
+    else the last one; ``tail`` after it."""
+    forms = [reason] if isinstance(reason, str) else list(reason)
+    if not forms:
+        return head.rstrip(": ").rstrip() + tail
+    for form in forms:
+        line = f"{head}{form}{tail}" if form else head.rstrip(": ").rstrip() + tail
+        if cells(line) <= width:
+            return line
+    last = forms[-1]
+    return f"{head}{last}{tail}" if last else head.rstrip(": ").rstrip() + tail
+
+
+def state_line(lead_text: str, reason: Union[str, Sequence[str]] = "", *, took: Optional[float] = None,
+               color: bool = False, record: bool = True, width: int = WIDTH) -> str:
+    """Line 1 of a screen (conventions §1): ``<lead>: <reason>``, one line that never wraps.
+
+    ``lead_text`` is one of ``LEADS`` (``done``, ``not yet``, ``refused`` …), or one that starts with
+    one: ``stopped at the clone``, ``stopped (Ctrl-C) at the conversion check``, ``cancelled
+    (Ctrl-C)``. ``reason``: the words after the colon, or its forms longest first (the first whose
+    line fits ``width`` cells is used: shorten instead of wrap); empty, the lead alone (``stopped
+    (Ctrl-C) at the clone``). ``took``: the run's seconds, said `` (11m 0s)`` at the end from a
+    minute on. ``record``: the line is this command's line 1 in its activity record
+    (``activity.said``). ``color``: the lead painted in its role (``LEAD_ROLES``), the rest plain.
+    ``ValueError`` for a lead off the list."""
+    from .. import activity
+
+    role = lead_role(lead_text)
+    line = _fitting(f"{lead_text}: ", reason, total(took), width)
+    if record:
+        activity.said(line)
+    if not color:
+        return line
+    end = len(lead_text) + (1 if line[len(lead_text):len(lead_text) + 1] == ":" else 0)
+    return paint(line[:end], role_color(role), enabled=True) + line[end:]
+
+
+def status_line(word: str, reason: Union[str, Sequence[str]], *, role: Optional[Role] = None, color: bool = False,
+                record: bool = True, width: int = WIDTH) -> str:
+    """Status's line 1 (conventions §1): ``<WORD>  <reason>``, two spaces, one line (``reason``'s
+    forms as ``state_line``'s). The word painted in ``role`` when given with ``color`` (status
+    paints its words as it always has: ``status_cmd``'s roles). Recorded as line 1 (``record``)."""
+    from .. import activity
+
+    line = _fitting(f"{word}  ", reason, "", width)
+    if record:
+        activity.said(line)
+    if not color or role is None:
+        return line
+    return paint(word, role_color(role), enabled=True) + line[len(word):]
+
+
+def _mark_row(sign: str, text: str, *, color: bool, width: int) -> str:
+    """``  <sign> <text>``, its mark painted with ``color``; a text too long for ``width`` goes on at
+    indent 4, under the text (the walkthrough's rollback dry run: ``  ✗ 5 tables differ …
+    wrote:`` / ``    ecommerce.inventory, …``). The lines joined with line ends."""
+    lines = prose_lines(text, indent=4, hang=4, width=width, lead=f"  {sign} ")
+    lines[0] = marked(lines[0], color=color)
+    return "\n".join(lines)
+
+
+def blocker_row(text: str, *, color: bool = False, width: int = WIDTH) -> str:
+    """``  ✗ <what blocks now, as a fact>`` (conventions §2): only what blocks the thing line 1
+    names; no command on it (next: carries it). One line by rule; a longer text goes on at indent
+    4 (the lines joined with ``\\n``) rather than pass ``width``."""
+    return _mark_row("✗", text, color=color, width=width)
+
+
+def look_row(text: str, *, color: bool = False, width: int = WIDTH) -> str:
+    """``  ! <what you must see now>`` (conventions §2): only when it changes what to do next, and
+    a moment during a run the user acts on (``  ! cutover_at 02:53 UTC: …``). Wrapped as
+    ``blocker_row``."""
+    return _mark_row("!", text, color=color, width=width)
+
+
+def labelled_rows(rows: Sequence[tuple[str, str]], *, width: int = WIDTH, column: Optional[int] = None) -> list[str]:
+    """Rows of ``  <label>  <text>`` with the texts aligned (conventions §2 and §4): a stop's
+    ``done`` / ``to do``, a finish's ``left``, a preview's kinds and ``stays``. The label column is
+    the widest label's (``column``: a text column of its own, counted from the line's start), two
+    spaces after it. A row too wide for ``width``: its text wraps at the text column; a word that
+    is alone too long stands alone on the next line there (the one-word exemption)."""
+    if not rows:
+        return []
+    labels = max(cells(label) for label, _ in rows)
+    at = column if column is not None else 2 + labels + 2
+    lines: list[str] = []
+    for label, text in rows:
+        head = "  " + padded(label, at - 4) + "  "
+        if cells(head + text) <= width or " " not in text.strip():
+            if cells(head + text) > width and cells(head) + 1 < width:
+                lines += [head.rstrip(), " " * at + text]       # a word too long: alone, at the text column
+            else:
+                lines.append(head + text)
+            continue
+        first = text.split(" ", 1)[0]
+        if cells(head + first) > width and cells(head) + 1 < width:
+            # Its first word does not fit after the label (an ARN, a long name): the label alone,
+            # the text from the next line at the text column, that word alone on its line.
+            lines += [head.rstrip(), *prose_lines(text, indent=at, hang=at, width=width)]
+            continue
+        lines += prose_lines(text, indent=at, hang=at, width=width, lead=head)
+    return lines
+
+
+def stop_rows(done: Optional[str] = None, to_do: Optional[str] = None, *, width: int = WIDTH) -> list[str]:
+    """A stopped run's rows (conventions §6): ``  done   <what changed>`` and ``  to do  <what is
+    left, by name>``, aligned; each only when given."""
+    return labelled_rows([*([("done", done)] if done else []), *([("to do", to_do)] if to_do else [])], width=width)
+
+
+def left_rows(items: Sequence[str], *, width: int = WIDTH) -> list[str]:
+    """A finished run's ``  left  <thing> <name> (billed|running)`` rows (conventions §2): what is
+    now the user's. A final screen with them may end without next:."""
+    return labelled_rows([("left", item) for item in items], width=width)
+
+
+def preview_header(action: str, *, region: Optional[str] = None, account: Optional[str] = None,
+                   note: Optional[str] = None, color: bool = False) -> str:
+    """A preview's first line (conventions §4): ``would <action> in <Region>, account <id>
+    (<note>):``; without a place, ``would <action> (<note>):`` (``would take the fallback down
+    (cannot be undone):``); without a note, no parenthesis (``would finish the teardown started
+    03:22 UTC (6 of 7 done):`` carries its count in ``action``). ``note`` is one of
+    ``PREVIEW_NOTES`` as a rule. ``would <verb>`` bold with ``color`` (a plan, never green)."""
+    place = f" in {region}, account {account}" if region and account else ""
+    line = f"would {action}{place}" + (f" ({note})" if note else "") + ":"
+    if not color:
+        return line
+    verb = line.split(" ", 2)
+    end = len(verb[0]) + 1 + len(verb[1]) if len(verb) > 1 else len(line)
+    return paint(line[:end], role_color("planned"), enabled=True) + line[end:]
+
+
+def preview_rows(rows: Sequence[tuple[str, str]], *, stays: Optional[str] = None, width: int = WIDTH) -> list[str]:
+    """A preview's rows (conventions §4): ``  <kind>  <exact name>``, aligned; a delete ends with
+    ``  stays  <what it does not touch>`` in the same column."""
+    return labelled_rows([*rows, *([("stays", stays)] if stays else [])], width=width)
+
+
+def preview_lines(header: str, rows: Sequence[str], *, looks: Sequence[str] = (), blockers: Sequence[str] = (),
+                  color: bool = False) -> list[str]:
+    """A preview above its question: the header, its rows, then (after one blank line) the ``!``
+    rows the user must see before typing the word and the ``✗`` rows a ``force`` accepts. The
+    question follows after one blank line (``prompt.ask``)."""
+    lines = [header, *rows]
+    marks = [*(look_row(text, color=color) for text in looks), *(blocker_row(text, color=color) for text in blockers)]
+    return lines + (["", *marks] if marks else [])
+
+
+def next_block(label: str, commands: Union[Command, Sequence[Command]] = (), *, where: Optional[Where] = None,
+               block: Sequence[str] = (), value: Optional[str] = None, color: bool = False,
+               width: int = WIDTH, markers: bool = True) -> list[str]:
+    """The one ``next:`` (conventions §3): ``next: [host] <label>:`` on one line, then one command at
+    indent 4 (wrapped with `` \\`` past 76 columns), or ``block``'s lines (a paste-safe shell block,
+    already laid out, each line given without its indent), or ``value`` (a value to copy that is no
+    command: the writer endpoint after a rollback, printed alone at indent 4, no tag). Two or more
+    lines go between copy markers (``copy_block``: ``  -- copy from here: N lines ---`` …). The tag
+    is ``where``'s, else the first command's machine; a value alone has none. ``label`` is the
+    imperative phrase (a precondition opens it, a deadline closes it), with or without its colon;
+    no citation, no reassurance, no second step. Bold commands and painted labels with
+    ``color``."""
+    if isinstance(commands, Command):
+        commands = (commands,)
+    said = label.rstrip().removesuffix(":")
+    tagged = where or (commands[0].where if commands else None) or ("host" if block else None)
+    words = ["next:", *([tag(tagged)] if tagged and value is None else []), _inner_colons_glued(said)]
+    # One line by rule; a label too long for it wraps at column 0 (hang 0) rather than pass 76.
+    head = prose_lines(" ".join(word for word in words if word) + ":", indent=0, hang=0, width=width)
+    lines = [labelled(head[0], color=color), *head[1:]]
+    if value is not None:
+        return lines + [_after_indent(f"    {value}", "bold", enabled=color)]
+    if block:
+        return lines + copy_block([f"    {line}" for line in block], color=color, markers=markers)
+    body = [line for command in commands for line in wrap_command(command.text)]
+    return lines + copy_block(body, color=color, markers=markers)
+
+
+def log_pointer(command: Optional[str] = None, *, anchored: bool = True) -> str:
+    """The host's pointer to a command's record (conventions §7): ``dfr logs --activity -n 1
+    --output``; with ``command``, the one that names it, so that a later command never hides it:
+    ``dfr logs --activity --grep '^start\\b' -n 1 --output`` (``anchored`` False: ``--grep
+    verify``). Anchored at the command's start and a word's end: ``--grep`` is a Python regular
+    expression matched on each word of a row (``activity.filtered``: who, the command, how it
+    ended), and ``^start`` alone also took run's ``started`` rows, which systemd's restart of run
+    after a failed dfr start would put above start's own."""
+    if not command:
+        return HOST_DETAILS
+    pattern = f"'^{command}\\b'" if anchored else (command if re.fullmatch(r"[\w.-]+", command) else f"'{command}'")
+    return f"dfr logs --activity --grep {pattern} -n 1 --output"
+
+
+def details_line(where: str, *, color: bool = False) -> str:
+    """``details: <where>``, dim (conventions §7): the last line after a failure, a stop or cannot
+    tell, where the log holds the detail. The host's ``where`` is ``log_pointer()``; the Mac's
+    ``~/dfr-setup/<form>.log``."""
+    return quiet(f"{DETAILS}{where}", color=color)
+
+
+def details_lines(command: Optional[str] = None, *, color: bool = False, anchored: bool = True) -> list[str]:
+    """``["", "details: dfr logs …"]`` when this command's record holds its full rendering
+    (``activity.holds_detail``), else nothing: the host's dim last line and its blank line. Write
+    it to the terminal only (``activity.show(err, text, full="")``, ``say_details``): the record is
+    what it points to."""
+    from .. import activity
+
+    if not activity.holds_detail():
+        return []
+    return ["", details_line(log_pointer(command, anchored=anchored), color=color)]
+
+
+def say_details(stream: TextIO, command: Optional[str] = None, *, color: bool = False, anchored: bool = True) -> bool:
+    """Write ``details_lines`` to ``stream``'s terminal only, not to the record; whether it did."""
+    from .. import activity
+
+    lines = details_lines(command, color=color, anchored=anchored)
+    if lines:
+        activity.show(stream, "\n".join(lines) + "\n", full="")
+    return bool(lines)
+
+
+def skeleton(first: str, rows: Sequence[str] = (), next_lines_: Sequence[str] = (),
+             details: Sequence[str] = ()) -> str:
+    """A whole screen (conventions' anatomy): line 1, its rows, one blank line, the next: block, one
+    blank line, the details: line. Empty parts take no blank line. No line end at the end."""
+    lines = [first, *rows]
+    for part in (next_lines_, [line for line in details if line.strip()]):
+        if part:
+            lines += ["", *part]
+    return "\n".join(lines)
+
+
+def cancelled_line(got: str, expected: str, *, color: bool = False) -> str:
+    """``cancelled: nothing changed (got an empty line, not yes)`` (conventions' phrases):
+    ``got`` is what came (``an empty line``, ``no answer``, ``"y"``, ``another answer``),
+    ``expected`` the word or what was asked for (``yes``, ``teardown``, ``a reason``). Recorded as
+    line 1 in the record's form: a quoted answer (typed text) as ``another answer``. The line
+    returned still quotes it: printed with ``out.write`` it is kept as is, so a caller that prints
+    it puts ``cancelled_line(answer.got_logged, …)`` in the record (``activity.show``'s ``full``),
+    or uses ``prompt.say_cancelled``."""
+    from .. import activity
+
+    line = state_line("cancelled", f"{NOTHING_CHANGED} (got {got}, not {expected})", color=color, record=False)
+    logged = "another answer" if got.startswith('"') else got
+    activity.said(f"cancelled: {NOTHING_CHANGED} (got {logged}, not {expected})")
+    return line
+
+
+def after_ctrl_c(stream: Any) -> None:
+    """The newline first at Ctrl-C (conventions §8; R-03): the terminal's ``^C`` is still on the
+    cursor's line (a question's, the watch's footer, a live line). Nothing when ``stream`` is no
+    terminal."""
+    isatty = getattr(stream, "isatty", None)
+    try:
+        if isatty and isatty():
+            stream.write("\n")
+            stream.flush()
+    except (OSError, ValueError):
+        pass

@@ -256,22 +256,56 @@ def test_admin_verify_does_not_offer_a_snapshot_for_a_table_whose_keys_do_not_ma
 
 def test_the_runbook_quotes_what_verify_prints_for_a_pass_that_records_no_match(
         monkeypatch: pytest.MonkeyPatch) -> None:
-    """The runbook's Verification section quotes these lines as verify prints them."""
+    """The runbook's Verification section quotes these lines as verify prints them. For a table it
+    cannot search for target rows DSQL lacks: the screen's line 1 (G08-verify-cannot-tell, exit 3)
+    with the reason in the table's ✗ row, the record its details: line points to, and that record's
+    full rendering (what --verbose prints), which says that no match is recorded. The Activity log
+    section's details: example is the pointer verify prints."""
     from pathlib import Path
+
+    from dsql_fallback_replicator import activity
+
     runbook = " ".join((Path(__file__).resolve().parents[2] / "docs" / "runbook.md").read_text().split())
     quick = World().verify(monkeypatch, reverse=False)
     unsearchable = World(char_key=True).verify(monkeypatch)
+    monkeypatch.setattr(activity, "said", lambda text: None)          # no command's record here
+    monkeypatch.setattr(activity, "holds_detail", lambda settings=None: True)
+
+    def shown(*, verbose: bool) -> list[str]:
+        out = io.StringIO()
+        result = verify_cmd.Result(["app.codes"], [verify_cmd.Outcome("app.codes", unsearchable)])
+        verify_cmd._show(out, result, verify_cmd.Options(), verify_cmd.OriginContext(), facts=[], took=2.0,
+                         verbose=verbose, color=False, screen=True, stop=None, apart=False)
+        return out.getvalue().splitlines()
+
+    screen, full = shown(verbose=False), " ".join(" ".join(shown(verbose=True)).split())
+    assert screen[0] == "cannot tell: 1 table cannot be searched for target rows DSQL lacks"
+    assert screen[1].startswith("  ✗ app.codes  ") and CHAR_KEY in screen[1]      # the reason, in the ✗ row
+    assert "no match is recorded" not in "\n".join(screen)             # the record says it
+    assert screen[-1] == "details: dfr logs --activity --grep verify -n 1 --output"
+    assert _report(unsearchable).exit_code == verify_cmd.NOT_VERIFIED == 3
+    assert f"target rows DSQL lacks cannot be searched for: {CHAR_KEY}; no match is recorded" in full
+    # Each fragment as verify prints it (line 1, the details: line, the record) and as the runbook
+    # quotes it.
     printed = {
         "no missing or different rows · extra not checked": verify_cmd.table_line(
             verify_cmd.Outcome("app.codes", quick)),
         "extra rows not checked, so no match is recorded": _report(quick).verdict_line,
-        "no missing or different rows, but target rows DSQL lacks cannot be searched for: ": _item(
-            unsearchable).detail,
-        "; no match is recorded": _item(unsearchable).detail,
+        "cannot tell: 1 table cannot be searched for target rows DSQL lacks": screen[0],
+        "dfr logs --activity --grep verify -n 1 --output": screen[-1],
+        "target rows DSQL lacks cannot be searched for: <reason>; no match is recorded": full.replace(
+            CHAR_KEY, "<reason>"),
     }
     for fragment, line in printed.items():
         assert fragment in line, (fragment, line)
         assert fragment in runbook, fragment
+    assert (f"`{screen[0]}` (exit 3), with the reason in that table's `✗` row; its record "
+            "(`dfr logs --activity --grep verify -n 1 --output`) has `target rows DSQL lacks cannot be searched "
+            "for: <reason>; no match is recorded`") in runbook
+    assert "no missing or different rows, but" not in runbook          # the --json item's words only
+    pointer = screen[-1].removeprefix("details: ")
+    assert f"a dim `details:` line that leads here, such as `{pointer}`: the record of that command" in runbook
+    assert "--grep '^verify'" not in runbook                            # no screen prints it
 
 
 def test_admin_verify_says_whether_the_differences_are_on_rows_the_replicator_wrote() -> None:
@@ -345,6 +379,43 @@ def test_admin_verify_claims_never_written_only_when_it_can_know() -> None:
     fresh = _item(report, OriginContext(True)).detail.splitlines()
     # The clause on the first line only, and no "already differed": a fact, not a guess at its cause.
     assert fresh == ["2 different; none on a row the replicator wrote"]
+
+
+def test_the_full_rendering_says_where_the_differences_are_and_the_rows_replication_wrote() -> None:
+    """G08-verify-verbose: under a differing table's line, where the differences are (only when
+    line 1 does not say it: rows replication wrote, pending changes, gone watermarks) and
+    ``rows replication wrote: <n>, and …``; the same conditions as the JSON's ``_origin``."""
+    from dsql_fallback_replicator.cli.verify_cmd import OriginContext
+
+    report = TableReport("app.orders", "app.orders", complete=True, as_of_ts_ns=TS, extra_searched=True,
+                         rows_checked=5, different=2)
+    assert verify_cmd._full_details(report, OriginContext()) == ["rows replication wrote: none"]
+    pending = verify_cmd._full_details(report, OriginContext(True, {"app.orders": (1, 0)}))
+    assert pending[0] == ("all 2 differences are in rows without a replication watermark, and the table has 1 "
+                          "pending dead letter and 0 held records: changes the target has not got yet")
+    old = verify_cmd._full_details(report, OriginContext(False))
+    assert "written before the watermark horizon" in old[0] and old[0].endswith("so this cannot tell why they differ")
+    mixed = TableReport("app.orders", "app.orders", complete=True, as_of_ts_ns=TS, extra_searched=True,
+                        rows_checked=10, different=2, missing=1, written_checked=10, written_differ=2)
+    assert verify_cmd._full_details(mixed, OriginContext()) == [
+        "2 differences in rows replication wrote since the first init, 1 in a row without a replication watermark",
+        "rows replication wrote: 10, and 2 of them differ"]
+    one = TableReport("app.orders", "app.orders", complete=True, as_of_ts_ns=TS, extra_searched=True,
+                      rows_checked=10, different=1, written_checked=1, written_differ=1)
+    assert verify_cmd._full_details(one, OriginContext()) == [
+        "1 difference in a row replication wrote since the first init", "rows replication wrote: 1, and it differs"]
+    assert verify_cmd._written(TableReport("app.t", "app.t", written_checked=3)) == (
+        "rows replication wrote: 3, and they match")
+    assert verify_cmd._written(TableReport("app.t", "app.t", written_checked=1)) == (
+        "rows replication wrote: 1, and it matches")
+
+
+def test_the_record_s_mismatch_says_whether_replication_wrote_a_row_that_differs() -> None:
+    """``differences_on_written_rows`` in verify_log's mismatch detail (G08): status can then say
+    what verify said of it (canonical 4) instead of "compare again"."""
+    report = TableReport("app.orders", "app.orders", different=2, written_checked=4, written_differ=1)
+    assert report.detail()["differences_on_written_rows"] == 1
+    assert TableReport("app.orders", "app.orders", different=2).detail()["differences_on_written_rows"] == 0
 
 
 def test_a_recheck_recounts_the_differences_on_written_keys() -> None:
@@ -458,6 +529,42 @@ def test_status_does_not_count_an_empty_mismatch_from_an_earlier_version(monkeyp
     block = verify_mod.summary(_Db(), ["app.codes"], verifier, enabled=True)  # type: ignore[arg-type]
     assert (block["mismatching"], block["mismatching_tables"], block["unverified"]) == (0, [], 1)
     assert block["extra_rows_not_checked"] == {"app.codes": CHAR_KEY}
+
+
+def test_status_counts_the_tables_that_differ_only_in_rows_replication_never_wrote(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Canonical 4: status says "only in rows replication never wrote" when every differing table's
+    record says none of its differences is on a written row (``mismatching_unwritten`` equal to
+    ``mismatching``). A record from before ``differences_on_written_rows`` is not known, so it is
+    not counted; neither is a flag that is not a number."""
+    def mismatch(key: str, **written: Any) -> verify_log.Entry:
+        return verify_log.Entry(key, None, None, AT, {**EMPTY, "different": 2, **written})
+
+    found = {"app.unwritten": mismatch("app.unwritten", differences_on_written_rows=0),
+             "app.written": mismatch("app.written", differences_on_written_rows=1),
+             "app.old": mismatch("app.old"),
+             "app.flag": mismatch("app.flag", differences_on_written_rows=False),
+             "app.matched": verify_log.Entry("app.matched", AT, 10, None, None)}
+    monkeypatch.setattr(verify_mod.verify_log, "entries", lambda db, keys: {k: found[k] for k in keys})
+    block = verify_mod.summary(_Db(), list(found), None, enabled=True)  # type: ignore[arg-type]
+    assert (block["mismatching"], block["mismatching_unwritten"]) == (4, 1)
+    assert block["mismatching_tables"] == ["app.flag", "app.old", "app.unwritten", "app.written"]
+    # Every differing table's differences on unwritten rows: the two counts are equal.
+    only = verify_mod.summary(_Db(), ["app.unwritten", "app.matched"], None, enabled=True)  # type: ignore[arg-type]
+    assert (only["mismatching"], only["mismatching_unwritten"]) == (1, 1)
+    # A table that matched since its mismatch is not counted either.
+    later = {"app.unwritten": verify_log.Entry("app.unwritten", AT + timedelta(hours=1), 20, AT,
+                                               found["app.unwritten"].mismatch_detail)}
+    monkeypatch.setattr(verify_mod.verify_log, "entries", lambda db, keys: later)
+    again = verify_mod.summary(_Db(), ["app.unwritten"], None, enabled=True)  # type: ignore[arg-type]
+    assert (again["mismatching"], again["mismatching_unwritten"]) == (0, 0)
+
+
+def test_a_mismatch_records_whether_replication_wrote_its_differences() -> None:
+    """What ``mismatching_unwritten`` reads: ``TableReport.detail`` keeps the count."""
+    assert TableReport("app.codes", "app.codes", different=3).detail()["differences_on_written_rows"] == 0
+    assert TableReport("app.codes", "app.codes", different=3, written_differ=2).detail()[
+        "differences_on_written_rows"] == 2
 
 
 def _check(entries: dict[str, verify_log.Entry], listed: dict[str, str], count: Optional[int] = None,

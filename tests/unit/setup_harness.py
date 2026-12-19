@@ -13,9 +13,11 @@ import os
 import re
 import shutil
 import subprocess
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import Any, Optional, Sequence
 
 import pytest
 
@@ -70,15 +72,23 @@ INSTANCE_ARN = "arn:aws:rds:ap-northeast-2:111122223333:db:app-fallback"
 # The original writer's settings, as the text output gives them (create-db-instance copies them).
 WRITER_SETTINGS = "db.r7g.large\\tdefault.aurora-mysql8.0\\trds-ca-rsa2048-g1\\t0\\tNone\\tFalse\\tNone\\tNone\\tFalse"
 
+# The shell's AWS identity, which a script run by dfr-run 6 checks before its preview (G04): the
+# account of the configurations here (their Kinesis stream's).
+STS = "\"sts get-caller-identity\"*) printf '111122223333\\tarn:aws:iam::111122223333:user/admin\\n';;"
+
 # The account, as a case statement over the stub's arguments: earlier arms win, so a test puts
 # its own answers first. The clone and its instance exist once the script created them.
 DEFAULTS = (
+    STS,
     '*describe-instance-information*) echo Online;;',
     # The clone script's ownership check of a target there already (D-SAFE-3): dfr's, tagged at its
     # creation with the original's name. The teardown's query (Value | [0], spaced) is not this one.
     '*"].Value|[0] --output"*) echo app;;',
     "*SecretStatus*) printf 'available\\tactive\\n';;",
     '*DBInstanceStatus*|*"[0].Status "*) echo available;;',
+    # The clone's read of the stream (its retention and creation time, for the age check and the
+    # deadline its end names): in UTC only under TZ=UTC, as the AWS CLI prints an epoch time.
+    f'*"RetentionPeriodHours,StreamCreationTimestamp"*) {created_in_tz()}; printf \'168\\t%s\\n\' "$t";;',
     "*RetentionPeriodHours*) echo 168;;",
     f"*PubliclyAccessible*) printf '{WRITER_SETTINGS}\\n';;",
     "*KeyId*) echo alias/aws/kinesis;;",
@@ -120,6 +130,7 @@ DEFAULTS = (
 # it changes answers as AWS does (the script never shows it). Given as cases, before DEFAULTS.
 DSQL_STREAMS = f"arn:aws:dsql:ap-northeast-2:111122223333:cluster/{CLUSTER}/stream/*"
 PREPARE = (
+    STS,
     '"kinesis describe-stream-summary --stream-name dfr-cdc --region ap-northeast-2") if [ -e stream-made ]; '
     f"then echo s; else {not_found('ResourceNotFoundException')}; fi;;",
     '"kinesis create-stream"*) touch stream-made;;',
@@ -170,6 +181,62 @@ class Ran:
         return command
 
 
+# A question waiting for its answer at the end of what a terminal shows: "Type WORD to …: " (the
+# scripts' and dfr-run's, after the input typed before it was drained: bash 3.2's read -t 1).
+_ASKING = re.compile(r"Type \S+ [^\n]*: ?$")
+
+
+def asking(screen: str) -> bool:
+    """Whether ``screen`` (plain text as shown so far) ends in a question: what a person types its
+    answer after (G04: the scripts drain what was typed before the question)."""
+    return bool(_ASKING.search(screen.replace("\r", "")))
+
+
+# What a test left to type on the terminal that is this process's standard input (test_setup_forms'
+# stdin_of): (that terminal's main side, the lines). run_script types each line once the script
+# asks, as a person does: typed before the question, the script would drain it (G04).
+TYPING: list[tuple[int, str]] = []
+
+
+def run_typing(args: Sequence[str], terminal_fd: int, main_fd: int, typed: str, *, timeout: float = 120,
+               **kwargs: Any) -> subprocess.CompletedProcess[str]:
+    """``subprocess.run(args, stdin=<the pseudo-terminal>, capture_output=True, text=True)``, with
+    each line of ``typed`` typed on ``main_fd`` once stdout or stderr ends in a question
+    (``asking``), as a person types it (what was typed before it is drained, G04); the rest, if
+    the run ends first, is never typed."""
+    lines = typed.splitlines(keepends=True) if typed else []
+    done = subprocess.Popen(args, stdin=terminal_fd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kwargs)
+    got: dict[str, bytearray] = {"out": bytearray(), "err": bytearray()}
+
+    def keep(stream: Any, into: bytearray) -> None:
+        for chunk in iter(lambda: stream.read1(4096), b""):
+            into.extend(chunk)
+    readers = [threading.Thread(target=keep, args=(done.stdout, got["out"]), daemon=True),
+               threading.Thread(target=keep, args=(done.stderr, got["err"]), daemon=True)]
+    for reader in readers:
+        reader.start()
+    deadline = time.monotonic() + timeout
+    answered = {"out": -1, "err": -1}
+    while done.poll() is None and time.monotonic() < deadline:
+        for name, buffer in got.items():
+            if lines and len(buffer) != answered[name] and asking(output_plain(bytes(buffer).decode(errors="replace"))):
+                answered[name] = len(buffer)
+                os.write(main_fd, lines.pop(0).encode())
+        time.sleep(0.05)
+    if done.poll() is None:
+        done.kill()
+    done.wait()
+    for reader in readers:
+        reader.join(timeout=10)
+    return subprocess.CompletedProcess(args, done.returncode, bytes(got["out"]).decode(errors="replace"),
+                                       bytes(got["err"]).decode(errors="replace"))
+
+
+def output_plain(text: str) -> str:
+    from dsql_fallback_replicator.cli.output import plain
+    return plain(text)
+
+
 def bash_or_skip() -> str:
     bash = shutil.which("bash")
     if bash is None:
@@ -197,9 +264,14 @@ def run_script(script: str, directory: Path, cases: Sequence[str] = (), *, defau
     # HOME too: the setup script writes ~/dfr-setup/dfr-fetch and dfr-run, never the person's own.
     home = directory / "home"
     home.mkdir(exist_ok=True)
-    done = subprocess.run([bash, name], cwd=directory, capture_output=True, text=True, timeout=120,
-                          env={**os.environ, "PATH": f"{stub}{os.pathsep}{os.environ['PATH']}", "HOME": str(home),
-                               **(env or {})})
+    environment = {**os.environ, "PATH": f"{stub}{os.pathsep}{os.environ['PATH']}", "HOME": str(home),
+                   **(env or {})}
+    if TYPING:
+        main_fd, typed = TYPING[-1]
+        done = run_typing([bash, name], 0, main_fd, typed, cwd=directory, env=environment)
+    else:
+        done = subprocess.run([bash, name], cwd=directory, capture_output=True, text=True, timeout=120,
+                              env=environment)
     return Ran(done.returncode, done.stdout, done.stderr,
                calls.read_text().splitlines() if calls.exists() else [], directory)
 

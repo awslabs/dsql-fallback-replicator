@@ -39,6 +39,23 @@ MAX_CONNECTION_AGE_SECONDS = 50 * 60    # DSQL closes every connection one hour 
 
 _log = logging.getLogger(__name__)
 
+# A connection DSQL refused or never answered: the network path, or the permission the
+# preparation writes. next:'s label fits one line with "next: [admin shell] " (the 2026-12-18
+# skeleton); connect_why says the rest.
+CONNECT_ACTION = "check the path to DSQL, or run the preparation again"
+
+
+def connect_why(role: str) -> str:
+    """What a refused DSQL connection leaves to check, by ``source.database_role``: the network
+    path, and the permission the preparation writes (``dsql:DbConnectAdmin`` for admin; for a
+    dedicated role ``dsql:DbConnect`` and the role's mapping to the instance role)."""
+    if role == "admin":
+        return ("check this host's network path to the DSQL endpoint; its instance role needs dsql:DbConnectAdmin "
+                "(source.database_role is admin), which the preparation writes")
+    return ("check this host's network path to the DSQL endpoint, and that the database role is mapped to the "
+            "instance role (AWS IAM GRANT; runbook, Database accounts); the instance role needs dsql:DbConnect, "
+            "which the preparation writes")
+
 
 class DsqlDb(TargetDb):
     """A DSQL connection that replaces itself before DSQL's one-hour limit closes it.
@@ -123,17 +140,15 @@ def _connect(cfg: ReplicatorConfig) -> Any:
         with calltrace.connect("dsql", host, 5432):
             raw = aurora_dsql_psycopg.connect(**kwargs)
     except (psycopg.Error, OSError, ValueError) as exc:
+        said = redact(str(exc)).strip() or type(exc).__name__
         raise ReplicatorError(
             f"cannot connect to Aurora DSQL {host} as {src.database_role}",
-            why=redact(str(exc)).strip() or type(exc).__name__,
+            # What to check, and the permission the preparation writes, is the why's last line
+            # (--verbose and the record): next:'s label is one line (the 2026-12-18 skeleton).
+            why=f"{said}\n{connect_why(src.database_role)}",
             # Lowercase fragments; the script that writes the permission, with its command (the
             # 2026-12-07 output review, X4 and STYLE rule 6: the preparation for DSQL).
-            action=("check this host's network path to the DSQL endpoint; its instance role needs "
-                    "dsql:DbConnectAdmin (source.database_role is admin), which the preparation writes (it shows "
-                    "what it creates, then asks)" if src.database_role == "admin" else
-                    "check this host's network path to the DSQL endpoint, and that the database role is mapped to "
-                    "the instance role (AWS IAM GRANT; runbook, Database accounts); the instance role needs "
-                    "dsql:DbConnect, which the preparation writes (it shows what it creates, then asks)"),
+            action=CONNECT_ACTION,
             commands=(run_command("prepare"),),
         ) from None
     except Exception as exc:  # noqa: BLE001 - botocore token errors have no common base we can import cheaply

@@ -46,7 +46,7 @@ def test_the_same_cluster_or_none_read_stays_ready() -> None:
     for target in (None, SAME, {"state": "unrecorded", "code": "target_unrecorded", "text": "not recorded yet"}):
         result = report(target)
         assert result.assessment.verdict is Verdict.READY and result.assessment.reasons == (), target
-        assert render(result).splitlines()[0] == "READY  replication is current (lag 1.8s): safe to roll back"
+        assert render(result).splitlines() == ["READY  replication is current; every table matches DSQL"]
 
 
 def test_a_target_the_server_cannot_name_is_not_safe_to_roll_back() -> None:
@@ -55,16 +55,13 @@ def test_a_target_the_server_cannot_name_is_not_safe_to_roll_back() -> None:
     assert result.assessment.verdict is Verdict.DEGRADED and result.assessment.codes == ("target_unsure",)
     assert result.exit_code == 1
     text = render(result)
-    assert "safe to roll back" not in text
+    assert "every table matches" not in text
     assert text.splitlines() == [
-        "DEGRADED  replication running; check 1 item before a rollback",
-        "  ! target  cannot tell whether this is the cluster the first init recorded:",
-        "            recorded db (db-1), now db-9 [target_unsure]",
-        "            → rollback refuses it until accepted with --force: check where",
-        "              target.host points and which file sets it:",
-        "    dfr config target.host",
+        "DEGRADED  cannot tell whether this is the cluster the first init recorded",
+        "  ✗ recorded db (db-1), now db-9",
         "",
-        "More: dfr status --verbose"]
+        "next: [host] check where target.host points:",
+        "    dfr config target.host"]
     assert rendered_problems(text, strict_width=True, tolerate=()) == []
 
 
@@ -74,9 +71,15 @@ def test_another_cluster_is_broken_and_comes_first() -> None:
     assert result.assessment.verdict is Verdict.BROKEN
     assert result.assessment.codes[0] == "target_changed" and "process_down" in result.assessment.codes
     lines = render(result).splitlines()
-    assert lines[0] == "BROKEN  target.host reaches another cluster: not safe to roll back"
-    assert lines[1] == "  ✗ target  not the cluster the first init recorded: recorded db (db-1), now"
-    assert "    dfr config target.host" in lines
+    assert lines == [
+        "BROKEN  target.host reaches another cluster",
+        "  ✗ not the cluster the first init recorded: recorded db (db-1), now",
+        "    app-1, app-2",
+        "  ✗ run is not running, last heartbeat 1h ago",
+        "  ✗ 2 records wait on a UNIQUE conflict",
+        "",
+        "next: [host] see which file sets target.host:",
+        "    dfr config target.host"]
     assert all(len(line) <= WIDTH for line in lines)
 
 
@@ -104,7 +107,7 @@ def test_the_commands_run_as_printed(code: str) -> None:
     assert [c.text for c in commands_for(code, doc)] == ["dfr config target.host"]
     assert problems(commands_for(code, doc), tolerate=()) == []
     assert problems_in(action_for(code, doc) or "", tolerate=()) == []
-    assert status_cmd.LABELS[code] == "target"
+    assert "target.host" in status_cmd.STEPS[code]
 
 
 def test_the_json_and_verbose_screen_carry_the_comparison() -> None:
@@ -149,8 +152,8 @@ def test_the_target_row_names_the_clone_and_its_original() -> None:
     after_failover = _db(RECORDED, {PG_INSTANCE: [("db-2",)], PG_MEMBERS: [], PG_STARTED: []})
     found = target_inputs(clone, after_failover)
     assert found == {"state": "same", "code": "target_same", "text": "the clone db of app, as the first init recorded"}
-    assert "  Target              the clone db of app, as the first init recorded" in render(
-        report(found), verbose=True).splitlines()
+    # The row drops the identity's "as the first init recorded": it is the row's whole point (G07).
+    assert "  Target              the clone db of app" in render(report(found), verbose=True).splitlines()
     after_failover = _db(RECORDED, {PG_INSTANCE: [("db-2",)], PG_MEMBERS: [], PG_STARTED: []})
     assert target_inputs(CFG, after_failover)["text"] == "the cluster the first init recorded (writer db-2)"  # type: ignore[index]
     unsure = _db(RECORDED, {PG_INSTANCE: [("db-9",)], PG_MEMBERS: [], PG_STARTED: []})

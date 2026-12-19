@@ -688,7 +688,7 @@ def test_a_full_resync_with_nothing_held_records_rebaselined(monkeypatch: pytest
                                     "estimates": {"app.orders": 10, "app.users": 10}, "unit": None,
                                     "session": None})
     assert records[1:] == [("end", "done")]
-    assert text.splitlines()[:4] == ["resync done: 3 tables equal DSQL as of their read", "", "next: check them:",
+    assert text.splitlines()[:4] == ["done: 3 tables equal DSQL as of their read", "", "next: [host] check them:",
                                      "    dfr verify"]
 
 
@@ -697,7 +697,11 @@ def test_a_full_resync_with_nothing_held_records_rebaselined(monkeypatch: pytest
 def test_a_held_row_or_a_dead_letter_records_no_rebaselined(monkeypatch: pytest.MonkeyPatch, minimal: dict[str, Any],
                                                             missing: TableResult) -> None:
     code, _, marks, text = run_resync(monkeypatch, minimal, [TableResult("app.orders"), missing])
-    assert code == ExitCode.OK and marks == [] and "[resync_incomplete]" in text
+    # No [code] on the default screen (the 2026-12-18 skeleton): line 1 says rows are missing.
+    assert code == ExitCode.OK and marks == []
+    assert text.startswith("done: 1 of 2 tables has rows not on the target yet\n  ! app.users: ")
+    assert text.endswith("\n\nnext: [host] see them:\n" + ("    dfr status --verbose\n" if missing.held else
+                                                           "    dfr admin dlq\n"))
 
 
 def test_named_tables_record_no_rebaselined(monkeypatch: pytest.MonkeyPatch, minimal: dict[str, Any]) -> None:
@@ -725,8 +729,10 @@ def test_ctrl_c_ends_the_record_and_says_how_to_go_on(monkeypatch: pytest.Monkey
     code, _, marks, text = run_resync(monkeypatch, minimal, [TableResult("app.orders"), KeyboardInterrupt()],
                                       records=records)
     assert code == ExitCode.INTERRUPTED and records[-1] == ("end", "stopped: interrupted") and marks == []
-    assert text.splitlines() == ["interrupted: 1 of 2 tables done", "",
-                                 "next: run it again to go on where it stopped:", "    dfr admin resync --all"]
+    # A stop's screen (the 2026-12-18 skeleton): what is done and what is left, by name, then the
+    # same command to go on from there.
+    assert text.splitlines() == ["stopped (Ctrl-C): 1 of 2 tables reloaded", "  done   app.orders", "  to do  app.users",
+                                 "", "next: [host] to go on from there, run it again:", "    dfr admin resync --all"]
 
 
 def test_ctrl_c_of_a_restart_goes_on_without_restart(monkeypatch: pytest.MonkeyPatch, minimal: dict[str, Any]) -> None:

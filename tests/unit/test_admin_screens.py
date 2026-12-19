@@ -51,7 +51,7 @@ def test_a_dead_letter_reads_with_its_dsql_table_key_and_age() -> None:
         "  #13  app.lines  order_id=7, line=2  · received 4m ago · 3 attempts",
         "       value out of range for type integer",
         "",                                             # one blank line before next: (R-D)
-        "next: fix the cause, then replay them:",
+        "next: [host] fix the cause, then replay them:",   # always tagged (the 2026-12-18 skeleton)
         "    dfr admin dlq replay --id 12 --id 13"]
     assert rendered_problems("\n".join(lines), strict_width=True, tolerate=()) == []
     assert "4962" not in "\n".join(lines) and "EncodeError" not in "\n".join(lines)
@@ -65,7 +65,7 @@ def test_a_dead_letter_reads_with_its_dsql_table_key_and_age() -> None:
 def test_more_dead_letters_than_shown_replay_all_and_say_how_to_see_them() -> None:
     lines = admin_dlq.list_lines([letter(i) for i in range(1, 4)], {"pending": 9}, NAMES, status="pending", more=True,
                                  limit=3, frozen=False, verbose=False, now=NOW)
-    assert lines[-4:] == ["  … more: dfr admin dlq --limit 6", "", "next: fix the cause, then replay them:",
+    assert lines[-4:] == ["  … more: dfr admin dlq --limit 6", "", "next: [host] fix the cause, then replay them:",
                           "    dfr admin dlq replay --all"]
 
 
@@ -73,7 +73,7 @@ def test_a_filtered_list_keeps_its_filter_in_the_commands_it_prints() -> None:
     lines = admin_dlq.list_lines([letter(i) for i in range(1, 4)], {"pending": 9}, NAMES, status="pending", more=True,
                                  limit=3, frozen=False, verbose=False, now=NOW, table="app.orders")
     assert lines[-4:] == ["  … more: dfr admin dlq --table app.orders --limit 6", "",
-                          "next: fix the cause, then replay them:", "    dfr admin dlq replay --table app.orders"]
+                          "next: [host] fix the cause, then replay them:", "    dfr admin dlq replay --table app.orders"]
     assert rendered_problems("\n".join(lines), strict_width=True, tolerate=()) == []
     args = parse_args(["c.yaml", "admin", "dlq", "replay", "--table", "app.orders"])
     assert (args.table, args.ids, args.every) == ("app.orders", [], False)
@@ -95,18 +95,19 @@ def test_a_replay_says_the_result_first() -> None:
                {"id": 13, "table": "shop.orders", "dsql_table": "app.orders", "outcome": admin_dlq.AGAIN}]
     # CRIT-07: lowercase as the preview, a real plural, each item marked under the verdict, no
     # SQL ("attempts + 1"), and the ids not pending an item too, not a new verdict at column 0.
+    # Line 1 a lead, no command name (the 2026-12-18 skeleton).
     assert admin_dlq.replay_lines(results, [99], tried={12: 2, 13: 2}) == [
-        "dlq replay done: 1 applied · 1 still failing",
+        "done: 1 applied · 1 still failing",
         "  ✓ #12  app.orders  applied",
         "  ! #13  app.orders  still failing (tried 2 times)",
         "  · not pending (already replayed, or no such id): 99",
         "",
-        "next: see the error of the one still failing:",
+        "next: [host] see the error of the one still failing:",
         "    dfr admin dlq"]
-    assert admin_dlq.replay_lines(results[:1], [])[0] == "dlq replay done: 1 applied · 0 still failing"
+    assert admin_dlq.replay_lines(results[:1], [])[0] == "done: 1 applied · 0 still failing"
     assert admin_dlq.replay_lines([results[1], {**results[1], "id": 14}], [])[-2:] == [
-        "next: see the errors of the 2 still failing:", "    dfr admin dlq"]
-    assert admin_dlq.replay_lines([], []) == ["dlq replay: nothing to replay (no pending dead letters)"]
+        "next: [host] see the errors of the 2 still failing:", "    dfr admin dlq"]
+    assert admin_dlq.replay_lines([], []) == ["nothing to do: no pending dead letters"]
 
 
 # --------------------------------------------------------------------------- checkpoints
@@ -128,27 +129,59 @@ def test_checkpoints_are_a_summary_and_one_line_per_shard() -> None:
             shard("shardId-000000000003", caught_up_at=NOW - timedelta(minutes=5)),
             shard("shardId-000000000004", sequence_number=None, reset_position=TRIM_HORIZON)]
     lines = admin_checkpoint.show_lines(rows, NOW)
-    # CRIT-08: lowercase as every first line; its second line at column 0, never at the shards'
-    # indent; More names --verbose, a person's option, not --json. Each age has its clock time
-    # (batch D, other10: output.when), and a part wraps whole at its " · ".
+    # CRIT-08: lowercase as every first line. Line 1 the counts, one line; no More: line (the
+    # 2026-12-18 skeleton: no screen points to --verbose; the record keeps the full rendering).
+    # Each age has its clock time (batch D, other10: output.when), and a part wraps whole at its
+    # " · ".
     assert lines == [
-        "shards: 3 open · 1 closed · 1 not caught up;",
-        "newest change 09:59 UTC (10s ago) · last commit 09:59 UTC (5s ago)",
+        "shards: 3 open · 1 closed · 1 not caught up",
         "  shardId-000000000002  caught up 09:59 UTC (8s ago) ·",
         "                        last change 09:59 UTC (10s ago)",
         "  shardId-000000000003  reading · last record arrived 09:59 UTC (20s ago)",
         "  shardId-000000000004  reset · starts at the oldest record",
-        "  shardId-000000000001  closed · read to the end",
-        "More: dfr admin checkpoint --verbose (sequence numbers, lease owners)"]
+        "  shardId-000000000001  closed · read to the end"]
     assert rendered_problems("\n".join(lines), strict_width=True, tolerate=()) == []
     assert all("4962" not in line for line in lines)
     verbose = admin_checkpoint.show_lines(rows, NOW, verbose=True)
+    # The newest change and the last commit are the full rendering's; its second line at column 0,
+    # never at the shards' indent.
+    assert verbose[:2] == ["shards: 3 open · 1 closed · 1 not caught up;",
+                           "newest change 09:59 UTC (10s ago) · last commit 09:59 UTC (5s ago)"]
     assert verbose[2:6] == ["  shardId-000000000002  caught up 09:59 UTC (8s ago) ·",
                             "                        last change 09:59 UTC (10s ago)",
                             "    sequence " + "4962" * 14, "    parents none · lease owner dfr@i-0abc:1:2"]
     assert "More:" not in "\n".join(verbose) and max(map(len, verbose)) <= 76
     args = parse_args(["c.yaml", "admin", "checkpoint", "--verbose"])
     assert args.verbose is True
+
+
+def test_the_checkpoints_record_keeps_the_full_rendering(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The default view leaves the sequence numbers, lease owners and the summary's times out;
+    the record (dfr logs --activity -n 1 --output) keeps them (the 2026-12-18 redesign, section 7)."""
+    import io
+    from types import SimpleNamespace
+
+    from dsql_fallback_replicator import activity
+
+    class Db:
+        def rollback(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    rows = [shard("shardId-000000000002"), shard("shardId-000000000001", closed=True)]
+    monkeypatch.setattr(admin_checkpoint.schema, "require_current", lambda db: None)
+    monkeypatch.setattr(admin_checkpoint.checkpoint, "rows", lambda db: rows)
+    activity.kept_text()                                    # nothing left from another test
+    out = io.StringIO()
+    services = SimpleNamespace(open_target=lambda cfg: Db())
+    assert admin_checkpoint.run_show(None, services, out=out) == 0  # type: ignore[arg-type]
+    shown, kept = out.getvalue(), activity.kept_text()
+    assert shown.splitlines()[0] == "shards: 1 open · 1 closed · all caught up"
+    assert "sequence " not in shown and "lease owner" not in shown and "last commit" not in shown
+    assert kept.splitlines()[0] == "shards: 1 open · 1 closed · all caught up;"
+    assert "    sequence " + "4962" * 14 in kept.splitlines() and "lease owner dfr@i-0abc:1:2" in kept
 
 
 def test_checkpoint_times_of_another_day_have_their_date_and_go_back_to_reset() -> None:
@@ -160,8 +193,8 @@ def test_checkpoint_times_of_another_day_have_their_date_and_go_back_to_reset() 
                   last_arrival_at=NOW - timedelta(hours=11, minutes=1), committed_at=NOW - timedelta(hours=11)),
             shard("shardId-000000000005", reset_position="at-timestamp", reset_at=NOW - timedelta(hours=14),
                   committed_at=NOW - timedelta(hours=11))]
-    lines = admin_checkpoint.show_lines(rows, NOW)
-    assert lines[:6] == [
+    lines = admin_checkpoint.show_lines(rows, NOW, verbose=True)      # the summary's times: the record's
+    assert [line for line in lines if not line.lstrip().startswith(("sequence ", "parents "))][:6] == [
         "shards: 2 open · 0 closed · all caught up;",
         "newest change 2026-11-26 22:40 UTC (11h 20m ago) ·",
         "last commit 2026-11-26 23:00 UTC (11h ago)",
@@ -184,23 +217,27 @@ def test_incomplete_transactions_come_with_the_replays_to_run() -> None:
                                   statuses=["incomplete"], limit=50, now=NOW)
     assert lines[0] == "transactions: 0 open · 40 complete · 1 incomplete · 0 acked"
     assert lines[1] == "  tx-1  incomplete   2 of 3 records · first arrived 08:00 UTC (2h ago)"
-    # One blank line before the first next: only (R-D); a replay asks, so each is a block of its
-    # own, the second under then: with its table (the asking-last rule, after R-A).
-    assert lines[-14:] == ["",
-                           "next: records of these transactions did not arrive; read them again (a",
-                           "record already applied loses to a newer change):",
-                           copy_marker(2, indent=2),
-                           "    dfr admin checkpoint replay --table app.lines --since \\",
-                           "      2026-11-27T07:59:00Z",
-                           copy_marker(None, indent=2),
-                           "then: the same for app.orders:",
-                           copy_marker(2, indent=2),
-                           "    dfr admin checkpoint replay --table app.orders --since \\",
-                           "      2026-11-27T07:59:00Z",
-                           copy_marker(None, indent=2),
-                           "next: or, once the cause is known, acknowledge them instead:",
-                           "    dfr admin transactions ack --tx tx-1"]
+    # One blank line before next: (R-D); one next:, on one line, the first table's replay (the
+    # 2026-12-18 skeleton: no then:, no second next:).
+    assert lines[-6:] == ["",
+                          "next: [host] read the records that did not arrive again:",
+                          copy_marker(2, indent=2),
+                          "    dfr admin checkpoint replay --table app.lines \\",
+                          "      --since 2026-11-27T07:59:00Z",       # the option with its value
+                          copy_marker(None, indent=2)]
     assert rendered_problems("\n".join(lines), strict_width=True, tolerate=()) == []
+    # The record's full rendering: a replay per table, each a block of its own (a replay asks), the
+    # second under then: with its table (the asking-last rule, after R-A), and the other way out.
+    verbose = ledger_cmd.show_lines(rows, {"open": 0, "complete": 40, "incomplete": 1, "acked": 0},
+                                    statuses=["incomplete"], limit=50, now=NOW, verbose=True)
+    assert verbose[-7:] == ["then: the same for app.orders:",
+                            copy_marker(2, indent=2),
+                            "    dfr admin checkpoint replay --table app.orders \\",
+                            "      --since 2026-11-27T07:59:00Z",
+                            copy_marker(None, indent=2),
+                            "next: [host] or, once the cause is known, acknowledge them instead:",
+                            "    dfr admin transactions ack --tx tx-1"]
+    assert rendered_problems("\n".join(verbose), strict_width=True, tolerate=()) == []
 
 
 def test_a_table_replay_needs_no_key() -> None:
@@ -222,25 +259,24 @@ MOVED = [{"table": "app.new", "before": Classification.UNMAPPED_NEW.value, "afte
 def test_a_refresh_says_when_run_takes_the_mapping_and_what_to_copy() -> None:
     """D34 and D42: the tables that changed, each with its commands, and when run takes it."""
     report = admin_mapping.refresh_report(["dsql app.new: table added"], MOVED, AFTER, frozen=False, running=True)
+    # Line 1 a lead (the 2026-12-18 skeleton); each table one row, next: the first one's first
+    # step (decision 4), no [code], no More:.
     assert render_text(report).splitlines() == [
-        "mapping refresh: 1 table changed; run takes the new mapping within a minute",
-        "  ! app.new         unmapped-new → ok: its rows written before now are not",
-        "                    on the target",
-        "                    → copy them, then check them:",
-        "    dfr admin resync --tables app.new",                 # it asks: the last of its block
-        "                    then: [host] compare with DSQL:",
-        "    dfr verify --tables app.new",
-        "  ! not replicated  app.later: a new DSQL table the target does not have; a",
-        "                    rollback loses its rows [new_tables]",
-        "                    → these are the tables that need a look, each with what",
-        "                      to run:",
-        "    dfr status --tables",
+        "done: 1 table changed; run takes the new mapping within a minute",
+        "  ! app.new: its rows written before now are not on the target",
+        "  ! app.later is new in DSQL, not on the target: a rollback loses its rows",
         "",
-        "More: dfr admin mapping refresh --verbose"]
+        "next: [host] copy them:",
+        "    dfr admin resync --tables app.new"]                 # it asks: the last of its block
+    # The full rendering keeps each table's remedy.
+    assert "                    → copy them, then check them:" in render_text(report, verbose=True).splitlines()
     assert rendered_problems(render_text(report), strict_width=True, tolerate=()) == []
     verbose = render_text(report, verbose=True).splitlines()
     assert verbose[-3:] == ["", "  mapping  1 ok · 0 with warnings · 0 cannot be replicated · 0 excluded",
                             "           · 1 new"]                    # each · is 2 cells (V2-16)
+    # The second step and the code are the full rendering's.
+    assert "                    then: [host] compare with DSQL:" in verbose
+    assert "                    rollback loses its rows [new_tables]" in verbose
     assert "                    dsql app.new: table added" in verbose          # the catalog changes
     stopped = admin_mapping.refresh_report([], MOVED, AFTER, frozen=False, running=False)
     assert stopped.verdict_line == "mapping refresh: 1 table changed; run reads it when it starts"
@@ -262,11 +298,11 @@ def test_a_refresh_lists_at_most_100_catalog_changes() -> None:
 def test_a_refresh_on_a_frozen_target_names_nothing_to_run() -> None:
     report = admin_mapping.refresh_report([], MOVED, AFTER, frozen=True)
     assert all(not c.commands for c in report.checks)
-    # Nothing to run: a closing sentence in next:'s place, no next: (V2-10 a); the JSON as before.
+    # Nothing to run: a closing sentence in next:'s place, no next: (V2-10 a), no citation (the
+    # 2026-12-18 skeleton: dfr help frozen stays); the JSON as before.
     text = render_text(report)
-    assert text.splitlines()[-5:] == [
-        "", "nothing to start while replication is frozen by rollback",
-        "(runbook, Returning to DSQL after a rollback)", "", "More: dfr admin mapping refresh --verbose"]
+    assert text.splitlines()[0] == "done: 1 table changed"
+    assert text.splitlines()[-2:] == ["", "nothing to start while replication is frozen by rollback"]
     assert "next:" not in text
     assert render_json(report)["next"] == {
         "note": "nothing to start: replication is frozen by rollback (runbook, Returning to DSQL after a rollback)",

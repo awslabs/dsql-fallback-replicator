@@ -25,10 +25,17 @@ def test_status_actions() -> None:
 
 
 def test_every_note_as_it_is_filled_in() -> None:
+    """The JSON's notes, and the screen's next: labels (``status_cmd.STEPS``, the 2026-12-18
+    redesign): no citation, no command inline; a label for every reason, and each fits next:'s
+    line with its tag (conventions §3)."""
     notes = [health.action_for(code, DOCUMENT) or "" for code in health.ACTIONS]
-    notes += [status_cmd.NO_TOPIC, status_cmd.NOTICES_NOTE, *status_cmd.LABELS.values()]
+    notes += [status_cmd.NO_TOPIC, status_cmd.WAIT_LABEL, *status_cmd.STEPS.values()]
     assert references("\n".join(notes)) == []
     inline = re.compile(r"\b(?:dfr|sudo|aws|systemctl|journalctl) [a-z-]")
     assert [note for note in notes if inline.search(note)] == []
-    assert set(status_cmd.LABELS) == set(health.ACTIONS)
-    assert max(len(label) for label in status_cmd.LABELS.values()) <= status_cmd.MAX_LABEL
+    assert set(status_cmd.STEPS) >= set(health.ACTIONS)
+    for code, label in status_cmd.STEPS.items():
+        commands = health.COMMANDS.get(code) or ()
+        where = commands[0].where if commands else "host"
+        assert len(f"next: [{where}] {label}:") <= 76, (code, label)
+    assert not [label for label in status_cmd.STEPS.values() if "runbook" in label or "then:" in label]

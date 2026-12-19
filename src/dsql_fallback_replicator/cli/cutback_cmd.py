@@ -18,7 +18,8 @@
                           rollback (the flags answer the rest; the 2026-12-09 CLI benchmark,
                           rank 9); with --yes, or without a terminal, it asks nothing; with
                           --json, or its output piped, at a terminal it is refused (exit 2)
-    rollback --verify     with any of them: asks verify first (S38), then compares every table
+    rollback --verify     with any of them: compares every table as one of the checks; it asks
+                          nothing, with or without a terminal (2026-12-18)
     rollback --wait TIME  alone in a terminal: when every failed check is one time alone heals
                           (the writes, the lag; D10), checks again every 10s for up to TIME, then
                           asks the same questions; it accepts nothing for you (D12)
@@ -52,8 +53,8 @@ look with its commands, the plan and ``next:``; with ``--verbose`` the title, ev
 trust report's facts and its per-table rows; ``--json`` has everything.
 
 Exit codes: 0 when ``--apply`` would proceed (the dry run) or succeeded; 1 when a check fails or
-an apply step failed; 2 when the target is another cluster, or ``--verify`` was previewed (no
-terminal, no ``--yes``); declined at a question: the dry run's code (D36), 0 before the checks.
+an apply step failed; 2 when the target is another cluster; declined at a question: the dry
+run's code (D36), 0 before the checks.
 """
 
 from __future__ import annotations
@@ -93,14 +94,15 @@ from ..supervisor.gc import cutoff_ns, get_status
 from ..supervisor.health import STALE_CACHE_SECONDS
 from ..target import identity, integrity, sequences, triggers
 from ..target.db import TargetDb
-from . import prompt, status_cmd
+from . import prompt, status_cmd, verify_cmd
 from .admin_meta import freeze_owner, named_target, refuse_placeholder
 from .live_line import LiveLine, terminal as is_terminal
-from .output import (GLUE, WIDTH, Check, Checklist, apart, command_lines, count, format_duration, lead, next_lines,
-                     plain, prose_lines, section_lines, when)
+from .output import (WIDTH, Check, Checklist, apart, blocker_row, cells, command_lines, count, details_lines,
+                     format_duration, look_row, next_block, plain, preview_header, preview_rows, prose_lines,
+                     section_lines, skeleton, state_line, when)
 from .output import listed as and_more
 from .report import Fact, Report, render_json, render_text
-from .prompt import GO, Gate
+from .prompt import GO, Gate, confirm_question
 
 # rollback: no flag (in a terminal D36's flow, which asks; otherwise the dry run); dry-run: the flag
 # (always the dry run: it asks nothing and records its row, S44); apply.
@@ -129,10 +131,8 @@ WAIT_SHORTEST, WAIT_LONGEST = 30.0, 30 * 60.0
 _QUICK_LABELS = ("lag", "writes", "holds", "dead letters", "transactions")
 # A status run has not written yet heals when run started this recently (D10).
 _STARTING_SECONDS = 120.0
-# In a terminal, rollback offers to verify the tables whose last match is older than this (D36).
+# A match older than this is a ! row before the rollback's questions (G10-05).
 VERIFY_STALE_HOURS = 24
-# A verification that failed after this long leaves checks too old to record: they run again.
-RECHECK_AFTER_SECONDS = 60.0
 # The check --force never accepts: the target is another cluster (§3.2).
 NOT_ACCEPTED = ("target_changed",)
 # A target the server cannot name (identity "unknown"): what to do before the application writes.
@@ -145,14 +145,29 @@ DRY_RUN_RECORDED = "dry run recorded"
 # and asks to finish it (the steps already done are skipped).
 FINISH_NOTE = "finish it in a terminal (it shows what is left, then asks)"
 FINISH_PIPED = "finish it without the pipe (it shows what is left, then asks)"
-# The questions that hand the target over name it (qw11 of the 2026-12-09 CLI benchmark):
-# ``admin_meta.named_target``, its id, Region and account.
-ROLLBACK_QUESTION = "Type rollback to freeze replication and hand {target} to the application, or press Enter to stop"
-# --apply --force in a terminal: the word is the only question, so it says that the failing checks
-# are accepted (the force question of rollback alone says it there; UX-2 of batch A's review).
-FORCED_QUESTION = ("Type rollback to freeze replication and hand {target} to the application although {failing} "
-                   "(accepted with --force, recorded with the rollback), or press Enter to stop")
-FINISH_QUESTION = "Type rollback to finish the rollback of {target}, or press Enter to stop"
+# The questions of a real rollback (G10-05/06, decision 3 of 2026-12-18): the reason, then one
+# confirm word, ``rollback`` when the checks pass, ``force`` while a ✗ check fails. The preview's
+# header and its database row name the target, Region and account (qw11), not the question.
+REASON_QUESTION = "Why do you roll back? (recorded with the rollback)"
+ROLLBACK_QUESTION = confirm_question("rollback", "hand the database over")
+FORCE_QUESTION = confirm_question("force", "roll back although the ✗ checks fail")
+FINISH_QUESTION = confirm_question("rollback", "finish the rollback")
+# A reason is asked once more after an empty line (it absorbs a stray Enter after a paste), then
+# the rollback is cancelled (G10-07).
+REASON_ATTEMPTS = 2
+# The differences canonical 4 says are no replication fault: one text and one next:, verify's
+# (status and the rollback dry run say them with it). The name stays: other code imports it.
+NEVER_WROTE = verify_cmd.NEVER_WROTE
+# The steps a screen's next: gives (Check.step): waiting first, one-command fixes next, dfr help last.
+WAIT_VERIFIED = ("wait until every table is verified", (dfr("status", "--wait"),))
+DECIDE_NEXT = (verify_cmd.DECIDE, (verify_cmd.DECIDE_HELP,))
+MISMATCH_NEXT = ("read what to do", (dfr("help", "verify_mismatch"),))
+CHECK_AGAIN_NEXT = ("fix it, then check again", (dfr("rollback", "--dry-run"),))
+# The next: of a dry run with nothing to fix (G10-02): the real rollback, only on its day.
+ROLLBACK_DAY = ("only on a rollback day, once the application stops writing", (dfr("rollback"),))
+ROLLBACK_DAY_PIPED = ("only on a rollback day, run it without the pipe", (dfr("rollback"),))
+# Every finished rollback's next: (canonical 8): a value, the writer endpoint, not a command.
+ENDPOINT_NOTE = "once it is ready, point the application at this writer endpoint"
 # The checks shown under one label are listed as one: a remedy shared by several items of a label
 # is printed once, under the last of them.
 _RECORD_CHECKS = ("holds", "dead letters", "transactions")
@@ -180,6 +195,24 @@ def _their(n: int) -> str:
     return "its" if n == 1 else "their"
 
 
+Step = tuple[str, tuple[Command, ...]]
+
+
+def _add(checks: Checklist, state: Any, label: str, detail: str, action: Optional[str] = None, *,
+         short: Optional[str] = None, step: Optional[Step] = None, **options: Any) -> None:
+    """``Checklist.add`` with the screen-only ``short`` row and ``step`` (``Check``; the 2026-12-18
+    redesign): ``short`` None keeps the item off the default screen (the log has it), ``""`` says an
+    earlier row speaks for it (tables merged into one row)."""
+    checks.add(state, label, detail, action, **options)
+    if short is not None or step is not None:
+        checks.items[-1] = dataclasses.replace(checks.items[-1], short=short, step=step)
+
+
+def _help(code: str) -> Step:
+    """``read what to do`` with ``dfr help <code>``: the runbook row of a state no command fixes."""
+    return ("read what to do", (dfr("help", code),))
+
+
 @dataclass(frozen=True)
 class CutbackOptions:
     mode: Mode = "rollback"
@@ -188,7 +221,7 @@ class CutbackOptions:
     reason: Optional[str] = None
     chunk_rows: int = integrity.CHUNK_ROWS
     # --yes: --apply asks nothing in a terminal either (for a script that has one), as without a
-    # terminal; with --verify it answers its question (S38).
+    # terminal; with --verify alone it changes nothing (--verify asks nothing, 2026-12-18).
     yes: bool = False
     # The --set values the dry run was given, redacted (surface.takes_set: the dry run only): its
     # verdict and its row say so (the review of the safety batch, W13).
@@ -312,6 +345,7 @@ class _Findings:
     verify: Optional[dict[str, Any]] = None
     actions: list[dict[str, Any]] = field(default_factory=list)
     states: dict[str, TableTrust] = field(default_factory=dict)  # each replicated table's trust state (D44)
+    unproven: frozenset[str] = frozenset()                       # the tables _check_verified failed (G10-01)
     resync: Optional[resync_run.ResyncState] = None
     identity: Optional[dict[str, Any]] = None
     applied: Optional[cutback_log.Entry] = None                  # the newest apply row, on a frozen target
@@ -322,6 +356,15 @@ class _Findings:
     account: Optional[str] = None
     # The target as the plan and the questions name it (admin_meta.named_target, qw11).
     target: str = "the target"
+    # Its pieces, for the preview's header and rows (G10-05): the RDS id (or the host when it has
+    # no RDS name), its Region (None then) and the account (the stream's: admin_meta.named_target).
+    host_label: str = "the target"
+    region: Optional[str] = None
+    aws_account: Optional[str] = None
+    # The rollback account (CURRENT_USER() on MySQL, read when triggers come back) and the saved
+    # triggers whose definer is another account: the plan says "unchanged" or "becomes" (G10-09).
+    me: Optional[str] = None
+    other_definers: frozenset[str] = frozenset()
     # A database dfr did not make (target.existing, or its mode record: NC-63, NC-68): its
     # triggers come back as their definers, its sequences and triggers wait for their locks, and
     # its texts name it, never the clone.
@@ -350,8 +393,9 @@ def run_cutback(cfg: ReplicatorConfig, services: Services, *, config_label: str,
                 clock: Callable[[], float] = time.monotonic, verbose: bool = False,
                 stdin: TextIO = sys.stdin, gate: Gate = GO, err: Optional[TextIO] = None,
                 sleep: Callable[[float], None] = time.sleep) -> int:
-    """``gate``: ``--verify``'s question (S38), asked before the checks; nothing else here asks
-    through it (the terminal's flow asks its own words, D36; the dry run asks nothing, S44).
+    """``gate``: kept for the callers; nothing asks through it (``--verify`` asks nothing since the
+    2026-12-18 decisions, the terminal's flow asks its own words, D36; the dry run asks nothing,
+    S44).
 
     ``--apply`` in a terminal (not ``--yes``, not ``--json``) shows the screen of rollback alone
     and asks only the word ``rollback``: its flags answer the other questions (``_ask``'s
@@ -396,9 +440,8 @@ def run_cutback(cfg: ReplicatorConfig, services: Services, *, config_label: str,
             db.rollback()
             if options.mode == "apply" and applied is not None and applied.finished_at is not None:
                 return _already(cfg, options, state, applied, config_label, out, as_json, color)
-        typed = options
         # rollback alone: the terminal's flow; --apply: the same screen and only the word, unless
-        # --yes (--yes of rollback alone answers --verify's question only, S38).
+        # --yes (--yes with rollback --verify alone changes nothing: --verify asks nothing).
         asks = options.mode == "rollback" or options.mode == "apply" and not options.yes
         terminal = asks and not as_json and prompt.interactive(stdin, out)
         # A terminal whose output is a pipe (dfr rollback | tee): the dry run says why, and names
@@ -417,9 +460,9 @@ def run_cutback(cfg: ReplicatorConfig, services: Services, *, config_label: str,
         # D5: every form that may freeze holds the lock; a dry run reads only.
         holder = _hold(db) if terminal or options.mode == "apply" else _NO_HOLDER
         try:
-            return _checked(cfg, db, services, options, typed, state, applied, frozen, terminal, piped, holder,
+            return _checked(cfg, db, services, options, state, applied, frozen, terminal, piped, holder,
                             config_label=config_label, out=out, as_json=as_json, color=color, clock=clock,
-                            verbose=verbose, stdin=stdin, gate=gate, live=live, started=started, sleep=sleep)
+                            verbose=verbose, stdin=stdin, live=live, started=started, sleep=sleep)
         finally:
             holder.end()
     finally:
@@ -427,17 +470,14 @@ def run_cutback(cfg: ReplicatorConfig, services: Services, *, config_label: str,
 
 
 def _checked(cfg: ReplicatorConfig, db: TargetDb, services: Services, options: CutbackOptions,
-             typed: CutbackOptions, state: lease.LeaseState, applied: Optional[cutback_log.Entry], frozen: bool,
+             state: lease.LeaseState, applied: Optional[cutback_log.Entry], frozen: bool,
              terminal: bool, piped: bool, holder: Any, *, config_label: str, out: TextIO, as_json: bool, color: bool,
-             clock: Callable[[], float], verbose: bool, stdin: TextIO, gate: Gate, live: LiveLine, started: float,
+             clock: Callable[[], float], verbose: bool, stdin: TextIO, live: LiveLine, started: float,
              sleep: Callable[[float], None]) -> int:
-    """``run_cutback`` from ``--verify``'s question on, the lock held (``holder``) for D5's forms."""
-    if options.verify and not frozen and gate.mode != "go":
-        asked = _verify_first(cfg, db, typed, gate, config_label=config_label, out=out, stdin=stdin,
-                              as_json=as_json, color=color)
-        if asked is not None:
-            return asked
-        started = clock()                   # the checks' time, not the question's
+    """``run_cutback`` from the checks on, the lock held (``holder``) for D5's forms. ``--verify``
+    asks nothing, in a terminal or without one (decision 2 of 2026-12-18, and the applied default
+    that a command that no longer asks just runs without a terminal): it compares as one of the
+    checks (``_check_replication``)."""
     with live:
         report, catalogs, found = _look(cfg, db, services, options, state, config_label, live=live)
     found.applied = applied
@@ -456,13 +496,16 @@ def _checked(cfg: ReplicatorConfig, db: TargetDb, services: Services, options: C
         # Nothing left to rehearse: what is left, and nothing recorded.
         document["recorded"] = False
         screen = _frozen_screen(found, document, config_label, verbose=verbose, dry_run=True, piped=piped)
-        return _show(out, screen, document, options=options, as_json=as_json, color=color, verbose=verbose)
+        return _show(out, screen, document, options=options, as_json=as_json, color=color, verbose=verbose,
+                     text=lambda paint: _frozen_text(found, document, config_label, dry_run=True, piped=piped,
+                                                     color=paint))
     # The rehearsal's audit row, whatever the verdict (S44): the only write a dry run makes.
     document["recorded"] = True
     _on_apply(document, document["checks"], mark="state")
     cutback_log.record(db, cutback_log.DRY_RUN, document)
     screen = _dry_run_screen(found, document, config_label, verbose=verbose, piped=piped)
-    return _show(out, screen, document, options=options, as_json=as_json, color=color, verbose=verbose)
+    return _show(out, screen, document, options=options, as_json=as_json, color=color, verbose=verbose,
+                 text=lambda paint: _dry_run_text(found, document, config_label, piped=piped, color=paint))
 
 
 class _NoHolder:
@@ -496,43 +539,6 @@ def _hold(db: TargetDb) -> operation.Holder:
     return holder
 
 
-def _verify_first(cfg: ReplicatorConfig, db: TargetDb, typed: CutbackOptions, gate: Gate, *, config_label: str,
-                  out: TextIO, stdin: TextIO, as_json: bool, color: bool) -> Optional[int]:
-    """``--verify``'s question (S38), before the checks: what it compares, that each table's
-    result is recorded, then ``Type verify to verify the tables and record the result``. None to
-    go on; else the exit code: 0 when the word was not typed; 2 previewed (no terminal and no
-    ``--yes``, or ``--json``, whose document asks nothing). Nothing is checked or recorded then."""
-    from .verify_cmd import WOULD_RECORD, estimate_text
-
-    catalogs = load_catalogs(cfg, db, check_triggers=False, check_infeasible=False)
-    tables = [m for _, m in sorted(catalogs.mappings.tables.items()) if m.replicable]
-    db.rollback()
-    what = estimate_text(db, tables, rate=cfg.verify.source_rps, chunk_rows=cfg.verify.chunk_rows, extra=True,
-                         when="before the checks")
-    report = Report(command="rollback", config=config_label, checks=[], verdict=f"rollback --verify: compare {what}",
-                    sections=[("", prose_lines(WOULD_RECORD, indent=0, hang=2, width=gate.width))],
-                    verbose_option=False, json_option=False)
-    ask = prompt.Ask("verify", "Type verify to verify the tables and record the result",
-                     (_typed_command(typed, "--yes"),))
-    gate = dataclasses.replace(gate, out=out if gate.out is None else gate.out,
-                               stdin=stdin if gate.stdin is None else gate.stdin)
-    if as_json or gate.mode == "preview":
-        # A pipe on a terminal's output says so, and names the command that asks first (the text's).
-        preview = prompt.previewed(report, ask, piped=not as_json and prompt.piped(gate.input, gate.output),
-                                   exit_code=ExitCode.CONFIG_ERROR, data={"previewed": True})
-        if as_json:
-            gate.output.write(json.dumps(render_json(preview), indent=2, default=str) + "\n")
-        else:
-            gate.output.write(render_text(preview, color=color, more=False, width=gate.width) + "\n")
-        activity.note("previewed (no terminal)")
-        return int(ExitCode.CONFIG_ERROR)
-    outcome = prompt.through(gate, report, ask, color=color)
-    if outcome == "go":
-        return None
-    activity.note("declined at the prompt")
-    return int(ExitCode.OK)
-
-
 # --apply typed at a terminal whose output is a pipe: refused, naming the pipe (A-S4 of batch A's
 # review). The pipe's words are the previews' (prompt.PIPED, prompt.UNPIPED_NOTE).
 APPLY_PIPED = f"rollback refused: {prompt.PIPED}, and --apply asks before it freezes replication; nothing changed"
@@ -564,7 +570,15 @@ def _apply_piped(options: CutbackOptions, config_label: str, out: TextIO, color:
     if as_json:
         out.write(json.dumps(render_json(report), indent=2, default=str) + "\n")
     else:
-        out.write(render_text(report, color=color, more=False) + "\n")
+        def build(paint: bool) -> _Text:
+            first = state_line("refused", [f"--apply asks before it freezes replication, and {prompt.PIPED}",
+                                           "--apply asks first, and stdout is a pipe"], color=paint)
+            following = next_block("run it without the pipe to be asked", _typed_command(options), color=paint)
+            screen = skeleton(first, (), following)
+            full = render_text(report, verbose=True, color=paint, more=False).split("\n")
+            return _Text(screen, "\n".join([first, *full[1:]]))
+
+        _emit(out, build, verbose=False, color=color)
     # With --json, the verdict's own words: nothing was previewed, and its output may well be a
     # terminal (the review of re-test batch 1, UX-6).
     activity.note(APPLY_JSON_RECORD if as_json else "previewed (no terminal)")
@@ -586,9 +600,10 @@ def _typed_command(options: CutbackOptions, *more: str) -> Command:
 
 
 def _say(live: Optional[LiveLine], what: str) -> None:
-    """What the checks do now, on the live line (finding F6); nothing without one."""
+    """What the checks do now, on the live line (finding F6, G10-04), with `` · safe to Ctrl-C``:
+    they only read, and a Ctrl-C there gives the lock back; nothing without one."""
     if live is not None:
-        live.say(what)
+        live.say(what, safe=True)
 
 
 def _look(cfg: ReplicatorConfig, db: TargetDb, services: Services, options: CutbackOptions,
@@ -598,13 +613,15 @@ def _look(cfg: ReplicatorConfig, db: TargetDb, services: Services, options: Cutb
     ``live``: the terminal's live line, which says each phase (finding F6)."""
     frozen = state.frozen_at is not None
     now = _now()
-    _say(live, "reading the replication state")
+    _say(live, "checking replication")
     report = status_cmd.collect(cfg, db, config_label=config_label, now=now,
                                 **status_cmd.sentinel_inputs(services, cfg))
     # A table that cannot be replicated is a failed check here (exit 1), not run's stop: on a
     # frozen target the remaining steps leave it out, and dfr start would refuse there.
     catalogs = load_catalogs(cfg, db, check_triggers=False, check_infeasible=False)
-    found = _Findings(restore_triggers=cfg.rollback.restore_triggers, target=named_target(cfg))
+    found = _Findings(restore_triggers=cfg.rollback.restore_triggers, target=named_target(cfg),
+                      host_label=cfg.target.host_label if cfg.target.rds_region else cfg.target.host,
+                      region=cfg.target.rds_region, aws_account=cfg.source.account_id)
     found.existing = init_record.effective_existing(cfg, db)
     found.resync = _resync_state(db, now)
     found.states = _trust_states(db, catalogs, found.resync)
@@ -613,16 +630,14 @@ def _look(cfg: ReplicatorConfig, db: TargetDb, services: Services, options: Cutb
         found.checks.add("info", "replication", f"frozen at {at} by {freeze_owner(state.frozen_by)}; only the "
                          "remaining steps are checked")
     else:
-        _say(live, "checking replication")
         _check_replication(cfg, db, services, report, catalogs, found, options, live=live)
         if options.verify:
             # --verify has just compared every table: the trust report reads its matches.
             found.states = _trust_states(db, catalogs, found.resync)
     if options.mode == "dry-run":
         _in_progress(found, report.doc, now)
-    _say(live, "planning the sequences and triggers")
+    _say(live, "reading the sequences and triggers")
     _plan(cfg, db, catalogs, found, gate=not frozen)
-    _say(live, "making the trust report")
     found.trust = _trust(cfg, db, report, catalogs, found)
     return report, catalogs, found
 
@@ -650,8 +665,9 @@ def _in_progress(found: _Findings, doc: Mapping[str, Any], now: datetime) -> Non
         if entry.stale and entry.text(now) in shown:
             found.checks.add("info", "left over", entry.text(now), verbose=True)
         elif not entry.stale and entry.text(now, refusing=True) in shown:
-            found.checks.add("info", "in progress", entry.text(now, refusing=True), operation.way_out(entry),
-                             commands=(dfr("status"),))
+            _add(found.checks, "info", "in progress", entry.text(now, refusing=True), operation.way_out(entry),
+                 commands=(dfr("status"),), short=f"{entry.who()} is in progress, so a rollback now is refused",
+                 step=("see where it stands", (dfr("status"),)))
 
 
 def _check_replication(cfg: ReplicatorConfig, db: TargetDb, services: Services, report: Any,
@@ -670,31 +686,38 @@ def _check_replication(cfg: ReplicatorConfig, db: TargetDb, services: Services, 
     new = sorted(k for k, m in mappings.tables.items() if m.classification is Classification.UNMAPPED_NEW)
     if new:
         n = len(new)
-        checks.add("fail", "tables", f"{count(n, 'DSQL table')} {_be(n)} not replicated; {_their(n)} data stays in "
-                   "DSQL: " + and_more(new, 5), f"create {_them(n)} on the target, then copy {_them(n)} from DSQL; or "
-                   "accept the loss with --force", commands=(dfr("admin", "mapping", "refresh"),
-                                                             dfr("admin", "resync", "--tables", ",".join(new))))
+        _add(checks, "fail", "tables", f"{count(n, 'DSQL table')} {_be(n)} not replicated; {_their(n)} data stays in "
+             "DSQL: " + and_more(new, 5), f"create {_them(n)} on the target, then copy {_them(n)} from DSQL; or "
+             "accept the loss with --force", commands=(dfr("admin", "mapping", "refresh"),
+                                                       dfr("admin", "resync", "--tables", ",".join(new))),
+             short=f"{count(n, 'DSQL table')} {_be(n)} not replicated: {_their(n)} data stays in DSQL",
+             step=_help("unmapped_new"))
     dropped = columns_not_replicated(mappings)
     if dropped:
         listed = and_more([f"{t}: {', '.join(c)}" for t, c in dropped.items()], 5, sep="; ")
         n = sum(len(v) for v in dropped.values())
-        checks.add("fail", "columns", f"{count(n, 'DSQL column')} {'has' if n == 1 else 'have'} no target column; "
+        _add(checks, "fail", "columns", f"{count(n, 'DSQL column')} {'has' if n == 1 else 'have'} no target column; "
                    f"{_their(n)} {'value stays' if n == 1 else 'values stay'} in DSQL: " + listed,
                    f"add {_them(n)} to the target and copy the {'table' if len(dropped) == 1 else 'tables'} again, "
                    f"or leave {_them(n)} out on purpose, then check again; or accept the loss with --force",
                    commands=(*(config_set(*(f"mapping.exclude_columns.{t}+={c}" for c in columns))
-                               for t, columns in dropped.items()), dfr("rollback")))
+                               for t, columns in dropped.items()), dfr("rollback")),
+             short=f"{count(n, 'DSQL column')} {'has' if n == 1 else 'have'} no target column: "
+                   f"{_their(n)} {'value stays' if n == 1 else 'values stay'} in DSQL",
+             step=_help("columns_not_replicated"))
     # Infeasible tables are left in the mapping only under mapping.on_infeasible: fail (load_catalogs).
     infeasible = [m for _, m in sorted(mappings.tables.items()) if m.classification is Classification.INFEASIBLE]
     if infeasible:
         n = len(infeasible)
-        checks.add("fail", "tables", f"{count(n, 'table')} cannot be replicated (mapping.on_infeasible: fail): run "
+        _add(checks, "fail", "tables", f"{count(n, 'table')} cannot be replicated (mapping.on_infeasible: fail): run "
                    f"stops on {_them(n)}, and {_their(n)} changes stay in DSQL: "
                    + and_more([m.source_key + (f" ({'; '.join(m.reasons)})" if m.reasons else "")
                                for m in infeasible], 5, sep="; "),
                    f"leave {_them(n)} out, start run and check again (or fix the target "
                    f"{'table' if n == 1 else 'tables'} first); or accept the loss with --force",
-                   commands=(dfr("init", "--exclude-unsupported-tables"), dfr("start"), dfr("rollback")))
+                   commands=(dfr("init", "--exclude-unsupported-tables"), dfr("start"), dfr("rollback")),
+             short=f"{count(n, 'table')} cannot be replicated: {_their(n)} changes stay in DSQL",
+             step=_help("infeasible"))
     skipped = sorted(k for k, m in mappings.tables.items() if m.classification is Classification.EXCLUDED)
     if skipped:
         # Left out on purpose: a note, never a look (H28). A cut list ends with its count.
@@ -704,7 +727,7 @@ def _check_replication(cfg: ReplicatorConfig, db: TargetDb, services: Services, 
 
     keys = _foreign_keys(catalogs) if live is not None and live.enabled else 0
     if keys:
-        _say(live, f"scanning {count(keys, 'foreign key')} for orphan rows")
+        _say(live, f"checking {count(keys, 'foreign key')} for orphan rows")
     found.orphans = integrity.scan_orphans(db, mappings, catalogs.target, catalogs.dsql,
                                            chunk_rows=options.chunk_rows)
     if any(s.source_enforced is False and s.samples for s in found.orphans):
@@ -720,15 +743,56 @@ def _check_replication(cfg: ReplicatorConfig, db: TargetDb, services: Services, 
     _report_orphans(found.orphans, checks)
 
     problems = list(integrity.global_settings(db))
-    for problem in problems:
-        checks.add("fail", "settings", problem,
-                   f"fix {'this setting' if len(problems) == 1 else 'these settings'} before the application writes")
+    for number, problem in enumerate(problems):
+        short = (problem if len(problems) == 1 and cells(problem) <= WIDTH - 4 else
+                 f"{count(len(problems), 'server setting')} need{'s' if len(problems) == 1 else ''} a fix before "
+                 "the application writes" if number == 0 else "")
+        _add(checks, "fail", "settings", problem,
+             f"fix {'this setting' if len(problems) == 1 else 'these settings'} before the application writes",
+             short=short, step=CHECK_AGAIN_NEXT)
 
     if options.verify:
-        _say(live, "verifying every table against DSQL")
-        found.verify = _verify(cfg, services, checks)
+        _comparing(cfg, db, mappings, live)
+        try:
+            found.verify = _verify(cfg, services, checks)
+        finally:
+            if live is not None:
+                live.form = None
     else:
-        _check_verified(db, mappings, checks, report, states=found.states)
+        found.unproven = _check_verified(db, mappings, checks, report, states=found.states)
+
+
+COMPARING = "comparing every table with DSQL"
+
+
+def _comparing(cfg: ReplicatorConfig, db: TargetDb, mappings: Any, live: Optional[LiveLine]) -> None:
+    """rollback --verify's live line (G10-04): ``comparing every table with DSQL, 2m 10s of about
+    6m · safe to Ctrl-C`` when the target's statistics give an estimate of a minute or more (the
+    time the compare's own, ``of about`` as verify's live line rounds it and gone once the time
+    passes it); else ``comparing every table with DSQL, <elapsed>``. The statistics are read only
+    for a terminal's line."""
+    if live is None or not live.enabled:
+        _say(live, COMPARING)
+        return
+    tables = [m for _, m in sorted(mappings.tables.items()) if m.replicable]
+    found = verify_cmd.estimate(db, tables, rate=cfg.verify.source_rps, chunk_rows=cfg.verify.chunk_rows, extra=True)
+    db.rollback()
+    if found is None or found[1] < 60:
+        _say(live, COMPARING)
+        return
+    about, said = verify_cmd._shown_total(found[1])
+    began = live.ticks()
+
+    def form() -> tuple[str, ...]:
+        seconds = live.ticks() - began
+        took = format_duration(seconds)
+        if seconds > said:
+            return (f"{COMPARING}, {took}", f"comparing every table, {took}")
+        return (f"{COMPARING}, {took} of about {about}", f"comparing every table, {took} of about {about}",
+                f"{COMPARING}, {took}")
+
+    live.form = form
+    live.say(COMPARING, safe=True)
 
 
 def _cut(items: Sequence[str], limit: int) -> str:
@@ -749,12 +813,16 @@ def _check_identity(cfg: ReplicatorConfig, db: TargetDb, checks: Checklist, *,
                              database=cfg.target.database)
     show = (config_show("target.host"),)
     if found.state == "other":
-        checks.add("fail", "target", found.text, (f"the replicator writes only to {existing} (target.existing)"
-                                                  if existing else "the replicator writes only to the clone")
-                   + "; see what target.host says", commands=show, code=found.code)
+        _add(checks, "fail", "target", found.text, (f"the replicator writes only to {existing} (target.existing)"
+                                                    if existing else "the replicator writes only to the clone")
+             + "; see what target.host says", commands=show, code=found.code,
+             short=f"target.host is {found.text.split(':', 1)[0]}",
+             step=(_point_step(existing, "check again"), (dfr("rollback", "--dry-run"),)))
     elif found.state == "unknown":
-        checks.add("fail", "target", found.text, UNSURE_TARGET_ACTION + f"; if it is {existing or 'the clone'}, "
-                   "accept it with --force", commands=show, code=found.code)
+        _add(checks, "fail", "target", found.text, UNSURE_TARGET_ACTION + f"; if it is {existing or 'the clone'}, "
+             "accept it with --force", commands=show, code=found.code,
+             short="cannot tell whether target.host is the cluster the first init recorded",
+             step=("see where target.host points", show))
     elif found.state == "same":
         checks.add("ok", "target", found.text)
     else:
@@ -825,8 +893,10 @@ def _check_resync(resync: Optional[resync_run.ResyncState], checks: Checklist) -
         else:
             what = (f"a resync is running ({len(resync.done)} of {count(len(run.tables), 'table')} "
                     f"done)")
-        checks.add("fail", "resync", f"{what}: a rollback now freezes a half-reloaded table",
-                   "wait for it to end, or accept it with --force", commands=(RESYNC_WAIT,))
+        _add(checks, "fail", "resync", f"{what}: a rollback now freezes a half-reloaded table",
+             "wait for it to end, or accept it with --force", commands=(RESYNC_WAIT,),
+             short="a resync is running: a rollback now freezes a half-reloaded table",
+             step=("wait until the resync ends", (RESYNC_WAIT,)))
     if resync.unfinished:
         tables = [p.table_key for p in resync.unfinished]
         first = resync.unfinished[0]
@@ -834,8 +904,11 @@ def _check_resync(resync: Optional[resync_run.ResyncState], checks: Checklist) -
                   f"({first.phase} phase since {_moment(first.updated_at)}, {_rows_copied(first.rows_upserted)})")
         if len(tables) > 1:
             detail += ", " + _cut(tables[1:], 4)
-        checks.add("fail", "resync", detail, "run it again (it resumes when that is still correct), or accept it "
-                   "with --force", commands=(dfr("admin", "resync", "--tables", ",".join(tables)),))
+        again = dfr("admin", "resync", "--tables", ",".join(tables))
+        _add(checks, "fail", "resync", detail, "run it again (it resumes when that is still correct), or accept it "
+             "with --force", commands=(again,),
+             short=f"an interrupted resync left {count(len(tables), 'table')} half-reloaded",
+             step=("run it again (it resumes)", (again,)))
 
 
 UNSEARCHABLE_ACTION = ("the target key does not map back to one DSQL key (runbook, Verification): make it map back "
@@ -854,8 +927,93 @@ def _verify_tables(tables: Sequence[str]) -> Command:
     return dfr("verify", "--tables", ",".join(tables))
 
 
+def _verifying(report: Any) -> bool:
+    """Whether continuous verification runs now (the keys status reads for its next:): run alive,
+    verification not turned off (run's document, else the configuration), its process not down."""
+    doc = getattr(report, "doc", None) or {}
+    if not (doc.get("process") or {}).get("alive"):
+        return False
+    block = doc.get("verify") or {}
+    enabled = block.get("enabled")
+    if (getattr(report, "verify_enabled", True) if enabled is None else enabled) is False:
+        return False
+    child = block.get("process") or {}
+    return not (child and not child.get("alive"))
+
+
+def _written(entry: Optional[verify_log.Entry]) -> Optional[int]:
+    """The differences on rows replication wrote in a table's recorded mismatch
+    (``verify_log.WRITTEN_DIFFERENCES``, what ``TableReport.detail`` keeps); None when the record
+    does not say (it was recorded before the count was kept)."""
+    return entry.written_differences if entry is not None else None
+
+
+def _origin_known(db: TargetDb, target_keys: Sequence[str]) -> set[str]:
+    """The target tables for which "replication never wrote these rows" can be known (verify's
+    ``_never_wrote``): the watermarks are complete (the first init within
+    ``verify_cmd.WATERMARK_HORIZON``) and nothing of the table is pending (no dead letter, no
+    hold: either leaves no watermark). Nothing when the target cannot say."""
+    from .verify_cmd import WATERMARK_HORIZON
+
+    try:
+        d = db.dialect
+        row = db.fetchone(f"SELECT installed_at FROM {d.meta('meta_version')} WHERE id = 1")
+        installed = row[0] if row else None
+        if not isinstance(installed, datetime):
+            db.rollback()
+            return set()
+        installed = installed if installed.tzinfo else installed.replace(tzinfo=timezone.utc)
+        if _now() - installed >= WATERMARK_HORIZON:
+            db.rollback()
+            return set()
+        known = set()
+        for key in target_keys:
+            letters = db.fetchone(f"SELECT count(*) FROM {d.meta('dlq')} WHERE status = 'pending' AND "
+                                  "table_key = %s", (key,))
+            held = db.fetchone(f"SELECT count(*) FROM {d.meta('hold')} WHERE table_key = %s", (key,))
+            if not (letters and int(letters[0])) and not (held and int(held[0])):
+                known.add(key)
+        db.rollback()
+        return known
+    except Exception:  # noqa: BLE001 - nothing is claimed when the target cannot say
+        return set()
+
+
+def _differing_rows(db: TargetDb, mappings: Any, entries: Mapping[str, verify_log.Entry],
+                    differing: Sequence[str]) -> tuple[Optional[str], Optional[Step]]:
+    """The rows of the tables that differ (G10-01b, canonical 4), one per line of the text: the
+    tables whose recorded mismatch counts rows replication wrote first (``…, including rows
+    replication wrote``, read what to do), then the others: ``N tables differ from DSQL, only in
+    rows replication never wrote`` when that can be known of each (one table: named, when it
+    fits), with the decision as the step; the plain ``N tables differ from DSQL`` when a record
+    does not say (recorded before the count was kept) or it cannot be known."""
+    if not differing:
+        return None, None
+
+    def differ(n: int) -> str:
+        return f"{count(n, 'table')} {'differs' if n == 1 else 'differ'} from DSQL"
+
+    written = {k: _written(entries.get(k)) for k in differing}
+    wrote = [k for k in differing if written[k]]
+    rest = [k for k in differing if not written[k]]
+    rows = [f"{differ(len(wrote))}, including rows replication wrote"] if wrote else []
+    step = MISMATCH_NEXT if wrote else DECIDE_NEXT
+    if rest:
+        targets = {k: (mappings.tables[k].target_key if k in mappings.tables else k) or k for k in rest}
+        known = (_origin_known(db, sorted(set(targets.values())))
+                 if all(written[k] == 0 for k in rest) else set())
+        if all(targets[k] in known for k in rest):
+            named = f"{rest[0]} differs from DSQL, {NEVER_WROTE}"
+            rows.append(named if len(rest) == 1 and cells(named) <= WIDTH - 4
+                        else f"{differ(len(rest))}, {NEVER_WROTE}")
+        else:
+            rows.append(differ(len(rest)))
+            step = MISMATCH_NEXT
+    return "\n".join(rows), step
+
+
 def _check_verified(db: TargetDb, mappings: Any, checks: Checklist, report: Any, *,
-                    states: Optional[Mapping[str, TableTrust]] = None) -> None:
+                    states: Optional[Mapping[str, TableTrust]] = None) -> frozenset[str]:
     """Row-level proof that each table matched DSQL since its last reload and the last checkpoint
     reset (continuous verify, 19-12; D44). The baseline check at the first init compares row counts
     only; a table that never matched may differ from the start without anything showing it.
@@ -872,7 +1030,9 @@ def _check_verified(db: TargetDb, mappings: Any, checks: Checklist, report: Any,
 
     A table not verified since a purge of pending dead letters (``TableTrust.purged``, batch B's
     D17) is listed apart from the reset ones, with the purge named and the same remedy: verify it
-    (``--force`` accepts it, recorded with the rollback)."""
+    (``--force`` accepts it, recorded with the rollback).
+
+    Returns the tables it found not proven equal to DSQL: line 1 of the dry run counts them."""
     listed, searched_count = _listed_unsearched(report)
     tables = sorted(k for k, m in mappings.tables.items() if m.replicable)
     entries = verify_log.entries(db)
@@ -914,57 +1074,90 @@ def _check_verified(db: TargetDb, mappings: Any, checks: Checklist, report: Any,
     def tables_of(keys: list[str]) -> str:
         return count(len(keys), "table")
 
+    def tables_of_n(n: int) -> str:
+        return count(n, "table")
+
+    # The screen's rows (G10-01, G10-01b, canonical 4): the tables not verified yet as one row, the
+    # tables that differ as one or two, those no pass can clear as one; the items stay as they are
+    # for --json and the log.
+    waiting = len(never) + len(reloaded) + len(reset) + len(purged)
+    if _verifying(report):
+        unverified: tuple[str, Step] = (f"{tables_of_n(waiting)} {_be(waiting)} not verified yet (verification is "
+                                        "running)", WAIT_VERIFIED)
+    else:
+        unverified = (f"{tables_of_n(waiting)} {'was' if waiting == 1 else 'were'} never verified against DSQL",
+                      (f"compare {_them(waiting)} with DSQL", (dfr("verify"),)))
+    blocked = len(stuck) + len(cannot) + len(since) + max(unnamed, 0)
+    cannot_row = f"{tables_of_n(blocked)} cannot be verified (their key does not map back to DSQL)"
+    rows = _differing_rows(db, mappings, entries, differing)
+    shown = {"unverified": False, "cannot": False}
+
+    def merged(kind: str, text: str) -> str:
+        """The row's text for the first item of a merged row, ``""`` for the rest."""
+        if shown[kind]:
+            return ""
+        shown[kind] = True
+        return text
+
     if differing:
         n = len(differing)
-        checks.add("fail", "verified", f"{tables_of(differing)} differed from DSQL at {_their(n)} last verification: "
-                   + and_more(differing, 5), "compare again, then decide which side is right",
-                   commands=(_verify_tables(differing),))
+        short, step = rows
+        _add(checks, "fail", "verified", f"{tables_of(differing)} differed from DSQL at {_their(n)} last verification: "
+             + and_more(differing, 5), "compare again, then decide which side is right",
+             commands=(_verify_tables(differing),), short=short, step=step)
     if stuck:
         n = len(stuck)
-        checks.add("fail", "verified", f"{tables_of(stuck)} differed from DSQL at {_their(n)} last verification, and "
-                   f"verify cannot clear that: it cannot search {_them(n)} for target rows DSQL lacks, so it records "
-                   "no match: " + named(stuck),
-                   "this lists the differences; repair them, then make the key map back (runbook, Verification) and "
-                   "verify again, or check by hand and accept with --force", commands=(_verify_tables(stuck),))
+        _add(checks, "fail", "verified", f"{tables_of(stuck)} differed from DSQL at {_their(n)} last verification, and "
+             f"verify cannot clear that: it cannot search {_them(n)} for target rows DSQL lacks, so it records "
+             "no match: " + named(stuck),
+             "this lists the differences; repair them, then make the key map back (runbook, Verification) and "
+             "verify again, or check by hand and accept with --force", commands=(_verify_tables(stuck),),
+             short=merged("cannot", cannot_row), step=MISMATCH_NEXT)
     if never:
         n = len(never)
-        checks.add("fail", "verified", f"{tables_of(never)} {'has' if n == 1 else 'have'} never been verified against "
-                   "DSQL: " + and_more(never, 5), f"verify {_them(n)} now (or wait for continuous verification), or "
-                   "accept it with --force", commands=(_verify_tables(never),))
+        _add(checks, "fail", "verified", f"{tables_of(never)} {'has' if n == 1 else 'have'} never been verified against "
+             "DSQL: " + and_more(never, 5), f"verify {_them(n)} now (or wait for continuous verification), or "
+             "accept it with --force", commands=(_verify_tables(never),),
+             short=merged("unverified", unverified[0]), step=unverified[1])
     if reloaded:
         n = len(reloaded)
-        checks.add("fail", "verified", f"{tables_of(reloaded)} {_be(n)} not verified since {_their(n)} reload: "
-                   + and_more(reloaded, 5), f"verify {_them(n)}", commands=(_verify_tables(reloaded),))
+        _add(checks, "fail", "verified", f"{tables_of(reloaded)} {_be(n)} not verified since {_their(n)} reload: "
+             + and_more(reloaded, 5), f"verify {_them(n)}", commands=(_verify_tables(reloaded),),
+             short=merged("unverified", unverified[0]), step=unverified[1])
     if purged:
         n = len(purged)
-        checks.add("fail", "verified", f"{tables_of(purged)} {_be(n)} not verified since "
-                   + _purge_named(standing) + ": "
-                   + and_more(purged, 5),
-                   f"verify {_them(n)}", commands=(_verify_tables(purged),))
+        _add(checks, "fail", "verified", f"{tables_of(purged)} {_be(n)} not verified since "
+             + _purge_named(standing) + ": "
+             + and_more(purged, 5),
+             f"verify {_them(n)}", commands=(_verify_tables(purged),),
+             short=merged("unverified", unverified[0]), step=unverified[1])
     if reset:
         n = len(reset)
-        checks.add("fail", "verified", f"{tables_of(reset)} {_be(n)} not verified since the last checkpoint reset: "
-                   + and_more(reset, 5), f"verify {_them(n)}", commands=(_verify_tables(reset),))
+        _add(checks, "fail", "verified", f"{tables_of(reset)} {_be(n)} not verified since the last checkpoint reset: "
+             + and_more(reset, 5), f"verify {_them(n)}", commands=(_verify_tables(reset),),
+             short=merged("unverified", unverified[0]), step=unverified[1])
     if cannot:
         n = len(cannot)
-        checks.add("fail", "verified", f"{tables_of(cannot)} can never be verified: verify found no missing or "
-                   f"different rows but cannot search {_them(n)} for target rows DSQL lacks, so it records no match: "
-                   + named(cannot), UNSEARCHABLE_ACTION)
+        _add(checks, "fail", "verified", f"{tables_of(cannot)} can never be verified: verify found no missing or "
+             f"different rows but cannot search {_them(n)} for target rows DSQL lacks, so it records no match: "
+             + named(cannot), UNSEARCHABLE_ACTION, short=merged("cannot", cannot_row), step=MISMATCH_NEXT)
     if since:
         n = len(since)
-        checks.add("fail", "verified", f"{tables_of(since)} matched DSQL before, but later verifications could "
-                   f"not search {_them(n)} for target rows DSQL lacks, so that match no longer speaks for "
-                   f"{_them(n)}: " + named(since), UNSEARCHABLE_ACTION)
+        _add(checks, "fail", "verified", f"{tables_of(since)} matched DSQL before, but later verifications could "
+             f"not search {_them(n)} for target rows DSQL lacks, so that match no longer speaks for "
+             f"{_them(n)}: " + named(since), UNSEARCHABLE_ACTION, short=merged("cannot", cannot_row),
+             step=MISMATCH_NEXT)
     if unnamed > 0:
-        checks.add("fail", "verified", f"{unnamed:,} more {'table' if unnamed == 1 else 'tables'} cannot be searched "
-                   f"for target rows DSQL lacks; the status document names only {len(listed)}", "to name them all",
-                   commands=(dfr("rollback", "--verify"),))
+        _add(checks, "fail", "verified", f"{unnamed:,} more {'table' if unnamed == 1 else 'tables'} cannot be searched "
+             f"for target rows DSQL lacks; the status document names only {len(listed)}", "to name them all",
+             commands=(dfr("rollback", "--verify"),), short=merged("cannot", cannot_row), step=MISMATCH_NEXT)
     if not (differing or stuck or never or reloaded or reset or purged or cannot or since or held or unnamed > 0) \
             and tables:
         oldest = min(entries[k].last_match_at for k in tables if k in entries)  # type: ignore[type-var]
         assert oldest is not None, "every verified table has a last_match_at"
         checks.add("ok", "verified", f"{tables_of(tables)} matched DSQL; the oldest match is from "
                    f"{when(oldest, _now())}")
+    return frozenset([*differing, *stuck, *never, *reloaded, *purged, *reset, *cannot, *since])
 
 
 def _purged_text(standing: Sequence[Purge], now: datetime) -> str:
@@ -1019,27 +1212,33 @@ def _quick_checks(cfg: ReplicatorConfig, db: TargetDb, report: Any, checks: Chec
         # The oldest age next to the timeout usually tells a change still on its way (minutes)
         # from a value DSQL accepted twice: no change in the stream frees that one by itself.
         age = f"oldest {format_duration(oldest)}; " if oldest is not None else ""
-        checks.add("fail", "holds", f"{count(holds, 'record')} {'waits' if holds == 1 else 'wait'} on a UNIQUE "
-                   f"conflict ({age}hold timeout {format_duration(cfg.policy.hold_timeout_seconds)})",
-                   "wait a few minutes; one older with no lag is usually a duplicate DSQL allowed: status names the "
-                   "constraint (fix the data in DSQL or review the target constraint); after the timeout it is a "
-                   "dead letter", commands=(dfr("status", "--verbose"), dlq_list_command()))
+        _add(checks, "fail", "holds", f"{count(holds, 'record')} {'waits' if holds == 1 else 'wait'} on a UNIQUE "
+             f"conflict ({age}hold timeout {format_duration(cfg.policy.hold_timeout_seconds)})",
+             "wait a few minutes; one older with no lag is usually a duplicate DSQL allowed: status names the "
+             "constraint (fix the data in DSQL or review the target constraint); after the timeout it is a "
+             "dead letter", commands=(dfr("status", "--verbose"), dlq_list_command()),
+             short=f"{count(holds, 'record')} {'waits' if holds == 1 else 'wait'} on a UNIQUE conflict",
+             step=("see which constraint holds them", (dfr("status", "--verbose"),)))
     else:
         checks.add("ok", "holds", "none")
     if pending:
-        checks.add("fail", "dead letters", f"{count(pending, 'record')} {'was' if pending == 1 else 'were'} not "
-                   "applied" + (f"; {purged.replace(' purged', ' more purged', 1)}" if purged else ""),
-                   "see it, fix the cause, then replay it" if pending == 1 else
-                   "see them, fix the cause, then replay them (for one record, --id N in place of --all)",
-                   commands=(dlq_list_command(), dfr("admin", "dlq", "replay", "--all")))
+        _add(checks, "fail", "dead letters", f"{count(pending, 'record')} {'was' if pending == 1 else 'were'} not "
+             "applied" + (f"; {purged.replace(' purged', ' more purged', 1)}" if purged else ""),
+             "see it, fix the cause, then replay it" if pending == 1 else
+             "see them, fix the cause, then replay them (for one record, --id N in place of --all)",
+             commands=(dlq_list_command(), dfr("admin", "dlq", "replay", "--all")),
+             short=f"{count(pending, 'record')} {'was' if pending == 1 else 'were'} not applied (dead letters)",
+             step=(f"see {_them(pending)}", (dlq_list_command(),)))
     else:
         checks.add("ok", "dead letters", "none pending" + (f"; {purged}" if purged else ""))
     incomplete, open_tx = counts.get("incomplete", 0), counts.get("open", 0)
     tx_text = f"{counts.get('complete', 0):,} complete · {open_tx:,} open · {incomplete:,} incomplete"
     if incomplete:
-        checks.add("fail", "transactions", tx_text + ": some DSQL transactions are only partly on the target",
-                   "see them; replay the missing records or acknowledge them",
-                   commands=(transactions_show_command(),))
+        _add(checks, "fail", "transactions", tx_text + ": some DSQL transactions are only partly on the target",
+             "see them; replay the missing records or acknowledge them",
+             commands=(transactions_show_command(),),
+             short=f"{count(incomplete, 'DSQL transaction')} {_be(incomplete)} only partly on the target",
+             step=(f"see {_them(incomplete)}", (transactions_show_command(),)))
     elif open_tx:
         checks.add("warn", "transactions", tx_text + ": records of open transactions are still arriving")
     else:
@@ -1120,18 +1319,22 @@ def _check_lag(cfg: ReplicatorConfig, db: TargetDb, report: Any,
     result: dict[str, Any] = {"threshold_seconds": threshold, "max_millis_behind": behind}
     shards_note = "confirm that every open shard is behind 0.0s, then accept it with --force"
     if not (doc.get("process") or {}).get("alive"):
-        checks.add("fail", "lag", "run is not running: changes still in Kinesis are not being applied",
-                   "start run and wait until status says READY", commands=(dfr("start"), dfr("status", "--wait")))
+        _add(checks, "fail", "lag", "run is not running: changes still in Kinesis are not being applied",
+             "start run and wait until status says READY", commands=(dfr("start"), dfr("status", "--wait")),
+             short="run is not running: changes still in Kinesis are not applied",
+             step=("start replication", (dfr("start"),)))
         return "not_running", result
     if not cfg.evidence.canary:
-        checks.add("fail", "lag", "evidence.canary is off: the lag cannot be measured", shards_note,
-                   commands=(dfr("status", "--verbose"),))
+        _add(checks, "fail", "lag", "evidence.canary is off: the lag cannot be measured", shards_note,
+             commands=(dfr("status", "--verbose"),), short="the lag cannot be measured (evidence.canary is off)",
+             step=_help("canary_unmeasured"))
         return "canary_off", result
     live = canary.read_live(db)
     db.rollback()
     if live is None:
-        checks.add("fail", "lag", "no canary has reached the target yet", "wait for the first canary",
-                   commands=(dfr("status", "--watch"),), hint="passes when the first canary arrives")
+        _add(checks, "fail", "lag", "no canary has reached the target yet", "wait for the first canary",
+             commands=(dfr("status", "--watch"),), hint="passes when the first canary arrives",
+             short="no canary has reached the target yet", step=("wait for the first canary", (dfr("status", "--wait"),)))
         return "no_canary", result
     last_lag, age = live.last_lag_seconds, live.age_seconds
     bound = live.lag_bound(cfg.evidence.canary_interval_seconds)
@@ -1141,19 +1344,23 @@ def _check_lag(cfg: ReplicatorConfig, db: TargetDb, report: Any,
     shards = f", shards up to {behind:,} ms behind" if behind is not None else ""
     if writer_ok is False:
         error = (doc.get("lag") or {}).get("canary_writer_error") or "unknown error"
-        checks.add("fail", "lag", f"the canary cannot be written to DSQL ({error[:150]}): the lag is not measured"
-                   + shards, "if DSQL is down: " + shards_note, commands=(dfr("status", "--verbose"),))
+        _add(checks, "fail", "lag", f"the canary cannot be written to DSQL ({error[:150]}): the lag is not measured"
+             + shards, "if DSQL is down: " + shards_note, commands=(dfr("status", "--verbose"),),
+             short="the canary cannot be written to DSQL: the lag is not measured", step=_help("canary_writer"))
         return "writer_failed", result
     if bound > threshold:
-        checks.add("fail", "lag", f"replication lag is at least {bound:.1f}s (threshold {threshold:g}s){shards}",
-                   "stop the application's writes to DSQL and wait for the lag to drop, or accept it with --force",
-                   commands=(dfr("status", "--watch"),), hint=f"passes when the lag drops under {threshold:g}s")
+        _add(checks, "fail", "lag", f"replication lag is at least {bound:.1f}s (threshold {threshold:g}s){shards}",
+             "stop the application's writes to DSQL and wait for the lag to drop, or accept it with --force",
+             commands=(dfr("status", "--watch"),), hint=f"passes when the lag drops under {threshold:g}s",
+             short=f"replication lag is at least {bound:.1f}s (threshold {threshold:g}s)", step=_help("canary_lag"))
         return "behind", result
     if behind is not None and behind > threshold * 1000:
         # The canary travels on one shard; another can be further behind (19-8).
-        checks.add("fail", "lag", f"a shard is {behind / 1000:.1f}s behind the stream (threshold {threshold:g}s; "
-                   f"canary {bound:.1f}s)", "wait until every shard has caught up, or accept it with --force",
-                   commands=(dfr("status", "--verbose"),), hint=f"passes when the lag drops under {threshold:g}s")
+        _add(checks, "fail", "lag", f"a shard is {behind / 1000:.1f}s behind the stream (threshold {threshold:g}s; "
+             f"canary {bound:.1f}s)", "wait until every shard has caught up, or accept it with --force",
+             commands=(dfr("status", "--verbose"),), hint=f"passes when the lag drops under {threshold:g}s",
+             short=f"a shard is {behind / 1000:.1f}s behind the stream (threshold {threshold:g}s)",
+             step=_help("shard_behind"))
         return "behind", result
     # The canary's age as every duration is written (STYLE rule 4; the review of the K6 patch).
     checks.add("ok", "lag", f"{bound:.1f}s (threshold {threshold:g}s; last canary {format_duration(max(age, 0.0))} "
@@ -1205,10 +1412,12 @@ def _check_writes(cfg: ReplicatorConfig, report: Any, checks: Checklist, *, dry_
     if not cache.get("present") or updated is None or (age is not None and age > STALE_CACHE_SECONDS):
         late = "yet" if not cache.get("present") or updated is None or age is None else f"for {format_duration(age)}"
         heals = _status_heals(report)
-        checks.add(failing, "writes", f"not measured: run has not written its status {late}",
-                   "wait a minute and check again (status says why run's status is late), or accept it with "
-                   "--force once nothing writes to DSQL any more", commands=(dfr("status"), again),
-                   hint="passes when run writes its status (every minute)" if heals else None)
+        _add(checks, failing, "writes", f"not measured: run has not written its status {late}",
+             "wait a minute and check again (status says why run's status is late), or accept it with "
+             "--force once nothing writes to DSQL any more", commands=(dfr("status"), again),
+             hint="passes when run writes its status (every minute)" if heals else None,
+             short=None if dry_run else "the application's writes are not measured (run's status is late)",
+             step=None if dry_run else ("wait a minute, then check again", (again,)))
         return "unknown", found
     now = getattr(report, "now", None)
     moment = datetime.fromisoformat(updated)
@@ -1235,10 +1444,12 @@ def _check_writes(cfg: ReplicatorConfig, report: Any, checks: Checklist, *, dry_
                        "changes in DSQL (--apply refuses while they arrive)",
                        f"before a real rollback, {WRITES_ACTION}", commands=(again,), hint=hint)
             return "flowing", found
-        checks.add("fail", "writes", f"the application still writes to DSQL: last application change applied at "
-                   f"{stamp}, {format_duration(max(quiet, 0.0))} before run's last status"
-                   + (f"; {count(rows, 'row')} applied in the last minute" if rows else ""), WRITES_ACTION,
-                   commands=(again,), hint=hint)
+        ago = format_duration(max(((now or _now()) - applied).total_seconds(), 0.0))
+        _add(checks, "fail", "writes", f"the application still writes to DSQL: last application change applied at "
+             f"{stamp}, {format_duration(max(quiet, 0.0))} before run's last status"
+             + (f"; {count(rows, 'row')} applied in the last minute" if rows else ""), WRITES_ACTION,
+             commands=(again,), hint=hint, short=f"the application still writes to DSQL (its last change {ago} ago)",
+             step=("stop the application's writes to DSQL, then check again", (again,)))
         return "flowing", found
     checks.add("ok", "writes", f"no application change applied in the {format_duration(window)} before run's last "
                f"status, and no row in the minute before it; the last at {stamp}")
@@ -1254,7 +1465,8 @@ def _wrote_since(last: _Quick, first: _Quick) -> Check:
     before = first.application.get("last_change_at")
     saw = f"the first look's last was committed at {at(before)}" if before else "the first look saw none"
     return Check("fail", "writes", f"the application wrote to DSQL again: a change committed at "
-                 f"{at(last.application['last_change_at'])} was applied; {saw}", WRITES_ACTION, (dfr("rollback"),))
+                 f"{at(last.application['last_change_at'])} was applied; {saw}", WRITES_ACTION, (dfr("rollback"),),
+                 short="the application wrote to DSQL again since the checks")
 
 
 def _resync_since(last: _Quick, first: _Quick) -> Check:
@@ -1274,10 +1486,10 @@ def _resync_since(last: _Quick, first: _Quick) -> Check:
     if state.running:
         doing = f"reloading {state.current.table_key}" if state.current is not None else f"on {_cut(run.tables, 3)}"
         return Check("fail", "resync", f"{what}, {doing}; a rollback now freezes a half-reloaded table",
-                     "wait for it to end", (RESYNC_WAIT,))
+                     "wait for it to end", (RESYNC_WAIT,), short=f"{what.split(':')[0]}: it is running")
     ended = f"ended at {_moment(run.finished_at)}" if run.finished_at is not None else "was interrupted"
     return Check("fail", "resync", f"{what}, on {_cut(run.tables, 3)}, and {ended}; the checks are from before "
-                 "its reload")
+                 "its reload", short=f"{what.split(':')[0]}: the checks are from before its reload")
 
 
 def _vouch_by_verification(db: TargetDb, scans: list[integrity.OrphanScan], mappings: Any, *,
@@ -1325,7 +1537,8 @@ def _report_orphans(scans: list[integrity.OrphanScan], checks: Checklist) -> Non
     rows = sum(s.rows_scanned for s in scans)
     for scan in scans:
         if scan.error is not None:
-            checks.add("fail", "orphans", f"{scan.name}: scan failed: {scan.error}")
+            _add(checks, "fail", "orphans", f"{scan.name}: scan failed: {scan.error}",
+                 short=f"the orphan scan of {scan.name} failed", step=CHECK_AGAIN_NEXT)
             continue
         if not scan.orphans:
             continue
@@ -1362,7 +1575,9 @@ def _report_orphans(scans: list[integrity.OrphanScan], checks: Checklist) -> Non
             action = ("orphans are normal while changes are in flight: check that the lag is 0 and run it again; if "
                       "they remain, verify the table")
             commands = (_verify_tables([scan.source_key]),)
-        checks.add("fail", "orphans", detail, action, commands=commands)
+        _add(checks, "fail", "orphans", detail, action, commands=commands,
+             short=f"{scan.name} → {scan.ref_table}: {count(scan.orphans, 'orphan row')}",
+             step=("verify the tables, then check again", commands[:1]) if commands else CHECK_AGAIN_NEXT)
     checks.add("ok" if len(clean) == len(scans) else "info", "orphans",
                f"{count(len(scans), 'foreign key')} scanned ({count(rows, 'row')}): {len(clean)} without orphans")
 
@@ -1377,8 +1592,8 @@ def _verify(cfg: ReplicatorConfig, services: Services, checks: Checklist) -> Opt
         result = json.loads(buffer.getvalue())
     except Exception as exc:  # noqa: BLE001 - DSQL may be down; the check fails, --force can accept it
         what = getattr(exc, "what", None) or str(exc).strip() or type(exc).__name__
-        checks.add("fail", "verify", f"could not verify: {what[:300]}", "fix the cause, or roll back without "
-                   "--verify")
+        _add(checks, "fail", "verify", f"could not verify: {what[:300]}", "fix the cause, or roll back without "
+             "--verify", short="the tables could not be verified", step=("fix the cause, then verify", (dfr("verify"),)))
         return {"ok": False, "error": what}
     tables = result.get("tables", [])
     # Differences, not "not ok": a table whose extra rows cannot be searched has none to repair (D91).
@@ -1388,19 +1603,22 @@ def _verify(cfg: ReplicatorConfig, services: Services, checks: Checklist) -> Opt
     failed = [t["table"] for t in tables if t.get("error")] + list(result.get("not_compared") or [])
     cannot = [t for t in tables if t["table"] not in differing and not t.get("ok") and not t.get("error")]
     if failed:
-        checks.add("fail", "verify", f"{count(len(failed), 'table')} could not be verified: " + and_more(failed, 5),
-                   f"verify {_them(len(failed))} again once DSQL and the target answer",
-                   commands=(_verify_tables(failed),))
+        _add(checks, "fail", "verify", f"{count(len(failed), 'table')} could not be verified: " + and_more(failed, 5),
+             f"verify {_them(len(failed))} again once DSQL and the target answer",
+             commands=(_verify_tables(failed),), short=f"{count(len(failed), 'table')} could not be verified",
+             step=_one_line_verify(failed, f"verify {_them(len(failed))} again", "verify every table again"))
     if differing:
         differ = "differs" if len(differing) == 1 else "differ"
-        checks.add("fail", "verify", f"{count(len(differing), 'table')} {differ} from DSQL: " + and_more(differing, 5),
-                   "compare again, then decide which side is right", commands=(_verify_tables(differing),))
+        _add(checks, "fail", "verify", f"{count(len(differing), 'table')} {differ} from DSQL: " + and_more(differing, 5),
+             "compare again, then decide which side is right", commands=(_verify_tables(differing),),
+             short=f"{count(len(differing), 'table')} {differ} from DSQL", step=MISMATCH_NEXT)
     if cannot:
-        checks.add("fail", "verify", f"{count(len(cannot), 'table')} {'has' if len(cannot) == 1 else 'have'} no "
-                   "missing or different rows but cannot be "
-                   "searched for target rows DSQL lacks: "
-                   + "; ".join(f"{t['table']} ({t.get('extra_rows_not_checked')})" for t in cannot[:5]),
-                   UNSEARCHABLE_ACTION)
+        _add(checks, "fail", "verify", f"{count(len(cannot), 'table')} {'has' if len(cannot) == 1 else 'have'} no "
+             "missing or different rows but cannot be "
+             "searched for target rows DSQL lacks: "
+             + "; ".join(f"{t['table']} ({t.get('extra_rows_not_checked')})" for t in cannot[:5]),
+             UNSEARCHABLE_ACTION, short=f"{count(len(cannot), 'table')} cannot be verified (their key does not map "
+             "back to DSQL)", step=MISMATCH_NEXT)
     if not differing and not cannot and not failed:
         checks.add("ok", "verify", f"{count(len(tables), 'table')} {'matches' if len(tables) == 1 else 'match'} "
                    "DSQL (as of replicated)")
@@ -1415,24 +1633,29 @@ def _plan(cfg: ReplicatorConfig, db: TargetDb, catalogs: CatalogState, found: _F
     found.generators = sequences.plan(db, catalogs.mappings, catalogs.target, catalogs.dsql, margin)
     for g in found.generators:
         if g.note and "descending" not in g.note:
-            checks.add("fail" if gate else "warn", "sequences", f"{g.label}: {g.note}")
+            _add(checks, "fail" if gate else "warn", "sequences", f"{g.label}: {g.note}",
+                 short=f"{g.label}: {g.note}" if gate else None, step=CHECK_AGAIN_NEXT if gate else None)
     # Only a generator the rollback moves to max + margin (next <= max): InnoDB moved a MySQL one
     # past max by itself, so the margin would change nothing (re-test P-16; spec 18-5).
     identity_keys = [g for g in found.generators if g.dsql_identity and g.needed]
     if identity_keys and margin < sequences.DSQL_LARGE_CACHE:
-        checks.add("warn", "sequences", f"DSQL generates {count(len(identity_keys), 'key column')} itself ("
-                   + ", ".join(g.label for g in identity_keys[:3]) + f"): with CACHE {sequences.DSQL_LARGE_CACHE} or "
-                   "more, values DSQL issued but has not delivered can be far above the target's max",
-                   f"rollback.sequence_margin is {margin}; set it to at least the DSQL cache size",
-                   commands=(config_set(f"rollback.sequence_margin={sequences.DSQL_LARGE_CACHE}"),))
+        raise_margin = config_set(f"rollback.sequence_margin={sequences.DSQL_LARGE_CACHE}")
+        _add(checks, "warn", "sequences", f"DSQL generates {count(len(identity_keys), 'key column')} itself ("
+             + ", ".join(g.label for g in identity_keys[:3]) + f"): with CACHE {sequences.DSQL_LARGE_CACHE} or "
+             "more, values DSQL issued but has not delivered can be far above the target's max",
+             f"rollback.sequence_margin is {margin}; set it to at least the DSQL cache size",
+             commands=(raise_margin,),
+             short=f"rollback.sequence_margin {margin} may be under the keys DSQL has cached",
+             step=("raise rollback.sequence_margin to the DSQL cache size", (raise_margin,)))
     saved = triggers.saved(db, pending_only=True)
     db.rollback()
     found.trigger_checks = integrity.trigger_compatibility(db, saved, catalogs.target)
     broken = [item for item in found.trigger_checks if item.problems]
     for item in broken:
-        checks.add("fail" if gate else "warn", "triggers", f"{item.trigger}: " + "; ".join(item.problems),
-                   "fix the table or the saved definition before the application needs "
-                   + ("this trigger" if len(broken) == 1 else "these triggers"))
+        _add(checks, "fail" if gate else "warn", "triggers", f"{item.trigger}: " + "; ".join(item.problems),
+             "fix the table or the saved definition before the application needs "
+             + ("this trigger" if len(broken) == 1 else "these triggers"),
+             short=f"trigger {item.trigger} cannot be created again as saved", step=CHECK_AGAIN_NEXT)
     n = len(saved)
     if saved and not broken:
         checks.add("ok", "triggers", f"{count(n, 'saved trigger')} can be created again")
@@ -1448,6 +1671,8 @@ def _plan(cfg: ReplicatorConfig, db: TargetDb, catalogs: CatalogState, found: _F
         me = str(row[0]) if row else "the rollback account"
         name, _, host = me.partition("@")
         others = [t for t in saved if t.definer and t.definer.replace("`", "").replace("'", "") != f"{name}@{host}"]
+        found.me = me if row else None
+        found.other_definers = frozenset(t.name for t in others)
         if others and found.existing:
             # A database dfr did not make (NC-68): each comes back only as its own definer, never as
             # the rollback account; one it may not create so is printed for the owner.
@@ -1466,7 +1691,8 @@ def _plan(cfg: ReplicatorConfig, db: TargetDb, catalogs: CatalogState, found: _F
                 "warn", "triggers", f"{count(k, 'trigger')} will be re-created as {me}, not as {_their(k)} definer "
                 f"{example}: {_their(k)} {'body runs' if k == 1 else 'bodies run'} with {me}'s privileges",
                 f"grant {me} only what the trigger {'body needs' if k == 1 else 'bodies need'}, or set "
-                f"rollback.restore_triggers to false and create {_them(k)} as {_their(k)} definer")
+                f"rollback.restore_triggers to false and create {_them(k)} as {_their(k)} definer",
+                short=f"{count(k, 'trigger')} would run as {me}, not as {_their(k)} definer", step=_help("triggers"))
             found.account = me
             checks.items.append(found.definer_check)
 
@@ -1544,7 +1770,9 @@ def _apply(cfg: ReplicatorConfig, db: TargetDb, services: Services, catalogs: Ca
     if found.not_accepted or (blockers and not options.force):
         document = _document(cfg, options, report, found, state, config_label, clock() - started, refused=True)
         screen = _refused_screen(options, found, document, config_label, verbose=verbose, script=not asked)
-        return _show(out, screen, document, options=options, as_json=as_json, color=color, verbose=verbose)
+        return _show(out, screen, document, options=options, as_json=as_json, color=color, verbose=verbose,
+                     text=lambda paint: _refused_text(options, found, document, config_label, script=not asked,
+                                                      color=paint))
     (holder or _NO_HOLDER).phase("rolling back" if state.frozen_at is None else "finishing")
 
     # The look right before the freeze. A target frozen before this run is neither looked at again
@@ -1557,7 +1785,7 @@ def _apply(cfg: ReplicatorConfig, db: TargetDb, services: Services, catalogs: Ca
         # not the labels --force accepted (D95): a lag accepted while DSQL was down does not
         # accept run stopping, nor 1 dead letter 250, nor the resync running then another one.
         assert found.quick is not None, "an unfrozen target was checked"
-        with _live(live, "checking replication again, right before the freeze"):
+        with _live(live, "checking replication once more, before the freeze"):
             fresh = status_cmd.collect(cfg, db, config_label=config_label,
                                        **status_cmd.sentinel_inputs(services, cfg))
             recheck = Checklist()
@@ -1567,7 +1795,9 @@ def _apply(cfg: ReplicatorConfig, db: TargetDb, services: Services, catalogs: Ca
             _refuse_changed(found, changed)
             document = _document(cfg, options, report, found, state, config_label, clock() - started, refused=True)
             screen = _refused_screen(options, found, document, config_label, verbose=verbose, script=not asked)
-            return _show(out, screen, document, options=options, as_json=as_json, color=color, verbose=verbose)
+            return _show(out, screen, document, options=options, as_json=as_json, color=color, verbose=verbose,
+                         text=lambda paint: _refused_text(options, found, document, config_label, script=not asked,
+                                                          color=paint))
         # What the application starts with is the lag right before the freeze, not at the first
         # look: unknown (null) once run has stopped. The report's lag block says the same.
         found.lag, found.writes = last.lag, last.application
@@ -1579,7 +1809,7 @@ def _apply(cfg: ReplicatorConfig, db: TargetDb, services: Services, catalogs: Ca
     who = f"{_user()}@{services.identity.owner_id}"
     reason = options.reason or "rollback --apply" + (f" --force ({count(len(blockers), 'check')} overridden)"
                                                      if blockers else "")
-    with _live(live, "freezing replication, then the sequences and the triggers"):
+    with _live(live, "freezing replication, then the sequences and triggers"):
         state, froze = lease.freeze(db, who, reason)
         found.actions.append({"action": "freeze replication", "target": "_dfr_meta.lease", "ok": True,
                               "before": "not frozen" if froze else "already frozen",
@@ -1629,7 +1859,8 @@ def _apply(cfg: ReplicatorConfig, db: TargetDb, services: Services, catalogs: Ca
     else:
         cutback_log.finish(db, entry, document, found.actions)
     screen = _applied_screen(cfg, options, found, document, state, config_label, verbose=verbose)
-    return _show(out, screen, document, options=options, as_json=as_json, color=color, verbose=verbose)
+    return _show(out, screen, document, options=options, as_json=as_json, color=color, verbose=verbose,
+                 text=lambda paint: _applied_text(cfg, options, found, document, state, config_label, color=paint))
 
 
 def _changed(found: _Findings, last: _Quick, recheck: Checklist) -> list[Check]:
@@ -1658,7 +1889,8 @@ def _purged_since(last: _Quick, first: _Quick) -> Check:
     number = sum(p.count for p in since)
     several = len({(p.at, p.by) for p in since}) > 1
     return Check("fail", "dead letters", f"{count(number, 'dead letter')} purged unapplied since the checks: "
-                 f"{'the last ' if several else ''}by {newest.by} at {_moment(newest.at)}")
+                 f"{'the last ' if several else ''}by {newest.by} at {_moment(newest.at)}",
+                 short=f"{count(number, 'dead letter')} purged unapplied since the checks")
 
 
 def _refuse_changed(found: _Findings, changed: Sequence[Check]) -> None:
@@ -1673,7 +1905,7 @@ def _live(live: Optional[LiveLine], what: str) -> Any:
     """The live line saying ``what``, for a ``with`` block (finding F6); nothing without one."""
     if live is None:
         return contextlib.nullcontext()
-    live.what = what
+    live.what, live.safe = what, False      # after the word: no "safe to Ctrl-C" (G10-04)
     return live
 
 
@@ -1785,129 +2017,45 @@ def _user() -> str:
 # --------------------------------------------------------------------------- the terminal (D36)
 
 
-def _to_verify(found: _Findings, now: datetime) -> list[str]:
-    """The tables a terminal's rollback offers to verify now: not verified since their reload or
-    the last reset, never verified, differing, or matched longer than VERIFY_STALE_HOURS ago. Not
-    the ones a resync holds, nor those verify cannot search (verifying again does not help them)."""
-    unsearched = {t["table"] for t in found.trust.get("tables", []) if t.get("extra_rows_not_checked")}
-    stale = now - timedelta(hours=VERIFY_STALE_HOURS)
-    keys = []
-    for key, table in sorted(found.states.items()):
-        if key in unsearched:
-            continue
-        if table.state in ("never", "differs", "not_verified_since_reload", "not_verified_since_reset"):
-            keys.append(key)
-        elif table.state == "verified" and table.last_match_at is not None and table.last_match_at < stale:
-            keys.append(key)
-    return keys
-
-
-def _estimate(cfg: ReplicatorConfig, found: _Findings, tables: Sequence[str]) -> Optional[str]:
-    """How long verifying ``tables`` takes, from the DSQL row counts the last resync counted:
-    rows / verify.chunk_rows queries at verify.source_rps. None when no count is known."""
-    run = found.resync.run if found.resync is not None else None
-    counts = [run.estimates.get(t) for t in tables] if run is not None else []
-    if not counts or any(c is None for c in counts):
-        return None
-    queries = sum(max(1, -(-int(c) // cfg.verify.chunk_rows)) for c in counts)  # type: ignore[arg-type]
-    return (f"about {format_duration(max(60.0, queries / cfg.verify.source_rps))} at {cfg.verify.source_rps:g} DSQL "
-            "queries per second")
-
-
-def _named(tables: Sequence[str]) -> str:
-    if len(tables) == 1:
-        return tables[0]
-    if len(tables) <= 3:
-        return ", ".join(tables[:-1]) + f" and {tables[-1]}"
-    return f"{len(tables)} tables"
-
-
 def _ask(cfg: ReplicatorConfig, db: TargetDb, services: Services, options: CutbackOptions, state: lease.LeaseState,
          report: Any, catalogs: CatalogState, found: _Findings, config_label: str, out: TextIO, stdin: TextIO,
          color: bool, started: float, clock: Callable[[], float], verbose: bool, *,
          live: Optional[LiveLine] = None, flags: bool = False, holder: Any = None,
          sleep: Callable[[float], None] = time.sleep) -> int:
-    """``dfr rollback`` in a terminal (D36): the checks, an offer to verify stale tables now, ``force``
-    for checks that may be accepted, the reason, then the word ``rollback``. A question not answered
-    with its word stops it, with the dry run's exit code.
+    """``dfr rollback`` in a terminal (G10-05, G10-06; decision 3 of 2026-12-18): the preview (what
+    changes, where, the ``!`` rows to see and the ``✗`` rows force would accept), the reason, then
+    one confirm word: ``rollback`` when the checks pass, ``force`` while a ✗ check fails. A
+    question not answered with its word cancels it (G10-07) with the dry run's exit code, and
+    next: is to run it again. A reason is asked once more after an empty line.
 
-    ``--wait`` (D12): when a failed check is one time alone does not heal, it stops on ``not
-    waiting`` (exit 1) before any question; otherwise it checks again until they pass, something
-    gets worse (the D95 refusal) or the time is up (``_wait``), then asks the same questions. A
-    force declined while every failure heals by itself offers ``dfr rollback --wait`` in ``next:``.
-    ``holder``: the rollback lock's, whose row says the phase (``at its questions``, ``waiting for
-    the checks``).
+    ``--wait`` (D12): when a failed check is one time alone does not heal, it is refused before
+    any question (exit 1); otherwise it checks again until they pass, something gets worse (the
+    D95 refusal) or the time is up (``_wait``), then asks. ``holder``: the rollback lock's, whose
+    row says the phase (``at its questions``, ``waiting for the checks``).
 
-    ``flags``: ``rollback --apply`` in a terminal (rank 9 of the 2026-12-09 CLI benchmark). The
-    same screen, then only the word: the flags answer the rest (``--force`` the force question,
-    ``--reason`` the reason), and no verification is offered (``--verify`` is the flag for it). A
-    check that fails without ``--force`` ends on the refusal ``--apply`` gives without a terminal,
-    with no force question: the flag form stays explicit.
+    ``flags``: ``rollback --apply`` in a terminal (rank 9 of the 2026-12-09 CLI benchmark): the same
+    preview, then only the word; ``--reason`` is the reason, and with ``--force`` the word is
+    ``force``. A check that fails without ``--force`` ends on the refusal ``--apply`` gives
+    without a terminal: the flag form stays explicit.
 
-    A check ``--force`` does not accept (another cluster) ends it on its refusal, without the
-    plan, with what to do and the command to roll back again; a verification that could not run
-    says the checks above stand, without printing them again (the 2026-12-07 output review,
-    finding F19), unless it failed ``RECHECK_AFTER_SECONDS`` or more after them: then it says how
-    old they are, and they run again, as after a verification that ran."""
+    A check ``--force`` does not accept (another cluster) ends it on its refusal, before any
+    question."""
     document = _document(cfg, options, report, found, state, config_label, clock() - started)
-    if found.not_accepted:
-        screen = _refused_screen(options, found, document, config_label, verbose=verbose)
-        out.write(_render(screen, verbose=verbose, color=color) + "\n")
-        return screen.exit_code
-    if flags and found.checks.failures and not options.force:
-        document = _document(cfg, options, report, found, state, config_label, clock() - started, refused=True)
-        screen = _refused_screen(options, found, document, config_label, verbose=verbose, script=False)
-        out.write(_render(screen, verbose=verbose, color=color) + "\n")
+    if found.not_accepted or (flags and found.checks.failures and not options.force):
+        refused = _document(cfg, options, report, found, state, config_label, clock() - started,
+                            refused=not found.not_accepted)
+        screen = _refused_screen(options, found, refused, config_label, verbose=verbose, script=False)
+        _emit(out, lambda paint: _refused_text(options, found, refused, config_label, script=False, color=paint),
+              verbose=verbose, color=color)
         return screen.exit_code
     holder = holder or _NO_HOLDER
-    screen = _check_screen(found, document, config_label, verbose=verbose)
-    # One blank line between the preview and the first question; each next one follows the answer
-    # before it (V2-04 of the 2026-12-09 visual style v2).
-    out.write(_render(screen, verbose=verbose, color=color, show_next=False, more=False, preview=True) + "\n\n")
+    # The preview, then one blank line before the first question (V2-04).
+    _emit(out, lambda paint: _preview_text(found, document, config_label, color=paint), verbose=verbose,
+          color=color, end="\n\n")
     if options.wait is not None and _unhealing(found):
         return _not_waiting(found, out, color, options)
     holder.phase("at its questions")
-    looked = clock()
-    # rollback --verify has just verified every table: nothing to offer again; --apply's flags
-    # answer every question but the word.
-    stale = [] if options.verify or flags else _to_verify(found, _now())
-    if stale:
-        estimate = _estimate(cfg, found, stale)
-        question = (f"Type verify to verify {_named(stale)} now" + (f" ({estimate})" if estimate else "")
-                    + ", or press Enter to go on without it")
-        if prompt.ask_word(question, ["verify"], stdin=stdin, out=out, color=color) == "verify":
-            from .verify_cmd import run_verify
-
-            again = True
-            try:
-                run_verify(cfg, services, tables=",".join(stale), chunk_rows=None, rps=None, as_of_replicated=False,
-                           extra=True, out=out)
-            except Exception as exc:  # noqa: BLE001 - DSQL may be down: the checks above still hold
-                what = getattr(exc, "what", None) or str(exc).strip() or type(exc).__name__
-                age = clock() - looked
-                # A verification that ran a while before it failed leaves checks that old: the
-                # rollback would record them as they were (the review of the K6 patch). They run
-                # again then, as after a verification that ran; a quick failure keeps them.
-                again = age >= RECHECK_AFTER_SECONDS
-                said = (f"the checks above are {format_duration(age)} old: they run again" if again else
-                        "the checks above stand")
-                out.write("\n".join(prose_lines(f"could not verify: {what[:300]}; {said}", indent=0, hang=0,
-                                                width=WIDTH)) + "\n")
-            if again:
-                started = clock()                   # the checks again: their time, not the verification's
-                with live if live is not None else contextlib.nullcontext():
-                    report, catalogs, found = _look(cfg, db, services, options, state, config_label, live=live)
-                document = _document(cfg, options, report, found, state, config_label, clock() - started)
-                if found.not_accepted:
-                    screen = _refused_screen(options, found, document, config_label, verbose=verbose)
-                    out.write(_render(screen, verbose=verbose, color=color) + "\n")
-                    return screen.exit_code
-                screen = _check_screen(found, document, config_label, verbose=verbose)
-                out.write(_render(screen, verbose=verbose, color=color, show_next=False, more=False,
-                                  preview=True) + "\n\n")
     if options.wait is not None and found.checks.failures:
-        if _unhealing(found):                   # the checks again after a verification: one that does not heal
-            return _not_waiting(found, out, color, options)
         holder.phase("waiting for the checks")
         ended = _wait(cfg, db, services, options, state, report, found, config_label, out, color, started, clock,
                       verbose, live=live, sleep=sleep)
@@ -1916,30 +2064,20 @@ def _ask(cfg: ReplicatorConfig, db: TargetDb, services: Services, options: Cutba
         holder.phase("at its questions")
     failures = found.checks.failures
     code = ExitCode.RUNTIME_ERROR if failures else ExitCode.OK
-    if failures and not flags:
-        question = (f"Type force to roll back although {_count(len(failures), 'check fails', 'checks fail')} "
-                    "(it is recorded with the rollback), or press Enter to stop")
-        if prompt.ask_word(question, ["force"], stdin=stdin, out=out, color=color) != "force":
-            out.write(prompt.declined_line(prompt.Ask("force", question, ()), color=color) + "\n")
-            if options.wait is None and not _unhealing(found):
-                # Every failure passes by waiting: the wait, then the same questions (D12).
-                out.write("\n" + "\n".join(next_lines(WAIT_NOTE, (dfr("rollback", "--wait", _wait_for(found)),),
-                                                     color=color)) + "\n")
+    again = (_typed_command(options),) if flags else (dfr("rollback"),)
+    prompt.run_again(again)                 # a Ctrl-C at a question offers the same (main)
+    if flags:
+        reason: Optional[str] = options.reason
+    else:
+        reason, answer = _reason(stdin, out, color=color)
+        if reason is None:
+            prompt.say_cancelled(out, "a reason", answer, again=again, color=color)
             activity.note("declined at the prompt")
             return code
-    reason = options.reason if flags else prompt.ask_line("Why do you roll back? (recorded with the rollback)",
-                                                          stdin=stdin, out=out)
-    if reason is None:
-        out.write(lead("nothing changed: no reason was given", color=color, phrases=False) + "\n")
-        activity.note("declined at the prompt")
-        return code
-    # "1 check fails" one word to the wrap (output.GLUE, which question_lines takes out).
-    failing = _count(len(failures), "check fails", "checks fail").replace(" ", GLUE)
-    asking = (FORCED_QUESTION.format(target=found.target, failing=failing) if flags and failures
-              else ROLLBACK_QUESTION.format(target=found.target))
-    final = prompt.Ask("rollback", asking, ())
-    if prompt.ask_word(final.question, [final.word], stdin=stdin, out=out, color=color) != final.word:
-        out.write(prompt.declined_line(final, color=color) + "\n")
+    word, question = ("force", FORCE_QUESTION) if failures else ("rollback", ROLLBACK_QUESTION)
+    answer = prompt.ask_for(question, [word], stdin=stdin, out=out, color=color)
+    if answer.word != word:
+        prompt.say_cancelled(out, word, answer, again=again, color=color)
         activity.note("declined at the prompt")
         return code
     applying = dataclasses.replace(options, mode="apply", force=options.force or bool(failures), reason=reason)
@@ -1947,9 +2085,20 @@ def _ask(cfg: ReplicatorConfig, db: TargetDb, services: Services, options: Cutba
                   started, clock, verbose, live=live, asked=True, holder=holder)
 
 
-# The next: of a force declined while every failure passes by waiting (D12, STYLE rule 33).
-WAIT_NOTE = "wait for it, then the same questions (nothing is accepted for you)"
-NOT_WAITING_NOTE = "fix the items above, then check again"
+def _reason(stdin: TextIO, out: TextIO, *, color: bool) -> tuple[Optional[str], prompt.Answer]:
+    """The reason (G10-05), a free line the rollback records with itself (never the log): asked
+    once more after an empty line (a stray Enter after a paste), then None with what came."""
+    answer = prompt.Answer(None)
+    for _ in range(REASON_ATTEMPTS):
+        answer = prompt.ask_for(REASON_QUESTION, (), stdin=stdin, out=out, color=color)
+        if answer.text is None:
+            break
+        if answer.text:
+            return answer.text, answer
+    return None, answer
+
+
+NOT_WAITING_NOTE = "fix it, then wait again"
 
 
 def _unhealing(found: _Findings) -> list[Check]:
@@ -1987,29 +2136,26 @@ def _checks_named(checks: Sequence[Check]) -> tuple[str, bool]:
 
 def _not_waiting(found: _Findings, out: TextIO, color: bool, options: CutbackOptions) -> int:
     """``--wait`` with a failure that waiting does not heal (D12): refused before any question,
-    nothing changed, exit 1; the items above are the ones to fix, then the same ``--wait`` again
-    (it shows the checks, then asks): not the dry run, a rehearsal it records."""
+    nothing changed, exit 1; the rows say which, next: the same ``--wait`` once it is fixed (it
+    shows the preview, then asks): not the dry run, a rehearsal it records."""
     stuck = _unhealing(found)
     named, many = _checks_named(stuck)
-    line = (f"not waiting: {named} {'do' if many else 'does'} not pass by waiting ({_gist(stuck[0])}); "
-            "nothing changed")
-    text = prose_lines(line, indent=0, hang=0, width=WIDTH)
-    text[0] = lead(text[0], color=color, phrases=False)
+    does = "do" if many else "does"
     again = _again(options) or dfr("rollback")
-    out.write("\n".join([*text, "", *next_lines(NOT_WAITING_NOTE, (again,), color=color)]) + "\n")
+
+    def build(paint: bool) -> _Text:
+        first = state_line("refused", [f"{named} {does} not pass by waiting ({_gist(stuck[0])})",
+                                       f"{named} {does} not pass by waiting"], color=paint)
+        fails, _ = _screen_rows(stuck)
+        rows = _row_lines(fails, color=paint)
+        following = next_block(NOT_WAITING_NOTE if len(stuck) == 1 else "fix them, then wait again", again,
+                               color=paint)
+        text = skeleton(first, rows, following)
+        return _Text(text, text)
+
+    _emit(out, build, verbose=False, color=color)
     activity.note("not waiting")
     return ExitCode.RUNTIME_ERROR
-
-
-def _wait_for(found: _Findings) -> str:
-    """The ``--wait`` a declined force offers: the writes' pass and 2 minutes more, at least 5m, at
-    most 30m; 10m when no failure says when it passes (the lag, the status run has not written)."""
-    quick = found.quick
-    failing = {check.label for check in found.checks.failures}
-    if quick is not None and quick.pass_at is not None and failing == {"writes"}:
-        minutes = math.ceil(max((quick.pass_at - _now()).total_seconds(), 0.0) / 60) + 2
-        return f"{min(30, max(5, minutes))}m"
-    return "10m"
 
 
 def wait_text(seconds: float) -> str:
@@ -2094,7 +2240,8 @@ def _wait(cfg: ReplicatorConfig, db: TargetDb, services: Services, options: Cutb
                                      refused=True)
                 screen = _refused_screen(options, found, document, config_label, verbose=verbose, script=False,
                                          waited=True)
-                out.write(_render(screen, verbose=verbose, color=color) + "\n")
+                _emit(out, lambda paint: _refused_text(options, found, document, config_label, script=False,
+                                                       waited=True, color=paint), verbose=verbose, color=color)
                 activity.note("refused after the wait")
                 return screen.exit_code
             if not recheck.failures:
@@ -2124,9 +2271,14 @@ def _wait(cfg: ReplicatorConfig, db: TargetDb, services: Services, options: Cutb
             headline = (f"the wait ended after {format_duration(options.wait)}: {named} still "
                         f"{'fail' if many else 'fails'}" + (f" ({_gist(still[0])})" if still else ""))
         rows = list(still)
-    text = render_text(Report("rollback", config_label, checks=rows, verdict=headline, verbose_option=False),
-                       verbose=True, title=False, show_next=False, more=False, color=color)
-    out.write(text + "\n\n")
+    def build(paint: bool) -> _Text:
+        fails, _ = _screen_rows([check for check in rows if check.state == "fail"])
+        lines = [*prose_lines(headline, indent=0, hang=0, width=WIDTH), *_row_lines(fails, color=paint)]
+        full = render_text(Report("rollback", config_label, checks=rows, verdict=headline, verbose_option=False),
+                           verbose=True, title=False, show_next=False, more=False, color=paint)
+        return _Text("\n".join(lines), full)
+
+    _emit(out, build, verbose=verbose, color=color, end="\n\n")
     return None
 
 
@@ -2143,13 +2295,17 @@ def _finish(cfg: ReplicatorConfig, db: TargetDb, services: Services, options: Cu
     screen = _frozen_screen(found, document, config_label, verbose=verbose, dry_run=False)
     applied = found.applied
     if applied is not None and applied.finished_at is not None:
-        out.write(_render(screen, verbose=verbose, color=color) + "\n")
+        _emit(out, lambda paint: _frozen_text(found, document, config_label, dry_run=False, color=paint),
+              verbose=verbose, color=color)
         return screen.exit_code
-    out.write(_render(screen, verbose=verbose, color=color, show_next=False, more=False, preview=True) + "\n\n")
+    _emit(out, lambda paint: _frozen_text(found, document, config_label, dry_run=False, color=paint),
+          verbose=verbose, color=color, end="\n\n")
     (holder or _NO_HOLDER).phase("at its questions")
-    final = prompt.Ask("rollback", FINISH_QUESTION.format(target=found.target), ())
-    if prompt.ask_word(final.question, [final.word], stdin=stdin, out=out, color=color) != final.word:
-        out.write(prompt.declined_line(final, color=color) + "\n")
+    again = (dfr("rollback"),)
+    prompt.run_again(again)
+    answer = prompt.ask_for(FINISH_QUESTION, ["rollback"], stdin=stdin, out=out, color=color)
+    if answer.word != "rollback":
+        prompt.say_cancelled(out, "rollback", answer, again=again, color=color)
         activity.note("declined at the prompt")
         return screen.exit_code
     recorded = applied.report if applied is not None and isinstance(applied.report, dict) else {}
@@ -2220,7 +2376,9 @@ def _document(cfg: ReplicatorConfig, options: CutbackOptions, report: Any, found
 
 
 def _show(out: TextIO, screen: Report, document: dict[str, Any], *, options: CutbackOptions, as_json: bool,
-          color: bool, verbose: bool) -> int:
+          color: bool, verbose: bool, text: Optional[Callable[[bool], _Text]] = None) -> int:
+    """``screen`` as --json's document (unchanged, the Report builders'), or ``text``'s short screen
+    with its full rendering in the record (``_emit``)."""
     if as_json:
         rendered = render_json(screen)
         extra = {key: rendered[key] for key in ("generated_at", "replicator_build", "command", "exit_code", "ok")}
@@ -2242,6 +2400,8 @@ def _show(out: TextIO, screen: Report, document: dict[str, Any], *, options: Cut
         if "then" in rendered:
             extra["then"] = rendered["then"]
         out.write(json.dumps({**document, **extra}, indent=2, default=str) + "\n")
+    elif text is not None:
+        _emit(out, text, verbose=verbose, color=color)
     else:
         out.write(_render(screen, verbose=verbose, color=color) + "\n")
     return screen.exit_code
@@ -2357,8 +2517,7 @@ def _plan_lines(found: _Findings, frozen: bool) -> list[str]:
                          + (f" as its definer {t.definer} (if the rollback account may not, its statement is printed"
                             f" for {found.existing}'s owner)" if t.definer else ""))
         elif found.restore_triggers:
-            lines.append(f"· restore trigger {t.trigger} on {t.table_key}"
-                         + (f" (DEFINER {t.definer} becomes the rollback account)" if t.definer else ""))
+            lines.append(f"· restore trigger {t.trigger} on {t.table_key}" + _definer_words(found, t))
         else:
             lines.append(f"· print the statement of trigger {t.trigger} on {t.table_key} for "
                          + (f"{found.existing}'s owner" if found.existing else "a DBA"))
@@ -2369,6 +2528,19 @@ def _plan_lines(found: _Findings, frozen: bool) -> list[str]:
     elif nothing:
         lines.append("· nothing to change in the target's sequences or triggers")
     return [wrapped for line in lines for wrapped in prose_lines(line, indent=2, hang=4, width=WIDTH)]
+
+
+def _definer_words(found: _Findings, check: integrity.TriggerCheck) -> str:
+    """The plan's parenthesis of a restored trigger (G10-09): ``(DEFINER x, the rollback account:
+    unchanged)`` when x is the account the rollback runs as, ``(DEFINER x becomes y)`` for another
+    one; ``(DEFINER x becomes the rollback account)`` when the account was not read."""
+    if not check.definer:
+        return ""
+    if found.me is None:
+        return f" (DEFINER {check.definer} becomes the rollback account)"
+    if check.trigger not in found.other_definers:
+        return f" (DEFINER {check.definer}, the rollback account: unchanged)"
+    return f" (DEFINER {check.definer} becomes {found.me})"
 
 
 def _last_change(trust_report: Mapping[str, Any], now: Optional[datetime]) -> Optional[str]:
@@ -2560,6 +2732,539 @@ def _another(found: _Findings) -> str:
     return found.not_accepted[0].detail.split(":", 1)[0]
 
 
+# --------------------------------------------------------------------------- the short screens (2026-12-18)
+
+
+@dataclass(frozen=True)
+class _Row:
+    """One ``✗`` or ``!`` row of a short screen (conventions §2): the item's ``short``, and the step
+    that clears it (``Check.step``), which next: gives for the first row."""
+
+    mark: str
+    text: str
+    step: Optional[Step] = None
+    label: str = ""
+
+
+def _rank(row: _Row) -> int:
+    """The screen's order of the rows (G10's code changes): a step that waits first, a one-command
+    fix next, a ``dfr help`` step last. The JSON keeps the items' order."""
+    commands = row.step[1] if row.step else ()
+    text = commands[0].text if commands else ""
+    if "--wait" in text.split():
+        return 0
+    return 2 if text.startswith("dfr help ") else 1
+
+
+def _screen_rows(items: Sequence[Check]) -> tuple[list[_Row], list[_Row]]:
+    """The ``✗`` rows (failed items) and the ``!`` rows (looks, and notes with a row: a command in
+    progress) of the items with a ``short``; one line of it per row (the tables that differ can be
+    two). An item with no ``short`` stays in the log; ``""``: an earlier row speaks for it."""
+    fails: list[_Row] = []
+    looks: list[_Row] = []
+    for item in items:
+        if not item.short:
+            continue
+        rows = fails if item.state == "fail" else looks if item.state in ("warn", "info") else None
+        if rows is None:
+            continue
+        for text in item.short.split("\n"):
+            row = _Row("✗" if rows is fails else "!", text, item.step, item.label)
+            if all(other.text != row.text for other in rows):
+                rows.append(row)
+    return sorted(fails, key=_rank), sorted(looks, key=_rank)
+
+
+def _row_lines(fails: Sequence[_Row], looks: Sequence[_Row] = (), *, color: bool) -> list[str]:
+    lines: list[str] = []
+    for row in fails:
+        lines += blocker_row(row.text, color=color).split("\n")
+    for row in looks:
+        lines += look_row(row.text, color=color).split("\n")
+    return lines
+
+
+def _first_step(fails: Sequence[_Row], looks: Sequence[_Row], default: Optional[Step] = None) -> Optional[Step]:
+    """next:'s step: the first ``✗`` row's, else the first ``!`` row's, else ``default``."""
+    for row in (*fails, *looks):
+        if row.step is not None:
+            return row.step
+    return default
+
+
+def _next(step: Optional[Step], *, color: bool) -> list[str]:
+    if step is None:
+        return []
+    label, commands = step
+    return next_block(label, commands[:1], color=color)
+
+
+def _stale_rows(found: _Findings) -> list[_Row]:
+    """A match older than ``VERIFY_STALE_HOURS`` (G10-02, G10-05): one ``!`` row, with the compare
+    as its step (``rollback --verify`` compares every table)."""
+    stale_at = _now() - timedelta(hours=VERIFY_STALE_HOURS)
+    stale = sorted(key for key, table in found.states.items()
+                   if table.state == "verified" and table.last_match_at is not None and table.last_match_at < stale_at)
+    if not stale:
+        return []
+    return [_Row("!", f"{count(len(stale), 'table')} last matched DSQL over {VERIFY_STALE_HOURS}h ago",
+                 _one_line_verify(stale, f"compare {_them(len(stale))} with DSQL again",
+                                  "compare every table with DSQL again"), "verified")]
+
+
+def _one_line_verify(tables: Sequence[str], label: str, every: str) -> Step:
+    """A next: that compares ``tables`` when ``dfr verify --tables …`` fits on its line; else every
+    table (``every``): the --tables lists leave the screen (G10-01), and the item's commands keep
+    them for the JSON and the log."""
+    command = _verify_tables(tables)
+    if cells("    " + shown(command.text)) <= WIDTH:
+        return (label, (command,))
+    return (every, (dfr("verify"),))
+
+
+def _set_rows(document: Mapping[str, Any]) -> list[_Row]:
+    """A dry run judged with ``--set`` (W13): a ``!`` row, so that a ``| tee`` copy keeps it too."""
+    values = list(document.get("overrides") or ())
+    if not values:
+        return []
+    sets = " ".join(f"--set {value}" for value in values)
+    return [_Row("!", f"judged with {sets}, this run only",
+                 ("check it without --set", (dfr("rollback", "--dry-run"),)), "overrides")]
+
+
+def _unsearched(found: _Findings) -> set[str]:
+    return {t["table"] for t in found.trust.get("tables", []) if t.get("extra_rows_not_checked")}
+
+
+def _differing(found: _Findings) -> list[str]:
+    """The tables that differ, as ``_check_verified`` lists them (not those no pass can clear)."""
+    unsearched = _unsearched(found)
+    return sorted(key for key, table in found.states.items() if table.state == "differs" and key not in unsearched)
+
+
+def _with_names(found: _Findings, fails: list[_Row]) -> list[_Row]:
+    """The walkthrough's form (G10-01b): when the tables that differ, only in rows replication
+    never wrote, are the screen's only ``✗`` row, the row names them, up to three on one line,
+    then how many more."""
+    if len(fails) != 1 or fails[0].label != "verified" or not fails[0].text.endswith(NEVER_WROTE):
+        return fails
+    tables = _differing(found)
+    if len(tables) < 2 or not fails[0].text.startswith(f"{len(tables)} tables "):
+        return fails
+    # As many names as keep them on one line under the row (k=1 even when it is still too long:
+    # a one-word line), then how many more.
+    for k in (3, 2, 1):
+        names = ", ".join(tables[:k]) + (f" and {len(tables) - k} more" if len(tables) > k else "")
+        if cells("    " + names) <= WIDTH:
+            break
+    return [dataclasses.replace(fails[0], text=f"{fails[0].text}: {names}")]
+
+
+_TRAILING = re.compile(r" \([^()]*\)$")
+
+
+def _proof_failures(found: _Findings) -> bool:
+    """Every failed check is about the proof that the tables equal DSQL (``verified``, ``verify``)."""
+    failures = found.checks.failures
+    return bool(failures) and all(check.label in ("verified", "verify") for check in failures)
+
+
+def _dry_run_reason(found: _Findings, fails: Sequence[_Row]) -> list[str]:
+    """Line 1's forms after ``dry run: `` (G10-01, G10-02): a refusal counts the tables not proven
+    equal when every failure is about that proof; one row of another kind says that row; several,
+    how many fail. Over 76 cells: without ``now``, then without ``of <m>``; never a cut text."""
+    failures = found.checks.failures
+    if not failures:
+        tables = found.states
+        why = "every table matches DSQL" if tables and all(t.state == "verified" for t in tables.values()) \
+            else "every check passes"
+        return [f"a rollback would go ahead ({why})"]
+    not_equal = len(found.unproven) or sum(1 for table in found.states.values() if table.state != "verified")
+    if _proof_failures(found) and not_equal:
+        of_whole = f"{not_equal} of {count(max(len(found.states), not_equal), 'table')}"
+        return [f"a rollback now would be refused ({of_whole} not proven equal)",
+                f"a rollback would be refused ({of_whole} not proven equal)",
+                f"a rollback would be refused ({count(not_equal, 'table')} not proven equal)"]
+    k = len(fails) or len(failures)
+    counted = _count(k, "check fails", "checks fail")
+    forms = []
+    if len(fails) == 1:
+        said = _TRAILING.sub("", fails[0].text)
+        forms = [f"a rollback now would be refused ({said})", f"a rollback would be refused ({said})"]
+    return [*forms, f"a rollback now would be refused ({counted})", f"a rollback would be refused ({counted})"]
+
+
+def _logged_item(check: Check) -> Check:
+    """An item as the full rendering shows it (G10-09): no remedy and no copy block (next: is the one
+    step), its hint kept; the target's match with the endpoint, which stands alone on its line."""
+    item = dataclasses.replace(check, action=None, commands=(), alternatives=())
+    if check.label == "target" and check.state == "ok" and check.detail.endswith(", as the first init recorded"):
+        item = dataclasses.replace(item, detail="as the first init recorded: "
+                                   + check.detail[:-len(", as the first init recorded")])
+    return item
+
+
+def _full_lines(found: _Findings, head: Sequence[str], heading: str, *, items: Optional[Sequence[Check]] = None,
+                sections: Sequence[tuple[str, list[str]]] = (), config_label: str, color: bool,
+                next_lines_: Sequence[str] = (), extra: Sequence[str] = ()) -> list[str]:
+    """The full rendering (G10-09; what --verbose prints and the log keeps): the short screen's line
+    1 and rows, ``<heading>:`` over every item (``_logged_item``), the sections (the trust report
+    with its facts, the plan), ``extra``, the configuration with dfr's version, then next:."""
+    shown = [_logged_item(check) for check in (found.checks.items if items is None else items)]
+    listed = Report(command="rollback", config="", checks=shown, verdict="-", state="-", sections=list(sections))
+    body = render_text(listed, verbose=True, title=False, facts=False, show_next=False, color=color).split("\n")[1:]
+    lines = [*head]
+    if shown:
+        lines += ["", f"{heading.rstrip(':')}:"]
+    elif body and body[0].strip():
+        lines.append("")
+    lines += body
+    lines += [*extra]
+    lines += ["", f"config: {config_label} (dfr {__version__})"]
+    if next_lines_:
+        lines += ["", *next_lines_]
+    return lines
+
+
+@dataclass(frozen=True)
+class _Text:
+    """A screen and its full rendering (decision 1: the log keeps the full one); ``details``: a dim
+    ``details:`` line follows on the terminal (after a failure only)."""
+
+    screen: str
+    full: str
+    details: bool = False
+
+
+def _emit(out: TextIO, build: Callable[[bool], _Text], *, verbose: bool, color: bool, end: str = "\n") -> None:
+    """Print ``build``'s screen (its full rendering with --verbose) and keep the plain full
+    rendering in the activity record (``activity.show``); the ``details:`` line on the terminal
+    only, after a failure (conventions §7)."""
+    text = build(color)
+    plain_text = build(False) if color else text
+    activity.show(out, (text.full if verbose else text.screen) + end, full=plain_text.full + end)
+    if text.details and not verbose:
+        lines = details_lines(color=color)
+        if lines:
+            activity.show(out, "\n".join(lines) + "\n", full="")
+
+
+def _took(document: Mapping[str, Any]) -> str:
+    return format_duration(document.get("duration_seconds") or 0.0)
+
+
+def _dry_run_text(found: _Findings, document: Mapping[str, Any], config_label: str, *, piped: bool,
+                  color: bool) -> _Text:
+    """The dry run (G10-01, 01b, 02, 03, 09): ``dry run: a rollback now would be refused (…)`` or
+    ``… would go ahead (…)``, the ✗ rows, the ! rows with a remedy (a stale match, --set), one
+    next:: the first row's step, else the real rollback, only on its day."""
+    fails, looks = _screen_rows(found.checks.items)
+    looks = [*looks, *_stale_rows(found), *_set_rows(document)]
+    fails = _with_names(found, fails)
+    first = state_line("dry run", _dry_run_reason(found, fails), took=document.get("duration_seconds"), color=color)
+    rows = _row_lines(fails, looks, color=color)
+    step = _first_step(fails, looks, ROLLBACK_DAY_PIPED if piped else ROLLBACK_DAY)
+    following = _next(step, color=color)
+    now = _now()
+    facts = _facts(found, now)
+    full = _full_lines(found, [first, *rows], f"checks ({_took(document)}; this dry run is recorded on the target)",
+                       sections=_sections(found, frozen=False, verbose=True, now=now, facts=facts),
+                       config_label=config_label, color=color, next_lines_=following)
+    return _Text(skeleton(first, rows, following), "\n".join(full))
+
+
+def _change_rows(found: _Findings) -> list[tuple[str, str]]:
+    """The preview's rows (G10-05): the database by its id, replication frozen and what stays in
+    DSQL, each counter advanced, each trigger as it comes back."""
+    rows = [("database", f"{found.host_label} becomes the application's"),
+            ("replication", "frozen; what DSQL commits after that stays in DSQL")]
+    rows += _left_rows(found)
+    return rows
+
+
+def _left_rows(found: _Findings) -> list[tuple[str, str]]:
+    """The counters and the triggers a rollback changes (the preview's rows, and what a frozen
+    target has left)."""
+    rows = [("counter", f"{g.label}: next {g.next_value:,} → {g.new_next:,}") for g in found.generators if g.needed]
+    owner = f"{found.existing}'s owner" if found.existing else "a DBA"
+    for t in found.trigger_checks:
+        if not found.restore_triggers:
+            rows.append(("trigger", f"{t.trigger} left for {owner}"))
+        elif found.existing and t.definer:
+            rows.append(("trigger", f"{t.trigger} created again as its definer {t.definer}"))
+        else:
+            rows.append(("trigger", f"{t.trigger} created again"))
+    return rows
+
+
+def _change_header(found: _Findings, *, color: bool, action: str = "change", note: Optional[str] = "cannot be undone") -> str:
+    """``would change in <Region>, account <id> (cannot be undone):``; without an RDS name, the
+    database by its address: ``would change the database at <host> (cannot be undone):``, or
+    ``would change the target (…):`` when the address is too long for the line (the database row
+    names it)."""
+    if found.region and found.aws_account:
+        return preview_header(action, region=found.region, account=found.aws_account, note=note, color=color)
+    joined = " " if action == "change" else " of "
+    named = f"{action}{joined}the database at {found.host_label}"
+    if cells(preview_header(named, note=note)) > WIDTH:
+        named = f"{action}{joined}the target"
+    return preview_header(named, note=note, color=color)
+
+
+def _preview_text(found: _Findings, document: Mapping[str, Any], config_label: str, *, color: bool) -> _Text:
+    """The real rollback's screen before its questions (G10-05, G10-06): what changes and where,
+    then after one blank line the ``!`` rows to see before the word and the ``✗`` rows ``force``
+    would accept. The full rendering: every check, the trust report, the plan (G10-09's form)."""
+    fails, looks = _screen_rows(found.checks.items)
+    looks = [*looks, *_stale_rows(found)]
+    lines = [_change_header(found, color=color), *preview_rows(_change_rows(found))]
+    marks = [*(look_row(row.text, color=color) for row in looks), *(blocker_row(row.text, color=color) for row in fails)]
+    marks = [line for mark in marks for line in mark.split("\n")]
+    if marks:
+        lines += ["", *marks]
+    now = _now()
+    facts = _facts(found, now)
+    full = _full_lines(found, lines, f"checks ({_took(document)})",
+                       sections=_sections(found, frozen=False, verbose=True, now=now, facts=facts),
+                       config_label=config_label, color=color)
+    return _Text("\n".join(lines), "\n".join(full))
+
+
+_PHRASES = (
+    (re.compile(r"^(\d[\d,]*) tables? (?:is|are) not verified yet\b|^(\d[\d,]*) tables? (?:was|were) never verified\b"),
+     lambda n: f"{count(n, 'table')} not verified"),
+    (re.compile(r"^(\d[\d,]*) tables? differs? from DSQL\b"), lambda n: f"{n:,} that {'differs' if n == 1 else 'differ'} "
+                                                                      "from DSQL"),
+    (re.compile(r"^(\d[\d,]*) tables? cannot be verified\b"), lambda n: f"{n:,} that cannot be verified"),
+)
+
+
+def _accepted_phrase(text: str) -> str:
+    """A ✗ row as the done screen's ``accepted with force:`` names it (G10-08), in tables:
+    ``3 tables not verified``, ``3 that differ from DSQL``, ``the application's last writes to DSQL``."""
+    if text.startswith("the application still writes to DSQL") or text.startswith("the application's writes"):
+        return "the application's last writes to DSQL"
+    if text.startswith("cannot tell whether target.host"):
+        return "an unconfirmed target.host"
+    if " differs from DSQL" in text and not text[:1].isdigit():
+        return "1 that differs from DSQL"
+    for pattern, said in _PHRASES:
+        match = pattern.match(text)
+        if match:
+            number = next(group for group in match.groups() if group)
+            return said(int(number.replace(",", "")))
+    return _TRAILING.sub("", text)
+
+
+def _accepted_row(found: _Findings) -> Optional[str]:
+    """``accepted with force: 3 tables not verified, 3 that differ from DSQL``; over 76 cells,
+    ``accepted with force: 2 failing checks``."""
+    fails, _ = _screen_rows(found.checks.failures)
+    if not found.checks.failures:
+        return None
+    phrases = list(dict.fromkeys(_accepted_phrase(row.text) for row in fails))
+    text = f"accepted with force: {', '.join(phrases)}"
+    if not phrases or cells(text) > WIDTH - 4:
+        text = f"accepted with force: {count(len(fails) or len(found.checks.failures), 'failing check')}"
+    return text
+
+
+_NOUNS = {"holds": "held records", "dead letters": "dead letters", "transactions": "incomplete transactions"}
+
+
+def _need_text(check: Check) -> str:
+    """What the application's database needs before it writes, in words (G10-06): the commands go
+    to the log record."""
+    if check.label in _NOUNS:
+        return f"before the application writes, review the {_NOUNS[check.label]}"
+    if check.code == "target_unsure":
+        return "before the application writes, check where target.host points"
+    if check.label == "settings":
+        return "before the application writes, fix the server settings"
+    if check.label == "triggers" and " left for " in check.detail:
+        # Left by configuration (rollback.restore_triggers: false), not a failure: the block of
+        # statements under the rows says what to create (F4).
+        return "before the application writes, create the " + (
+            "trigger below" if check.detail.startswith("1 saved trigger ") else "triggers below")
+    if check.label == "triggers" and " as their definer" not in check.detail and " as its definer" not in check.detail:
+        return "before the application writes, fix the triggers not created again"
+    if check.label == "triggers":
+        return "before the application writes, check the triggers' privileges"
+    return f"before the application writes, see the {check.label} check"
+
+
+def _endpoint_alone(check: Check, host: str) -> Check:
+    """The target item as the done screen's full rendering lists it (F2): ``writer endpoint:``
+    first, so that the endpoint stands alone on its line (a one-word line, nothing glued to it, as
+    a value to copy) instead of running past 76 cells with its colon; the rest under it. Any other
+    item as it is. --json keeps the item's own words."""
+    if check.label != "target" or not check.detail.startswith(f"{host}: "):
+        return check
+    return dataclasses.replace(check, detail=f"writer endpoint: {host}\n{check.detail[len(host) + 2:]}")
+
+
+def _target_short(cfg: ReplicatorConfig, existing: Optional[str]) -> str:
+    """The done screen's ``!`` row (G10-06): what the application's database needs before it takes
+    the load, from ``_target_item``."""
+    from ..startup import _made_by_clone
+
+    if existing or cfg.target.existing:
+        return "dfr changed none of its settings: check them with its owner"
+    if _made_by_clone(cfg):
+        return "before it takes the load, set backup retention, readers, monitoring"
+    return "before the load, set deletion protection, backups, readers, monitoring"
+
+
+def _failed_at(failed: Sequence[Mapping[str, Any]]) -> str:
+    kind = str(failed[0].get("action") or "")
+    if kind == "restore trigger":
+        return "the triggers"
+    if kind.startswith("advance "):
+        return "the counters"
+    return "a step"
+
+
+def _applied_text(cfg: ReplicatorConfig, options: CutbackOptions, found: _Findings, document: Mapping[str, Any],
+                  state: lease.LeaseState, config_label: str, *, color: bool) -> _Text:
+    """After the freeze (G10-06, G10-08): ``done: <db> is the application's database now``, the
+    ✗ row of what force accepted, the ! rows of what it needs before the load, a DBA's statements,
+    and next: the writer endpoint; or ``stopped at <step>`` when a step failed, with what failed and
+    to finish it. The steps, the record and the trust facts go to the full rendering."""
+    failed = [a for a in found.actions if not a.get("ok")]
+    groups = _after_freeze_groups(found, failed)
+    took = document.get("duration_seconds")
+    rows: list[str] = []
+    if failed:
+        first = state_line(f"stopped at {_failed_at(failed)}", "replication stays frozen", took=took, color=color)
+        for action in failed:
+            rows += blocker_row(_action_text(action, _now()), color=color).split("\n")
+    else:
+        # An id too long for the line (63 characters at most): the endpoint under next: names it.
+        first = state_line("done", [f"{found.host_label} is the application's database now",
+                                    "the target is the application's database now"], took=took, color=color)
+        accepted = _accepted_row(found) if document.get("forced") else None
+        if accepted:
+            rows += blocker_row(accepted, color=color).split("\n")
+        rows += look_row(_target_short(cfg, found.existing), color=color).split("\n")
+    needs = list(dict.fromkeys(_need_text(check) for check in groups.needs))
+    for text in needs:
+        rows += look_row(text, color=color).split("\n")
+    dba = [a for a in found.actions if a["action"] == "trigger for a DBA"]
+    statements: list[str] = []
+    if dba:
+        who = f"{found.existing}'s owner" if found.existing else "a DBA"
+        statements = [f"for {who}, before the application writes:",
+                      *(line for a in dba for line in _statement_lines(a["note"]))]
+    if failed:
+        following = next_block("fix the cause, then finish it", dfr("rollback"), color=color)
+    else:
+        following = next_block(ENDPOINT_NOTE, value=cfg.target.host, color=color)
+    head = [first, *rows]
+    screen_lines = [*head, *(["", *statements] if statements else [])]
+    report = _applied_screen(cfg, options, found, document, state, config_label, verbose=True)
+    listed = dataclasses.replace(report, state="-", next=(), next_note=None, data={},
+                                 checks=[_endpoint_alone(check, cfg.target.host) for check in report.checks])
+    body = render_text(listed, verbose=True, title=False, facts=False, show_next=False, color=color).split("\n")[1:]
+    full = [*head, *([""] if body and body[0].strip() else []), *body, "",
+            f"config: {config_label} (dfr {__version__})", "", *following]
+    return _Text(skeleton("\n".join(screen_lines), (), following), "\n".join(full), details=bool(failed))
+
+
+def _refused_text(options: CutbackOptions, found: _Findings, document: Mapping[str, Any], config_label: str, *,
+                  script: bool, waited: bool = False, color: bool) -> _Text:
+    """A refusal (``--apply`` with a check failing and no --force, a check --force does not accept,
+    a check that got worse right before the freeze): ``refused: …``, the ✗ rows, one next:. The
+    forced rollback a script may type (the old ``Or,`` line) goes to the full rendering."""
+    screen = _refused_screen(options, found, document, config_label, verbose=True, script=script, waited=waited)
+    if found.not_accepted:
+        first = state_line("refused", [f"target.host is {_another(found)}", "target.host is another cluster"],
+                           color=color)
+        rows: list[str] = []
+        following = next_block(_point_step(found.existing, "roll back again"), dfr("rollback"), color=color)
+    elif found.changed:
+        during = "the wait" if waited else "the checks"
+        first = state_line("refused", f"{count(len(found.changed), 'check')} got worse during {during}", color=color)
+        changed, _ = _screen_rows([dataclasses.replace(c, short=c.short or _gist(c)) for c in found.changed])
+        rows = _row_lines(changed, color=color)
+        following = next_block("check again, and decide on what it finds now", dfr("rollback"), color=color)
+    else:
+        fails, looks = _screen_rows(found.checks.items)
+        n = len(fails) or len(found.checks.failures)
+        first = state_line("refused", [f"{_count(n, 'check fails', 'checks fail')}, and --force was not given",
+                                       _count(n, "check fails", "checks fail")], color=color)
+        rows = _row_lines(fails, color=color)
+        following = _next(_first_step(fails, looks, CHECK_AGAIN_NEXT), color=color)
+    alternative = screen.data.get("or_next")
+    extra: list[str] = []
+    if alternative and not found.not_accepted and not found.changed:
+        note, commands = alternative
+        extra = ["", *command_lines(note, commands, here="host", label="Or,", label_indent=0, color=color)]
+    now = _now()
+    facts = _facts(found, now)
+    full = _full_lines(found, [first, *rows], f"checks ({_took(document)})", items=screen.checks,
+                       sections=_sections(found, frozen=False, verbose=True, now=now, plan=False, facts=facts),
+                       config_label=config_label, color=color, next_lines_=following, extra=extra)
+    return _Text(skeleton(first, rows, following), "\n".join(full))
+
+
+def _frozen_text(found: _Findings, document: Mapping[str, Any], config_label: str, *, dry_run: bool,
+                 piped: bool = False, color: bool) -> _Text:
+    """A frozen target (§7.4): the rollback that froze it finished (``nothing to do``), or what is
+    left of it: as a dry run (``dry run: the rollback is not finished …`` and next: to finish it in
+    a terminal), or the terminal's preview before ``Type rollback to finish the rollback``."""
+    now = _now()
+    applied = found.applied
+    fails, looks = _screen_rows(found.checks.items)
+    rows = _row_lines(fails, looks, color=color)
+    screen = _frozen_screen(found, document, config_label, verbose=True, dry_run=dry_run, piped=piped)
+    if applied is not None and applied.finished_at is not None:
+        recorded = applied.report if isinstance(applied.report, dict) else {}
+        by = recorded.get("by") or _frozen_by(recorded)
+        finished = f"the rollback finished at {_moment(applied.finished_at, now)}"
+        first = state_line("nothing to do", [*([f"{finished} by {by}; replication is frozen", f"{finished} by {by}"]
+                                               if by else [f"{finished}; replication is frozen"]), finished],
+                           color=color)
+        label, commands = _done_step()
+        following = next_block(label, commands, color=color)
+        facts = _trust_facts(recorded.get("trust") or found.trust, now)
+        reason = recorded.get("reason") or _frozen_reason(recorded)
+        sections = [("recorded with the rollback:", _fact_lines(
+            [*([Fact("by", str(by))] if by else []), *([Fact("reason", str(reason))] if reason else [])])),
+            ("trust report:", _fact_lines(facts))]
+        full = _full_lines(found, [first, *rows], f"checks ({_took(document)})",
+                           sections=[s for s in sections if s[1]], config_label=config_label, color=color,
+                           next_lines_=following)
+        return _Text(skeleton(first, rows, following), "\n".join(full))
+    left = _left(found)
+    sections = _sections(found, frozen=True, verbose=True, now=now, facts=_facts(found, now))
+    if dry_run:
+        first = state_line("dry run", [f"the rollback is not finished: replication is frozen, {count(left, 'step')} "
+                                       f"{_be(left)} left", f"the rollback is not finished ({count(left, 'step')} "
+                                                            "left)"], color=color)
+        label = "finish it without the pipe" if piped else "finish it in a terminal"
+        following = next_block(label, dfr("rollback"), color=color)
+        full = _full_lines(found, [first, *rows], f"checks ({_took(document)})", sections=sections,
+                           config_label=config_label, color=color, next_lines_=following)
+        return _Text(skeleton(first, rows, following), "\n".join(full))
+    del screen
+    lines = [_change_header(found, color=color, action="finish the rollback", note=None),
+             *preview_rows([("database", f"{found.host_label} becomes the application's"), *_left_rows(found),
+                            ("record", "the rollback as finished")])]
+    if rows:
+        lines += ["", *rows]
+    full = _full_lines(found, lines, f"checks ({_took(document)})", sections=sections, config_label=config_label,
+                       color=color)
+    return _Text("\n".join(lines), "\n".join(full))
+
+
+def _done_step() -> Step:
+    """After a finished rollback: keep run off at boot while its unit still starts it (bare dfr
+    says the same), else the teardown once the fallback is no longer needed (it asks)."""
+    if _unit_enabled():
+        return "keep the replicator off at boot", (stop_command(disable=True),)
+    return "once the fallback is no longer needed, take it down", (dfr("teardown"),)
+
+
 def _check_screen(found: _Findings, document: Mapping[str, Any], config_label: str, *, verbose: bool) -> Report:
     """What the checks found on a target that is not frozen: the verdict (``rollback would
     proceed`` or ``would refuse``, and how long the checks took), the items, the trust report and
@@ -2723,7 +3428,16 @@ def _already(cfg: ReplicatorConfig, options: CutbackOptions, state: lease.LeaseS
                 "frozen_at": state.frozen_at.isoformat() if state.frozen_at else None,
                 "completed_at": finished.isoformat(), "checks": [], "blockers": [], "actions": [],
                 "duration_seconds": 0.0}
-    return _show(out, screen, document, options=options, as_json=as_json, color=color, verbose=False)
+    return _show(out, screen, document, options=options, as_json=as_json, color=color, verbose=False,
+                 text=lambda paint: _already_text(finished, paint))
+
+
+def _already_text(finished: datetime, color: bool) -> _Text:
+    """``--apply`` on a target whose rollback finished: nothing to do, and no new row."""
+    first = state_line("nothing to do", f"the rollback already finished at {_moment(finished)}", color=color)
+    label, commands = _done_step()
+    text = skeleton(first, (), next_block(label, commands, color=color))
+    return _Text(text, text)
 
 
 def _refused_screen(options: CutbackOptions, found: _Findings, document: Mapping[str, Any], config_label: str, *,
@@ -2776,12 +3490,7 @@ def _refused_screen(options: CutbackOptions, found: _Findings, document: Mapping
     n = len(failures)
     accept = f"accept {'it' if n == 1 else f'all {n}'} on purpose"
     tail = command_lines(accept, (forced,), here="host", label="Or,", label_indent=0)
-    if not script and failures and not _unhealing(found):
-        # --apply in a terminal, and every failure passes by waiting (D10): the wait, then the same
-        # questions (STYLE rule 33), as a declined force offers it.
-        note, then = WAIT_NOTE, (dfr("rollback", "--wait", _wait_for(found)),)
-    else:
-        note, then = "fix the items above, then check again", (dfr("rollback", "--dry-run"),)
+    note, then = "fix the items above, then check again", (dfr("rollback", "--dry-run"),)
     return dataclasses.replace(
         screen, verdict=f"rollback refused: {_count(n, 'check fails', 'checks fail')}; nothing changed",
         next_note=note, next=then, data={"text_tail": tail, "or_next": (accept, (forced,))})
@@ -2966,6 +3675,19 @@ def _action_lines(actions: Sequence[Mapping[str, Any]], now: Optional[datetime] 
 def _pointed(found: _Findings) -> str:
     """What target.host is to name when it named another database (NC-68)."""
     return f"{found.existing}'s writer endpoint" if found.existing else "the clone"
+
+
+def _point_step(existing: Optional[str], then: str) -> str:
+    """next:'s label when target.host names another database: ``point target.host at the clone,
+    then check again``; a database dfr did not make by its name, with ``'s writer endpoint`` while
+    the label fits its line (a next: label never wraps)."""
+    if not existing:
+        return f"point target.host at the clone, then {then}"
+    for named in (f"{existing}'s writer endpoint", existing, "its writer endpoint"):
+        label = f"point target.host at {named}, then {then}"
+        if cells(f"next: [host] {label}:") <= WIDTH:
+            return label
+    return label
 
 
 def _target_item(cfg: ReplicatorConfig, existing: Optional[str] = None) -> Check:

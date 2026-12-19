@@ -246,8 +246,9 @@ def test_every_re_run_line_names_the_configuration_s_one_script(label: str, on_h
 
 
 def test_a_rehearsal_s_teardown_names_its_own_script_without_the_host_s_id() -> None:
-    """The host part names ``./dfr-run teardown-rehearsal`` (teardown_cmd._then); the script it
-    fetches must name the same one, even when IMDS gave no instance id (review of F7)."""
+    """The host part names ``./dfr-run teardown-rehearsal`` (teardown_cmd._end: its ``next_block``
+    with ``run_command("teardown", ...)`` under ``AWS_PART_NOTE``); the script it fetches must
+    name the same one, even when IMDS gave no instance id (review of F7)."""
     script = setup_forms.render_teardown(clone_config(), REHEARSAL, record=record(instance_id=None))
     names = _RUN.findall(script)
     assert names and {suffix for _, suffix in names} == {"-rehearsal"}, names

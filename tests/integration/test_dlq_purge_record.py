@@ -98,7 +98,7 @@ def test_a_purge_records_its_pending_letters_in_its_own_transaction(meta: Target
                   ("other.t", "pending", 7))
     before = target_now(meta)
     text = purge(target, ids=ids)
-    assert text.startswith("deleted 4 dead letters: 3 pending")
+    assert text.startswith("done: 4 dead letters deleted (3 pending")
     found = dlq_purge.read(meta)
     meta.rollback()
     assert sorted(found) == [dlq_purge.EVERY, "app.purged_rows"]

@@ -39,7 +39,7 @@ from dsql_fallback_replicator.runnable import BINARY, SCRIPT_END, Command, admin
 from .cfn_template import CfnLoader, Refused
 from .cfn_template import deploy as cfn_deploy
 from .runnable_checks import printed_problems, problems
-from .setup_harness import (CLONE_SECRET, CLUSTER_ARN, DEDICATED_SECRET, HOST, INSTANCE, INSTANCE_ARN,
+from .setup_harness import (CLONE_SECRET, CLUSTER_ARN, CREATED, DEDICATED_SECRET, HOST, INSTANCE, INSTANCE_ARN,
                             KINESIS, MADE, ORIGINAL_SECRET, PREPARE, SERVICE_CONFIG, Ran, bash_or_skip, clone_config,
                             leaked_aws_lines, not_found, refused, run_script)
 
@@ -118,9 +118,10 @@ def test_the_first_run_pins_cutover_at_before_it_creates_the_clone(tmp_path: Pat
     assert ran.file("pin-at-restore") == pinned_at + "\n"         # written before the clone was asked for
     assert ran.file(PIN) == f"{pinned_at}\nmade\n"                # and marked once it was
     assert host_values(ran)["baseline.cutover_at"] == pinned_at
-    # The operator moves the application now: the step's one line says so (§3.5 item 9, D34).
+    # The operator moves the application now: the step's one line says so (§3.5 item 9, D34);
+    # the preview said that a run again keeps it (G05).
     assert f"✓ cutover_at {pinned_at} (now, before the target is created): the application may write to DSQL from " \
-           "now on (running it again keeps it)" in flat(ran.out)
+           "now on" in flat(ran.out)
     assert "pinned in" not in ran.out
 
 
@@ -128,13 +129,16 @@ def test_a_run_again_after_a_timeout_keeps_the_pinned_cutover_at(tmp_path: Path)
     script = clone_script().replace("wait_until 45 ", "wait_until 1 ")
     first = run_script(script, tmp_path, ["*DBInstanceStatus*) echo creating;;"])
     assert first.code == 1
-    # Nothing failed: the verdict says where it stopped, and the next step is the same run (STYLE rule 9),
-    # each a section of its own, one blank line apart (R-B).
+    # Nothing failed: line 1 says AWS goes on (G04's wording, the clone's KIND), the rows what is
+    # asked for and what is left, and the next step is the same run, each a section of its own,
+    # one blank line apart (R-B).
     assert re.search(r"app-fallback-1 is still creating after \d+s: nothing failed\n\n"
-                     r"next: run it again to go on waiting \(it continues from there\):\n"
-                     r"    cd ~/dfr-setup && \./dfr-run clone\n\nclone not ready: ", first.err), first.err
-    assert "clone ready" not in first.out
-    assert flat(first.err).endswith("clone not ready: stopped while app-fallback-1 was creating")
+                     r"waiting: AWS is still creating the clone \(\d+s\)\n"
+                     r"  done   clone and instance asked for; AWS goes on creating them \(billed\)\n"
+                     r"  to do  wait until they are available, then set up the host\n\n"
+                     r"next: \[admin shell\] run it again to go on waiting:\n"
+                     r"    cd ~/dfr-setup && \./dfr-run clone\n$", first.err), first.err
+    assert "is ready" not in first.out
     # An hour later (the operator renewed the credentials): the clone exists, the pin stays.
     earlier = stamp(datetime.now(timezone.utc) - timedelta(hours=1))
     (tmp_path / PIN).write_text(earlier + "\n")
@@ -218,6 +222,8 @@ def test_a_creation_time_it_cannot_read_stops_in_check_time(tmp_path: Path) -> N
     assert ran.code == 1
     assert "cutover_at (15m before the clone's creation: there was no pin): 'None' is not a UTC time" \
         in flat(ran.err), ran.err
+    # Line 1 within 76 cells: the time's name alone, the line above it saying which (G05).
+    assert "\n\nrefused: cutover_at is not a UTC time\n\n" in ran.err, ran.err
     assert not (tmp_path / PIN).exists()
     assert not [c for c in ran.calls if c.startswith("ssm send-command")]
 
@@ -237,9 +243,9 @@ def test_a_stale_pin_is_refused_unless_given(tmp_path: Path) -> None:
     # the other way after it, one line that runs from anywhere (the review of K5).
     assert printed_commands(ran.err) == [f"cd ~/dfr-setup && CUTOVER_AT={old} ./dfr-run clone",
                                          f"cd ~/dfr-setup && rm ./{PIN} && ./dfr-run clone"]
-    assert "next: to keep that time, give it on the run line (it continues from there):" in ran.err
+    assert re.search(r"\n\nrefused: cutover_at is 6d( \d+s)? old, likely from another attempt\n\n", ran.err), ran.err
+    assert "next: [admin shell] to keep that time, give it on the run line:" in ran.err
     assert "or, to pin the time now instead (or the target's), delete the pin:" in flat(ran.err)
-    assert flat(ran.err).endswith("clone not ready: stopped before anything was created")
     assert problems([Command(line, "admin shell") for line in printed_commands(ran.err)]) == []
     assert printed_problems(ran.err) == []
     assert not [c for c in ran.calls if " restore-" in c or " create-" in c or " modify-" in c]
@@ -248,25 +254,32 @@ def test_a_stale_pin_is_refused_unless_given(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(("given", "says"), [
-    ("yesterday", "'yesterday' is not a UTC time such as 2026-12-03T04:59:00Z next: fix the error above"),
+    ("yesterday", "'yesterday' is not a UTC time such as 2026-12-03T04:59:00Z refused: cutover_at (given with"
+                  " CUTOVER_AT) is not a UTC time next: [admin shell] fix the error above"),
     ("2026-12-01 05:00:00", "is not a UTC time"),
     ("2026-13-01T05:00:00Z", "is not a UTC time"),
-    ("2099-01-01T00:00:00Z", "is in the future: replication would skip the changes until then next: fix the error"),
+    ("2099-01-01T00:00:00Z", "is in the future: replication would skip the changes until then refused: cutover_at"
+                             " (given with CUTOVER_AT) is in the future next: [admin shell] fix the error"),
 ])
 def test_a_wrong_cutover_at_changes_nothing(tmp_path: Path, given: str, says: str) -> None:
+    """Line 1 is a refusal that names the value (G05: refused, no "stopped before anything was
+    created" for what the script itself refuses); the line above it says why."""
     ran = run_script(clone_script(), tmp_path, env={"CUTOVER_AT": given})
     assert ran.code == 1 and says in flat(ran.err)
-    assert flat(ran.err).endswith("clone not ready: stopped before anything was created")
+    assert "\n\nrefused: cutover_at (given with CUTOVER_AT) is " in ran.err
+    assert flat(ran.err).endswith("./dfr-run clone")
     assert not (tmp_path / PIN).exists()
     assert not [c for c in ran.calls if " restore-" in c or " create-" in c]
 
 
 @pytest.mark.parametrize(("given", "says"), [
     ("2026-12-01 04:00", "RESTORE_TIME: '2026-12-01 04:00' is not a UTC time such as 2026-12-03T04:59:00Z"
-                         " next: fix RESTORE_TIME on the run line"),
+                         " refused: RESTORE_TIME is not a UTC time next: [admin shell] fix RESTORE_TIME"
+                         " on the run line"),
     ("2026-13-01T04:00:00Z", "RESTORE_TIME: '2026-13-01T04:00:00Z' is not a UTC time"),
     ("2099-01-01T00:00:00Z", "RESTORE_TIME: 2099-01-01T00:00:00Z is in the future: RDS restores only to a time that"
-                             " has passed next: fix RESTORE_TIME on the run line"),
+                             " has passed refused: RESTORE_TIME is in the future next: [admin shell] fix"
+                             " RESTORE_TIME on the run line"),
 ])
 def test_a_wrong_restore_time_stops_the_rds_clone_before_any_aws_call(tmp_path: Path, given: str, says: str) -> None:
     """qw18 of the benchmark review of 2026-12-09: RESTORE_TIME is checked as cutover_at is (the
@@ -277,9 +290,8 @@ def test_a_wrong_restore_time_stops_the_rds_clone_before_any_aws_call(tmp_path: 
     refusal."""
     ran = run_script(rds_script(), tmp_path, env={"RESTORE_TIME": given})
     assert ran.code == 1 and flat(ran.err).startswith(says), ran.err
-    assert "next: fix RESTORE_TIME on the run line, then run it again (it continues from there):" in flat(ran.err)
-    assert f"cd ~/dfr-setup && RESTORE_TIME='{given}' ./dfr-run clone" in flat(ran.err).replace(" \\ ", " ")
-    assert flat(ran.err).endswith("clone not ready: stopped before anything was created")
+    assert "next: [admin shell] fix RESTORE_TIME on the run line, then run it again:" in flat(ran.err)
+    assert flat(ran.err).replace(" \\ ", " ").endswith(f"cd ~/dfr-setup && RESTORE_TIME='{given}' ./dfr-run clone")
     assert ran.calls == [] and not (tmp_path / PIN).exists()
     # Apart from the script's first line, as a step's failure is (R-B): the guard's blank line.
     assert ran.out.endswith("\n\n") and printed_problems(ran.out + ran.err) == []
@@ -292,8 +304,9 @@ def test_a_good_restore_time_leaves_no_advice_for_a_later_stop(tmp_path: Path) -
     ran = run_script(rds_script(), tmp_path, [f"*Endpoint*) echo {RDS_HOST};;",
                                               '"rds restore-db-instance-to-point-in-time"*) echo nope >&2; exit 254;;'],
                      env={"RESTORE_TIME": soon})
-    assert ran.code == 254 and flat(ran.err).endswith("clone not ready: stopped at the restored instance")
-    assert "next: fix the error above, then run it again (it continues from there):" in flat(ran.err)
+    assert ran.code == 254 and "stopped at the restored instance: AWS refused a call" in flat(ran.err)
+    assert flat(ran.err).endswith("next: [admin shell] fix the error above, then run it again: cd ~/dfr-setup &&"
+                                  " ./dfr-run clone")
     assert "fix RESTORE_TIME" not in flat(ran.err) and f"RESTORE_TIME='{soon}'" not in ran.err
 
 
@@ -332,7 +345,8 @@ def test_a_restore_time_after_what_rds_can_restore_stops_before_the_restore(tmp_
     first steps. Now the script says it, with its next: and the run line keeping RESTORE_TIME, and
     restores nothing. The AWS CLI's text form (a fraction, +00:00) is read as the clone's
     CUTOVER_AT is. Both times come from one clock: the restore time 30 minutes back, the latest
-    one 40 (no fixed date against the real clock)."""
+    one 40 (no fixed date against the real clock). It is read before the preview (G05), so line 1
+    is a refusal, and the next: label fits on its line."""
     now = datetime.now(timezone.utc).replace(microsecond=0)
     wanted, can = stamp(now - timedelta(minutes=30)), stamp(now - timedelta(minutes=40))
     answer = latest.format(t=can[:-1]) if latest != "{t}" else can
@@ -341,10 +355,9 @@ def test_a_restore_time_after_what_rds_can_restore_stops_before_the_restore(tmp_
     assert ran.code == 1, ran.err
     assert (f"RESTORE_TIME {wanted} is after {can}, the latest time RDS can restore app to"
             in flat(ran.err)), ran.err
-    assert ("next: wait a few minutes and run it again, or give an earlier RESTORE_TIME on the run line (it"
-            " continues from there):" in flat(ran.err))
-    assert f"cd ~/dfr-setup && RESTORE_TIME='{wanted}' ./dfr-run clone" in flat(ran.err).replace(" \\ ", " ")
-    assert flat(ran.err).endswith("clone not ready: stopped at the restored instance")
+    assert "\n\nrefused: RESTORE_TIME is after the latest time RDS can restore to\n\n" in ran.err
+    assert "\nnext: [admin shell] wait a few minutes, or give an earlier RESTORE_TIME:\n" in ran.err
+    assert flat(ran.err).replace(" \\ ", " ").endswith(f"cd ~/dfr-setup && RESTORE_TIME='{wanted}' ./dfr-run clone")
     assert not [c for c in ran.calls if " restore-" in c or " create-db" in c]
     assert printed_problems(ran.out + ran.err) == []
 
@@ -404,32 +417,34 @@ AHEAD = ("An error occurred (InvalidSignatureException) when calling the Describ
 def test_a_clock_aws_refuses_is_named_with_the_time_it_reads(tmp_path: Path, answer: str) -> None:
     """The benchmark review of 2026-12-09, rank 12 (3): a shell clock more than 5 minutes off made
     AWS refuse every call ("Signature expired" or "not yet current"), and the verdict said "fix the
-    error above". Now: set this shell's clock right, with the time it reads, glued to its UTC."""
+    error above". Now line 1 says the clock is off, with the time it reads glued to its UTC, and
+    next: to set it right (G04)."""
     ran = run_script(clone_script(), tmp_path, [f'*DBClusterIdentifier*) echo "{answer}" >&2; exit 254;;'])
     assert ran.code == 1 and answer in flat(ran.err)
-    found = re.search(r"next: set this shell's clock right \(it reads (\d\d:\d\d) UTC\), then run it again \(it"
-                      r" continues from there\):", flat(ran.err))
+    found = re.search(r"stopped before anything was created: this shell's clock is off \(it reads (\d\d:\d\d) UTC\)"
+                      r" next: \[admin shell\] set this shell's clock right, then run it again:", flat(ran.err))
     assert found, ran.err
     now = datetime.now(timezone.utc)
     assert found[1] in {(now + timedelta(minutes=k)).strftime("%H:%M") for k in (-1, 0, 1)}, found[1]
     # The time and its UTC on one line, never parted by the wrap (_CITE_GLUE).
     assert [line for line in ran.err.splitlines() if found[1] in line][0].count(f"(it reads {found[1]} UTC)") == 1
-    assert flat(ran.err).endswith("clone not ready: stopped before anything was created")
     # Expired credentials keep their own advice (RENEW), and any other error the default.
     renew = run_script(clone_script(), tmp_path / "renew", [f"*DBClusterIdentifier*) {refused('ExpiredToken')};;"])
-    assert "next: renew this shell's AWS credentials" in flat(renew.err) and "clock" not in renew.err
+    assert ("this shell's AWS credentials expired next: [admin shell] renew this shell's AWS credentials"
+            in flat(renew.err)) and "clock" not in renew.err
     other = run_script(clone_script(), tmp_path / "other", [f"*DBClusterIdentifier*) {refused('Throttling')};;"])
-    assert "next: fix the error above, then run it again" in flat(other.err) and "clock" not in other.err
+    assert ("AWS refused a call (Throttling) next: [admin shell] fix the error above, then run it again"
+            in flat(other.err)) and "clock" not in other.err
 
 
 def test_every_script_with_a_verdict_names_a_clock_aws_refuses() -> None:
-    """The clock arm is end's, so every admin script that ends with a verdict has it: the
-    preparation, the clone, the stream and the teardown; exactly the review's pattern."""
+    """The clock arm is creds', which end asks, so every admin script that ends with a verdict has
+    it: the preparation, the clone, the stream and the teardown; exactly the review's pattern."""
     from dsql_fallback_replicator.cli import setup_forms
     from .test_setup_forms import record
 
     cfg = clone_config()
-    arm = f"  ! grep -sqE '{setup_cmd.CLOCK}' dfr-aws.err || NEXT=\"set this shell's clock right"
+    arm = f"  if grep -sqE '{setup_cmd.CLOCK}' dfr-aws.err; then CAUSE=\"this shell's clock is off"
     assert setup_cmd.CLOCK == "ignature (expired|not yet)"
     for script in (setup_cmd.render_cli(cfg, SERVICE_CONFIG, role="dfr-host"), clone_script(),
                    setup_forms.render_stream(cfg, SERVICE_CONFIG, role="dfr-host", instance_id=INSTANCE),
@@ -478,8 +493,8 @@ def test_an_rds_instance_still_creating_without_a_pin_stops_until_it_has_a_creat
     again = run_script(rds_script(), tmp_path, creating, env={"RESTORE_TIME": restored})
     assert again.code == 1, again.err
     assert "app-fallback has no creation time until it is available, and there was no pin" in flat(again.err)
-    assert ("next: once it is available, run it again, or give the first run's time with CUTOVER_AT (it continues "
-            "from there):") in flat(again.err)
+    assert ("next: [admin shell] once it is available, run it again, or give the first run's time with"
+            " CUTOVER_AT:") in flat(again.err)
     assert not (tmp_path / PIN).exists()
     assert not [c for c in again.calls[len(ran.calls):] if " restore-" in c or " create-" in c or "ssm send" in c]
     # The first run's time given: it goes on with it.
@@ -505,13 +520,25 @@ def test_a_target_there_already_that_is_not_dfr_s_is_never_changed(tmp_path: Pat
     assert ran.code == 1, ran.err
     assert ("app-fallback is there already and is not dfr's: it is not tagged dfr:fallback-of=app; nothing of it "
             "was changed") in flat(ran.err)
-    assert f"next: give {variable} a name of its own on the run line, then run it again" in flat(ran.err)
+    assert f"next: [admin shell] give {variable} a new name, then run it again:" in ran.err
     assert f"cd ~/dfr-setup && {variable}='<new-name>' ./dfr-run clone" in printed_commands(ran.err)
     # Pasted as printed, guard refuses the placeholder before any AWS call.
     pasted = run_script(script, tmp_path / "pasted", env={variable: "<new-name>"})
     assert pasted.code == 1 and pasted.calls == [], pasted.err
     assert not [c for c in ran.calls if any(word in c for word in MUTATING)], ran.calls
     assert not (tmp_path / PIN).exists()
+
+
+def test_a_long_name_s_refusal_keeps_line_1_within_76_cells(tmp_path: Path) -> None:
+    """Line 1 never wraps (G05): a target name too long for it, there already and not dfr's, is
+    named by its variable there (the one next: gives a new value), and whole on the line above."""
+    long = "f" * 60
+    (tmp_path / "target-made").touch()
+    ran = run_script(clone_script(), tmp_path, [f"{OWNER} echo None;;"], env={"FALLBACK_CLUSTER": long})
+    assert ran.code == 1, ran.err
+    assert f"{long} is there already and is not dfr's" in flat(ran.err)
+    assert "\n\nrefused: FALLBACK_CLUSTER is there already and is not dfr's\n\n" in ran.err, ran.err
+    assert not [c for c in ran.calls if any(word in c for word in MUTATING)], ran.calls
 
 
 @pytest.mark.parametrize("platform", ["aurora", "rds"])
@@ -628,9 +655,9 @@ def test_exists_stops_on_any_other_error(tmp_path: Path, code: str) -> None:
 def test_the_clone_script_creates_nothing_when_it_cannot_ask(tmp_path: Path) -> None:
     ran = run_script(clone_script(), tmp_path, [f"*DBClusterIdentifier*) {refused('ExpiredToken')};;"])
     assert ran.code == 1 and "✗ could not ask AWS about app-fallback (this step changed nothing):" in ran.err
-    # Expired credentials: the next step renews them, and the verdict says nothing was created.
-    assert "next: renew this shell's AWS credentials, then run it again (it continues from there):" in flat(ran.err)
-    assert flat(ran.err).endswith("clone not ready: stopped before anything was created")
+    # Expired credentials: line 1 says so and that nothing was created; the next step renews them.
+    assert ("stopped before anything was created: this shell's AWS credentials expired next: [admin shell] renew"
+            " this shell's AWS credentials, then run it again:") in flat(ran.err)
     assert not [c for c in ran.calls if " restore-" in c or " create-" in c]
     assert not (tmp_path / PIN).exists()
 
@@ -641,29 +668,34 @@ def test_the_preparation_creates_nothing_when_it_cannot_ask(tmp_path: Path) -> N
     ran = run_script(script, tmp_path, [f'"kinesis describe-stream-summary --stream-name dfr-cdc --region '
                                         f'ap-northeast-2") {refused("ExpiredToken")};;'], name="dfr-prepare.sh")
     assert ran.code == 1 and "✗ could not ask AWS about dfr-cdc (this step changed nothing):" in ran.err
-    assert flat(ran.err).endswith("preparation not done: stopped at the Kinesis stream")
-    assert "preparation done" not in ran.out
+    # Line 1, then what is in place and left (G04-prepare-failed): nothing yet, every kind.
+    assert ("stopped at the Kinesis stream: this shell's AWS credentials expired done nothing yet to do Kinesis"
+            " stream, CDC role, CDC stream, host policy, parameter group next: [admin shell] renew this shell's"
+            " AWS credentials, then run it again:") in flat(ran.err)
+    assert "done:" not in ran.out
     assert not [c for c in ran.calls if " create-" in c]
 
 
 @pytest.mark.parametrize("what", ["kinesis", "cdc"])
 def test_a_create_aws_refuses_is_the_step_s_cross_with_its_answer_under_it(tmp_path: Path, what: str) -> None:
     """The Kinesis stream's create-stream, and the CDC stream's but for the role not yet passed on,
-    stop as exists does: the step's ✗, AWS's answer once under it, the verdict last (ADM-04, F13;
-    the review of K5)."""
+    stop as exists does: the step's ✗, AWS's answer once under it (ADM-04, F13; the review of K5),
+    then line 1 with AWS's code (G04-prepare-failed)."""
     if what == "kinesis":
         case = f'*"kinesis create-stream"*) {refused("LimitExceededException")};;'
-        step, at = "  ✗ the Kinesis stream dfr-cdc was not created:", "at the Kinesis stream"
+        step, at = "  ✗ the Kinesis stream dfr-cdc was not created:", "at the Kinesis stream: AWS refused a call" \
+            " (LimitExceededException)"
     else:
         case = f'*"dsql create-stream"*) {refused("ValidationException")};;'
-        step, at = "  ✗ the CDC stream was not created:", "at the CDC stream"
+        step, at = "  ✗ the CDC stream was not created:", "at the CDC stream: AWS refused a call (ValidationException)"
     ran = prepare(tmp_path, [case])
     assert ran.code == 1
     said = ran.err.splitlines()
     assert said[said.index(step) + 1].startswith("    An error occurred ("), ran.err
     assert ran.err.count("An error occurred") == 1
-    assert "next: fix the error above, then run it again (it continues from there):" in flat(ran.err)
-    assert flat(ran.err).endswith(f"preparation not done: stopped {at}")
+    assert f"stopped {at}" in flat(ran.err)
+    assert flat(ran.err).endswith("next: [admin shell] fix the error above, then run it again: cd ~/dfr-setup &&"
+                                  " ./dfr-run prepare")
     assert printed_problems(ran.err) == []
 
 
@@ -691,25 +723,26 @@ def test_the_preparation_fails_when_the_cdc_stream_is_not_active_in_time(tmp_pat
     ran = run_script(script, tmp_path, ['*"--query status"*) echo CREATING;;', *PREPARE], name="dfr-prepare.sh")
     assert ran.code == 1
     assert re.search(r"^the CDC stream cdc-new is still CREATING after \d+s: nothing failed\n\n"
-                     r"next: run it again to go on waiting \(it continues from there\):\n"
-                     r"    cd ~/dfr-setup && \./dfr-run prepare\n\npreparation not done: ", ran.err), ran.err
-    assert flat(ran.err).endswith("preparation not done: stopped while the CDC stream cdc-new was CREATING")
-    assert "preparation done" not in ran.out
+                     r"waiting: AWS is still creating the CDC stream \(\d+s\)\n"
+                     r"  done   Kinesis stream, CDC role\n"
+                     r"  to do  CDC stream, host policy, parameter group\n\n"
+                     r"next: \[admin shell\] run it again to go on waiting:\n"
+                     r"    cd ~/dfr-setup && \./dfr-run prepare\n$", ran.err), ran.err
+    assert "done:" not in ran.out
 
 
 def test_the_preparation_ends_with_its_verdict(tmp_path: Path) -> None:
     ran = prepare(tmp_path)
     assert ran.code == 0, ran.err
-    # The next step is dfr-run's (S24): it gets the clone's script, shows it, then asks. A blank line
-    # before next: and before the verdict (R-B). The verdict alone: next: says when (V2-12), with
-    # the condition the host's next says too (re-test Q-27).
-    assert ran.out.splitlines()[-6:] == [
+    # Line 1 says it is done (G04-prepare-done), then the next step, dfr-run's (S24): it gets the
+    # clone's script, shows it, then asks; next: says when, with the condition the host's next
+    # says too (re-test Q-27). A blank line before each (R-B).
+    assert ran.out.splitlines()[-5:] == [
         "",
-        "next: on the cut over day, once the migration's replication has stopped,",
-        "create the clone here (getting started, Create the clone):",
-        "    cd ~/dfr-setup && ./dfr-run clone",
+        "done: the AWS resources are created",
         "",
-        "preparation done"]
+        "next: [admin shell] once the migration's replication has stopped:",
+        "    cd ~/dfr-setup && ./dfr-run clone"]
     assert "--yes" not in ran.out
 
 
@@ -720,16 +753,15 @@ def test_a_rehearsal_s_preparation_names_its_own_clone_and_the_runbook(tmp_path:
     ran = prepare(tmp_path, label=LONG_PATH)
     assert ran.code == 0, ran.err
     stem = Path(LONG_PATH).stem
-    assert ran.out.splitlines()[-9:] == [
+    assert ran.out.splitlines()[-8:] == [
         "",
-        "next: create the rehearsal clone here",
-        "(runbook, Rehearsal before the cut over):",
+        "done: the AWS resources are created",
+        "",
+        "next: [admin shell] create the rehearsal clone:",
         "  -- copy from here: 2 lines -----------------------------------------------",
         "    cd ~/dfr-setup && ./dfr-run \\",
         f"      clone-{stem}",
-        "  -- to here ---------------------------------------------------------------",
-        "",
-        "preparation done"]
+        "  -- to here ---------------------------------------------------------------"]
     assert "cut over day" not in ran.out and "replication has stopped" not in ran.out
     assert printed_problems(ran.out) == []
 
@@ -764,9 +796,13 @@ def test_the_host_gets_one_dfr_config_set_through_session_manager(tmp_path: Path
 def test_the_clone_script_gives_yes_only_to_session_manager(label: str) -> None:
     """S6: the host has no terminal through Session Manager, so its dfr config set gets --yes; the
     line listed for a person when Session Manager is down shows and asks (S4). Six characters of
-    the clone's budget (S25)."""
+    the clone's budget (S25). The other --yes lines are the preview's own (G05: dfr-run's --yes,
+    and the dry run's run line)."""
     script = clone_script(label=label)
-    [line] = [line for line in script.splitlines() if "--yes" in line]
+    [line] = [line for line in script.splitlines() if "--yes" in line and "REMOTE" in line]
+    assert [line for line in script.splitlines() if "--yes" in line and "REMOTE" not in line] == [
+        '    AGAIN="$RUN_NAME --yes${DFR_LOCAL:+ --local}"; show echo; show say "" "" "$LABEL"; show blk "$(again)"; exit 2',
+        '    [[ -z $SCREEN ]] || echo "Type yes $Q (Enter cancels): yes (--yes)"']
     assert line.startswith("printf '{\"commands\": [\"%s\"]}\\n' \"$(printf '%s' \"${REMOTE[*]} --yes\"")
     assert line.endswith("> dfr-host-config.json")
 
@@ -969,10 +1005,13 @@ def test_the_secret_wait_fails_when_it_runs_out(tmp_path: Path) -> None:
     script = clone_script().replace("wait_until 15 ", "wait_until 1 ")
     ran = run_script(script, tmp_path, ["*SecretStatus*) printf 'resetting-master-credentials\\tcreating\\n';;"])
     assert ran.code == 1
+    # AWS's states on the line above (the log's, G05); line 1 names the secret as a kind and never
+    # wraps; the rows say what is in place and what is left.
     assert re.search(r"^the clone's admin user secret is still resetting-master-credentials, creating after "
-                     r"\d+s: nothing failed next: run it again to go on waiting", flat(ran.err)), ran.err
-    assert flat(ran.err).endswith("clone not ready: stopped while the clone's admin user secret was "
-                                  "resetting-master-credentials, creating")
+                     r"\d+s: nothing failed\n\nwaiting: AWS is still making the admin user secret \(\d+s\)\n"
+                     r"  done   clone and instance available\n"
+                     r"  to do  the host's target policy, reach and configuration\n\n"
+                     r"next: \[admin shell\] run it again to go on waiting:\n", ran.err.replace(",\ncreating", ", creating")), ran.err
     assert not any(c.startswith("iam put-role-policy") for c in ran.calls)
 
 
@@ -1066,10 +1105,10 @@ def test_no_parameter_group_stops_before_anything_changes(tmp_path: Path) -> Non
     ran = run_script(clone_script(), tmp_path, [
         f"*describe-db-cluster-parameter-groups*) {not_found('DBClusterParameterGroupNotFound')};;"])
     assert ran.code == 1
-    assert (f"the parameter group {NAMES.parameter_group} is not there: the preparation creates it (getting "
-            "started, Create the AWS resources) next: run the preparation first, then this script again (it "
-            "continues from there): cd ~/dfr-setup && ./dfr-run prepare clone not ready: stopped before anything "
-            "was created") in flat(ran.err)
+    assert flat(ran.err).endswith(
+        f"the parameter group {NAMES.parameter_group} is not there: the preparation creates it (getting started,"
+        f" Create the AWS resources) refused: the parameter group {NAMES.parameter_group} is not there next: [admin"
+        " shell] run the preparation first, then this script again: cd ~/dfr-setup && ./dfr-run prepare")
     assert not (tmp_path / PIN).exists()
     assert not [c for c in ran.calls if " restore-" in c or " create-" in c]
 
@@ -1268,7 +1307,7 @@ host i-0123456789abcdef0 and its /etc/dsql-fallback-replicator/config.yaml
 
   ✓ the replicator host i-0123456789abcdef0 is online in Session Manager
   ✓ cutover_at 2026-12-01T04:59:00Z (given with CUTOVER_AT): the application
-    may write to DSQL from now on (running it again keeps it)
+    may write to DSQL from now on
   ✓ clone app-fallback asked for: a copy-on-write clone of app
   ✓ the clone's instance app-fallback-1 asked for: db.r7g.large, with
     app-1's settings; 10 to 20 minutes
@@ -1283,10 +1322,10 @@ host i-0123456789abcdef0 and its /etc/dsql-fallback-replicator/config.yaml
   ✓ written to the host's config.d/50-clone.yaml: target.host,
     target.credentials.secret_arn, baseline.start, baseline.cutover_at
 
-next: [host] start replication (getting started, Start replication):
-    dfr start
+done: clone app-fallback is ready
 
-clone ready: app-fallback
+next: [host] start replication before 2026-12-08 04:58 UTC:
+    dfr start
 """
 
 
@@ -1311,12 +1350,16 @@ def test_the_first_line_the_cut_over_message_and_the_verdict(tmp_path: Path) -> 
     # The engine is the available step's, with its version (re-test Q-37): not in the first line.
     first = "dfr-clone.sh: clone app → app-fallback in ap-northeast-2, for the replicator host"
     assert flat("\n".join(lines[:2])) == f"{first} {INSTANCE} and its {SERVICE_CONFIG}" and lines[2] == ""
-    tail = ran.out[ran.out.index("next: "):]
-    # The cut over day's next step is dfr start: it prepares the target, shows what it changes, asks.
-    # The verdict is the clone's name, one line: its endpoint is in the reach step above, what was
-    # written in the step's line (NS10; re-test Q-39).
-    assert tail.splitlines() == ["next: [host] start replication (getting started, Start replication):",
-                                 "    dfr start", "", "clone ready: app-fallback"]
+    tail = ran.out[ran.out.index("done: "):]
+    # The script's end line is its line 1 (G05): the clone's name, one line (its endpoint is in the
+    # reach step above, what was written in the step's line: NS10, re-test Q-39). The cut over
+    # day's next step is dfr start, before the deadline bare dfr gives (the stream floor's expiry
+    # less the clock's margin): it prepares the target, shows what it changes, asks.
+    pinned_at = datetime.strptime(pinned(tmp_path), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    floor = max(datetime.fromisoformat(CREATED), pinned_at - timedelta(minutes=5))
+    deadline = (floor + timedelta(hours=168) - timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M UTC")
+    assert tail.splitlines() == ["done: clone app-fallback is ready", "",
+                                 f"next: [host] start replication before {deadline}:", "    dfr start"]
     at = lines.index(tail.splitlines()[0])
     assert lines[at - 1] == "" and lines[at - 2] != ""                    # a section of its own (R-B)
     # H18: the clone cannot see the database; init names a slot when there is one.
@@ -1356,18 +1399,18 @@ def test_the_engine_is_said_once_with_its_version_on_one_line(tmp_path: Path) ->
     assert "RDS for" not in rds.out and rds.out.count("(mysql 8.0.40)") == 1, rds.out
 
 
-def test_only_the_service_s_clone_says_when_in_the_line_dfr_run_shows() -> None:
-    """Re-test Q-35: dfr-run shows the script's second line before it asks, and it said "on the cut
-    over day" for every configuration. The service's clone is made once the migration finished
-    (dfr start's words), the service's printed off the host too; a rehearsal's while the migration
-    goes on, so its line says no time."""
-    ending = ", once the migration finished"
-    assert clone_script().splitlines()[1].endswith(f"the fallback target for {SERVICE_CONFIG}{ending}")
+def test_the_line_dfr_run_logs_says_no_time() -> None:
+    """Re-test Q-35: dfr-run showed the script's second line before it asked, and it said "on the
+    cut over day" for every configuration; then the service's said ", once the migration
+    finished", which was read as "already on DSQL" (G05). Now only the log has the line, and the
+    question says when (once the migration's replication has stopped): no line says a time."""
+    assert clone_script().splitlines()[1].endswith(f"the fallback target for {SERVICE_CONFIG}")
     assert setup_cmd.render_clone(clone_config(), "config.yaml").splitlines()[1].endswith(
-        f"the fallback target for config.yaml{ending}")
+        "the fallback target for config.yaml")
     rehearsal = clone_script(label=LONG_PATH).splitlines()[1]
     assert rehearsal.endswith(f"the fallback target for {LONG_PATH}")
-    assert "cut over day" not in rehearsal and "finished" not in rehearsal
+    for line in (clone_script().splitlines()[1], rehearsal):
+        assert "cut over day" not in line and "finished" not in line
     # The header's other lines say no time either (the review of re-test batch 2, UX-6: "Run it once
     # the original's writes stopped and the forward CDC drained" was false for a rehearsal).
     for script in (clone_script(), clone_script(label=LONG_PATH)):
@@ -1416,23 +1459,21 @@ def test_the_fetch_block_shows_the_script_s_values(tmp_path: Path) -> None:
 def test_a_placeholder_left_ends_with_the_verdict_too(tmp_path: Path) -> None:
     """The checks of the first lines ran before the verdict was set up: the guide's last line was
     missing on that failure. The run line has the value to fill in in front of ./dfr-run, quoted
-    (the review of K5); nothing was created, so the verdict says it stopped before anything was
-    created (the tools' line is a file written here, not an AWS resource). The note in parentheses
-    is one word to the wrap, so "(it continues from there):" goes down whole (V2-03). A run line
-    that wraps is a block of 2 lines, between copy markers (the packed transport's extra 5)."""
+    (the review of K5); line 1 says which value was refused (G04: refused, before anything was
+    created; the tools' line is a file written here, not an AWS resource). A run line that wraps
+    is a block of 2 lines, between copy markers (the packed transport's extra 5)."""
     ran = run_script(setup_cmd.render_cli(clone_config(), SERVICE_CONFIG), tmp_path / "setup", name="dfr-prepare.sh")
     assert ran.code == 1 and ran.calls == []
-    # next: and the verdict, each a section of its own (R-B).
+    # Line 1 and next:, each a section of its own (R-B); a refusal has no rows (G04).
     assert ran.err.splitlines() == [
         "",
-        "next: fill in REPLICATOR_ROLE on the run line, then run it again",
-        "(it continues from there):",
+        "refused: REPLICATOR_ROLE is not filled in",
+        "",
+        "next: [admin shell] fill in REPLICATOR_ROLE, then run it again:",
         output.copy_marker(2, indent=2),
         "    cd ~/dfr-setup && REPLICATOR_ROLE='<replicator-instance-role>' \\",
         "      ./dfr-run prepare",
-        output.copy_marker(None, indent=2),
-        "",
-        "preparation not done: stopped before anything was created"]
+        output.copy_marker(None, indent=2)]
     assert printed_problems(ran.err) == []
     [line] = printed_commands(ran.err)
     assert problems([Command(line, "admin shell")], known_placeholders=(setup_cmd.REPLICATOR_ROLE,)) == []
@@ -1441,11 +1482,10 @@ def test_a_placeholder_left_ends_with_the_verdict_too(tmp_path: Path) -> None:
     assert ran.code == 1 and ran.calls == []
     assert ran.err.splitlines() == [
         "",
-        "next: fill in SOURCE_CLUSTER on the run line, then run it again",
-        "(it continues from there):",
-        "    cd ~/dfr-setup && SOURCE_CLUSTER='<original-cluster>' ./dfr-run clone",
+        "refused: SOURCE_CLUSTER is not filled in",
         "",
-        "clone not ready: stopped before anything was created"]
+        "next: [admin shell] fill in SOURCE_CLUSTER, then run it again:",
+        "    cd ~/dfr-setup && SOURCE_CLUSTER='<original-cluster>' ./dfr-run clone"]
     # One blank line before next:, not two: the first line has none after it here.
     assert ran.out.startswith("dfr-clone.sh: clone <original-cluster> → app-fallback")
     assert not ran.out.endswith("\n\n")
@@ -1512,7 +1552,9 @@ def test_say_step_and_cmd_print_within_76_columns(tmp_path: Path) -> None:
     assert printed_problems(ran.out) == []
 
 
-def _ask(tmp_path: Path, typed: Optional[bytes]) -> subprocess.CompletedProcess[str]:
+def _ask(tmp_path: Path, typed: Optional[bytes], before: bytes = b"") -> subprocess.CompletedProcess[str]:
+    """ask_word in a terminal: ``before`` typed before the question, ``typed`` once it is asked
+    (ask_word first takes away what was typed before it: one second with nothing typed)."""
     bash = bash_or_skip()
     (tmp_path / "ask.sh").write_text(_probe('if ask_word yes "Type yes to go on"; then echo typed; else echo not; fi'))
     if typed is None:
@@ -1520,9 +1562,18 @@ def _ask(tmp_path: Path, typed: Optional[bytes]) -> subprocess.CompletedProcess[
                               timeout=30)
     leader, follower = os.openpty()
     try:
+        os.write(leader, before)
+        process = subprocess.Popen([bash, "ask.sh"], cwd=tmp_path, stdin=follower, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE)
+        assert process.stderr is not None
+        err = b""
+        while not err.endswith(b"go on: "):
+            chunk = process.stderr.read1(64)                     # type: ignore[attr-defined]
+            assert chunk, err
+            err += chunk
         os.write(leader, typed)
-        return subprocess.run([bash, "ask.sh"], cwd=tmp_path, stdin=follower, capture_output=True, text=True,
-                              timeout=30)
+        out, rest = process.communicate(timeout=30)
+        return subprocess.CompletedProcess(process.args, process.returncode, out.decode(), (err + rest).decode())
     finally:
         os.close(leader)
         os.close(follower)
@@ -1535,6 +1586,16 @@ def test_ask_word_goes_on_only_for_the_word_in_a_terminal(tmp_path: Path, typed:
     # line before the steps; in the log, which gets no Enter, the question's end. With a terminal on
     # fd 4 (dfr-run's) the log gets the blank line too (test_admin_shell_sections).
     assert done.stdout == f"{said}\n" and done.stderr == "Type yes to go on: \n"
+
+
+def test_ask_word_takes_away_what_was_typed_before_its_question(tmp_path: Path) -> None:
+    """A stray yes in the terminal before the question (the paste's last newline, a word typed
+    ahead, G04) is no answer: only what is typed once it is asked counts."""
+    done = _ask(tmp_path, b"\n", before=b"yes\n")
+    assert done.stdout == "not\n" and done.stderr == "Type yes to go on: \n"
+    (tmp_path / "again").mkdir()
+    done = _ask(tmp_path / "again", b"yes\n", before=b"no\n")
+    assert done.stdout == "typed\n"
 
 
 def test_ask_word_never_asks_without_a_terminal(tmp_path: Path) -> None:
@@ -1619,8 +1680,13 @@ def test_dfr_run_hands_its_terminal_to_the_script_on_fd_4() -> None:
             ' || code=$?' in setup_cmd.run_script())
 
 
-def test_the_clone_script_asks_nothing() -> None:
-    assert "ask_word" not in clone_script() and "ask_word() {" in "\n".join(setup_cmd._helper_lines())
+def test_the_clone_script_asks_only_under_dfr_run_6() -> None:
+    """The clone asks its one question itself, after its preview (G05), and only under the dfr-run
+    that says so (DFR_TOOLS=6): an older dfr-run asked already, and the plain run of the tests
+    (no DFR_TOOLS) asks nothing. Its one ask_word is the preview's."""
+    script = clone_script()
+    assert script.count("ask_word() {") == 1 and script.count("ask_word yes ") == 1
+    assert 'if [[ ${DFR_TOOLS-} == 6 ]] && ! [[ $TARGET_EXISTS == yes' in script
 
 
 # --------------------------------------------------------------------------- the preparation (§3.5, D12)
@@ -1678,8 +1744,10 @@ def test_a_role_that_trusts_another_cluster_s_streams_stops_the_preparation(tmp_
     ran = prepare(tmp_path, [*_existing_stream(), f"\"iam get-role \"*ArnLike*) printf '{trusted}\\n';;"])
     assert ran.code == 1
     assert ("the role dfr-dsql-cdc has a trust other than all of this cluster's streams: it may belong to another "
-            "deployment; this step changed nothing next: fix the error above") in flat(ran.err)
-    assert flat(ran.err).endswith("preparation not done: stopped at the CDC role")
+            "deployment; this step changed nothing stopped at the CDC role: the role may belong to another"
+            " deployment done Kinesis stream") in flat(ran.err)
+    assert flat(ran.err).endswith("next: [admin shell] fix the error above, then run it again: cd ~/dfr-setup &&"
+                                  " ./dfr-run prepare")
     assert not [c for c in ran.calls if c.startswith(("iam update-", "iam put-", "iam create-", "dsql create-"))]
     assert printed_problems(ran.out + ran.err) == []
 
@@ -1793,11 +1861,11 @@ def test_a_kinesis_stream_that_is_being_deleted_stops_the_preparation(tmp_path: 
     assert ran.code == 1
     assert ("the Kinesis stream dfr-cdc is DELETING, not ACTIVE: the replicator could not read it; this step "
             "changed nothing; to see it:") in flat(ran.err)
-    # The command to see it, then the verdict's run line (STYLE rule 9).
+    # The command to see it, then line 1 with the state and no name (G04), and its run line.
     assert printed_commands(ran.err) == [
         "aws kinesis describe-stream-summary --stream-name dfr-cdc --region ap-northeast-2",
         "cd ~/dfr-setup && ./dfr-run prepare"]
-    assert flat(ran.err).endswith("preparation not done: stopped at the Kinesis stream")
+    assert "stopped at the Kinesis stream: it is DELETING, not ACTIVE done nothing yet" in flat(ran.err)
     assert len(ran.calls) == 2 and printed_problems(ran.err) == []
 
 
@@ -1806,7 +1874,7 @@ def test_an_impaired_cdc_stream_stops_with_its_reason(tmp_path: Path) -> None:
     assert ran.code == 1
     assert ("the CDC stream cdc-old is IMPAIRED (ROLE_ACCESS_DENIED): fix that first (runbook, CDC stream "
             "IMPAIRED); this step changed nothing") in flat(ran.err)
-    assert flat(ran.err).endswith("preparation not done: stopped at the CDC stream cdc-old")
+    assert "stopped at the CDC stream: it is IMPAIRED done Kinesis stream to do CDC role," in flat(ran.err)
     # Cited by its title (D31): a heading of the runbook.
     runbook = (Path(__file__).parents[2] / "docs" / "runbook.md").read_text()
     assert re.search(r"(?m)^#+ CDC stream IMPAIRED$", runbook)
@@ -1924,16 +1992,15 @@ in ap-northeast-2, for /etc/dsql-fallback-replicator/config.yaml
     out); set: binlog_format OFF, max_allowed_packet 64 MiB,
     log_bin_trust_function_creators 1
 
-next: on the cut over day, once the migration's replication has stopped,
-create the clone here (getting started, Create the clone):
-    cd ~/dfr-setup && ./dfr-run clone
+done: the AWS resources are created
 
-preparation done
+next: [admin shell] once the migration's replication has stopped:
+    cd ~/dfr-setup && ./dfr-run clone
 """
 
 
 def test_the_preparation_s_default_screen_is_one_line_per_step(tmp_path: Path) -> None:
-    """D34: the steps, the next step and the verdict; VERBOSE=yes adds each aws call on stderr."""
+    """D34: the steps, line 1 and the next step (G04); VERBOSE=yes adds each aws call on stderr."""
     ran = prepare(tmp_path / "default")
     assert ran.code == 0, ran.err
     assert (ran.out, ran.err) == (PREPARE_GOLDEN, "")
@@ -1995,8 +2062,11 @@ def test_a_password_from_the_env_file_gets_neither_secret_nor_policy_as_the_summ
     assert ran.code == 0, ran.err
     assert "target policy" not in ran.out and "secret" not in ran.out and "REPLICATOR_ROLE" not in ran.out
     assert not [c for c in ran.calls if c.startswith("iam ") or "--manage-master-user-password" in c]
-    assert ran.out.endswith("clone ready: app-fallback\n")
+    assert "\n\ndone: clone app-fallback is ready\n\nnext: [host] start replication before " in ran.out
     assert printed_problems(ran.out + ran.err) == []
+    # dfr-run 6's preview has neither row either (G05): only what this run makes.
+    preview = clone_script(cfg).split("if [[ ${DFR_TOOLS-} == 6 ]] && ! [[ $TARGET_EXISTS", 1)[1].split("\nfi\n", 1)[0]
+    assert "admin secret|" not in preview and "host policy|" not in preview and "security group|" in preview
 
 
 @pytest.mark.parametrize("kind", sorted(CONFIGS))
@@ -2009,7 +2079,7 @@ def test_every_line_the_preparation_prints_pastes(tmp_path: Path, kind: str, lab
     assert printed_problems(ran.out + ran.err) == []
     assert leaked_aws_lines(ran) == [] and any(line.startswith("{") for line in ran.answers)
     assert all(line.startswith(("  ✓ ", "  · ", "    ")) for line in ran.out.splitlines() if line[:1] == " ")
-    assert ran.out.splitlines()[-1] == "preparation done"
+    assert "done: the AWS resources are created" in ran.out.splitlines()
     for command in printed_commands(ran.out):
         assert problems([Command(command, "admin shell")], here="admin shell") == []
 
@@ -2161,7 +2231,15 @@ SSM_LIMIT = 24_000
 # (unique prose), 0.12 for bash that repeats the scripts' own words, so a script that grows to the
 # cap in bash and prose stays under WIRE_BUDGET; at 40,000 the worst preparation is still a file one
 # reads before running it (F6). Past about 42,000 the wire could bind first; at 30,000 counting bytes
-# would come back within a few changes.
+# would come back within a few changes. 41,000 since the screen redesign of 2026-12-18 (G04): the
+# preparation asks itself (the account check, its preview and the run it goes on from, the
+# question) and its dfr-run keeps tools 5's view for the other forms, 39,959 at its worst with a
+# wire of 18,805; the wire's bound above still holds at the cap. 41,500 since the review of that
+# redesign: the account check's error code (cannot tell: AWS refused the account check), the
+# resume's kind AWS goes on with counted as done, the question kept in the log at a Ctrl-C, and
+# dfr-run's cancel while it gets the script kept in the log too (the preparation's bootstrap
+# holds dfr-run): 41,422 at its worst with a wire of 19,413, under the ~42,000 where the wire
+# could bind first.
 #
 # History: the plain budgets were 23,400 each since the review of K5 (D17's 20,000, then 22,000,
 # 23,000, 22,200 ... as the scripts grew), kept by compacting the bash (one-letter locals, the
@@ -2169,7 +2247,7 @@ SSM_LIMIT = 24_000
 # v2 (V2-18), with a 23,700 ceiling for the 63-character canary schema's teardown. Retired with them;
 # the one-letter locals were made readable names in batch E (STYLE rule 45).
 WIRE_BUDGET = 23_400
-PLAIN_CAP = 40_000
+PLAIN_CAP = 41_500
 # What an older client (tools 4, an older block) may get plain through Session Manager: past it, the
 # host refuses on stderr (setup_cmd.SSM_SAFE, commands._emit).
 SSM_SAFE = 23_400
@@ -2436,8 +2514,9 @@ def test_older_tools_get_every_stream_plain_and_the_clone_s_and_teardown_s_refus
     for form, script, then in (
             ("clone", clone, "then: [admin shell] create the clone with the new tools, not from a copy fetched "
                              "before (getting started, Create the clone):"),
-            ("teardown", teardown, "then: [admin shell] take the AWS part down with the new tools, not from a copy "
-                                   "fetched before (getting started, Taking the fallback down):")):
+            # The AWS part in the host part's words (G11-03, host_state.AWS_PART_NOTE), with no citation.
+            ("teardown", teardown, "then: [admin shell] delete the AWS resources with the new tools, not from a "
+                                   "copy fetched before:")):
         done = host_setup(tmp_path / form, cfg, ["setup", form], role="dfr-host", record=record())
         assert (done.code, done.out) == (2, ""), (form, done.err)
         shown = " ".join(done.err.split())
@@ -2519,8 +2598,11 @@ def test_a_policy_with_a_resource_id_placeholder_left_is_not_attached(tmp_path: 
     script = script.replace("<DbClusterResourceId>/dfr_run", "<DbClusterResourceId><DbClusterResourceId>/dfr_run")
     ran = run_script(script, tmp_path, ["*ResourceId*) echo cluster-ABCDEF;;"])
     assert ran.code == 1
-    assert "dfr-target-policy.json still has a resource id placeholder: not attached\n\nnext: " in ran.err
-    assert flat(ran.err).endswith("clone not ready: stopped at the host's target policy")
+    # The rows say what is in place and what is left (G05).
+    assert ("dfr-target-policy.json still has a resource id placeholder: not attached\n\n"
+            "stopped at the host's target policy: a step failed\n"
+            "  done   clone and instance available\n"
+            "  to do  the host's target policy, reach and configuration\n\nnext: ") in ran.err
     assert not any(c.startswith("iam put-role-policy") for c in ran.calls)
 
 

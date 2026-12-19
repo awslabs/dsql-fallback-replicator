@@ -181,6 +181,16 @@ def _connect_mysql(target: TargetConfig, port: int, creds: ResolvedCredentials, 
         return mysql.connector.connect(**kwargs)
 
 
+# The target answered without TLS, or as a read-only instance: next:'s label, on one line with
+# "next: [host] " (the 2026-12-18 skeleton), and the rest of the note as the why's last line
+# (--verbose and the record).
+TLS_ACTION = "enable TLS on the target, or check the network path"
+TLS_WHY = "the server did not negotiate TLS; Aurora has it on by default"
+WRITER_ACTION = "run it again in a minute, or check target.host"
+WRITER_WHY = ("the writer may be moving (a failover); if it lasts, target.host may not be the cluster's writer "
+              "endpoint (dfr config target.host says which file sets it)")
+
+
 def _require_tls(db: TargetDb, target: TargetConfig) -> None:
     """PostgreSQL enforces sslmode itself; MySQL Connector/Python may fall back to plaintext."""
     if target.tls == "disable" or not db.dialect.is_mysql:
@@ -189,8 +199,9 @@ def _require_tls(db: TargetDb, target: TargetConfig) -> None:
     if not row or not row[1]:
         raise ReplicatorError(
             f"the connection to {db.description} is not encrypted",
-            why="the server did not negotiate TLS",
-            action="enable TLS on the target (Aurora has it on by default), or check the network path",
+            # next:'s label on one line (the 2026-12-18 skeleton); the rest is the why's.
+            why=TLS_WHY,
+            action=TLS_ACTION,
         )
 
 
@@ -205,10 +216,11 @@ def _require_writer(db: TargetDb) -> None:
         # The endpoint last in why: first in the verdict it left "error:" alone on its line (E20).
         raise TargetUnavailable(
             "the target answers as a read-only instance, not the writer",
-            why=f"the replicator writes, so it must connect to the writer; it reached {db.description}",
+            why=f"the replicator writes, so it must connect to the writer; it reached {db.description}\n"
+                f"{WRITER_WHY}",
             # What this command can check; run's caller says that run retries (E6, the review of K1).
-            action="the writer may be moving (a failover): run it again in a minute; otherwise check that "
-                   "target.host is the cluster's writer endpoint (which file sets it)",
+            # next:'s label on one line (the 2026-12-18 skeleton); the failover is the why's.
+            action=WRITER_ACTION,
             commands=(config_show("target.host"),),
             failover=True, code=TARGET_UNREACHABLE,
         )

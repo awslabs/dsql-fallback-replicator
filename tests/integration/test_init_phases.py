@@ -25,6 +25,7 @@ import pytest
 
 from dsql_fallback_replicator import readonly, version
 from dsql_fallback_replicator.cli.init_cmd import InitOptions, init_report, run_init
+from dsql_fallback_replicator.cli.output import NO_TERMINAL
 from dsql_fallback_replicator.cli.prompt import Gate
 from dsql_fallback_replicator.exit_codes import ExitCode
 from dsql_fallback_replicator.meta import schema
@@ -341,13 +342,15 @@ def test_start_s_check_child_and_its_init_child_agree_on_the_digest(setup: Setup
 
 def test_declined_and_without_a_terminal_nothing_is_written(setup: Setup) -> None:
     code, screen, out = _ask(setup, Answer(""))
-    assert code == ExitCode.OK and "nothing changed: yes was not typed" in screen and out == ""
+    assert code == ExitCode.OK and out == ""
+    assert screen.endswith("cancelled: nothing changed (got an empty line, not yes)\n"), screen
     assert _state(setup)["version"] == 0
     out = io.StringIO()
     code = run_init(_config(setup), _services(setup), config_label="t.yaml", out=out, options=InitOptions(),
                     gate=Gate("preview", out=out))
     assert code == 2
-    assert "dry run: nothing changed; init would pass" in out.getvalue()
+    # Line 1 the dry run and why (after the title: not the service's file), the verdict under it.
+    assert f"{NO_TERMINAL}\ninit would pass" in out.getvalue()
     assert "    dfr init --confirm-migration-complete --yes" in out.getvalue().splitlines()
     assert _state(setup)["version"] == 0
 

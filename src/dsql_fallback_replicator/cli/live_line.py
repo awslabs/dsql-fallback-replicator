@@ -31,6 +31,9 @@ from .output import WIDTH, cells, dumb_terminal, format_duration, marked
 
 MARK = "◌"
 CLEAR = "\r\033[K"
+# After the elapsed time while a Ctrl-C leaves nothing half done (conventions §5): the checks
+# before a question, a wait, a compare. Never cut: the what is cut first.
+SAFE = " · safe to Ctrl-C"
 
 
 def terminal(stream: object) -> bool:
@@ -51,7 +54,7 @@ class LiveLine:
 
     def __init__(self, stream: TextIO, what: str = "", *, enabled: Optional[bool] = None,
                  ticks: Callable[[], float] = time.monotonic, every: float = 1.0, color: bool = False,
-                 form: Optional[Callable[[], Union[str, Sequence[str]]]] = None) -> None:
+                 form: Optional[Callable[[], Union[str, Sequence[str]]]] = None, safe: bool = False) -> None:
         # The terminal itself, not activity_log_verbose's copy of it: a Tee says isatty() of its
         # terminal, and each repaint it kept became a line of the activity log, one a second.
         # The live line is the terminal's only (STYLE rule 7; the review of the K6 patch).
@@ -64,6 +67,8 @@ class LiveLine:
         # wait that counts down (``waiting for the writes check (about 14:35 UTC) · 3m 50s left ·
         # Ctrl-C stops``; STYLE rule 33), or its lengths, longest first (``text``).
         self.form = form
+        # `` · safe to Ctrl-C`` after the elapsed time (``SAFE``; ``say(…, safe=…)`` changes it).
+        self.safe = safe
         self.enabled = terminal(stream) if enabled is None else enabled
         self.ticks = ticks
         self.every = every
@@ -82,21 +87,26 @@ class LiveLine:
         """The line as it is painted: ``  ◌ <what>, <elapsed>``, ``what`` cut to fit 76 terminal
         cells (``output.cells``: ``·``, ``→``, ``…`` take 2 on an ambiguous-wide terminal, a Hangul
         name 2 a letter). ``form`` may give its text in several lengths, longest first: the first
-        that fits is painted, else the last one cut."""
+        that fits is painted, else the last one cut. ``safe``: `` · safe to Ctrl-C`` at the end,
+        never cut (the what, or the form, is cut first)."""
         head = f"  {MARK} "
-        room = WIDTH - cells(head)
+        suffix = SAFE if self.safe else ""
+        room = WIDTH - cells(head) - cells(suffix)
         if self.form is not None:
             said = self.form()
             forms = (said,) if isinstance(said, str) else tuple(said)
             for form in forms:
                 if cells(form) <= room:
-                    return head + form
-            return head + fitted(forms[-1], room)
+                    return head + form + suffix
+            return head + fitted(forms[-1], room) + suffix
         tail = f", {format_duration(self.elapsed)}"
-        return head + fitted(self.what, room - cells(tail)) + tail
+        return head + fitted(self.what, room - cells(tail)) + tail + suffix
 
-    def say(self, what: str) -> None:
+    def say(self, what: str, *, safe: Optional[bool] = None) -> None:
+        """Change what it says (``safe``: whether a Ctrl-C is safe now; None keeps it)."""
         self.what = what
+        if safe is not None:
+            self.safe = safe
         self._paint()
 
     def _paint(self) -> None:
@@ -159,4 +169,4 @@ def took(seconds: float, *, at_least: float = 10.0) -> str:
     return f" ({format_duration(seconds)})" if seconds >= at_least else ""
 
 
-__all__ = ["CLEAR", "LiveLine", "MARK", "fitted", "terminal", "took"]
+__all__ = ["CLEAR", "LiveLine", "MARK", "SAFE", "fitted", "terminal", "took"]

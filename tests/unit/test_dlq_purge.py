@@ -117,9 +117,10 @@ def test_without_catalogs_the_purge_counts_for_every_table(monkeypatch: pytest.M
     record = json.loads(db.committed[1]["dlq_purges"])
     assert list(record) == [EVERY] and record[EVERY]["count"] == 2
     assert (record[EVERY]["by"], record[EVERY]["first_ts_ns"], record[EVERY]["last_ts_ns"]) == ("alice", 11, 12)
-    assert " ".join(text.split()) == ("deleted 3 dead letters: 2 pending (changes the target never got; a rollback "
-                                      "misses them) · 1 replayed; every table reads as not verified until it is "
-                                      "verified again or reloaded")
+    # Line 1 what went (the 2026-12-18 skeleton; what a pending letter is, the preview said); what
+    # a rollback now reads, a row to see.
+    assert text == ("done: 3 dead letters deleted (2 pending, 1 replayed)\n"
+                    "  ! every table reads as not verified until it is verified again or reloaded\n")
 
 
 def test_with_catalogs_the_purge_names_the_dsql_tables(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -133,10 +134,10 @@ def test_with_catalogs_the_purge_names_the_dsql_tables(monkeypatch: pytest.Monke
     assert code == ExitCode.OK and db.deleted == [8, 9]
     assert db.committed is not None and sorted(json.loads(db.committed[1]["dlq_purges"])) == ["app.items",
                                                                                                 "app.orders"]
-    assert " ".join(text.split()).endswith(
-        "Type purge to delete them: deleted 2 dead letters: 2 pending (changes the target never got; a rollback "
-        "misses them) · 0 replayed; app.items, app.orders read as not verified until they are verified again or "
-        "reloaded")
+    assert text.endswith(
+        "Type purge to delete them (Enter cancels): done: 2 dead letters deleted (2 pending, 0 replayed)\n"
+        "  ! app.items, app.orders read as not verified until they are verified again\n"
+        "    or reloaded\n")
     one = PurgeDb([(8, "pending", "shop.orders", 11)])
     _, text = purge(monkeypatch, one, terminal(""), yes=True, ids=[8])
     assert "app.orders reads as not verified until it is verified again or reloaded" in " ".join(text.split())
@@ -155,7 +156,7 @@ def test_a_replayed_purge_records_nothing(monkeypatch: pytest.MonkeyPatch) -> No
     db = PurgeDb([(3, "replayed"), (4, "replayed")], fail_record=True)       # a record's write would fail
     code, text = purge(monkeypatch, db, terminal(""), yes=True, replayed=True)
     assert code == ExitCode.OK and db.committed is not None and db.committed[1] == {}
-    assert text == "deleted 2 dead letters: 2 replayed, none pending\n"
+    assert text == "done: 2 dead letters deleted (2 replayed, none pending)\n"
 
 
 def test_a_pending_letter_replayed_before_the_delete_is_not_recorded(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -173,7 +174,7 @@ def test_a_pending_letter_replayed_before_the_delete_is_not_recorded(monkeypatch
     stdin.readline = replayed_meanwhile  # type: ignore[method-assign]
     code, text = purge(monkeypatch, db, (stdin, out), purge_all=True)
     assert code == ExitCode.OK and db.committed is not None and db.committed[1] == {}
-    assert text.endswith("deleted 1 dead letter: 1 replayed, none pending\n")
+    assert text.endswith("done: 1 dead letter deleted (1 replayed, none pending)\n")
 
 
 def test_a_purge_with_names_that_cannot_be_read_counts_for_every_table(monkeypatch: pytest.MonkeyPatch) -> None:

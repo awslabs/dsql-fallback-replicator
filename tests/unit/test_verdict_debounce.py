@@ -104,7 +104,7 @@ def test_a_notice_lists_codes_and_commands_on_lines_of_their_own() -> None:
     assert subject == "replication BROKEN" and body.splitlines() == [
         "Verdict changed from READY to BROKEN.",
         "- 50 dead-letter records are pending [dlq_threshold]",
-        "  next: see the dead letters:",
+        "  next: [host] see the dead letters:",            # tagged (the 2026-12-18 skeleton)
         "    dfr admin dlq"]
     assert BROKEN.verdict is Verdict.BROKEN
 

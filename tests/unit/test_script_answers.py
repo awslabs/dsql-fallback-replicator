@@ -101,10 +101,13 @@ def test_a_resource_id_that_is_not_one_is_refused_before_the_target_policy(
     assert pwned(directory) == []
     said = flat(ran.err)
     assert "the resource id of app-fallback, " in said
-    # What is done by then is in the ✓ steps above: the verdict says where it stopped (STYLE rule 9).
-    assert said.endswith(f"is not a {name}: nothing was sent to the host next: fix the error above, then run it"
-                         " again (it continues from there): cd ~/dfr-setup && ./dfr-run clone clone not ready:"
-                         " stopped at the host's target policy")
+    # The stop says where it stopped and why (STYLE rule 9), what is in place and what is left
+    # (G05: the target is available, the host's steps are not done), then next: (the 2026-12-18 end).
+    done = "restored instance available" if name == "DbiResourceId" else "clone and instance available"
+    assert said.endswith(f"is not a {name}: nothing was sent to the host stopped at the host's target policy:"
+                         f" the resource id of app-fallback is not a {name}: nothing was sent to the host"
+                         f" done {done} to do the host's target policy, reach and configuration"
+                         " next: [admin shell] fix the error above, then run it again: cd ~/dfr-setup && ./dfr-run clone")
     pastes(ran)
 
 
@@ -144,9 +147,10 @@ def test_a_kms_key_that_is_no_kms_key_arn_is_refused_before_the_base_policy(tmp_
     assert pwned(directory) == []
     said = flat(ran.err)
     assert "the Kinesis stream's KMS key, " in said
-    assert said.endswith("is not a KMS key ARN next: fix the error above, then run it again (it continues from"
-                         " there): cd ~/dfr-setup && ./dfr-run prepare preparation not done: stopped at the host's"
-                         " base policy")
+    # G04-prepare-failed: the stop and why, what is done and left, then next:.
+    assert said.endswith("is not a KMS key ARN stopped at the host policy: the Kinesis stream's KMS key is not a"
+                         " KMS key ARN done Kinesis stream, CDC role, CDC stream to do host policy, parameter group"
+                         " next: [admin shell] fix the error above, then run it again: cd ~/dfr-setup && ./dfr-run prepare")
     # What is done by then is marked ✓: the streams and the CDC role.
     assert any(c.startswith("dsql create-stream") for c in ran.calls) and "✓" in ran.out
     pastes(ran)
@@ -371,7 +375,11 @@ def test_dfr_setup_in_a_terminal_shows_the_admin_shell_s_block_not_the_script(
     assert main([SERVICE_CONFIG, "setup", *form]) == ExitCode.CONFIG_ERROR and piped.getvalue() == ""
     assert "too long to come unpacked" in capsys.readouterr().err
     refused = activity.setup_lines()
-    assert [(line.form, line.exit_code, line.notes) for line in refused] == [("clone" if form else "prepare", 2, ())]
+    assert [(line.form, line.exit_code) for line in refused] == [("clone" if form else "prepare", 2)]
+    # The activity log keeps what was said (the record's said: note), not a tools note.
+    [said] = refused[0].notes
+    assert said.startswith(f"said: error: the {'clone' if form else 'preparation'} script is ") and said.endswith(
+        f"bytes, too long to come unpacked through Session Manager ({setup_cmd.SSM_SAFE:,} at most)"), said
     assert main([SERVICE_CONFIG, "setup", *form, "--packed"]) == ExitCode.OK
     text = gzip.decompress(base64.b64decode(piped.getvalue())).decode()
     assert text.rstrip("\n").endswith("# dfr-end")

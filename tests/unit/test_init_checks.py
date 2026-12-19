@@ -860,7 +860,11 @@ def test_init_fails_a_schema_in_include_schemas_that_dsql_does_not_have(monkeypa
     [item] = checks.items                                       # no ✓ mapping under the ✗
     wrong = [n for n in named if n not in ("ecommerce", "billing")]
     assert item.state == "fail" and item.label == "mapping"
-    assert item.detail == f"mapping.include_schemas names 1 schema the replicator does not see in DSQL: {wrong[0]}"
+    # The first line is the screen's one-line row (conventions §2); why, a further line (the record's).
+    assert item.detail == (f"1 schema of mapping.include_schemas is not in DSQL: {wrong[0]}\n"
+                           "the replicator does not see it in DSQL: a misspelt name, or no table the DSQL role "
+                           "can read")
+    assert len(f"  ✗ mapping: {item.detail.splitlines()[0]}") <= 76
     # A schema the DSQL role cannot read is not seen either, and the canary's own is not named (the
     # review of re-test batch 1, S4 and UX-5).
     assert item.action == "fix mapping.include_schemas, or let the DSQL role read its tables (it sees: billing, ecommerce)"
@@ -1169,9 +1173,9 @@ def test_print_setup_leaves_the_clone_to_the_cut_over_day(engine: str, platform:
     lines = script.splitlines()
     assert any(line.startswith("# Printed by dfr setup on ") and "Safe to run again." in line for line in lines)
     assert "exit 0" not in lines and not any(line.startswith("aws rds restore-db-") for line in lines)
-    # The verdict is the last thing it prints, and the script is one function its last line calls.
-    # A blank line before it, apart from the steps and next: (R-B).
-    assert lines[-3:] == ["echo $'\\npreparation done'", "}", 'main "$@"  # dfr-end']
+    # next: and its command are the last thing it prints (G04-prepare-done: the done line, then
+    # next:), and the script is one function its last line calls.
+    assert lines[-3].startswith('show blk "$(cmd cd \\~/dfr-setup ') and lines[-2:] == ["}", 'main "$@"  # dfr-end']
     # The MySQL parameter group the target uses is preparation (getting-started 5.3).
     groups = [line for line in lines if "-parameter-group " in line and line.lstrip().startswith("aws rds ")]
     assert bool(groups) == (engine == "aurora-mysql")
@@ -1291,15 +1295,15 @@ def test_print_setup_run_as_printed(engine: str, platform: str, host: str, tmp_p
     # step 4 failed, and a second run stopped at step 1 with "already exists").
     (tmp_path / "unfilled").mkdir()
     code, err, calls = _run_setup(script, tmp_path / "unfilled")
-    assert code == 1 and "next: fill in REPLICATOR_ROLE on the run line" in err and calls == []
-    assert "preparation not done: stopped before anything was created" in " ".join(err.split())
+    assert code == 1 and "next: [admin shell] fill in REPLICATOR_ROLE, then run it again:" in err and calls == []
+    assert "refused: REPLICATOR_ROLE is not filled in" in err.splitlines()
     # RDS for MySQL: the parameter group family was mysql8.0 whatever the original instance ran,
     # refused only by the cut-over-day restore. Now it is a value to fill in, guarded the same way.
     assert ("PARAMETER_GROUP_FAMILY" in script) == rds_mysql
     if rds_mysql:
         (tmp_path / "no-family").mkdir()
         code, err, calls = _run_setup(script, tmp_path / "no-family", "dfr-host")
-        assert code == 1 and "next: fill in PARAMETER_GROUP_FAMILY on the run line" in err and calls == []
+        assert code == 1 and "next: [admin shell] fill in PARAMETER_GROUP_FAMILY, then run it again:" in err and calls == []
     # Filled in: the preparation runs to the end and stops before the clone.
     (tmp_path / "filled").mkdir()
     code, err, calls = _run_setup(script, tmp_path / "filled", "dfr-host", "mysql8.4")

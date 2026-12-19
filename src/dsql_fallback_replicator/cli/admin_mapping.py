@@ -8,7 +8,7 @@
   tables included. By default the summary and the tables that need a look, each with its
   commands; ``--verbose`` every table, ``--tables T1,T2`` those (D34). It only reads.
 - ``refresh``: read the DSQL catalog now, show what changed, ask (``Type yes to cache them and
-  ask run to adopt the mapping``, §7.5), then store both catalogs. The set of tables known at
+  have run adopt the mapping``, §7.5), then store both catalogs. The set of tables known at
   the first init is kept (17-11-4). It also asks run to refresh its mapping
   (``meta/run_mapping.py``): run's status job does, within a minute (D42). ``--yes`` (and an
   in-process caller, ``GO``) asks nothing; without a terminal and without ``--yes`` it shows
@@ -38,7 +38,7 @@ from ..exit_codes import ExitCode
 from ..mapping.derive import derive_mappings, merged_notes
 from ..mapping.model import Classification, MappingSet, TableMapping
 from ..meta import lease, run_mapping, schema
-from ..runnable import Command, config_add, config_set, dfr, init_command, shown, tables_command
+from ..runnable import Command, config_add, config_set, dfr, init_command, tables_command
 from ..services import Services
 from ..source.dsql_catalog import collect_dsql_catalog
 from ..supervisor.catalog_refresh import (EXCLUDED_AT_INIT, KNOWN_TABLES, counts, diff_catalogs, exclude_at_init,
@@ -47,14 +47,17 @@ from ..supervisor.catalog_refresh import (EXCLUDED_AT_INIT, KNOWN_TABLES, counts
 from ..target.catalog import CatalogSnapshot, collect_target_catalog, load_catalog, save_catalog
 from ..target.db import TargetDb
 from . import prompt, surface
-from .output import GLUE, Check, count, listed, prose_lines, quiet, when
-from .prompt import GO, Gate
-from .report import Fact, Report, render_json, render_text
+from .output import GLUE, Check, count, listed, next_block, prose_lines, state_line, when
+from .prompt import GO, Gate, confirm_question
+from .report import Fact, Report, print_report, render_json, render_text
 
 
-# A frozen target's closing sentence: nothing to start, and where the way back is (V2-10 a).
-_FROZEN_CLOSING = ("nothing to start while replication is frozen by rollback (runbook, Returning to DSQL after "
-                   "a rollback)")
+# The next: of the default status --tables screen when it lists only some tables (or none).
+EVERY_TABLE_LABEL = "see every table"
+
+# A frozen target's closing sentence: nothing to start (V2-10 a). No guide citation on a screen
+# (the 2026-12-18 redesign, conventions §9 Rule 50); the document's next.note keeps it.
+_FROZEN_CLOSING = "nothing to start while replication is frozen by rollback"
 
 
 def _derive(cfg: ReplicatorConfig, dsql: CatalogSnapshot, target: CatalogSnapshot,
@@ -177,8 +180,10 @@ def run_show(cfg: ReplicatorConfig, services: Services, *, table: Optional[str] 
             report = Report(command="status --tables", config="", checks=looks, verdict="", verbose_option=False)
             lines += render_text(report, title=False, more=False, width=WIDTH, color=color).splitlines()[1:]
         if len({c.label for c in looks}) < len(mappings.tables):
-            lines.append(quiet(f"More: {shown(tables_command(every=True).text)} ({count(len(mappings.tables), 'table')})",
-                               color=color))       # the whole More: line dim (V2-11)
+            # The list is cut: the way to every table is the screen's one next:, not a dim More:
+            # line (the 2026-12-18 redesign, foundation rule 3). Every table is its --verbose.
+            lines += ["", *next_block(EVERY_TABLE_LABEL, tables_command(every=True), where="host", color=color,
+                                      width=WIDTH)]
     out.write("\n".join(lines) + "\n")
     return ExitCode.OK
 
@@ -337,8 +342,10 @@ def _field(label: str, text: str) -> list[str]:
 
 def _refresh_ask(frozen: bool) -> prompt.Ask:
     """The question of a refresh (§7.5). On a frozen target run is not asked (D42, D95)."""
-    offer = "cache them" if frozen else "cache them and ask run to adopt the mapping"
-    return prompt.Ask("yes", f"Type yes to {offer}", (dfr("admin", "mapping", "refresh", "--yes"),))
+    # The question one line of at most 70 cells with its colon (conventions §4).
+    offer = "cache them" if frozen else "cache them and have run adopt the mapping"
+    return prompt.Ask("yes", confirm_question("yes", offer), (dfr("admin", "mapping", "refresh", "--yes"),),
+                      again=(dfr("admin", "mapping", "refresh"),))
 
 
 def _moved(before: Optional[MappingSet], after: MappingSet) -> list[dict[str, Any]]:
@@ -428,8 +435,7 @@ def run_refresh(cfg: ReplicatorConfig, services: Services, *, out: TextIO, as_js
                          "refresh_requested_at": requested.isoformat() if requested else None})
         out.write(json.dumps(document, indent=2) + "\n")
         return ExitCode.OK
-    out.write(render_text(report, verbose=verbose, title=verbose and bool(report.config), width=WIDTH,
-                          color=gate.color) + "\n")
+    print_report(report, out, verbose=verbose, color=gate.color, title=verbose and bool(report.config), width=WIDTH)
     return ExitCode.OK
 
 
@@ -464,17 +470,26 @@ def refresh_report(changes: list[str], moved: list[dict[str, Any]], after: Mappi
         key, was, now = change["table"], change["before"] or "new", change["after"]
         mapping = after.tables[key]
         exclude_table = config_add("mapping.exclude_tables", key)
+        # The default screen (the 2026-12-18 skeleton): each table one row (``short``), and next:
+        # the first step of the first one (``step``); the full rendering keeps each remedy.
         if mapping.replicable and (change["before"] is None or not Classification(change["before"]).replicable):
             commands = (dfr("admin", "resync", "--tables", key), dfr("verify", "--tables", key))
             checks.append(Check("warn", key, f"{was} → {now}: its rows written before now are not on the target",
-                                None if frozen else "copy them, then check them", () if frozen else commands))
+                                None if frozen else "copy them, then check them", () if frozen else commands,
+                                short=f"{key}: its rows written before now are not on the target",
+                                step=None if frozen else ("copy them", commands[:1])))
         elif mapping.classification is Classification.INFEASIBLE:
             checks.append(Check("fail", key, f"{was} → {now}: " + "; ".join(mapping.reasons),
                                 None if frozen else _owner_does(
                                     existing, "to replicate it, fix the target table, then refresh again",
                                     "to replicate it, {id}'s owner fixes the table on {id}; then refresh again"),
                                 () if frozen else _fix(existing),
-                                alternatives=() if frozen else _left_out(exclude_table)))
+                                alternatives=() if frozen else _left_out(exclude_table),
+                                short=f"{key} cannot be replicated",
+                                step=None if frozen else (
+                                    _owner_does(existing, "to replicate it, fix the target table",
+                                                "once {id}'s owner fixes the table, refresh the mapping"),
+                                    _fix(existing)[:1])))
         elif mapping.classification is Classification.UNMAPPED_NEW:
             checks.append(Check("warn", key, f"{was} → {now}: a new DSQL table the target does not have; a rollback "
                                 "loses its rows",
@@ -482,7 +497,12 @@ def refresh_report(changes: list[str], moved: list[dict[str, Any]], after: Mappi
                                     existing, "to keep its rows, create it on the target, then map and copy it",
                                     "to keep its rows, {id}'s owner creates it on {id}; then map and copy it"),
                                 () if frozen else _keep(key, existing),
-                                alternatives=() if frozen else _left_out(exclude_table)))
+                                alternatives=() if frozen else _left_out(exclude_table),
+                                short=f"{key} is new in DSQL, not on the target: a rollback loses its rows",
+                                step=None if frozen else (
+                                    _owner_does(existing, "to keep its rows, create it on the target",
+                                                "once {id}'s owner creates it, map it"),
+                                    _keep(key, existing)[:1])))
         else:
             checks.append(Check("info", key, f"{was} → {now}", verbose=True))
     listed_new = {c.label for c in checks}
@@ -494,7 +514,11 @@ def refresh_report(changes: list[str], moved: list[dict[str, Any]], after: Mappi
                             f"{listed(new, 10)}: {'new DSQL tables' if many else 'a new DSQL table'} the target does "
                             f"not have; a rollback loses {'their' if many else 'its'} rows",
                             None if frozen else "these are the tables that need a look, each with what to run",
-                            () if frozen else (tables_command(),), code="new_tables"))
+                            () if frozen else (tables_command(),), code="new_tables",
+                            short=(f"{len(new)} new DSQL tables are not on the target: a rollback loses their rows"
+                                   if many else f"{new[0]} is new in DSQL, not on the target: a rollback loses its "
+                                                "rows"),
+                            step=None if frozen else ("see the tables that need a look", (tables_command(),))))
     if changes:
         shown = changes[:LISTED_CHANGES]
         rest = len(changes) - len(shown)
@@ -507,11 +531,12 @@ def refresh_report(changes: list[str], moved: list[dict[str, Any]], after: Mappi
     # A table changed: its classification did (a column added on both sides changes only the catalogs).
     lead = "mapping refresh would cache the catalogs: " if preview else "mapping refresh: "
     if moved:
-        verdict = lead + count(len(moved), "table changed", "tables changed")
+        said = count(len(moved), "table changed", "tables changed")
     elif changes:
-        verdict = f"{lead}{count(len(changes), 'catalog change')}; the same tables are replicated"
+        said = f"{count(len(changes), 'catalog change')}; the same tables are replicated"
     else:
-        verdict = lead + ("nothing changed since they were cached" if preview else "nothing changed")
+        said = "nothing changed since they were cached" if preview else "nothing changed"
+    verdict = lead + said
     next_note: Optional[str] = None
     closing: Optional[str] = None
     if frozen:
@@ -520,14 +545,19 @@ def refresh_report(changes: list[str], moved: list[dict[str, Any]], after: Mappi
         next_note = ("nothing to start: replication is frozen by rollback (runbook, Returning to DSQL after a "
                      "rollback)")
         closing = _FROZEN_CLOSING
-    elif moved or changes:
+    when_run = ""
+    if not frozen and (moved or changes):
         if preview:
-            verdict += "; run would take the new mapping within a minute" if running else \
+            when_run = "; run would take the new mapping within a minute" if running else \
                 "; run reads it when it starts"
         else:
-            verdict += "; run takes the new mapping within a minute" if running else "; run reads it when it starts"
+            when_run = "; run takes the new mapping within a minute" if running else "; run reads it when it starts"
+    verdict += when_run
+    # After the refresh, line 1 is a lead with no command name (the 2026-12-18 redesign; the verdict
+    # stays the JSON's); a preview keeps its verdict, which says what it would do.
+    state = None if preview else state_line("done", [said + when_run, said], record=False)
     return Report(command="admin mapping refresh", config=config, checks=checks, facts=facts, verdict=verdict,
-                  next_note=next_note, data={"classification_changes": moved}, closing=closing)
+                  next_note=next_note, data={"classification_changes": moved}, closing=closing, state=state)
 
 
 # --------------------------------------------------------------------------- export (17-12)

@@ -12,7 +12,8 @@ states of the host, both target engines, with the production code down to the dr
 - every AWS operation that reached the endpoint is a read (``readonly.AWS_READS``);
 - the only processes started in the mode are ``systemctl show|is-enabled|is-active``, the MySQL
   driver's ``lsb_release -a`` and, for a shell, its client and the mysql client's ``--version`` probe;
-- the activity log grew by the command's one line (``logs --activity``: none, S36).
+- the activity log grew by the command's one record line (``logs --activity``: none, S36), and
+  after it only the screen it kept (``    | `` lines; a view's, none: ``activity.keeps_output``).
 
 The shells are checked by how the client is started, never by what it does (U2): its argv and
 environment. The thread case: a read-only handler's threads and executor workers are refused too.
@@ -29,7 +30,7 @@ from typing import Any
 
 import pytest
 
-from dsql_fallback_replicator import readonly
+from dsql_fallback_replicator import activity, readonly
 from dsql_fallback_replicator.cli import commands, main as cli_main, prompt, shell_cmd, surface
 
 from .readonly_fakes import (
@@ -188,7 +189,17 @@ def assert_wrote_nothing(world: World, case: Case, ran: Any, before: dict[str, b
     if case.argv[:2] == ("logs", "--activity") or case.argv[:1] == ("activity",):
         assert lines == [], "reading the activity log grew it (S36)"
     elif world.state != "unconfigured":
-        assert len(lines) == 1, f"the activity log: {lines}\n{context}"
+        # One record line. Since the 2026-12-18 redesign every command but the views keeps its
+        # full rendering after it, each line "    | " (activity.keeps_output); a view only its line.
+        records = [line for line in lines if not line.startswith(activity.OUTPUT_PREFIX)]
+        assert len(records) == 1, f"the activity log: {lines}\n{context}"
+        if case.argv[:1] in _VIEWS:
+            assert lines == records, f"a view kept its screen: {lines}\n{context}"
+
+
+# The views' words (activity.VIEWS, with the old name tables: status --tables): their record is the
+# one line.
+_VIEWS = (*activity.VIEWS, ("tables",))
 
 
 @pytest.mark.parametrize(("case", "state", "engine"), RUNS)
@@ -272,7 +283,7 @@ def test_the_postgresql_target_shell_is_psql_with_a_read_only_session(how: str, 
     client, env = _one_client(world, ran)
     assert client[:2] == ["psql", "-X"]
     assert PG_READ_ONLY in env.get("PGOPTIONS", ""), env.get("PGOPTIONS")
-    assert "not a security boundary" in ran.err
+    assert ran.err == ""                        # read-only: no line of dfr's before the client (G12-03, G12-10)
     assert_wrote_nothing(world, Case(argv), ran)
 
 
@@ -287,7 +298,7 @@ def test_the_mysql_target_shell_has_one_read_only_init_command(how: str, tmp_pat
     assert client[0] in ("mysql", "mariadb")
     assert client.count(INIT_COMMAND) == 1
     assert [word for word in client if word.startswith("--init-command")] == [INIT_COMMAND]
-    assert "not a security boundary" in ran.err
+    assert ran.err == ""                        # read-only: no line of dfr's before the client (G12-03, G12-10)
     assert_wrote_nothing(world, Case(argv), ran)
 
 
@@ -302,7 +313,7 @@ def test_dsql_shell_with_sql_runs_it_inside_begin_read_only(given: tuple[str, ..
     assert client[:2] == ["psql", "-X"]
     assert _contains(client, [*shell_cmd.DSQL_BEGIN, *given, *shell_cmd.DSQL_END])
     assert client[-1] == "ROLLBACK"
-    assert "not a security boundary" in ran.err.replace("\n", " ")
+    assert ran.err == ""                        # guarded: no line of dfr's before the client (G12-01)
     assert_wrote_nothing(world, Case(("shell", "dsql")), ran)
 
 
@@ -313,7 +324,7 @@ def test_dsql_shell_with_standard_input_wraps_it_in_begin_read_only(tmp_path: Pa
     client, _ = _one_client(world, ran)
     assert client[:2] == ["psql", "-X"]
     assert _contains(client, [*shell_cmd.DSQL_BEGIN, "-f", "-", *shell_cmd.DSQL_END])
-    assert "not a security boundary" in ran.err.replace("\n", " ")
+    assert ran.err == ""
     assert_wrote_nothing(world, Case(("shell", "dsql")), ran)
 
 
@@ -323,11 +334,9 @@ def test_dsql_shell_in_a_terminal_is_not_guarded_and_says_so_first(tmp_path: Pat
     ran = run_main(world, ("shell", "dsql"), terminal=True)
     client, _ = _one_client(world, ran)
     assert "BEGIN READ ONLY" not in client and "ROLLBACK" not in client
-    assert "nothing here stops a write" in ran.err.replace("\n", " ")
-    # S5: said first, then the guarded way to read; no --write line, which opens this same session.
-    assert ran.err.index("nothing here stops") < ran.err.index("dfr shell dsql -c 'SELECT 1'")
-    assert "dfr shell dsql --write" not in ran.err
-    assert "not a security boundary" in ran.err.replace("\n", " ")
+    # S5, G12-11: said first, in one line that names the guarded inputs; no command, no --write.
+    assert ran.err == "read-write on DSQL: a terminal session is not read-only (-c and -f are)\n"
+    assert "dfr shell" not in ran.err and "--write" not in ran.err
     assert_wrote_nothing(world, Case(("shell", "dsql")), ran)
 
 
@@ -337,6 +346,7 @@ def test_write_yes_opens_the_client_without_the_read_only_settings(which: str, e
     world = _world("prepared", engine, tmp_path, monkeypatch)
     ran = run_main(world, ("shell", which, "--write", "--yes", "-c", SELECT))
     assert ran.code == 0, ran.err
+    assert ran.err.startswith("read-write on ") and ran.err.count("\n") == 1, ran.err     # one line (G12-02)
     argv, env = _one_client(world, ran)
     if which == "dsql" or engine == PG:
         assert argv[:2] == ["psql", "-X"]              # no psqlrc in either mode (§3.6)

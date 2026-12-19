@@ -103,12 +103,14 @@ class Assessment:
         return tuple(r.code for r in self.reasons)
 
 
-# What to do about each reason: ``status`` prints the note after the reason, then the commands of
-# ``COMMANDS`` on lines of their own, and run's notifications do the same. Here rather than in
-# cli/status_cmd.py, which imports run's jobs. The notes are prose: a command an operator copies
-# is a line of its own, never inside a sentence. Each says what to do in 1 line, at most 2 at
-# status's text column 20 (V2-10 c of the 2026-12-09 visual style v2): the explanation is the
-# cited guide's (tests/unit/test_health_notes.py measures them).
+# What to do about each reason: status --json's ``action`` (and ``note``) of each reason, with the
+# commands of ``COMMANDS``, and run's SNS notices, which print the note, then each command on a
+# line of its own. The status screen says its own one-line label instead (status_cmd.STEPS, the
+# 2026-12-18 redesign) over the first of these commands. Here rather than in cli/status_cmd.py,
+# which imports run's jobs. The notes are prose: a command an operator copies is a line of its
+# own, never inside a sentence. Each says what to do in 1 line, at most 2 at text column 20 (V2-10
+# c of the 2026-12-09 visual style v2): the explanation is the cited guide's
+# (tests/unit/test_health_notes.py measures them).
 ACTIONS: dict[str, str] = {
     # On a frozen target every command that replicates is refused; lifting the freeze is part of a
     # new migration, not a fix: the commands are the first half of that recipe.
@@ -121,9 +123,8 @@ ACTIONS: dict[str, str] = {
     # error. commands_for puts in the time of the last fatal exit, from which the journal has the error.
     "sentinel": "fix the error its log shows, then start run (the start clears the restart stop)",
     # The admin shell makes the new stream (the script passes over the failed one; dfr-run shows it,
-    # then asks); then the host's commands, written as everywhere else they are printed, under
-    # then: (status_cmd._item_lines). The tag says where: not "in the admin shell" again (the
-    # 2026-12-07 output review, finding S3).
+    # then asks); then the host's commands, written as everywhere else they are printed. The tag
+    # says where: not "in the admin shell" again (the 2026-12-07 output review, finding S3).
     "stream_failed": "create a new CDC stream, then take it on this host (runbook, CDC stream FAILED)",
     "incomplete_tx": "see which transactions miss records",
     "dlq_threshold": "see the dead letters",
@@ -155,7 +156,7 @@ ACTIONS: dict[str, str] = {
     "unmapped_new": "create it on the target, then have run take the new mapping and load the table",
     # The error code is in the reason; DSQL retries the record and resumes by itself once fixed.
     "stream_impaired": "fix what the error code names; DSQL resumes by itself (runbook, CDC stream IMPAIRED)",
-    # Its command compares the tables again (verify asks first): "see the differences" named
+    # Its command compares the tables again (verify asks nothing): "see the differences" named
     # differences nothing on the screen had shown (re-test P-13).
     "verify_mismatch": "compare again",
     # With continuous verification off this is the only way to verify.

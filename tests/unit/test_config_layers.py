@@ -486,7 +486,12 @@ def test_an_override_error_still_names_the_override(tmp_path: Path) -> None:
         load_layers(path, environ={"DFR__CONCURRENCY__WORKERS": "many"})
     assert caught.value.what == ("the configuration (config.yaml + config.d/90-local.yaml plus overrides) is invalid: "
                                  "1 problem")
-    assert (caught.value.why or "").endswith("(set by environment variable DFR__CONCURRENCY__WORKERS)")
+    why = (caught.value.why or "").splitlines()
+    assert why[0].endswith("(set by environment variable DFR__CONCURRENCY__WORKERS)")
+    # The advice that reads the lines follows them (the why is --verbose's since the 2026-12-18
+    # skeleton); next: stays dfr config's, for every problem.
+    assert why[1:] == ['where a line says "set by", fix it there, not in the file']
+    assert caught.value.action == "see each problem with its line and the edit that fixes it"
     assert caught.value.problems[0].origins == (Origin("environment", name="DFR__CONCURRENCY__WORKERS"),)
 
 
@@ -520,7 +525,8 @@ def test_a_missing_main_file_says_how_to_write_it(tmp_path: Path) -> None:
     # S16: configure writes it where it was looked for: the program with the file for another one.
     texts = [c.text for c in caught.value.commands]
     assert texts == [f"/opt/dsql-fallback-replicator/bin/dsql-fallback-replicator {missing} configure"]
-    assert caught.value.action == "check the path, or write it from a few questions (it shows the file, then asks)"
+    # It writes the file after the last answer (decision 2 of 2026-12-18): no promise that it asks.
+    assert caught.value.action == "check the path, or write it from a few questions"
     assert problems(caught.value.commands) == []
     # The service's file: dfr configure (the wrapper runs it as root).
     from dsql_fallback_replicator.config.layers import write_commands
@@ -528,5 +534,5 @@ def test_a_missing_main_file_says_how_to_write_it(tmp_path: Path) -> None:
     from dsql_fallback_replicator.runnable import HOST_CONFIG
 
     assert [c.text for c in write_commands(HOST_CONFIG)] == ["dfr configure"]
-    assert write_hint(HOST_CONFIG) == ("To write it from a few questions (it shows the file, then asks): dfr "
-                                       "configure. Every setting, explained: dfr configure --example.")
+    assert write_hint(HOST_CONFIG) == ("To write it from a few questions: dfr configure. Every setting, "
+                                       "explained: dfr configure --example.")

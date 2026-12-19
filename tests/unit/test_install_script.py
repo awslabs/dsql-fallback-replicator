@@ -6,8 +6,10 @@ hands-on test found that a dnf failure on an optional SQL client stopped the who
 set -eu, that a crash-looping service (activating, auto-restart) passed the systemctl is-active
 guard, that a failure did not say where it stopped, that a re-run during the preparation
 pointed to the upgrade runbook, and that two builds of one version could not be told apart. The
-PATH holds only the stubs and the few real tools the script needs, so a psql or mysql of the
-machine running the tests does not change the outcome."""
+screens follow the 2026-12-18 redesign: line 1 the outcome, one next: and its block, details:
+after a stop; each step, the verdict and the warnings go to install.log. The PATH holds only
+the stubs and the few real tools the script needs, so a psql or mysql of the machine running
+the tests does not change the outcome."""
 
 from __future__ import annotations
 
@@ -19,17 +21,21 @@ import subprocess
 import sys
 import zipfile
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import pytest
 
 from dsql_fallback_replicator.cli.output import copy_marker
 
 ROOT = Path(__file__).resolve().parents[2]
-TOOLS = ("dirname", "install", "chmod", "mkdir", "sed", "cat", "date", "mktemp", "rm", "tr")
+TOOLS = ("dirname", "install", "chmod", "mkdir", "sed", "cat", "date", "mktemp", "rm", "tr", "tail", "sleep")
 SHELLS = [name for name in ("sh", "dash") if shutil.which(name)]
-BUILD = "dsql-fallback-replicator 0.1.0 (build 7f3e2a1c9b04, 2026-12-02)"
+# A build as this version's module names it (its text: the commit's 7 digits) and its whole id,
+# which install.sh compares; the build before it as an older build's module named it (12 digits).
+BUILD = "dsql-fallback-replicator 0.1.0 (commit 7f3e2a1)"
+BUILD_ID = "7f3e2a1c9b04/2026-12-02"
 OLDER = "dsql-fallback-replicator 0.0.9 (build 1111aaaa2222, 2026-11-01)"
+OLDER_ID = "1111aaaa2222/2026-11-01"
 WHEEL = "dsql_fallback_replicator-0.1.0-py3-none-any.whl"
 # Where a build's meta/schema.py is: in the wheel, in the source, and installed in the venv.
 SCHEMA_MEMBER = "dsql_fallback_replicator/meta/schema.py"
@@ -44,12 +50,14 @@ if not SHELLS or any(shutil.which(tool) is None for tool in TOOLS):
 # The stubs are written once for the module and read what to do from the test's files (named by
 # the environment): a new executable's first run is slow on some systems (macOS checks it).
 # The venv's python answers the version module's text from $T/installed-build (none: a build
-# from before the version module), and pip's install of the replicator puts $T/new-build there.
+# from before the version module) and its id from $T/installed-id (none: a module without
+# build_id), and pip's install of the replicator puts $T/new-build and $T/new-id there.
 STUBS = {
     # show reads the unit's state from $T/state-<unit> (the last word): a unit without one is
     # inactive, as systemctl shows a unit that does not exist (the resync's, between resyncs).
     "systemctl": 'case "$1" in show) for u; do :; done; cat "$T/state-$u" 2> /dev/null || echo inactive;; '
-                 'is-enabled) cat "$T/enabled"; grep -qx enabled "$T/enabled";; esac',
+                 'is-enabled) cat "$T/enabled"; grep -qx enabled "$T/enabled";; '
+                 'daemon-reload) [ ! -f "$T/reload-fails" ];; esac',
     "id": "exit 1",
     "useradd": "",
     # -I: install.sh reads a wheel's meta/schema.py as a zip member, with a real python.
@@ -59,12 +67,16 @@ STUBS = {
                   'ln -sf "$STUBS/python" "$VENV/bin/python"',
     # pip's install of the replicator puts the build's meta/schema.py ($T/new-schema) in the venv.
     "pip": 'echo "Collecting boto3 (pip on stdout)"\necho "WARNING: Running pip as the root user" >&2\n'
+           '[ ! -f "$T/pip-says" ] || cat "$T/pip-says" >&2\n[ ! -f "$T/pip-sleeps" ] || sleep "$(cat "$T/pip-sleeps")"\n'
            '[ ! -f "$T/pip-fails" ] || exit 1\n'
            'case "$*" in *--force-reinstall*) if [ -f "$T/new-build" ]; then cp "$T/new-build" "$T/installed-build"; '
            'else rm -f "$T/installed-build"; fi\n'
+           '  if [ -f "$T/new-id" ]; then cp "$T/new-id" "$T/installed-id"; else rm -f "$T/installed-id"; fi\n'
            f'  s="$DFR_INSTALL_ROOT/{SCHEMA_INSTALLED}"; if [ -f "$T/new-schema" ]; then mkdir -p "$(dirname "$s")" '
            '&& cp "$T/new-schema" "$s"; else rm -f "$s"; fi;; esac',
-    "python": '[ "$1 $2" = "-I -c" ] || exit 9\n[ -f "$T/installed-build" ] || exit 1\ncat "$T/installed-build"',
+    "python": '[ "$1 $2" = "-I -c" ] || exit 9\n'
+              'case "$3" in *build_id*) f="$T/installed-id";; *) f="$T/installed-build";; esac\n'
+              '[ -f "$f" ] || exit 1\ncat "$f"',
     "replicator": "echo dsql-fallback-replicator 0.1.0",
     "client": 'echo "$(basename "$0") 99"',
 }
@@ -129,7 +141,7 @@ class Host:
         self.with_git = False
         self.with_sha256sum = True
         self.service("inactive")
-        self.build(BUILD)
+        self.build(BUILD, BUILD_ID)
         self.schema(REAL_SCHEMA)
 
     @property
@@ -140,6 +152,14 @@ class Host:
     def activity(self) -> Path:
         return self.root / "var/log/dsql-fallback-replicator/activity.log"
 
+    @property
+    def install_log(self) -> Path:
+        return self.root / "var/log/dsql-fallback-replicator/install.log"
+
+    def logged(self) -> str:
+        """install.log of the last run: what the screens leave out (canonical 3 of 2026-12-18)."""
+        return self.install_log.read_text(encoding="utf-8")
+
     def service(self, state: str, enabled: str = "disabled") -> None:
         self.unit("dsql-fallback-replicator.service", state)
         (self.t / "enabled").write_text(f"{enabled}\n")
@@ -148,13 +168,16 @@ class Host:
         """What systemctl show says of the unit's ActiveState."""
         (self.t / f"state-{name}").write_text(f"{state}\n" if state else "")
 
-    def build(self, text: Optional[str]) -> None:
-        """The build the next install brings: None is one without the version module (aa4bdda)."""
-        new = self.t / "new-build"
-        if text is None:
-            new.unlink(missing_ok=True)
-        else:
-            new.write_text(text + "\n")
+    def build(self, text: Optional[str], ident: Optional[str] = None) -> None:
+        """The build the next install brings: None is one without the version module (aa4bdda).
+        ``ident``: what its build_id (and the day) reads, ``7f3e2a1c9b04/2026-12-02``; None: a
+        module without build_id, whose id install.sh reads from the text."""
+        for name, value in (("new-build", text), ("new-id", ident)):
+            new = self.t / name
+            if value is None:
+                new.unlink(missing_ok=True)
+            else:
+                new.write_text(value + "\n")
 
     def schema(self, text: Optional[str]) -> None:
         """The meta/schema.py the next install brings: in the wheel (a zip) or the source, and in
@@ -205,15 +228,131 @@ class Host:
         umask = f"umask {self.umask} && " if self.umask else ""
         return self.run_line(f'{umask}exec "$0" "$@"', self.shell, str(self.bundle / "deploy" / "install.sh"), *args)
 
-    def run_line(self, line: str, *args: str) -> subprocess.CompletedProcess[str]:
-        """A command line run by the shell on the stubbed host, as an operator pastes it."""
+    def environment(self) -> dict[str, str]:
         path = [self.clients, self.stubs / "bin", *([self.stubs / "dnf"] if self.with_dnf else []),
                 *([self.stubs / "git"] if self.with_git else []),
                 *([self.stubs / "sha"] if self.with_sha256sum else []), self.stubs / "tools"]
-        env = {"PATH": os.pathsep.join(map(str, path)), "DFR_INSTALL_ROOT": str(self.root), "HOME": str(self.root),
-               "T": str(self.t), "STUBS": str(self.stubs / "bin"), "REAL_PYTHON": sys.executable,
-               "VENV": str(self.root / "opt/dsql-fallback-replicator"), **self.env}
-        return subprocess.run([self.shell, "-c", line, *args], capture_output=True, text=True, env=env, timeout=30)
+        return {"PATH": os.pathsep.join(map(str, path)), "DFR_INSTALL_ROOT": str(self.root), "HOME": str(self.root),
+                "T": str(self.t), "STUBS": str(self.stubs / "bin"), "REAL_PYTHON": sys.executable,
+                "VENV": str(self.root / "opt/dsql-fallback-replicator"), **self.env}
+
+    def run_line(self, line: str, *args: str) -> subprocess.CompletedProcess[str]:
+        """A command line run by the shell on the stubbed host, as an operator pastes it."""
+        return subprocess.run([self.shell, "-c", line, *args], capture_output=True, text=True,
+                              env=self.environment(), timeout=30)
+
+    def on_a_terminal(self, *args: str, interrupt: str = "", once: Optional[Callable[[], bool]] = None,
+                      limit: float = 120.0) -> tuple[int, str, bool]:
+        """install.sh with its output on a pseudo-terminal: its exit code, what the terminal got
+        (its \\r\\n as \\n), and whether every writer had closed the terminal when it ended (no
+        ticker left behind). ``interrupt``: Ctrl-C (SIGINT to its process group, as a terminal
+        sends it) once the terminal shows this text, and ``once`` holds when given (the step's
+        child has started: a Ctrl-C before it would not show that it reaches the child). ``limit``:
+        the seconds it may take, generous for a loaded machine (8 pytest processes at once)."""
+        import pty
+        import select
+        import signal
+        import time
+
+        def foreground() -> None:
+            # Ctrl-C as a terminal's foreground job gets it, whatever started pytest: a job in the
+            # background of a non-interactive shell (several test runs at once, `… &`) starts with
+            # SIGINT ignored, and an ignored signal is inherited, so that install.sh could neither
+            # trap it nor pass it on to pip, and pip would run to its end.
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+        leader, follower = pty.openpty()
+        # A process group of its own, in this session: a new session's leader that exits revokes
+        # the terminal on macOS, which would hide a ticker left behind.
+        child = subprocess.Popen([self.shell, str(self.bundle / "deploy" / "install.sh"), *args], stdin=follower,
+                                 stdout=follower, stderr=follower, env={**self.environment(), "TERM": "xterm"},
+                                 process_group=0, preexec_fn=foreground)
+        os.close(follower)
+        shown = b""
+        closed = sent = False
+        deadline = time.monotonic() + limit
+        while time.monotonic() < deadline:
+            if interrupt and not sent and interrupt.encode() in shown and (once is None or once()):
+                os.killpg(child.pid, signal.SIGINT)
+                sent = True
+            if child.poll() is not None and not select.select([leader], [], [], 0.5)[0]:
+                break                                   # it ended, and nothing more comes
+            if select.select([leader], [], [], 0.1)[0]:
+                try:
+                    chunk = os.read(leader, 4096)
+                except OSError:                         # EIO: the last writer closed the terminal
+                    closed = True
+                    break
+                if not chunk:
+                    closed = True
+                    break
+                shown += chunk
+        child.wait(timeout=30)
+        os.close(leader)
+        assert not interrupt or sent, f"never interrupted: {shown!r}"
+        return child.returncode, shown.decode("utf-8", "replace").replace("\r\n", "\n"), closed
+
+    def typed_ctrl_c(self, *args: str, when: Callable[[], bool], limit: float = 120.0) -> tuple[int, str]:
+        """install.sh on a pseudo-terminal that is its controlling terminal (pty.fork: a session of
+        its own), with a Ctrl-C typed on it (``\\x03``) once ``when`` holds: the terminal's line
+        discipline sends SIGINT to its foreground job and echoes ``^C`` where the cursor is, as an
+        operator's terminal does (G01-F1: line 1 was glued to that echo). Its exit code and what
+        the terminal got as it got it (``\\r\\n``: the terminal's newline)."""
+        import pty
+        import select
+        import signal
+        import time
+
+        argv = [self.shell, str(self.bundle / "deploy" / "install.sh"), *args]
+        env = {**self.environment(), "TERM": "xterm"}
+        pid, leader = pty.fork()
+        if pid == 0:                                    # the child: install.sh, Ctrl-C as a terminal's job gets it
+            try:
+                signal.signal(signal.SIGINT, signal.SIG_DFL)
+                os.execve(self.shell, argv, env)
+            finally:
+                os._exit(127)
+        shown = b""
+        typed = False
+        deadline = time.monotonic() + limit
+        try:
+            while time.monotonic() < deadline:
+                if not typed and when():
+                    os.write(leader, b"\x03")
+                    typed = True
+                if select.select([leader], [], [], 0.1)[0]:
+                    try:
+                        chunk = os.read(leader, 4096)
+                    except OSError:                     # EIO: the last writer closed the terminal
+                        break
+                    if not chunk:
+                        break
+                    shown += chunk
+        finally:
+            if time.monotonic() >= deadline:
+                os.kill(pid, signal.SIGKILL)
+            code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+            os.close(leader)
+        assert typed, f"never typed Ctrl-C: {shown!r}"
+        return code, shown.decode("utf-8", "replace")
+
+    def slow(self, name: str, body: str) -> None:
+        """A wrapper first on PATH around the stub ``name``: ``body`` runs first (a sleep, so that a
+        Ctrl-C lands in that command), then the stub."""
+        wrapper = self.clients / name
+        wrapper.write_text(f'#!/bin/sh\n{body}\nexec "$STUBS/{name}" "$@"\n')
+        wrapper.chmod(0o755)
+
+    def slow_clock(self, tmp_path: Path) -> None:
+        """A date first on PATH whose first ``date +%s`` (the start) is 1000 and every later one
+        1065: the run took 1m 5s."""
+        clock = tmp_path / "clock"
+        clock.mkdir()
+        real = shutil.which("date")
+        (clock / "date").write_text(f'#!/bin/sh\nif [ "$1" = +%s ]; then\n  if [ -f "$T/started" ]; then echo 1065; '
+                                    f'else : > "$T/started"; echo 1000; fi\n  exit 0\nfi\nexec {real} "$@"\n')
+        (clock / "date").chmod(0o755)
+        self.clients.joinpath("date").symlink_to(clock / "date")
 
     def log(self, name: str) -> list[str]:
         return [line for line in self.calls.read_text().splitlines() if line.startswith(name + " ")]
@@ -234,9 +373,25 @@ def words(text: str) -> str:
     return " ".join(text.split())
 
 
-def verdict(stdout: str) -> str:
-    """The verdict on, as one line: the step lines (installing …) left out."""
-    return words("\n".join(line for line in stdout.splitlines() if not line.startswith("installing ")))
+VERDICTS = ("installed: ", "reinstalled: ", "reinstalled, the same build: ", "upgraded: ", "downgraded: ",
+            "changed to another build: ")
+
+
+def verdict(host: Host) -> list[str]:
+    """install.log's verdict: its line, the lines it wraps onto and the arrow line (indent 2), the
+    items after it (``  ! …``, ``  _dfr_meta …``) left out."""
+    lines = host.logged().splitlines()
+    start = next(n for n, line in enumerate(lines) if line.startswith(VERDICTS))
+    block = [lines[start]]
+    for line in lines[start + 1:]:
+        if not line.startswith("  ") or line.startswith(("  !", "  _")):
+            break
+        block.append(line)
+    return block
+
+
+def first_line(done: subprocess.CompletedProcess[str]) -> str:
+    return done.stdout.splitlines()[0]
 
 
 def command_after(lines: list[str], index: int) -> tuple[list[str], str]:
@@ -250,11 +405,20 @@ def command_after(lines: list[str], index: int) -> tuple[list[str], str]:
     return block, " ".join(line.strip().removesuffix(" \\").strip() for line in block)
 
 
-def _again_after_the_stop(lines: list[str]) -> tuple[list[str], str]:
-    """The command to run install.sh again, printed under ``then: run this again:`` after dfr stop
-    (which asks, so it ends its own block): its lines and the command as one line."""
-    start = lines.index("then: run this again:", lines.index("    dfr stop")) + 1
-    return command_after(lines, start + lines[start].lstrip().startswith("-- copy from here:"))
+def block_after(lines: list[str], index: int) -> list[str]:
+    """The lines to paste under the next: line at lines[index]: between the copy markers from 2
+    lines on, else the one line after it."""
+    if not lines[index + 1].startswith("  -- copy from here: "):
+        return [lines[index + 1]]
+    end = lines.index(copy_marker(None, indent=2), index + 2)
+    assert lines[index + 1] == copy_marker(end - index - 2, indent=2), lines
+    return lines[index + 2:end]
+
+
+def assert_log_layout(host: Host) -> None:
+    """install.log's lines within 76 columns too, but for those naming the test's long paths."""
+    assert_layout("\n".join(line for line in host.logged().splitlines()
+                             if str(host.bundle) not in line and str(host.root) not in line))
 
 
 def assert_layout(text: str, *, long_words: tuple[str, ...] = ()) -> None:
@@ -273,19 +437,28 @@ def test_psql_is_installed_by_default_and_the_newest_first(host: Host) -> None:
     assert done.stderr == ""
 
 
-def test_a_clean_install_prints_one_line_per_step_the_verdict_and_next(host: Host) -> None:
-    """pip's and dnf's own output stays off the screen unless they fail."""
+FRESH = ["done: installed 0.1.0, commit 7f3e2a1", "", "next: [host] write the configuration:", "    dfr configure"]
+
+
+def test_a_clean_install_prints_what_it_installed_and_next(host: Host) -> None:
+    """The screen is the outcome and the next step (canonical 3 of 2026-12-18); each step, its
+    time and the verdict go to install.log. pip's and dnf's own output goes nowhere unless they
+    fail."""
     done = host.run()
     assert done.returncode == 0, done.stderr
-    assert done.stdout.splitlines() == [
-        "installing the replicator and its dependencies (pip)",       # INST-1: pip's steps print nothing
-        "installing psql (dnf)",
-        f"installed: {BUILD}",
-        "",                                 # one blank line before next: (F7 of the review of 2026-12-08)
-        "next: write the configuration (getting started, Write the configuration):",
-        "    dfr configure"]
-    assert done.stderr == ""
-    assert "Collecting" not in done.stdout and "WARNING" not in done.stderr
+    assert done.stdout.splitlines() == FRESH            # a stubbed run takes under a minute: no total
+    assert done.stderr == ""                            # no terminal: no live line
+    log = host.logged().splitlines()
+    assert re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC  install\.sh  \(by .*\)", log[0]), log
+    assert log[1] == f"source: the bundle {host.bundle}, dist/{WHEEL}"
+    for step in ("python3.11: there already", "the user dfr: created", "the virtual environment: created",
+                 "the files: installed (the runbook, the guides, the dfr wrapper, the unit)"):
+        assert step in log, log
+    assert any(re.fullmatch(r"installing the replicator and its dependencies \(pip\): \d+s", line) for line in log)
+    assert any(re.fullmatch(r"installing psql \(dnf\): postgresql17, \d+s", line) for line in log)
+    assert "installed: dsql-fallback-replicator 0.1.0 (commit 7f3e2a1), built 2026-12-02" in log
+    assert log[-4:] == FRESH                            # the screen, as it was printed
+    assert "Collecting" not in host.logged() and "WARNING" not in host.logged()
     assert host.log("pip")
 
 
@@ -295,26 +468,29 @@ def test_postgresql16_where_the_release_has_no_postgresql17(host: Host) -> None:
     assert done.returncode == 0, done.stderr
     assert host.log("dnf") == ["dnf install -y -q postgresql17", "dnf install -y -q postgresql16"]
     assert done.stderr == ""                # INST-2: dnf's line for the package it fell back from is not shown
+    assert any(line.startswith("installing psql (dnf): postgresql16, ") for line in host.logged().splitlines())
+    assert "No match" not in host.logged()
 
 
 def test_a_client_dnf_cannot_install_is_a_warning_and_the_install_goes_on(host: Host) -> None:
-    """The regression: under set -eu a failed dnf for psql stopped the install before pip. One
-    warning per client, its command, then dnf's own lines; no summary line repeating it (the
-    2026-12-07 output review, finding INST-2)."""
+    """The regression: under set -eu a failed dnf for psql stopped the install before pip. The
+    warning, its command and dnf's own lines are in install.log; the screen is the clean one: dfr
+    shell names a client it needs (canonical 3 of 2026-12-18, 7)."""
     host.dnf(failing=True)
     done = host.run()
     assert done.returncode == 0, done.stderr
-    assert f"installed: {BUILD}" in done.stdout
+    assert done.stdout.splitlines() == FRESH and done.stderr == ""
     assert host.log("pip")                                                 # the replicator is installed
-    assert words(done.stderr).startswith("warning: psql is not installed (dfr shell needs it): dnf could not "
-                                         "install postgresql17 or postgresql16; to install it later, on this host:")
+    log = host.logged()
+    assert words(log).count("warning: psql is not installed (dfr shell needs it): dnf could not install "
+                            "postgresql17 or postgresql16; to install it later, on this host:") == 1
     # The command alone on its line, every package in turn: an older release has no postgresql17.
-    lines = done.stderr.splitlines()
+    lines = log.splitlines()
     command = lines.index("    sudo dnf install -y postgresql17 || sudo dnf install -y postgresql16")
-    assert lines[command + 1:] == ["  dnf (postgresql17): Error: cannot download repomd.xml",
-                                   "  dnf (postgresql16): Error: cannot download repomd.xml"]
-    assert "SQL clients" not in done.stderr and "stopped at" not in done.stderr
-    assert_layout(done.stdout + done.stderr)
+    assert lines[command + 1:command + 3] == ["  dnf (postgresql17): Error: cannot download repomd.xml",
+                                              "  dnf (postgresql16): Error: cannot download repomd.xml"]
+    assert "stopped at" not in log
+    assert_log_layout(host)
 
 
 def test_a_package_without_the_command_is_a_warning_not_a_client(host: Host) -> None:
@@ -322,65 +498,86 @@ def test_a_package_without_the_command_is_a_warning_not_a_client(host: Host) -> 
     host.dnf(empty="mariadb1011")
     done = host.run("--with-mysql-client")
     assert done.returncode == 0, done.stderr
-    assert "warning: dnf installed mariadb1011, but this host still has no mysql command" in words(done.stderr)
-    assert words(done.stderr).endswith("dfr shell needs it") and "SQL clients" not in done.stderr
+    assert done.stderr == ""
+    log = words(host.logged())
+    assert "warning: dnf installed mariadb1011, but this host still has no mysql command; dfr shell needs it" in log
 
 
 def test_a_host_without_dnf_warns_and_installs(host: Host) -> None:
     host.with_dnf = False
     done = host.run()
     assert done.returncode == 0, done.stderr
-    assert "warning: psql is not installed and this host has no dnf" in done.stderr
-    assert f"installed: {BUILD}" in done.stdout
+    assert done.stdout.splitlines() == FRESH and done.stderr == ""
+    assert "warning: psql is not installed and this host has no dnf" in host.logged()
 
 
 def test_the_mysql_client_on_request_and_no_client_on_request(host: Host) -> None:
     done = host.run("--with-mysql-client")
     assert done.returncode == 0, done.stderr
     assert host.log("dnf") == ["dnf install -y -q postgresql17", "dnf install -y -q mariadb1011"]
-    assert "installing mysql (dnf)" in done.stdout.splitlines() and done.stderr == ""
+    assert any(line.startswith("installing mysql (dnf): mariadb1011, ") for line in host.logged().splitlines())
+    assert done.stderr == ""
     host.calls.write_text("")
     for name in ("psql", "mariadb"):
         (host.clients / name).unlink()
     done = host.run("--no-sql-clients")
     assert done.returncode == 0, done.stderr
     assert host.log("dnf") == [] and done.stderr == ""           # none asked for: none missing
+    assert not [line for line in host.logged().splitlines()
+                if line.startswith(("installing psql", "installing mysql", "psql:", "mysql:", "warning:"))]
 
 
 def test_options_it_does_not_take_are_refused(host: Host) -> None:
-    for args in (["--with-mysql"], ["--with-mysql-client", "--no-sql-clients"]):
+    """A refusal: why, then next: and the line to run (canonical 1 of 2026-12-18); here its --help."""
+    for args, why in ((["--with-mysql"], "unknown option --with-mysql"),
+                      (["--allow-older"], "unknown option --allow-older"),
+                      (["--with-mysql-client", "--no-sql-clients"],
+                       "--with-mysql-client and --no-sql-clients exclude each other")):
         done = host.run(*args)
-        assert done.returncode == 1 and done.stderr.startswith("install.sh: "), done.stderr
-        assert "stopped at" not in done.stderr and not host.log("pip")
-    assert words(host.run("--allow-older").stderr) == (
-        "install.sh: unknown option --allow-older (it takes --with-mysql-client, --no-sql-clients or "
-        "--allow-older-schema)")
+        assert done.returncode == 1 and done.stdout == "", done.stderr
+        lines = done.stderr.splitlines()
+        assert lines[:3] == [f"refused: {why}", "", "next: [host] see the options it takes:"], lines
+        block = block_after(lines, 2)
+        assert command_after(block, 0)[1] == f"sh {host.bundle}/deploy/install.sh --help"
+        assert not host.log("pip") and not host.install_log.exists()          # refused before it opened
+        help_text = host.run_line(command_after(block, 0)[1])
+        assert help_text.returncode == 0 and "--allow-older-schema" in help_text.stdout
+
+
+def _refused(host: Host, done: subprocess.CompletedProcess[str], why: str, fix: str) -> list[str]:
+    """The refusal's 3 lines checked; the block to paste."""
+    assert done.returncode == 1 and done.stdout == "", done.stderr
+    lines = done.stderr.splitlines()
+    assert lines[:3] == [f"refused: {why}", "", f"next: [host] {fix}:"], lines
+    block = block_after(lines, 2)
+    assert lines[-1] == (copy_marker(None, indent=2) if len(block) > 1 else block[-1])   # nothing after it
+    assert_layout(done.stderr, long_words=(str(host.bundle),))
+    assert not host.log("pip") and not host.log("dnf") and not (host.root / "usr/local/bin/dfr").exists()
+    assert host.logged().splitlines()[-len(lines):] == lines                   # and in install.log
+    return block
 
 
 @pytest.mark.parametrize("state", ["active", "activating", "deactivating", "reloading", ""])
 def test_only_a_stopped_service_is_upgraded(host: Host, state: str) -> None:
     """activating is a start or a restart after a crash (Restart=on-failure): systemd could start
-    run against a half-installed package."""
+    run against a half-installed package. A running service: one block, dfr stop && the install
+    (dfr stop asks nothing: decision 2 of 2026-12-18)."""
     host.service(state)
     done = host.run("--with-mysql-client")
-    assert done.returncode == 1, done.stderr
-    assert not host.log("pip") and not host.log("dnf")
-    if state:
-        assert f"install.sh: the service is {state}: stop it first (it asks): dfr stop then: run this again:" \
-            in words(done.stderr)
-        lines = done.stderr.splitlines()
-        block, again = _again_after_the_stop(lines)
-        assert again == f"sudo sh {host.bundle}/deploy/install.sh --with-mysql-client"
-        # dfr stop asks, so it is the last line of its block (here the only one): the command to
-        # run this again is a block of its own under then:, between copy markers from 2 lines on.
-        stop = lines.index("    dfr stop")
-        assert lines[stop - 1].endswith("(it asks):") and lines[stop + 1] == "then: run this again:"
-        start = stop + 2 + (len(block) > 1)
-        assert lines[start:] == ([*block, copy_marker(None, indent=2)] if len(block) > 1 else block)
-        assert len(block) == 1 or lines[start - 1] == copy_marker(len(block), indent=2)
-        assert_layout(done.stderr, long_words=(str(host.bundle),))
+    again = f"sudo sh {host.bundle}/deploy/install.sh --with-mysql-client"
+    if state == "":
+        block = _refused(host, done, "systemctl cannot tell whether dsql-fallback-replicator.service runs",
+                         "run it again on a host with systemd")
+        assert command_after(block, 0)[1] == again
+    elif state == "deactivating":
+        block = _refused(host, done, "the service is stopping", "once it has stopped, run the install again")
+        assert command_after(block, 0)[1] == again
     else:
-        assert "systemctl cannot tell whether dsql-fallback-replicator.service runs" in words(done.stderr)
+        block = _refused(host, done, "the service is running", "stop it, then run the install again")
+        assert block[0] == "    dfr stop && \\" and block[1].startswith("      sudo sh ")
+        assert command_after(block, 0)[1] == f"dfr stop && {again}"
+        assert f"refused: the service is running (systemctl: {state})" in host.logged()
+    assert not host.activity.exists()                   # a refusal of this kind is no run of note
 
 
 @pytest.mark.parametrize("state", ["inactive", "failed"])
@@ -394,25 +591,16 @@ def test_install_refuses_while_a_resync_runs(host: Host, state: str) -> None:
     """A resync in the background (its transient unit) runs the installed files as the service
     does: refused like a running service, before anything is copied. No stop is offered: a resync
     stopped part way leaves its tables half-reloaded until it runs again (BROKEN,
-    resync_unfinished); the command offered only reads."""
+    resync_unfinished); install.log says so."""
     host.unit("dsql-fallback-replicator-resync", state)
     done = host.run("--with-mysql-client")
-    assert done.returncode == 1, done.stderr
-    assert not host.log("pip") and not host.log("dnf") and done.stdout == ""
-    assert not (host.root / "usr/local/bin/dfr").exists()
+    block = _refused(host, done, "a resync is running", "once the resync has ended, run the install again")
+    assert command_after(block, 0)[1] == f"sudo sh {host.bundle}/deploy/install.sh --with-mysql-client"
     assert host.log("systemctl") == ["systemctl show --property=ActiveState --value dsql-fallback-replicator.service",
                                      "systemctl show --property=ActiveState --value dsql-fallback-replicator-resync"]
-    assert words(done.stderr).startswith(
-        f"install.sh: a resync is {state} (dsql-fallback-replicator-resync): let it end first (a resync stopped "
-        "part way leaves its tables half-reloaded until it runs again); see it with:")
-    lines = done.stderr.splitlines()
-    status = lines.index("    dfr status")
-    assert lines[status + 1] == "then: run this again:"
-    block, again = command_after(lines, status + 2 + lines[status + 2].lstrip().startswith("-- copy from here:"))
-    assert again == f"sudo sh {host.bundle}/deploy/install.sh --with-mysql-client"
-    assert "stop" not in " ".join(line for line in lines if line.startswith("    "))
-    assert "stopped at" not in done.stderr
-    assert_layout(done.stderr, long_words=(str(host.bundle),))
+    assert "stop" not in " ".join(block)
+    assert words(host.logged()).count(f"a resync is {state} (dsql-fallback-replicator-resync): a resync stopped "
+                                      "part way leaves its tables half-reloaded until it runs again") == 1
 
 
 @pytest.mark.parametrize("state", ["inactive", "failed"])
@@ -420,7 +608,7 @@ def test_a_resync_that_ended_does_not_stop_the_install(host: Host, state: str) -
     host.unit("dsql-fallback-replicator-resync", state)
     done = host.run()
     assert done.returncode == 0, done.stderr
-    assert f"installed: {BUILD}" in done.stdout
+    assert done.stdout.splitlines() == FRESH
 
 
 def test_a_running_service_is_named_before_a_resync(host: Host) -> None:
@@ -428,31 +616,69 @@ def test_a_running_service_is_named_before_a_resync(host: Host) -> None:
     host.service("active")
     host.unit("dsql-fallback-replicator-resync", "active")
     done = host.run()
-    assert done.returncode == 1 and "install.sh: the service is active: stop it first" in words(done.stderr)
+    assert done.returncode == 1 and done.stderr.startswith("refused: the service is running\n")
     assert "resync" not in done.stderr
 
 
-def test_a_failure_names_the_step_it_stopped_at(host: Host) -> None:
-    """Why, then the house next: line with the step's remedy and the command (the 2026-12-07 output
-    review, finding INST-3)."""
+# What pip prints when it cannot reach the index (urllib3's retries), and when a hash differs.
+UNREACHABLE = ("WARNING: Retrying (Retry(total=4)) after connection broken by 'NewConnectionError("
+               "'<pip._vendor.urllib3.connection.HTTPSConnection object>: Failed to establish a new connection: "
+               "[Errno 101] Network is unreachable')': https://user:secret@pypi.example/simple/boto3/\n"
+               "ERROR: Could not find a version that satisfies the requirement boto3==1.0\n")
+HASHES = ("ERROR: THESE PACKAGES DO NOT MATCH THE HASHES FROM THE REQUIREMENTS FILE.\n"
+          "    boto3==1.0 from https://files.pythonhosted.org/boto3-1.0.whl:\n")
+
+
+def _details(host: Host) -> str:
+    return f"details: sudo cat {host.install_log}"
+
+
+@pytest.mark.parametrize("cause", ["unreachable", "hashes"])
+def test_a_failure_names_the_step_it_stopped_at(host: Host, cause: str) -> None:
+    """Where it stopped and why, what is done and what is left, the house next: line with the
+    step's remedy and the command, then details: (canonical 1 and 3 of 2026-12-18). pip's output
+    is in install.log, a URL's password masked, never on the screen."""
     (host.t / "pip-fails").write_text("")
+    (host.t / "pip-says").write_text(UNREACHABLE if cause == "unreachable" else HASHES)
     done = host.run()
-    assert done.returncode != 0
-    assert ("install.sh stopped at the dependencies: pip could not install requirements.lock.txt (its output is "
-            "above); nothing was started next: give the host access to PyPI (or set PIP_INDEX_URL to a mirror), "
-            "then run it again:") in words(done.stderr)
+    assert done.returncode == 1 and done.stdout == ""
     lines = done.stderr.splitlines()
-    remedy = next(i for i, line in enumerate(lines) if line.startswith("next: "))
-    assert lines[remedy - 1] == "" and lines[remedy - 2].endswith("; nothing was started")     # F7
-    start = next(i for i, line in enumerate(lines) if line.startswith("    sudo sh"))
-    block, again = command_after(lines, start)
-    assert again == f"sudo sh {host.bundle}/deploy/install.sh"
-    # Between copy markers from 2 lines on (the bundle's long path wraps it).
-    assert lines[start:] == ([*block, copy_marker(None, indent=2)] if len(block) > 1 else block)
-    assert len(block) == 1 or lines[start - 1] == copy_marker(len(block), indent=2)
-    # pip's own output, shown because it failed
-    assert "Collecting boto3 (pip on stdout)" in done.stderr and "WARNING: Running pip" in done.stderr
+    why, fix = (("pip could not reach PyPI", "give the host access to PyPI") if cause == "unreachable"
+                else ("pip could not install them", "fix what pip reported"))
+    assert lines[:5] == [f"stopped at the dependencies: {why}",
+                         "  done   python3.11, the user dfr, the virtual environment",
+                         "  to do  the dependencies, the replicator, the files, systemd, psql",
+                         "", f"next: [host] {fix}, then run it again:"], lines
+    block = block_after(lines, 4)
+    assert command_after(block, 0)[1] == f"sudo sh {host.bundle}/deploy/install.sh"
+    assert lines[-2:] == ["", _details(host)]
+    assert lines[5 + len(block) + 2 * (len(block) > 1)] == ""      # the block, then one blank line
+    log = host.logged()
+    # pip's own output, in install.log because it failed; on the screen, nothing of it.
+    assert "Collecting boto3 (pip on stdout)" in log and "WARNING: Running pip" in log
+    assert "Collecting" not in done.stderr and "WARNING" not in done.stderr
+    assert "secret" not in log and ("https://***@pypi.example/simple/boto3/" in log) == (cause == "unreachable")
+    logged = log.splitlines()
+    at = logged.index(lines[0])
+    assert logged[at:at + len(lines) - 2] == lines[:-2]                    # the screen, in install.log
+    assert ("or give it a mirror of PyPI, then run it again:\n    sudo PIP_INDEX_URL=<mirror> sh" in log) == (
+        cause == "unreachable")
     assert not host.log("dnf")                         # the clients come after the replicator
+    assert host.activity.read_text(encoding="utf-8").splitlines()[-1].endswith(
+        " · stopped at the dependencies")
+
+
+def test_a_stop_late_names_its_steps_as_a_range(host: Host) -> None:
+    """A done row longer than the line: its first and last step and how many (canonical 1)."""
+    (host.t / "reload-fails").write_text("")
+    done = host.run("--with-mysql-client")
+    assert done.returncode == 1
+    lines = done.stderr.splitlines()
+    assert lines[:3] == ["stopped at systemd: systemctl daemon-reload failed",
+                         "  done   python3.11 to the files (6 steps)",
+                         "  to do  systemd, psql, mysql"], lines
+    assert lines[4] == "next: [host] run it again:"
+    assert_layout("\n".join(lines[:5]))
 
 
 def test_the_state_directory_is_created_before_the_first_start(host: Host) -> None:
@@ -483,25 +709,12 @@ def test_the_configuration_drop_in_directory_is_roots_and_readable_by_dfr(host: 
     assert stat.S_IMODE(drop_ins.stat().st_mode) == 0o750 and (drop_ins / "50-clone.yaml").exists()
 
 
-NEXT_CONFIGURE = ["next: write the configuration (getting started, Write the configuration):",
-                  "    dfr configure"]
-# After an upgrade of a service started before: the build's _dfr_meta schema is the one before
-# (the stubs' default: both builds' meta/schema.py is this checkout's), newer (dfr start migrates
-# it, one way), or cannot be told (either schema.py unreadable).
-NEXT_START = ["next: start replication again; it checks and asks first:",
-              "    dfr start"]
-NEXT_START_MIGRATING = ["next: start replication again; it checks, says what it changes on the target",
-                        "(_dfr_meta, one way) and asks first (runbook, Upgrading the replicator):",
-                        "    dfr start"]
-NEXT_START_UNKNOWN = ["next: start replication again; it checks and asks first, and updates its",
-                      "tables on the target (_dfr_meta) when this version needs it",
-                      "(runbook, Upgrading the replicator):",
-                      "    dfr start"]
-NEXT_START_OLDER = ["next: start replication again; it checks and asks first, and refuses a",
-                    "_dfr_meta the build before migrated (runbook, Upgrading the replicator):",
-                    "    dfr start"]
-NEXT_DFR = ["next: see what is left to do (it reads the host's state, changes nothing):",
-            "    dfr"]
+NEXT_CONFIGURE = ["next: [host] write the configuration:", "    dfr configure"]
+# After an upgrade of a service started before, whatever this build does to _dfr_meta: dfr start
+# says so and asks before its init migrates it (decision 2 of 2026-12-18).
+NEXT_START = ["next: [host] start replication again:", "    dfr start"]
+NEXT_DFR = ["next: [host] see what is left to do:", "    dfr"]
+DONE = "done: installed 0.1.0, commit 7f3e2a1"
 
 
 def test_the_next_step_follows_the_state(host: Host) -> None:
@@ -509,15 +722,13 @@ def test_the_next_step_follows_the_state(host: Host) -> None:
     > FILE, no cd ~); dfr start joins init when the upgrade updates _dfr_meta, so dfr init is
     not printed before it; a re-run during the preparation gets dfr, which names the step."""
     def ends(expected: list[str]) -> bool:
-        return host.run().stdout.splitlines()[-len(expected):] == expected
+        return host.run().stdout.splitlines() == [DONE, "", *expected]
 
     assert ends(NEXT_CONFIGURE)
     (host.root / "etc/dsql-fallback-replicator/config.yaml").write_text("x: 1\n")
     assert ends(NEXT_DFR)                               # a re-run before the cut over: not the upgrade runbook
     host.service("inactive", enabled="enabled")         # dfr start enabled it, dfr stop kept it: an upgrade
-    upgrading = host.run().stdout.splitlines()
-    assert upgrading[-len(NEXT_START):] == NEXT_START
-    assert "    dfr init" not in upgrading
+    assert ends(NEXT_START)
     host.service("failed", enabled="enabled")           # a crash loop stopped for the upgrade: dfr start too
     assert ends(NEXT_START)
     host.service("inactive", enabled="disabled")        # dfr stop --disable after a rollback: dfr says what is left
@@ -543,140 +754,306 @@ def test_the_next_step_has_one_command_in_every_state(host: Host) -> None:
         assert rendered_problems(done.stdout, strict_width=True, tolerate=()) == [], done.stdout
 
 
+def test_a_stubbed_clock_past_a_minute_ends_line_1_with_the_total(host: Host, stubs: Path, tmp_path: Path) -> None:
+    """From 60 s on, line 1 ends with the run's total (STYLE's total, as dfr's screens): the first
+    date +%s is the start, every later one 65 s after it."""
+    host.slow_clock(tmp_path)
+    done = host.run()
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.splitlines()[0] == f"{DONE} (1m 5s)"
+    assert host.activity.read_text(encoding="utf-8").splitlines()[-1].endswith(
+        "→ exit 0 · 1m 5s · installed 0.1.0 (7f3e2a1)")
+    (host.t / "started").unlink()
+    (host.t / "pip-fails").write_text("")
+    stopped = host.run()
+    assert stopped.stderr.splitlines()[0] == "stopped at the dependencies: pip could not install them (1m 5s)"
+
+
 def test_an_upgrade_from_a_build_without_the_version_module(host: Host) -> None:
-    """aa4bdda has no version module: its build shows as unknown, from its --version."""
+    """aa4bdda has no version module: its build reads as not recorded, from its --version."""
     host.build(None)
     first = host.run()
     assert first.returncode == 0, first.stderr
-    assert "installed: dsql-fallback-replicator 0.1.0 (build unknown)" in first.stdout.splitlines()
-    host.build(BUILD)
+    assert first.stdout.splitlines() == ["done: installed 0.1.0, commit not recorded", "", *NEXT_CONFIGURE]
+    assert words(" ".join(verdict(host))) == "installed: dsql-fallback-replicator 0.1.0 (commit not recorded)"
+    host.build(BUILD, BUILD_ID)
     done = host.run()
     assert done.returncode == 0, done.stderr
-    lines = done.stdout.splitlines()
-    # INST-4; the same version and no git to read the commits' history: another build (D14).
-    assert lines[1:3] == ["changed to another build: dsql-fallback-replicator 0.1.0 (build unknown)",
-                          "  → 0.1.0 (build 7f3e2a1c9b04, 2026-12-02)"]
-    # The old build was read before pip replaced it, the new one after, as dfr would run it.
+    assert done.stdout.splitlines() == [DONE, "", *NEXT_CONFIGURE]
+    # INST-4; the same version and no git to read the commits' history: another build (D14), in
+    # install.log; a build is never split inside.
+    assert verdict(host) == ["changed to another build: dsql-fallback-replicator 0.1.0",
+                             "  (commit not recorded)", "  → 0.1.0 (commit 7f3e2a1), built 2026-12-02"]
+    # The old build was read before pip replaced it, the new one after, as dfr would run it: its
+    # text and its whole id each.
     host.calls.write_text("")
-    host.build(BUILD.replace("7f3e2a1c9b04", "8a8a8a8a8a8a"))
+    host.build(BUILD.replace("7f3e2a1", "8a8a8a8"), "8a8a8a8a8a8a/2026-12-02")
     assert host.run().returncode == 0
     calls = host.calls.read_text().splitlines()
     pythons = [i for i, line in enumerate(calls) if line.startswith("python -I -c ")]
     reinstall = next(i for i, line in enumerate(calls) if line.startswith("pip ") and "--force-reinstall" in line)
-    assert len(pythons) == 2
-    assert pythons[-2] < reinstall < pythons[-1]
-    assert "from dsql_fallback_replicator import version; print(version.text())" in calls[pythons[-1]]
-    assert_layout(done.stdout)
+    assert len(pythons) == 4
+    assert pythons[1] < reinstall < pythons[2]
+    assert "from dsql_fallback_replicator import version; print(version.text())" in calls[pythons[2]]
+    assert "version.build_id(b)" in calls[pythons[3]]
+    assert verdict(host)[-1] == "  → 0.1.0 (commit 8a8a8a8), built 2026-12-02"
+    assert_log_layout(host)
 
 
 def test_an_upgrade_between_two_builds_and_a_reinstall(host: Host) -> None:
     """0.0.9 to 0.1.0 with no git to read the commits' history: upgraded, by the versions (D14)."""
-    host.build(OLDER)
+    host.build(OLDER, OLDER_ID)
     assert host.run().returncode == 0
-    host.build(BUILD)
-    upgraded = host.run().stdout
-    assert verdict(upgraded).startswith(f"upgraded: {OLDER} → 0.1.0 (build 7f3e2a1c9b04, 2026-12-02) next:")
-    assert upgraded.splitlines()[2] == "  → 0.1.0 (build 7f3e2a1c9b04, 2026-12-02)"     # never split inside
-    again = host.run().stdout
-    assert again.splitlines()[1:3] == ["reinstalled, the same build: dsql-fallback-replicator 0.1.0",
-                                       "  (build 7f3e2a1c9b04, 2026-12-02)"]
-    assert_layout(upgraded + again)
+    host.build(BUILD, BUILD_ID)
+    upgraded = host.run()
+    assert upgraded.stdout.splitlines() == [DONE, "", *NEXT_CONFIGURE]
+    assert verdict(host) == [f"upgraded: {OLDER}", "  → 0.1.0 (commit 7f3e2a1), built 2026-12-02"]
+    again = host.run()
+    assert again.stdout.splitlines() == [DONE, "", *NEXT_CONFIGURE]
+    assert verdict(host) == ["reinstalled, the same build: dsql-fallback-replicator 0.1.0",
+                             "  (commit 7f3e2a1), built 2026-12-02"]
 
 
 def test_the_same_commit_built_on_another_day_is_a_reinstall(host: Host) -> None:
     """install.sh run again without a git pull, a day later: the build date differs, not the build."""
-    host.build(BUILD.replace("2026-12-02", "2026-12-01"))
+    host.build(BUILD, "7f3e2a1c9b04/2026-12-01")
     assert host.run().returncode == 0
-    host.build(BUILD)
+    host.build(BUILD, BUILD_ID)
     done = host.run()
-    assert verdict(done.stdout).startswith(f"reinstalled, the same build: {BUILD} next:")
-    assert host.activity.read_text(encoding="utf-8").splitlines()[-1].endswith(
-        "  → reinstalled 0.1.0 (7f3e2a1c9b04)")
+    assert done.stdout.splitlines()[0] == DONE
+    assert words(" ".join(verdict(host))) == f"reinstalled, the same build: {BUILD}, built 2026-12-02"
+    assert host.activity.read_text(encoding="utf-8").splitlines()[-1].endswith(" · installed 0.1.0 (7f3e2a1)")
 
 
-@pytest.mark.parametrize("build", ["dsql-fallback-replicator 0.1.0 (build 7f3e2a1c9b04+dirty, 2026-12-02)",
-                                   "dsql-fallback-replicator 0.1.0 (build unknown)"])
-def test_a_reinstall_is_the_same_build_only_when_a_clean_commit_says_so(host: Host, build: str) -> None:
+def test_a_reinstall_across_the_text_change_is_a_reinstall(host: Host) -> None:
+    """The build before names its commit with 12 digits and has no build_id, this one with 7 and
+    has it: the same commit is the same build, read from the whole id, never from the text."""
+    host.build("dsql-fallback-replicator 0.1.0 (build 7f3e2a1c9b04, 2026-12-02)")
+    assert host.run().returncode == 0
+    host.build(BUILD, BUILD_ID)
+    done = host.run()
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.splitlines()[0] == DONE
+    assert verdict(host)[0].startswith("reinstalled, the same build: ")
+    assert "upgraded" not in host.logged() and "changed to another build" not in host.logged()
+    host.build(BUILD.replace("7f3e2a1", "7f3e2a2"), "7f3e2a2c9b04/2026-12-02")    # another commit, 7 digits apart
+    assert host.run().returncode == 0
+    assert verdict(host)[0].startswith("changed to another build: ")
+
+
+@pytest.mark.parametrize("build, ident, commit, recorded", [
+    ("dsql-fallback-replicator 0.1.0 (commit 7f3e2a1+dirty)", "7f3e2a1c9b04+dirty/2026-12-02", "commit 7f3e2a1+dirty",
+     "7f3e2a1+dirty"),
+    ("dsql-fallback-replicator 0.1.0 (commit not recorded)", "/", "commit not recorded", "commit not recorded")])
+def test_a_reinstall_is_the_same_build_only_when_a_clean_commit_says_so(host: Host, build: str, ident: str,
+                                                                         commit: str, recorded: str) -> None:
     """No commit (a tarball's, an export's) or a dirty one, the same version and schema: the
     verdict cannot tell two builds apart, so it claims no more than ``reinstalled:`` with the
     build as it reads (batch C's review, C-UX-2; re-test Q-14: never "the same build"), and the
-    same schema says nothing (Q-15). A dirty build does not fit beside it: its build goes to the
-    next line whole."""
-    host.build(build)
+    same schema says nothing (Q-15)."""
+    host.build(build, ident)
     assert host.run().returncode == 0
     done = host.run()
-    assert verdict(done.stdout).startswith(f"reinstalled: {build} next:")
-    assert "the same build" not in done.stdout and "cannot tell" not in done.stdout
-    lines = done.stdout.splitlines()
-    if len(f"reinstalled: {build}") <= 76:
-        assert lines[1] == f"reinstalled: {build}" and lines[2] == ""
-    else:
-        assert lines[1:4] == ["reinstalled: dsql-fallback-replicator 0.1.0",
-                              "  (build 7f3e2a1c9b04+dirty, 2026-12-02)", ""]
-    assert host.activity.read_text(encoding="utf-8").splitlines()[-1].endswith("  → reinstalled 0.1.0 "
-                                                                               f"({brief_build(build)})")
-    assert_layout(done.stdout)
-
-
-def brief_build(build: str) -> str:
-    """The activity log's build: ``7f3e2a1c9b04+dirty`` or ``unknown``."""
-    found = re.search(r"\(build ([^,)]*)", build)
-    assert found is not None
-    return found.group(1)
+    assert done.stdout.splitlines()[0] == f"done: installed 0.1.0, {commit}"
+    built = ", built 2026-12-02" if "/2026" in ident else ""
+    assert words(" ".join(verdict(host))) == f"reinstalled: {build}{built}"
+    assert "the same build" not in host.logged() and "cannot tell" not in host.logged()
+    assert host.activity.read_text(encoding="utf-8").splitlines()[-1].endswith(f" · installed 0.1.0 ({recorded})")
+    assert_log_layout(host)
 
 
 @pytest.mark.parametrize("enabled", ["enabled", "disabled"])
 def test_two_builds_without_a_commit_are_told_apart_by_their_schemas(host: Host, enabled: str) -> None:
-    """The re-test's install from a git ls-files tarball (no _build.py, so both builds unknown, and
-    the same __version__): a schema read on both sides and different is another build, never
-    reinstalled (batch C's review, C-UX-2). The schema item says what this build does, not what
+    """The re-test's install from a git ls-files tarball (no _build.py, so no commit on either
+    side, and the same __version__): a schema read on both sides and different is another build,
+    never reinstalled (batch C's review, C-UX-2). install.log says what this build does, not what
     the target holds, whether the next step is dfr start or dfr (C-UX-4)."""
-    unknown = "dsql-fallback-replicator 0.1.0 (build unknown)"
+    unknown = "dsql-fallback-replicator 0.1.0 (commit not recorded)"
     (host.root / "etc/dsql-fallback-replicator").mkdir(parents=True, exist_ok=True)
     (host.root / "etc/dsql-fallback-replicator/config.yaml").write_text("x: 1\n")
     host.service("inactive", enabled=enabled)
-    host.build(unknown)
+    host.build(unknown, "/")
     host.installed_schema(None)
     assert host.run().returncode == 0
     host.installed_schema(schema_text(1))
     done = host.run()
     assert done.returncode == 0, done.stderr
-    lines = done.stdout.splitlines()
-    assert lines[1:3] == [f"changed to another build: {unknown}", "  → 0.1.0 (build unknown)"]
-    assert lines[3:6] == MIGRATING and lines[6] == ""
-    assert lines[-3:] == (NEXT_START_MIGRATING if enabled == "enabled" else ["", *NEXT_DFR])[-3:]
+    assert done.stdout.splitlines() == ["done: installed 0.1.0, commit not recorded", "",
+                                        *(NEXT_START if enabled == "enabled" else NEXT_DFR)]
+    assert words(" ".join(verdict(host))) == f"changed to another build: {unknown} → 0.1.0 (commit not recorded)"
+    lines = host.logged().splitlines()
+    assert lines[lines.index(MIGRATING[0]):][:2] == MIGRATING
     assert host.activity.read_text(encoding="utf-8").splitlines()[-1].endswith(
-        "  → changed to another build 0.1.0 (unknown) -> 0.1.0 (unknown)")
-    assert "reinstalled" not in done.stdout
-    assert_layout(done.stdout)
+        " · installed 0.1.0 (commit not recorded)")
+    assert "reinstalled" not in host.logged()
 
 
 def test_the_activity_log_gets_one_line_and_is_dfrs(host: Host) -> None:
     """Created as dfr's (0640) before the first line: a log root created stops every later dfr
-    command from writing its own."""
+    command from writing its own. Each line in dfr's own form, which dfr logs --activity reads."""
+    from dsql_fallback_replicator import activity
+
     host.env = {"SUDO_USER": "ssm-user"}
     host.build(None)
     assert host.run().returncode == 0
     assert stat.S_IMODE(host.activity.stat().st_mode) == 0o640
     assert f"chown dfr:dfr {host.activity}" in host.owners()
-    host.build(BUILD)
+    host.build(BUILD, BUILD_ID)
     assert host.run("--with-mysql-client").returncode == 0
     lines = host.activity.read_text(encoding="utf-8").splitlines()
     stamp = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ"
-    assert re.fullmatch(rf"{stamp}  ssm-user  install\.sh  → installed 0\.1\.0 \(unknown\)", lines[0]), lines
-    # The same version, no git: another build (D14), in the record's words too.
-    assert re.fullmatch(rf"{stamp}  ssm-user  install\.sh --with-mysql-client  → changed to another build "
-                        rf"0\.1\.0 \(unknown\) -> 0\.1\.0 \(7f3e2a1c9b04\)", lines[1]), lines
+    assert re.fullmatch(rf"{stamp}  ssm-user  install\.sh  → exit 0 · \d+s · installed 0\.1\.0 "
+                        r"\(commit not recorded\)", lines[0]), lines
+    assert re.fullmatch(rf"{stamp}  ssm-user  install\.sh --with-mysql-client  → exit 0 · \d+s · "
+                        r"installed 0\.1\.0 \(7f3e2a1\)", lines[1]), lines
     assert host.owners().count(f"chown dfr:dfr {host.activity}") == 1          # only when it created it
     (host.t / "pip-fails").write_text("")
     assert host.run().returncode != 0
-    assert host.activity.read_text(encoding="utf-8").splitlines()[-1].endswith("  → stopped at the dependencies")
+    lines = host.activity.read_text(encoding="utf-8").splitlines()
+    assert re.fullmatch(rf"{stamp}  ssm-user  install\.sh  → exit 1 · \d+s · stopped at the dependencies",
+                        lines[-1]), lines
+    entries = [activity.parse_line(line) for line in lines]
+    assert all(entries) and len(lines) == 3, lines
+    assert [(entry.command, entry.exit_code) for entry in entries if entry] == [
+        ("install.sh", 0), ("install.sh --with-mysql-client", 0), ("install.sh", 1)]
+    assert not [line for line in lines if line.startswith("    | ")]
 
 
-def test_a_first_install_that_stops_early_writes_no_activity(host: Host) -> None:
+def test_a_first_install_that_stops_early_writes_install_log_and_a_record(host: Host) -> None:
+    """install.log from the run's first line; the activity log once its directory is there (on a
+    host, once the user dfr is: a file root owns would stop dfr's commands writing theirs)."""
     (host.t / "pip-fails").write_text("")
     assert host.run().returncode != 0
-    assert not host.activity.exists()
+    assert host.logged().splitlines()[0].endswith("  install.sh  (by ?)")
+    assert stat.S_IMODE(host.install_log.stat().st_mode) == 0o600
+    assert host.activity.read_text(encoding="utf-8").splitlines()[-1].endswith(" · stopped at the dependencies")
+
+
+def test_install_log_keeps_the_run_before_and_never_follows_a_link(host: Host, tmp_path: Path) -> None:
+    """dfr owns the log directory: a link it put at install.log (or install.log.1) is replaced,
+    never written through; the run before is install.log.1."""
+    assert host.run().returncode == 0
+    first = host.logged()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.write_text("not the log\n")
+    assert host.run("--no-sql-clients").returncode == 0
+    previous = host.install_log.with_name("install.log.1")
+    assert previous.read_text(encoding="utf-8") == first
+    assert "install.sh --no-sql-clients" in host.logged().splitlines()[0]
+    for link in (host.install_log, previous):
+        link.unlink()
+        link.symlink_to(elsewhere)
+        assert host.run().returncode == 0
+        assert elsewhere.read_text() == "not the log\n"
+        assert not host.install_log.is_symlink() and host.logged().splitlines()[-4:] == FRESH
+    assert not [path.name for path in host.install_log.parent.iterdir() if path.name.startswith(".install.log")]
+
+
+def test_no_live_line_without_a_terminal(host: Host) -> None:
+    """The live line is drawn on a terminal only: a log, a pipe or a test sees none of it."""
+    (host.t / "pip-sleeps").write_text("1.2")
+    done = host.run()
+    assert done.returncode == 0 and done.stderr == ""
+    assert "\u25cc" not in done.stdout and "\r" not in done.stdout + done.stderr
+
+
+# The live line (STYLE's progress rule): "  ◌ <what>, <elapsed>", redrawn in place.
+LIVE = "\r\x1b[K  \u25cc installing the replicator and its dependencies, "
+ERASE = "\r\x1b[K"
+
+
+def test_on_a_terminal_the_live_line_is_erased_before_line_1(host: Host) -> None:
+    """pip's steps run under one live line on standard error, erased when they end: the screen
+    after it is the one a log gets, and nothing is left running (the terminal closes). The line
+    ticks: drawn again in place, its elapsed time counted from the first pip step on (never back
+    to 0 for the next step), starting at 0s or 1s (``date +%s`` is whole seconds, and a loaded
+    machine may skip a second between two draws)."""
+    (host.t / "pip-sleeps").write_text("1.5")
+    code, shown, closed = host.on_a_terminal()
+    assert code == 0 and closed, shown
+    ticks = [int(seconds) for seconds in re.findall(re.escape(LIVE) + r"(\d+)s", shown)]
+    assert ticks and ticks[0] <= 1 and len(set(ticks)) >= 2 and ticks == sorted(ticks), shown
+    first = shown.index("done: installed ")
+    assert shown.rfind("\u25cc", 0, first) < shown.rfind(ERASE, 0, first)
+    assert shown[first:].splitlines() == FRESH and "\u25cc" not in shown[first:]
+
+
+def test_ctrl_c_during_pip_says_where_it_stopped_and_leaves_nothing_running(host: Host) -> None:
+    """Ctrl-C reaches pip (in the foreground), the ticker goes with the live line, and the screen
+    says where it stopped, what is done and left, and the line to go on from there."""
+    (host.t / "pip-sleeps").write_text("20")
+    # Ctrl-C once pip runs (its stub has logged its call): it reaches pip in the foreground.
+    code, shown, closed = host.on_a_terminal("--with-mysql-client", interrupt=LIVE, once=lambda: bool(host.log("pip")))
+    assert code == 130 and closed, shown
+    assert len(host.log("pip")) == 1, host.log("pip")         # the dependencies' pip, stopped: no later step
+    at = shown.index("stopped (Ctrl-C)")
+    assert shown.rfind("\u25cc", 0, at) < shown.rfind(ERASE, 0, at)
+    screen = shown[at:].splitlines()
+    assert screen[:5] == ["stopped (Ctrl-C) at the dependencies",
+                          "  done   python3.11, the user dfr, the virtual environment",
+                          "  to do  the dependencies, the replicator, the files, systemd, psql, mysql",
+                          "", "next: [host] to go on from there, run it again:"], screen
+    block = block_after(screen, 4)
+    assert command_after(block, 0)[1] == f"sudo sh {host.bundle}/deploy/install.sh --with-mysql-client"
+    assert screen[-2:] == ["", _details(host)] and "\u25cc" not in shown[at:]
+    assert re.search(r"→ exit 130 · (?:\d+m )?\d+s · stopped \(Ctrl-C\) at the dependencies$",
+                     host.activity.read_text(encoding="utf-8").splitlines()[-1])
+    assert host.logged().splitlines()[-len(screen) + 2:] == screen[:-2]
+
+
+def test_a_typed_ctrl_c_in_a_step_without_a_live_line_starts_line_1_on_a_line_of_its_own(host: Host) -> None:
+    """G01-F1: Ctrl-C typed during systemd's daemon-reload, which has no live line to erase: the
+    terminal echoes ^C where the cursor is, and line 1 was glued to it ("^Cstopped (Ctrl-C) at
+    systemd"). The newline comes first (conventions 8), then the stop's screen."""
+    host.slow("systemctl", 'if [ "$1" = daemon-reload ]; then echo "slow $*" >> "$T/calls"; sleep 30; fi')
+    code, shown = host.typed_ctrl_c("--with-mysql-client", when=lambda: bool(host.log("slow")))
+    assert code == 130, shown
+    assert "^C\r\nstopped (Ctrl-C) at systemd\r\n" in shown and "^Cstopped" not in shown, repr(shown)
+    screen = shown[shown.index("stopped (Ctrl-C)"):].replace("\r\n", "\n").splitlines()
+    assert screen[:3] == ["stopped (Ctrl-C) at systemd", "  done   python3.11 to the files (6 steps)",
+                          "  to do  systemd, psql, mysql"], screen
+    assert screen[-2:] == ["", _details(host)]
+    assert_layout("\n".join(screen[:-1]), long_words=(str(host.bundle),))
+    assert host.activity.read_text(encoding="utf-8").splitlines()[-1].endswith(" · stopped (Ctrl-C) at systemd")
+
+
+def test_a_typed_ctrl_c_before_the_first_step_says_nothing_changed_and_how_to_go_ahead(host: Host) -> None:
+    """G01-F2: Ctrl-C during the checks before the first step (here the first systemctl show):
+    nothing changed, and the screen still ends with its next: and the command to run it again,
+    after the newline that moves it off the terminal's ^C (G01-F1). No activity record: nothing
+    was done."""
+    host.slow("systemctl", 'if [ "$1" = show ] && [ ! -f "$T/shown" ]; then : > "$T/shown"\n'
+                           '  echo "slow $*" >> "$T/calls"; sleep 30; fi')
+    before = host.activity.read_text(encoding="utf-8") if host.activity.exists() else None
+    code, shown = host.typed_ctrl_c("--with-mysql-client", when=lambda: bool(host.log("slow")))
+    assert code == 130, shown
+    assert "^C\r\nstopped (Ctrl-C): nothing changed\r\n" in shown, repr(shown)
+    screen = shown[shown.index("stopped (Ctrl-C)"):].replace("\r\n", "\n").splitlines()
+    assert screen[:3] == ["stopped (Ctrl-C): nothing changed", "",
+                          "next: [host] to go ahead after all, run it again:"], screen
+    block = block_after(screen, 2)
+    assert screen[3:] == block or screen[3:] == [copy_marker(len(block), indent=2), *block,
+                                                 copy_marker(None, indent=2)], screen
+    assert command_after(block, 0)[1] == f"sudo sh {host.bundle}/deploy/install.sh --with-mysql-client"
+    assert_layout("\n".join(screen), long_words=(str(host.bundle),))
+    after = host.activity.read_text(encoding="utf-8") if host.activity.exists() else None
+    assert after == before
+    assert not host.log("pip") and not host.log("useradd")
+
+
+def test_a_ctrl_c_past_a_minute_ends_line_1_with_the_total(host: Host, tmp_path: Path) -> None:
+    """G01-F3: a Ctrl-C's line 1 carries the run's total from a minute on, as a failed step's
+    does (conventions 1); the activity record keeps the words alone, its time in its own field."""
+    host.slow_clock(tmp_path)
+    (host.t / "pip-sleeps").write_text("20")
+    code, shown = host.typed_ctrl_c("--with-mysql-client", when=lambda: bool(host.log("pip")))
+    assert code == 130, shown
+    screen = shown[shown.index("stopped (Ctrl-C)"):].replace("\r\n", "\n").splitlines()
+    assert screen[0] == "stopped (Ctrl-C) at the dependencies (1m 5s)", screen
+    assert screen[1:3] == ["  done   python3.11, the user dfr, the virtual environment",
+                           "  to do  the dependencies, the replicator, the files, systemd, psql, mysql"], screen
+    assert host.activity.read_text(encoding="utf-8").splitlines()[-1].endswith(
+        "→ exit 130 · 1m 5s · stopped (Ctrl-C) at the dependencies")
 
 
 def test_help_prints_the_options(host: Host) -> None:
@@ -685,24 +1062,16 @@ def test_help_prints_the_options(host: Host) -> None:
     assert "--allow-older-schema" in done.stdout                    # in prose: never a line to copy (D13)
     assert done.stdout.startswith("install.sh: install or upgrade")
     assert "set -eu" not in done.stdout and "#" not in done.stdout
-    assert not host.log("pip")
+    assert "install.log" in done.stdout and "dfr logs --activity" in done.stdout
+    assert not host.log("pip") and not host.install_log.exists()
 
 
 def _printed(text: str) -> list[str]:
-    """The commands a screen prints at indent 4, each as one line (continuations joined). An item
-    under the verdict (``  ! …``, ``  _dfr_meta …``) goes on at its text's column, 4: prose."""
+    """The commands a screen prints at indent 4, each as one line (continuations joined)."""
     lines = text.splitlines()
-    found = []
-    item = False
-    for number, line in enumerate(lines):
-        if re.match(r"  [!_]", line):
-            item = True
-        elif not (item and line.startswith("    ")):
-            item = False
-            if line.startswith("    ") and not line.startswith("     ") \
-                    and not (number and lines[number - 1].endswith(" \\")):
-                found.append(command_after(lines, number)[1])
-    return found
+    return [command_after(lines, number)[1] for number, line in enumerate(lines)
+            if line.startswith("    ") and not line.startswith("     ")
+            and not (number and lines[number - 1].endswith(" \\"))]
 
 
 def test_every_command_install_sh_prints_runs_as_printed(host: Host) -> None:
@@ -717,7 +1086,8 @@ def test_every_command_install_sh_prints_runs_as_printed(host: Host) -> None:
 
     def check(done: subprocess.CompletedProcess[str]) -> None:
         for text in (done.stdout, done.stderr):
-            assert rendered_problems(text, strict_width=True, tolerate=()) == [], text
+            shown = "\n".join(line for line in text.splitlines() if not line.startswith("details: "))
+            assert rendered_problems(shown, strict_width=True, tolerate=()) == [], text
             commands = _printed(text)
             assert problems([Command(c) for c in commands if c == "dfr" or c.startswith("dfr ")],
                             tolerate=()) == [], text
@@ -730,21 +1100,22 @@ def test_every_command_install_sh_prints_runs_as_printed(host: Host) -> None:
     host.service("inactive", enabled="enabled")
     check(host.run())                                                   # an upgrade: dfr start
     host.service("active")
-    check(host.run("--with-mysql-client"))                              # stop it first
+    check(host.run("--with-mysql-client"))                              # stop it, then the install
     host.service("inactive")
     host.unit("dsql-fallback-replicator-resync", "active")
-    check(host.run())                                                   # a resync runs: let it end
+    check(host.run())                                                   # a resync runs: once it ended
     host.unit("dsql-fallback-replicator-resync", "inactive")
     host.service("inactive", enabled="enabled")
     host.installed_schema(schema_text(1, 2, 3))
-    check(host.run())                                                   # an older schema: refused, no command
+    check(host.run())                                                   # an older schema: what to read
     host.installed_schema(schema_text(1))
     check(host.run())                                                   # dfr start migrates _dfr_meta
-    assert {"dfr configure", "dfr", "dfr start", "dfr stop", "dfr status",
-            "sudo dnf install -y postgresql17 || sudo dnf install -y postgresql16"} <= set(seen), seen
+    (host.t / "pip-fails").write_text("")
+    check(host.run())                                                   # a stop: run it again
+    assert {"dfr configure", "dfr", "dfr start", "dfr help Upgrading the replicator"} <= set(seen), seen
     assert not [c for c in seen if "--yes" in c.split()], seen
-    assert any(c.startswith("sudo sh ") and c.endswith("/deploy/install.sh' --with-mysql-client")
-               or c.endswith("/deploy/install.sh --with-mysql-client") for c in seen), seen
+    assert any(re.fullmatch(r"dfr stop && sudo sh \S+/deploy/install\.sh --with-mysql-client", c) for c in seen), seen
+    assert any(re.fullmatch(r"sudo sh \S+/deploy/install\.sh", c) for c in seen), seen
 
 
 def test_install_sh_and_dfr_shell_name_the_same_packages() -> None:
@@ -762,9 +1133,12 @@ def test_the_script_cites_titles_and_reads_the_version_module() -> None:
     script = (ROOT / "deploy" / "install.sh").read_text()
     assert not re.search(r"\((?:getting started|runbook), step \d", script)
     assert "from dsql_fallback_replicator import version; print(version.text())" in script
+    # The comparisons read the whole id (12 digits, +dirty) and the day, never the screen's 7.
+    assert ("from dsql_fallback_replicator import version; b = version.build(); "
+            'print((version.build_id(b) or "") + "/" + (b.built or ""))') in script
     from dsql_fallback_replicator import version
 
-    assert callable(version.text)
+    assert callable(version.text) and callable(version.build_id)
 
 
 DEPLOY_FILES = ("deploy/install.sh", "deploy/dsql-fallback-replicator.service")
@@ -817,9 +1191,10 @@ def test_the_hint_for_a_client_names_every_package_dnf_could_not_install(host: H
     host.dnf(missing="postgresql17 postgresql16")
     done = host.run()
     assert done.returncode == 0, done.stderr
-    assert done.stderr.splitlines()[-3:] == ["    sudo dnf install -y postgresql17 || sudo dnf install -y postgresql16",
-                                             "  dnf (postgresql17): No match for argument: postgresql17",
-                                             "  dnf (postgresql16): No match for argument: postgresql16"]
+    lines = host.logged().splitlines()
+    command = lines.index("    sudo dnf install -y postgresql17 || sudo dnf install -y postgresql16")
+    assert lines[command + 1:command + 3] == ["  dnf (postgresql17): No match for argument: postgresql17",
+                                              "  dnf (postgresql16): No match for argument: postgresql16"]
 
 
 def test_the_installed_files_are_readable_whatever_the_umask(host: Host) -> None:
@@ -842,22 +1217,26 @@ def test_the_installed_files_are_readable_whatever_the_umask(host: Host) -> None
 @pytest.mark.parametrize("name", ["my bundle", "o'neil"])
 def test_the_command_to_run_it_again_runs_as_printed(tmp_path: Path, stubs: Path, name: str) -> None:
     """The path was printed unquoted: sudo sh /home/ec2-user/my bundle/... ran sh /home/ec2-user/my.
-    A long path wraps with " \\": the lines pasted together still run."""
+    A long path wraps with " \\": the block pasted whole (dfr stop && the install) still runs."""
     host = Host(tmp_path, "sh", stubs, bundle=name)
+    for command, body in (("dfr", 'echo "dfr $*" >> "$T/calls"'), ("sudo", 'exec "$@"')):
+        (host.clients / command).write_text(f"#!/bin/sh\n{body}\n")
+        (host.clients / command).chmod(0o755)
     host.service("active")
     done = host.run("--with-mysql-client")
     assert done.returncode == 1
-    lines = done.stderr.splitlines()
-    block, again = _again_after_the_stop(lines)
-    assert again.startswith("sudo sh '") and again.endswith("/deploy/install.sh' --with-mysql-client")
-    pasted = "\n".join(block).strip().removeprefix("sudo ")                     # as pasted, without sudo
+    block = block_after(done.stderr.splitlines(), 2)
+    again = command_after(block, 0)[1]
+    assert again.startswith("dfr stop && sudo sh '") and again.endswith("/deploy/install.sh' --with-mysql-client")
     for shell in ("sh", "bash", "zsh"):                            # the operator's shell reads the lines
         if shutil.which(shell) is None:
             continue
         host.shell = shutil.which(shell) or shell
-        rerun = host.run_line(pasted)
-        # The block, then its copy marker "-- to here".
-        assert rerun.returncode == 1 and rerun.stderr.splitlines()[-len(block) - 1:-1] == block, (shell, rerun.stderr)
+        host.calls.write_text("")
+        rerun = host.run_line("\n".join(block))
+        # dfr stop ran (a stub: the service still runs), then the install, refused the same way.
+        assert host.log("dfr") == ["dfr stop"], (shell, host.calls.read_text())
+        assert rerun.returncode == 1 and block_after(rerun.stderr.splitlines(), 2) == block, (shell, rerun.stderr)
 
 
 # ------------------------------------------------------------- the schema and the direction (batch C)
@@ -904,93 +1283,95 @@ def _upgraded(host: Host, before: Optional[str], *args: str) -> subprocess.Compl
     (host.root / "etc/dsql-fallback-replicator").mkdir(parents=True, exist_ok=True)
     (host.root / "etc/dsql-fallback-replicator/config.yaml").write_text("x: 1\n")
     host.service("inactive", enabled="enabled")
-    host.build(OLDER)
+    host.build(OLDER, OLDER_ID)
     host.installed_schema(None)                 # whatever was installed before, never refused
     assert host.run().returncode == 0
     host.installed_schema(before)
-    host.build(BUILD)
+    host.build(BUILD, BUILD_ID)
     host.calls.write_text("")
     return host.run(*args)
 
 
 # The build's fact, not the target's (batch C's review, C-UX-4): the target may have no _dfr_meta
-# yet, or need dfr init alone after a rollback.
-MIGRATING = ["  ! this build's init, which dfr start runs, migrates a _dfr_meta at schema",
-             "    1 to 2, one way: the build before cannot read it after",
-             "    (runbook, Upgrading the replicator)"]
+# yet, or need dfr init alone after a rollback. In install.log: dfr start says so and asks before
+# its init migrates it (decision 2 of 2026-12-18).
+MIGRATING = ["  ! this build's init, which dfr start runs, migrates _dfr_meta from schema",
+             "    1 to 2, one way: the build before cannot read it after"]
+UPGRADED = [DONE, "", *NEXT_START]
+
+
+def _after_verdict(host: Host) -> list[str]:
+    """install.log's lines after the verdict, up to the screen's first line."""
+    lines = host.logged().splitlines()
+    start = lines.index(verdict(host)[-1]) + 1
+    return lines[start:lines.index(next(line for line in lines[start:] if line.startswith("done: ")))]
 
 
 @pytest.mark.parametrize("before", [schema_text(1), FIRST_FORMAT])
 def test_an_upgrade_that_migrates_dfr_meta_says_it_is_one_way(host: Host, before: str) -> None:
-    """rank 14 (1): the point of no return before dfr start reaches it, under the verdict, and
-    the next: says the start says so."""
+    """rank 14 (1): the point of no return, in install.log; the screen is the upgrade's 4 lines."""
     from .runnable_checks import rendered_problems
 
     done = _upgraded(host, before)
     assert done.returncode == 0, done.stderr
-    lines = done.stdout.splitlines()
-    assert lines[1:3] == [f"upgraded: {OLDER}", "  → 0.1.0 (build 7f3e2a1c9b04, 2026-12-02)"]
-    assert lines[3:6] == MIGRATING and lines[6] == ""
-    assert lines[-len(NEXT_START_MIGRATING):] == NEXT_START_MIGRATING
+    assert done.stdout.splitlines() == UPGRADED
+    assert verdict(host) == [f"upgraded: {OLDER}", "  → 0.1.0 (commit 7f3e2a1), built 2026-12-02"]
+    assert _after_verdict(host) == MIGRATING
     assert rendered_problems(done.stdout, strict_width=True, tolerate=()) == [], done.stdout
     assert _printed(done.stdout) == ["dfr start"]
 
 
 def test_the_same_schema_stays_and_an_unreadable_one_cannot_be_told(host: Host) -> None:
-    """The same schema says nothing of _dfr_meta (re-test Q-15: a line that changes nothing read as
-    a warning); its next: still says the start checks and asks first."""
+    """The same schema is a note in install.log (re-test Q-15: a line that changes nothing read as
+    a warning); one that cannot be read says dfr start says so. The screen is the same."""
     done = _upgraded(host, schema_text(1, 2))
-    assert "_dfr_meta" not in done.stdout
-    assert done.stdout.splitlines()[-len(NEXT_START):] == NEXT_START
+    assert done.stdout.splitlines() == UPGRADED
+    assert _after_verdict(host) == ["_dfr_meta: schema 2, as before"]
     for before, new in ((None, REAL_SCHEMA), (schema_text(1, 2), None)):
         host.schema(new)
         done = _upgraded(host, before)
         assert done.returncode == 0, done.stderr
-        lines = done.stdout.splitlines()
-        assert lines[lines.index("") - 2:lines.index("")] == [
-            "  _dfr_meta: cannot tell whether this build changes it; dfr start says so",
-            "    before it asks"], done.stdout
-        assert lines[-len(NEXT_START_UNKNOWN):] == NEXT_START_UNKNOWN
+        assert done.stdout.splitlines() == UPGRADED
+        assert _after_verdict(host) == ["  _dfr_meta: cannot tell whether this build changes it; dfr start says so",
+                                        "    before it asks"], host.logged()
         host.schema(REAL_SCHEMA)
 
 
 def test_a_first_install_and_the_same_build_say_nothing_of_the_schema(host: Host) -> None:
     done = host.run()
-    assert done.returncode == 0 and "_dfr_meta" not in done.stdout
+    assert done.returncode == 0 and "_dfr_meta" not in host.logged()
     host.installed_schema(None)                 # the same build: it changes nothing, read or not
     done = host.run()
-    assert "reinstalled, the same build" in done.stdout and "_dfr_meta" not in done.stdout
+    assert verdict(host)[0].startswith("reinstalled, the same build") and "_dfr_meta" not in host.logged()
+
+
+REFUSED_OLDER = ["refused: this build's _dfr_meta schema 1 is older than the installed 2", "",
+                 "next: [host] read what to do:", "    dfr help Upgrading the replicator"]
 
 
 def test_a_build_older_than_the_installed_schema_is_refused(host: Host) -> None:
     """D13: a build whose dfr start would refuse the _dfr_meta the installed build may have
-    migrated, refused before anything changed; the way past it is typed (in prose, never a line
-    to copy), and taken."""
+    migrated, refused before anything changed; the way past it is typed (in the runbook and
+    install.log, never a line to copy), and taken."""
     host.schema(schema_text(1))
     done = _upgraded(host, REAL_SCHEMA, "--with-mysql-client")
     assert done.returncode == 1 and done.stdout == ""
-    assert words(done.stderr) == (
-        "install.sh: this build uses _dfr_meta schema 1, older than the installed build's 2: on a target that "
-        "build started, this one's dfr start refuses; nothing was installed: install a build with schema 2 or "
-        "later, or add --allow-older-schema only if the installed build never started on this target (runbook, "
-        "Upgrading the replicator)")
+    assert done.stderr.splitlines() == REFUSED_OLDER
+    assert (
+        "this build uses _dfr_meta schema 1, older than the installed build's 2: on a target that build started, "
+        "this one's dfr start refuses; nothing was installed: install a build with schema 2 or later, or add "
+        "--allow-older-schema only if the installed build never started on this target") in words(host.logged())
     assert not host.log("pip") and not host.log("dnf") and not host.log("useradd")
-    assert not [line for line in done.stderr.splitlines() if line.startswith("    ")]      # no command
-    assert "stopped at" not in done.stderr
     assert (host.root / SCHEMA_INSTALLED).read_text() == REAL_SCHEMA                    # nothing replaced
-    assert host.activity.read_text(encoding="utf-8").splitlines()[-1].endswith(
-        "  install.sh --with-mysql-client  → refused: older schema 1 < 2")
-    assert_layout(done.stderr)
+    assert re.search(r"  install\.sh --with-mysql-client  → exit 1 · \d+s · refused: older schema 1 < 2$",
+                     host.activity.read_text(encoding="utf-8").splitlines()[-1])
     allowed = host.run("--allow-older-schema")
     assert allowed.returncode == 0, allowed.stderr
     assert host.log("pip")
     assert ("! this build uses _dfr_meta schema 1, older than the build before's 2, so its dfr start refuses a "
-            "target that build migrated (--allow-older-schema)") in words(allowed.stdout)
-    # Its next: says the start refuses a _dfr_meta the build before migrated (batch C's review,
-    # C-UX-3), never that it updates the tables.
-    assert allowed.stdout.splitlines()[-len(NEXT_START_OLDER):] == NEXT_START_OLDER
-    assert "updates its tables" not in allowed.stdout
-    assert_layout(allowed.stdout)
+            "target that build migrated (--allow-older-schema)") in words(host.logged())
+    # dfr start refuses a _dfr_meta the build before migrated (batch C's review, C-UX-3).
+    assert allowed.stdout.splitlines() == UPGRADED
     assert _printed(allowed.stdout) == ["dfr start"]
 
 
@@ -998,11 +1379,11 @@ def test_a_checkout_s_schema_is_read_from_its_source(host: Host) -> None:
     host.source()
     done = _upgraded(host, schema_text(1))
     assert done.returncode == 0, done.stderr
-    assert MIGRATING[0] in done.stdout.splitlines()
+    assert MIGRATING[0] in host.logged().splitlines()
     assert not host.log("python3.11")                       # the source's file is read by sed
     host.schema(schema_text(1))
     refused = _upgraded(host, REAL_SCHEMA)
-    assert refused.returncode == 1 and "this build uses _dfr_meta schema 1" in words(refused.stderr)
+    assert refused.returncode == 1 and refused.stderr.splitlines() == REFUSED_OLDER
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -1037,17 +1418,21 @@ def history(directory: Path) -> dict[str, str]:
 needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
 
 
-def _label(host: Host, old: str, new: str) -> str:
-    host.build(old)
+def _label(host: Host, old: tuple[str, str], new: tuple[str, str]) -> str:
+    """install.log's verdict word, from the build ``old`` to ``new`` (each its text and id)."""
+    host.build(*old)
     assert host.run().returncode == 0
-    host.build(new)
+    host.build(*new)
     done = host.run()
     assert done.returncode == 0, done.stderr
-    return done.stdout.splitlines()[1].split(": ")[0]
+    assert done.stdout.splitlines()[0].startswith("done: installed ")
+    return verdict(host)[0].split(": ")[0]
 
 
-def _built(commit: str, version: str = "0.1.0") -> str:
-    return f"dsql-fallback-replicator {version} (build {commit}, 2026-12-02)"
+def _built(commit: str, version: str = "0.1.0") -> tuple[str, str]:
+    """A build as this version's module reads: its text (7 digits) and its whole id and day."""
+    dirty = "+dirty" if commit.endswith("+dirty") else ""
+    return f"dsql-fallback-replicator {version} (commit {commit[:7]}{dirty})", f"{commit}/2026-12-02"
 
 
 @needs_git
@@ -1061,7 +1446,7 @@ def test_the_verdict_follows_the_commits_history(host: Host) -> None:
     assert _label(host, _built(commits["third"]), _built(commits["side"])) == "changed to another build"
     assert _label(host, _built(commits["first"], "0.2.0"), _built(commits["second"])) == "upgraded"
     assert host.activity.read_text(encoding="utf-8").splitlines()[-1].endswith(
-        f"  → upgraded 0.2.0 ({commits['first']}) -> 0.1.0 ({commits['second']})")
+        f" · installed 0.1.0 ({commits['second'][:7]})")
     # One commit built twice, one of them dirty: another build; a commit git does not know: the versions.
     dirty = _built(commits["third"] + "+dirty")
     assert _label(host, dirty, _built(commits["third"])) == "changed to another build"
@@ -1085,34 +1470,38 @@ def test_without_git_the_versions_say_which_way(host: Host, old: str, new: str, 
     assert _label(host, _built("1111aaaa2222", old), _built("7f3e2a1c9b04", new)) == expected
 
 
-def _tag_note(done: subprocess.CompletedProcess[str]) -> list[str]:
-    return [line for line in done.stdout.splitlines() if "release tag" in line]
+def _tag_note(host: Host) -> list[str]:
+    return [line for line in host.logged().splitlines() if "release tag" in line]
 
 
 @needs_git
 def test_a_checkout_past_its_release_tag_says_how_to_pin_one(host: Host) -> None:
-    """D15: only where tags exist, HEAD not at one; a note, never a refusal."""
+    """D15: only where tags exist, HEAD not at one; a note in install.log, never a refusal, and
+    nothing on the screen."""
     host.source()
     commits = history(host.bundle)
     host.with_git = True
     done = host.run()
-    assert done.returncode == 0 and _tag_note(done) == []                          # no tag: silent
+    assert done.returncode == 0 and _tag_note(host) == []                          # no tag: silent
     _git(host.bundle, "tag", "v0.1.0", commits["first"])
     _git(host.bundle, "tag", "other-1", commits["third"])                          # not a release's
     done = host.run()
     assert done.returncode == 0, done.stderr
-    lines = done.stdout.splitlines()
+    assert done.stdout.splitlines() == FRESH
+    lines = host.logged().splitlines()
     note = lines.index(next(line for line in lines if "release tag" in line))
     assert re.fullmatch(r"  ! this checkout is not at a release tag \(v0\.1\.0-2-g[0-9a-f]{7,}\): to pin a",
                         lines[note]), lines
     assert lines[note + 1] == "    release, check out its tag (runbook, Upgrading the replicator)"
-    assert lines[note - 1].startswith("  (build ") and lines[note + 2] == ""         # the same schema: nothing
-    assert_layout(done.stdout)
+    assert lines[note - 1].startswith("  (commit ") and lines[note + 2].startswith("_dfr_meta: schema ")
+    assert lines[1] == f"source: the checkout {host.bundle} at {commits['third'][:7]}"
     _git(host.bundle, "tag", "v0.2.0")                                             # HEAD at a release
-    assert _tag_note(host.run()) == []
+    host.run()
+    assert _tag_note(host) == []
     host.with_git = False                                                          # git not installed
     _git(host.bundle, "tag", "-d", "v0.2.0")
-    assert _tag_note(host.run()) == []
+    host.run()
+    assert _tag_note(host) == []
 
 
 @needs_git
@@ -1127,16 +1516,16 @@ def test_a_tarball_an_export_or_a_bundle_says_nothing_of_tags(tmp_path: Path, st
     _git(outer, "tag", "v0.1.0", commits["first"])
     exported.with_git = True
     done = exported.run()
-    assert done.returncode == 0 and _tag_note(done) == [], done.stdout
+    assert done.returncode == 0 and _tag_note(exported) == [], exported.logged()
     bundle = Host(tmp_path / "bundle", "sh", stubs)  # a wheel in dist/ of a checkout with tags
     commits = history(bundle.bundle)
     _git(bundle.bundle, "tag", "v0.1.0", commits["first"])
     bundle.with_git = True
     done = bundle.run()
-    assert done.returncode == 0 and _tag_note(done) == [], done.stdout
+    assert done.returncode == 0 and _tag_note(bundle) == [], bundle.logged()
 
 
-# The runbook's screens of an upgrade (j): the migration's line, and the refusal of an older build.
+# The runbook's screens of an upgrade (j): the upgrade's, and the refusal of an older build.
 RUNBOOK = (ROOT / "docs" / "runbook.md").read_text()
 
 
@@ -1205,16 +1594,18 @@ def test_the_install_script_installs_without_starting_anything(tmp_path: Path) -
     assert not (root / "etc/dsql-fallback-replicator/config.yaml").exists()
     assert (root / "etc/dsql-fallback-replicator/config.d").is_dir()
     assert (root / "var/log/dsql-fallback-replicator").is_dir()          # the activity log's, before a start
-    # A venv without the version module (no python here): the build is unknown, from --version.
-    assert "installed: dsql-fallback-replicator 0.1.0 (build unknown)" in done.stdout
-    assert done.stdout.rstrip().endswith("next: write the configuration (getting started, Write the configuration):\n"
-                                         "    dfr configure")
+    # A venv without the version module (no python here): no commit recorded, from --version.
+    assert done.stdout.splitlines() == ["done: installed 0.1.0, commit not recorded", "",
+                                        "next: [host] write the configuration:", "    dfr configure"]
+    log = (root / "var/log/dsql-fallback-replicator/install.log").read_text()
+    assert "installed: dsql-fallback-replicator 0.1.0 (commit not recorded)" in log.splitlines()
 
     # A running service is not upgraded under its feet.
     command("systemctl", 'case "$1" in show) echo active;; esac')
     again = subprocess.run([sh, str(bundle / "deploy" / "install.sh")], capture_output=True, text=True, env=env,
                            timeout=30)
-    assert again.returncode == 1 and "stop it first" in again.stderr and "\n    dfr stop\n" in again.stderr
+    assert again.returncode == 1 and again.stderr.startswith("refused: the service is running\n")
+    assert "\n    dfr stop && \\\n" in again.stderr
 
 
 def test_the_install_script_checks_the_bundle_checksums(tmp_path: Path) -> None:
@@ -1236,7 +1627,13 @@ def test_the_install_script_checks_the_bundle_checksums(tmp_path: Path) -> None:
     env = {**os.environ, "PATH": f"{stub}{os.pathsep}{os.environ['PATH']}", "DFR_INSTALL_ROOT": str(tmp_path / "root")}
     done = subprocess.run([sh, str(bundle / "deploy" / "install.sh")], capture_output=True, text=True, env=env,
                           timeout=30)
-    assert done.returncode != 0 and "FAILED" in (done.stdout + done.stderr)
+    assert done.returncode != 0
+    assert done.stderr.startswith("stopped at the bundle's checksums: a file differs from SHA256SUMS\n"
+                                  "  to do  python3.11 to "), done.stderr
+    assert "next: [host] copy the bundle over once more, then run it again:" in done.stderr
+    # sha256sum's own lines, in install.log
+    assert "FAILED" in (tmp_path / "root/var/log/dsql-fallback-replicator/install.log").read_text()
+    assert "FAILED" not in done.stdout + done.stderr
 
 
 def test_the_install_script_builds_from_a_checkout(tmp_path: Path) -> None:
@@ -1320,18 +1717,24 @@ def test_the_install_records_the_wrapper_and_the_unit_it_installed(host: Host) -
 
 
 UNIT = "dsql-fallback-replicator.service"
+# The screen's row, and install.log's aside: where, and where an edit belongs.
+KEPT = f"  ! the unit you had is kept as {UNIT}.dfr-old"
 EDITED = ("  ! the unit was edited since the last install: that one is kept as {path};"
           " put the edit in a drop-in, which upgrades keep (sudo systemctl edit dsql-fallback-replicator)")
 UNKNOWN = ("  ! the unit was not this version's, and no record says whether it was edited: it is kept as {path};"
            " put any edit in a drop-in (sudo systemctl edit dsql-fallback-replicator)")
 
 
-def _unit_lines(stdout: str) -> str:
-    """The unit's aside under the verdict, as one line: from its ! to the line before the next item."""
-    lines = stdout.splitlines()
+def _unit_lines(host: Host, done: subprocess.CompletedProcess[str]) -> str:
+    """install.log's aside on the unit, as one line: from its ! to the line before the next item;
+    the screen has its row then, and none without it."""
+    rows = [line for line in done.stdout.splitlines() if line.startswith("  ! ")]
+    lines = host.logged().splitlines()
     start = next((n for n, line in enumerate(lines) if line.startswith("  ! the unit ")), None)
     if start is None:
+        assert rows == [], done.stdout
         return ""
+    assert done.stdout.splitlines()[:2] == [DONE, KEPT] and rows == [KEPT], done.stdout
     end = next(n for n in range(start + 1, len(lines) + 1) if n == len(lines) or not lines[n].startswith("    "))
     return "  " + words("\n".join(lines[start:end]))
 
@@ -1358,16 +1761,16 @@ def test_a_unit_edited_since_the_install_is_kept_and_said(host: Host) -> None:
     done = host.run()
     assert done.returncode == 0, done.stderr
     assert kept.read_text() == edited and installed.read_bytes() == (host.bundle / "deploy" / UNIT).read_bytes()
-    assert _unit_lines(done.stdout) == EDITED.format(path=kept), done.stdout
-    assert_layout(done.stdout, long_words=(str(kept),))
-    assert done.stdout.index("  ! the unit ") > done.stdout.index("reinstalled")      # under the verdict
+    assert _unit_lines(host, done) == EDITED.format(path=kept), host.logged()
+    assert_layout(done.stdout)
+    assert host.logged().index("  ! the unit ") > host.logged().index("reinstalled")      # under the verdict
     record = (host.root / "opt/dsql-fallback-replicator/install.sha256").read_text()
     assert f"{hashlib.sha256(installed.read_bytes()).hexdigest()}  {installed}\n" in record
     kept.write_text("an older copy\n")
     again = host.run()
-    assert _unit_lines(again.stdout) == "" and kept.read_text() == "an older copy\n"
+    assert _unit_lines(host, again) == "" and kept.read_text() == "an older copy\n"
     installed.write_text("edited again\n")
-    assert _unit_lines(host.run().stdout) == EDITED.format(path=kept) and kept.read_text() == "edited again\n"
+    assert _unit_lines(host, host.run()) == EDITED.format(path=kept) and kept.read_text() == "edited again\n"
 
 
 def test_a_unit_as_installed_is_replaced_by_a_new_version_s_silently(host: Host) -> None:
@@ -1379,7 +1782,7 @@ def test_a_unit_as_installed_is_replaced_by_a_new_version_s_silently(host: Host)
     new.write_text(new.read_text() + "# a new version's unit\n")
     done = host.run()
     installed = host.root / "etc/systemd/system" / UNIT
-    assert done.returncode == 0 and _unit_lines(done.stdout) == "", done.stdout
+    assert done.returncode == 0 and _unit_lines(host, done) == "", done.stdout
     assert installed.read_text() == new.read_text() and not installed.with_name(UNIT + ".dfr-old").exists()
 
 
@@ -1395,7 +1798,7 @@ def test_a_unit_no_record_can_vouch_for_is_kept_too(host: Host, how: str) -> Non
     installed = host.root / "etc/systemd/system" / UNIT
     kept = installed.with_name(UNIT + ".dfr-old")
     record.unlink()
-    assert _unit_lines(host.run().stdout) == "" and not kept.exists()          # this version's: nothing to keep
+    assert _unit_lines(host, host.run()) == "" and not kept.exists()          # this version's: nothing to keep
     record.unlink()
     installed.write_text("an older version's unit\n")
     host.with_sha256sum = how == "no record"
@@ -1403,8 +1806,8 @@ def test_a_unit_no_record_can_vouch_for_is_kept_too(host: Host, how: str) -> Non
     assert done.returncode == 0, done.stderr
     assert kept.read_text() == "an older version's unit\n"
     assert installed.read_bytes() == (host.bundle / "deploy" / UNIT).read_bytes()
-    assert _unit_lines(done.stdout) == UNKNOWN.format(path=kept), done.stdout
-    assert_layout(done.stdout, long_words=(str(kept),))
+    assert _unit_lines(host, done) == UNKNOWN.format(path=kept), host.logged()
+    assert_layout(done.stdout)
 
 
 @pytest.mark.parametrize("how", ["no record", "no sha256sum", "its comments edited"])
@@ -1427,6 +1830,6 @@ def test_a_unit_with_this_version_s_settings_is_replaced_silently(host: Host, ho
     host.with_sha256sum = how != "no sha256sum"
     done = host.run()
     assert done.returncode == 0, done.stderr
-    assert _unit_lines(done.stdout) == "" and "dfr-old" not in done.stdout, done.stdout
+    assert _unit_lines(host, done) == "" and "dfr-old" not in done.stdout + host.logged(), done.stdout
     assert not installed.with_name(UNIT + ".dfr-old").exists()
     assert installed.read_bytes() == new.read_bytes()

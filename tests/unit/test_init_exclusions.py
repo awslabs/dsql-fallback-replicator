@@ -52,7 +52,7 @@ def test_the_option_records_the_excluded_tables(monkeypatch: pytest.MonkeyPatch)
     # The counts are those run will use: the table is excluded, not infeasible. The summary is a pass;
     # the item below says what a rollback loses.
     assert items[0].state == "ok"
-    assert items[0].detail.startswith("1 ok · 0 with warnings · 0 infeasible · 1 excluded")
+    assert items[0].detail.startswith("1 replicated · 1 excluded")       # startup.tables_text's words
     assert items[1].state == "warn" and items[1].detail.splitlines() == [
         "1 table excluded at init (--exclude-unsupported-tables): run leaves it out and a rollback loses its "
         "changes; later inits keep it out while it cannot be replicated",

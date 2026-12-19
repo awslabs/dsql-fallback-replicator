@@ -573,7 +573,7 @@ def test_init_preview_asks_for_the_database_by_name() -> None:
     out = io.StringIO()
     outcome = prompt.preview_then_ask(preview, ask, yes=False, out=out, stdin=io.StringIO("yes\n"),
                                       interactive=True)
-    assert outcome == "declined" and "nothing changed: reporting-db was not typed" in out.getvalue()
+    assert outcome == "declined" and 'cancelled: nothing changed (got "yes", not reporting-db)' in out.getvalue()
     assert prompt.preview_then_ask(preview, ask, yes=False, out=io.StringIO(), stdin=io.StringIO("reporting-db\n"),
                                    interactive=True) == "go"
 
@@ -699,9 +699,11 @@ def test_dfr_alone_before_the_first_start_checks_first_then_starts() -> None:
     found = next_cmd._after_target(ctx, cfg, next_cmd.TargetFacts(schema_version=0, latest_version=1, started=False),
                                    None, None, None)
     assert found.state == "not_prepared"
-    assert found.note == "see now what reporting-db's owner must change (read-only)"
-    assert [c.text for c in found.commands] == ["dfr check"] and [c.text for c in found.then] == ["dfr start"]
-    assert found.then_note is not None and not CLONE_WORDS.search(found.then_note + found.note)
+    # One next: (no then:, the 2026-12-18 redesign): the check first; once it passes, dfr gives the start.
+    assert found.headline == host_state.NOT_STARTED
+    assert found.note == "see what reporting-db's owner must change first"
+    assert [c.text for c in found.commands] == ["dfr check"] and found.then == () and found.then_note is None
+    assert not CLONE_WORDS.search(found.note)
 
 
 # --------------------------------------------------------------------------- init end to end (test_init_frozen's harness)
@@ -815,7 +817,7 @@ def test_the_typed_name_applies_and_another_word_changes_nothing(existing_init: 
     assert ("init would change: on the database db save and drop 1 MySQL trigger (teardown or a rollback creates "
             "it again as its definer)") in shown
     assert "Type db to make the changes above, or press Enter to stop" in shown
-    assert screen.getvalue().endswith("nothing changed: db was not typed\n")
+    assert screen.getvalue().endswith('cancelled: nothing changed (got "yes", not db)\n')
     gate, screen = ask("db")
     target = Target(consumed=False)
     code, text = existing_init(target, gate=gate)

@@ -13,18 +13,16 @@ from __future__ import annotations
 import argparse
 import functools
 import os
-import re
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
-from datetime import datetime, timezone
 from typing import Any, Optional, TextIO
 
 from .. import __version__, activity, calltrace, envfile
 from ..config import ReplicatorConfig, load_config, render_example_config
 from ..errors import ConfigError, ReplicatorError
 from ..exit_codes import ExitCode
-from ..runnable import Command, check_command, dfr, quote
+from ..runnable import Command, check_command, dfr
 from . import surface
 
 Handler = Callable[[argparse.Namespace], int]
@@ -138,156 +136,11 @@ def cmd_next(args: argparse.Namespace) -> int:
 
 
 def cmd_logs(args: argparse.Namespace) -> int:
-    """dfr logs --activity: the activity log's latest entries (without a configuration, the default
-    log). Without --activity the wrapper reads the journal as root and gives it to ``--render``
-    (``logs.render_journal``: a line a record, for a person; the 2026-12-07 output review, finding
-    S15); run by hand, it says where the journal is read.
+    """dfr logs: the activity log's view with --activity (``logs_cmd.cmd_logs``, the view's own
+    module), the journal's rendering for the wrapper (--render), or where the journal is read."""
+    from .logs_cmd import cmd_logs as view
 
-    The header counts commands and keeps to 76 columns (the log's path on a line of its own when
-    it does not fit), and each entry's time reads ``2026-11-30 09:04:00 UTC``; the file keeps its
-    form for ``activity.parse_line`` (the same review, finding S20). Each command is one line
-    within 76 columns too (``_activity_row``); ``--output`` shows it whole (re-test batch 1, P-14)."""
-    if getattr(args, "render", False):
-        from ..logs import render_journal
-
-        return render_journal(iter(sys.stdin.readline, ""), sys.stdout)
-    journal = [(flag, bool(getattr(args, dest, None))) for dest, flag in JOURNAL_OPTIONS
-               if dest not in ACTIVITY_FILTERS]
-    if not args.activity:
-        sys.stderr.write("dfr logs: the service's journal is read by the dfr wrapper, as root\n"
-                         "  on the replicator host: dfr logs (who ran what: dfr logs --activity)\n")
-        return ExitCode.CONFIG_ERROR
-    output = args.output
-    only_with("dfr logs without --activity (the service's journal)",
-              [*journal, ("--output FMT", isinstance(output, str) and output != "")],
-              action="leave {it} out: --activity lists the commands run on this host (-n N, --output)")
-    try:
-        load_config_from_args(args)
-    except ConfigError:
-        activity.configure(activity.DEFAULT_PATH, False)
-    if not activity.current.path:
-        sys.stdout.write("the activity log is off (observability.activity_log: null)\n")
-        return ExitCode.OK
-    since, until, grep, said = _activity_filters(args)
-    found = activity.entries(activity.read())
-    if not found:
-        sys.stdout.write(f"no activity recorded yet in {activity.current.path}\n")
-        return ExitCode.OK
-    from .output import cells, count, prose_lines
-
-    found = activity.filtered(found, since=since, until=until, grep=grep, output=output is not None)
-    if not found:
-        sys.stdout.write("\n".join(prose_lines(f"no command {said} in {activity.current.path}", indent=0, hang=2,
-                                                width=76)) + "\n")
-        return ExitCode.OK
-    shown = found[-(args.lines or ACTIVITY_LAST):]
-    head = (f"Activity on this host: the last {len(shown):,} of {count(len(found), 'command')}"
-            + (f" {said}" if said else "") + f" ({activity.current.path})")
-    lines = prose_lines(head, indent=0, hang=2, width=76)
-    parsed = [activity.parse_line(entry[0]) for entry in shown]
-    user_width = max((cells(e.user) for e in parsed if e is not None), default=0)
-    cut = False
-    for entry, read in zip(shown, parsed):
-        if output is not None:
-            lines += [_ACTIVITY_STAMP.sub(r"\1 \2 UTC", entry[0], count=1), *entry[1:]]
-            continue
-        row, short = _activity_row(entry[0], read, user_width)
-        lines.append(row)
-        cut = cut or short
-    # The way to more, last and in its form (R9), not a sentence with a command inside it.
-    if output is None and (cut or any(len(e) > 1 for e in shown)):
-        lines.append(_activity_more(args, "(whole lines, and any screen output kept)" if cut
-                                    else "(the screen output kept for some)"))
-    sys.stdout.write("\n".join(lines) + "\n")
-    return ExitCode.OK
-
-
-def _activity_more(args: argparse.Namespace, said: str) -> str:
-    """The More line of ``logs --activity``: the same view with ``--output``, its ``-n``,
-    ``--since``, ``--until`` and ``--grep`` as typed, so that it shows the rows it says more of (the
-    review of re-test batch 1, UX-2); ``said`` after it only within 76 columns. A value that starts
-    with a dash is joined to its option (``--since=-1h``)."""
-    from ..runnable import shown
-    from .output import cells
-
-    words = ["logs", "--activity", *(["-n", str(args.lines)] if args.lines else [])]
-    for option, value in (("--since", args.since), ("--until", args.until), ("--grep", args.grep)):
-        if value is not None:
-            words += [f"{option}={value}"] if value.startswith("-") else [option, value]
-    line = f"More: {shown(dfr(*words, '--output').text)}"
-    return f"{line} {said}" if cells(f"{line} {said}") <= 76 else line
-
-
-def _utc_now() -> datetime:
-    """The moment a relative --since is resolved against, once (tests pin it)."""
-    return datetime.now(timezone.utc)
-
-
-def _activity_filters(args: argparse.Namespace) -> tuple[Optional[datetime], Optional[datetime],
-                                                        Optional[re.Pattern[str]], str]:
-    """``logs --activity``'s --since, --until and --grep (other30): the moments, resolved once
-    against now (``timeinput.filter_moment``: dfr's form, ISO, -1h, 30m ago, today, yesterday, a
-    date and a clock in UTC), the pattern (case-insensitive when it has no capital, as journalctl's
-    --grep), and the words the header says them in (``since 04:00 UTC``). A time or a pattern it
-    cannot read: exit 2."""
-    from .. import timeinput
-    from .output import when
-
-    now = _utc_now()
-    since = timeinput.filter_moment(args.since, "--since", now) if args.since is not None else None
-    until = timeinput.filter_moment(args.until, "--until", now) if args.until is not None else None
-    grep: Optional[re.Pattern[str]] = None
-    if args.grep is not None:
-        try:
-            grep = re.compile(args.grep, 0 if any(c.isupper() for c in args.grep) else re.IGNORECASE)
-        except re.error as exc:
-            raise ConfigError(f"--grep {quote(args.grep)} is not a regular expression", why=str(exc),
-                              action="give a regular expression, such as teardown or 'exit [12]'") from None
-    said = " ".join([*([f"since {when(since, now, ago=False)}"] if since else []),
-                     *([f"until {when(until, now, ago=False)}"] if until else []),
-                     *([f"matching {quote(args.grep)}"] if grep else [])])
-    return since, until, grep, said
-
-
-# An activity line's time as the file has it (``2026-11-30T09:04:00Z``, activity.line), shown as
-# ``2026-11-30 09:04:00 UTC`` (S20).
-_ACTIVITY_STAMP = re.compile(r"^(\d{4}-\d\d-\d\d)T(\d\d:\d\d:\d\d)Z(?=  )")
-_SEP = " · "
-# The user column at most: one long name (32 characters is a valid Linux user) does not push the
-# command out of every row (the review of re-test batch 1, S3).
-_USER_CELLS = 12
-_ARROW = "  → "
-
-
-def _activity_row(row: str, entry: Optional[activity.Entry], user_width: int) -> tuple[str, bool]:
-    """One command's line on the screen, within 76 cells (re-test batch 1, P-14): the time in UTC,
-    the user padded to the widest shown (at most 12 cells), the command (``dfr`` for an old record
-    of ``dfr`` alone, P-15), then ``→ exit N · T`` always. Too long, the command keeps at least its
-    first word and the rest of the result its first (``declined…``, ``refused:…``, ``stopped…``:
-    an exit 0 that changed nothing does not read as a success), and the command has the room
-    before the rest of the result. A line in another form (``entry`` None), or one with a second
-    arrow (a command's own text, which ``parse_line`` would split at), is cut at 76 as it is.
-    Whether it was cut."""
-    from .live_line import fitted
-    from .output import cells, padded
-
-    if entry is None or row.count(_ARROW) > 1:
-        shown = _ACTIVITY_STAMP.sub(r"\1 \2 UTC", row, count=1)
-        return fitted(shown, 76), cells(shown) > 76
-    width = min(user_width, _USER_CELLS)
-    head = f"{entry.at:%Y-%m-%d %H:%M:%S} UTC  {padded(fitted(entry.user, width), width)}  "
-    command = entry.command or "dfr"
-    parts = entry.result.split(_SEP)
-    keep, more = f"{_ARROW}{_SEP.join(parts[:2])}", _SEP.join(parts[2:])      # "→ exit 0 · 0.3s", "→ started"
-    room = 76 - cells(head) - cells(keep)            # for the command and the rest of the result
-    if cells(command) + (cells(_SEP + more) if more else 0) <= room:
-        return head + command + keep + (_SEP + more if more else ""), False
-    first = command.split(" ", 1)[0]
-    brief = _SEP + fitted(more, cells(more.split(" ", 1)[0] + "…")) if more else ""
-    command = fitted(command, max(room - cells(brief), min(cells(command), cells(first + "…"))))
-    left = room - cells(command) - cells(_SEP)
-    tail = _SEP + fitted(more, left) if more and left >= cells("…") else ""
-    return fitted(head + command + keep + tail, 76), True
+    return view(args)
 
 
 def _gate(args: argparse.Namespace) -> Any:
@@ -379,9 +232,12 @@ def cmd_setup(args: argparse.Namespace) -> int:
     instance = None
     if form == "prepare":
         # On the replicator host the script names its instance role and id: dfr-fetch gets the
-        # next scripts from it.
+        # next scripts from it. The tools' line ("dfr-fetch and dfr-run written in ~/dfr-setup")
+        # is on the screen for the tools alone (dfr setup tools); the bootstrap block's
+        # ./dfr-run prepare --local follows at once, so its run writes the line to prepare.log
+        # only and the screen goes on to the preview (G03, G04).
         instance = ec2_instance_id()
-        script = render_cli(cfg, path, role=instance_role(), instance_id=instance)
+        script = render_cli(cfg, path, role=instance_role(), instance_id=instance, tools_line=tools_only)
     elif form == "clone":
         # On the host the script names its instance role and id: it updates the configuration
         # there, the file it was printed from (a rehearsal's is not the service's). A database
@@ -492,6 +348,10 @@ def _emit(args: argparse.Namespace, cfg: Any, form: str, path: Optional[str], sc
     else:
         text = script
     sys.stdout.write(text)
+    if asked_packed:
+        # The admin shell's tools fetched it (a program, not a screen): the record's outcome
+        # (the 2026-12-18 redesign, G09: ``said: fetched``).
+        activity.said("fetched")
     if form == "prepare" and tools_only and not asked_packed and _terminal(sys.stdin):
         # setup tools typed by a person on the host into a pipe or a file (| less, > FILE): read
         # there, not fetched by an admin shell, whose tools dfr alone must not read as written
@@ -535,8 +395,8 @@ _TOO_LONG_THEN = {
               "to an existing database)",
     "stream": "create a new CDC stream with the new tools, not from a copy fetched before (runbook, CDC stream "
               "FAILED)",
-    "teardown": "take the AWS part down with the new tools, not from a copy fetched before (getting started, "
-                "Taking the fallback down)",
+    # In the words the host part's end gives it (G11-03, host_state.AWS_PART_NOTE), with no citation.
+    "teardown": "delete the AWS resources with the new tools, not from a copy fetched before",
 }
 
 
@@ -569,7 +429,9 @@ def _too_long_unpacked(args: argparse.Namespace, cfg: Any, form: str, path: Opti
     name = {"prepare": "preparation"}.get(form, form)
     err = ReplicatorError(f"the {name} script is {size:,} bytes, too long to come unpacked through Session Manager "
                           f"({SSM_SAFE:,} at most)", why=TOO_LONG_WHY, exit_code=ExitCode.CONFIG_ERROR)
-    lines = format_error(err, color=color, here="admin shell").rstrip("\n").split("\n")
+    # The why is this screen's point (a person reads it before running anything): kept, as
+    # --verbose keeps it (format_error's default screen has no why: line since 2026-12-18).
+    lines = format_error(err, color=color, here="admin shell", verbose=True).rstrip("\n").split("\n")
     region = cfg.source.kinesis_stream_arn.split(":")[3]
     instance = ec2_instance_id()
     config = os.path.abspath(path) if path else None
@@ -675,25 +537,24 @@ def _instead_of_the_script(cfg: Any, form: str, config: str, script: str, *, col
     return apart(lines)
 
 
+# dfr setup tools' line 1 on the host's terminal (G12-14), and the next: note of its block, which
+# ``_admin_shell_hint`` gives ``dfr setup tools > FILE`` too.
+TOOLS_FOR = "the tools for a new admin shell (another PC or person, or another Region)"
+TOOLS_INTO = "write the tools into ~/dfr-setup"
+
+
 def _tools_screen(cfg: Any, config: str, *, color: bool = False) -> list[str]:
     """``dfr setup tools`` (or ``--tools-only``) typed in a terminal on the host (benchmark rank 7
-    (a), batch C): what the block is for, then the tools-only block that writes this host's tools
-    into ~/dfr-setup (``runnable.admin_shell_tools``), for a new admin shell: another PC or person,
-    or CloudShell in another Region, whose ``$HOME`` is not the one the tools were written in. It
-    notes ``SHOWN_BLOCK``, never ``tools N`` (D11): a block was printed, not the tools, so dfr alone
-    does not read them as written. A rehearsal's starts ``setup tools prints``, as
-    ``_instead_of_the_script`` says its forms."""
-    from ..runnable import in_context, shown
-    from .output import apart, prose_lines
+    (a), batch C; the 2026-12-18 redesign, G12-14): line 1 says what is shown and when it is
+    needed (``TOOLS_FOR``, plain: no lead of the closed list, for the service and a rehearsal
+    alike), then the tools-only block that writes this host's tools into ~/dfr-setup
+    (``runnable.admin_shell_tools``), for a new admin shell: another PC or person, or CloudShell in
+    another Region, whose ``$HOME`` is not the one the tools were written in. A rehearsal's block
+    names its file. No More: line and no citation. It notes ``SHOWN_BLOCK``, never ``tools N``
+    (D11): a block was printed, not the tools, so dfr alone does not read them as written."""
+    from .output import apart
 
-    service = os.path.abspath(config) == DEFAULT_CONFIG or in_context(config)
-    said = shown("dfr setup tools") if service else "setup tools"
-    lines = prose_lines(f"{said} prints the block that writes the admin shell's tools (dfr-fetch and dfr-run) into "
-                        "~/dfr-setup: for a new admin shell, another PC or person, or CloudShell in another Region",
-                        indent=0, hang=0, width=76)
-    lines += _admin_shell_lines(cfg, "prepare", config, "write the tools on your PC or in CloudShell: the block gets "
-                                "them from this host (getting started, Where each command runs)", color=color, tools=True)
-    return apart(lines)
+    return apart([TOOLS_FOR, *_admin_shell_lines(cfg, "prepare", config, TOOLS_INTO, color=color, tools=True)])
 
 
 def _admin_shell_hint(cfg: Any, form: str = "prepare", config: Optional[str] = None, *, color: bool = False,
@@ -707,8 +568,7 @@ def _admin_shell_hint(cfg: Any, form: str = "prepare", config: Optional[str] = N
     short to stay in 2 lines; ``tools`` (``dfr setup tools > FILE``): the tools-only block, as
     ``_tools_screen`` gives it."""
     gets = "gets it from this host" if form == "prepare" else "writes the tools, then gets it"
-    note = ("write the tools there, on your PC or in CloudShell: the block gets them from this host (no file to copy)"
-            if tools else "run it there, with admin AWS credentials, on your PC or in CloudShell: the block "
+    note = (TOOLS_INTO if tools else "run it there, with admin AWS credentials, on your PC or in CloudShell: the block "
             f"{gets} (no file to copy)")
     sys.stderr.write("\n".join(_admin_shell_lines(cfg, form, config, note, color=color, tools=tools)) + "\n")
 
@@ -994,6 +854,11 @@ def _unknown_tables(cfg: ReplicatorConfig, services: Any, tables: str) -> Option
                        action="these are the tables of this mapping", commands=(tables_command(every=True),))
 
 
+# status --wait's limit without --timeout (the 2026-12-18 redesign, G07: the wait's goal is every
+# table verified, which a first round can take hours to reach; 30m before it).
+WAIT_LIMIT = 24 * 3600.0
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     """Exit codes are the verdict (21-7). Any failure of status itself, a configuration
     error included, is 3 so monitoring never mistakes it for a verdict. A lost connection, a
@@ -1014,7 +879,8 @@ def cmd_status(args: argparse.Namespace) -> int:
         # --watch with --tables, never 2, which is BROKEN's code.
         if wait and args.watch is not None:
             raise ConfigError("--wait and --watch do not go together",
-                              action="--watch refreshes until Ctrl-C and --wait ends at READY: keep one",
+                              action="--watch refreshes until Ctrl-C and --wait ends when every table is "
+                              "verified: keep one",
                               commands=(dfr("status", "--wait"),))
         if getattr(args, "timeout", None) is not None and not wait:
             raise ConfigError("--timeout applies to status --wait only", action="add --wait, or leave it out",
@@ -1034,7 +900,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         account = cfg.target.credentials.username
         return run_status(cfg, default_services(cfg), config_label=resolve_config_path(args), out=sys.stdout,
                           verbose=args.verbose, as_json=args.as_json, watch=args.watch,
-                          wait=(args.timeout or 30 * 60.0) if wait else None,
+                          wait=(args.timeout or WAIT_LIMIT) if wait else None,
                           color=color_enabled(sys.stdout, no_color=args.no_color),
                           # A real terminal, TERM not dumb (V2-17), and no call trace on the screen,
                           # whose lines a redraw would wipe: each frame after the last (D-UX-2).
@@ -1058,7 +924,10 @@ def cmd_status(args: argparse.Namespace) -> int:
 def cmd_verify(args: argparse.Namespace) -> int:
     """Exit 0 when everything matches, 1 when a difference was found, 3 when a table could not be
     verified and none differed."""
+    from .. import host_state
+    from ..meta.schema import StateStoreVersionError
     from ..services import default_services
+    from . import status_cmd
     from .verify_cmd import run_verify, run_verify_row
 
     one_row = bool(args.pk)
@@ -1081,12 +950,32 @@ def cmd_verify(args: argparse.Namespace) -> int:
     cfg = load_config_from_args(args)
     _require_clone(cfg, args)
     services = default_services(cfg)
-    if one_row:
-        return run_verify_row(cfg, services, table=named[0].strip(), pk=args.pk, show_values=args.show_values,
-                              out=sys.stdout, as_json=args.as_json)
-    return run_verify(cfg, services, tables=args.tables, chunk_rows=args.chunk_rows, rps=args.max_dsql_qps,
-                      as_of_replicated=args.wait_for_replication, extra=not args.skip_extra_rows, out=sys.stdout,
-                      as_json=args.as_json, verbose=args.verbose, gate=_gate(args))
+    try:
+        if one_row:
+            # One row's screen, painted in a terminal; --verbose adds the row's table (G08-verify-pk).
+            return run_verify_row(cfg, services, table=named[0].strip(), pk=args.pk, show_values=args.show_values,
+                                  out=sys.stdout, as_json=args.as_json, verbose=args.verbose,
+                                  color=_color(args, sys.stdout))
+        gate = _gate(args)
+        if gate.mode == "ask":
+            # verify asks nothing (the 2026-12-18 redesign, G08): it only reads DSQL and the target
+            # and records the result, so it runs in a terminal and without one alike, whatever the
+            # gate says (run_verify takes only its color); --yes is still accepted from scripts.
+            gate = replace(gate, mode="go")
+        return run_verify(cfg, services, tables=args.tables, chunk_rows=args.chunk_rows, rps=args.max_dsql_qps,
+                          as_of_replicated=args.wait_for_replication, extra=not args.skip_extra_rows,
+                          out=sys.stdout, as_json=args.as_json, verbose=args.verbose, gate=gate)
+    except StateStoreVersionError as err:
+        # Before the first start (G08-verify-not-started): its next: names the Kinesis deadline
+        # wherever this state is shown (safety_kept), as status does (status_cmd.start_deadline):
+        # read here, where the configuration and the AWS client are in hand (main's handler has
+        # neither); "start replication:" when it cannot be told. main keeps a NotStarted as it is.
+        found = host_state.not_started(err, verbose=True)
+        if found is None:
+            raise
+        if status_cmd._first_start(found):
+            found.action = host_state.start_label(status_cmd.start_deadline(cfg, getattr(services, "aws", None)))
+        raise found from err
 
 
 def cmd_resync(args: argparse.Namespace) -> int:
@@ -1169,10 +1058,11 @@ def cmd_rollback(args: argparse.Namespace) -> int:
         raise ConfigError("rollback --apply needs --reason",
                           action="say why, for the incident record",
                           commands=(replace(again, confirmed=True) if script else again,))
-    # --yes answers --verify's question (S38) and --apply's word (a script with a terminal); rollback
-    # alone asks its questions in a terminal, and the dry run asks nothing.
+    # --yes answers --apply's word (a script with a terminal); with --verify, which asks nothing since
+    # the 2026-12-18 redesign, it is kept and changes nothing; rollback alone asks its questions in a
+    # terminal, and the dry run asks nothing.
     only_with("rollback --apply and --verify only", [("--yes", args.yes and args.mode != "apply" and not args.verify)],
-              action="leave {it} out: it answers the question of --apply or --verify")
+              action="leave {it} out: it answers the question of --apply")
     cfg = load_config_from_args(args)
     _wait_needs_terminal(args)
     from ..redact import redact
@@ -1185,8 +1075,8 @@ def cmd_rollback(args: argparse.Namespace) -> int:
                              wait=getattr(args, "wait", None))
     from .prompt import GO
 
-    # The dry run asks nothing, but --verify records a result: it asks verify with the dry run too (S44).
-    gate = GO if args.mode == "dry-run" and not args.verify else _gate(args)
+    # The dry run asks nothing, --verify with it too (S44; the 2026-12-18 redesign: verify asks nothing).
+    gate = GO if args.mode == "dry-run" else _gate(args)
     return run_cutback(cfg, default_services(cfg), config_label=resolve_config_path(args), out=sys.stdout,
                        options=options, as_json=args.as_json, color=color_enabled(sys.stdout, no_color=args.no_color),
                        verbose=args.verbose, stdin=sys.stdin, gate=gate)

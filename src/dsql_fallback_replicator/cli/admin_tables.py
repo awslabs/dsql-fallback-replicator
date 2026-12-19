@@ -78,8 +78,10 @@ from ..target.catalog import CatalogSnapshot, TableInfo, collect_target_catalog,
 from ..target.db import TargetDb
 from ..target.pool import TargetPool, settings_for
 from . import prompt, surface
-from .output import GLUE, Check, count, format_duration, lead, prose_lines, when
-from .report import Fact, Report, from_json, looks, render_json, render_text
+from .output import (GO_ON_AGAIN, Check, after_ctrl_c, cells, count, format_duration, listed, next_block, prose_lines,
+                     say_details, state_line, stop_rows, when)
+from .prompt import QUESTION_MAX, confirm_question
+from .report import Fact, Report, from_json, looks, print_report, render_json, render_text
 
 
 @dataclass
@@ -158,9 +160,12 @@ SNAPSHOT_EFFECT = (
     "read keeps run's newer change. A value that is right on the target and wrong in DSQL (for example a "
     "column the migration left out, NULL in DSQL) is overwritten.")
 # The preview's caveat, on the default screen: the question is the one point where the operator
-# decides, and the overwrite was only behind --verbose (the 2026-12-07 output review, CRIT-05).
+# decides, and the overwrite was only behind --verbose (the 2026-12-07 output review, CRIT-05). No
+# guide citation on a default screen (the 2026-12-18 skeleton): the guide's section is the full
+# rendering's (OVERWRITES_GUIDE).
 OVERWRITES = ("every column takes DSQL's value, NULLs included, and the target rows DSQL lacks are deleted: only "
-              "when DSQL holds the right data (getting started, When verification reports differences)")
+              "when DSQL holds the right data")
+OVERWRITES_GUIDE = "getting started, When verification reports differences"
 
 
 def _what(tables: Sequence[str]) -> str:
@@ -169,9 +174,14 @@ def _what(tables: Sequence[str]) -> str:
 
 
 def overwrite_question(tables: Sequence[str], *, background: bool) -> str:
-    """``Type yes to overwrite app.orders on the target``: what yes does, not "start it" (CRIT-05)."""
-    return (f"Type yes to overwrite {_what(tables)} on the target"
-            + (" (in the background; dfr status follows it)" if background else ""))
+    """``Type yes to overwrite app.orders on the target (Enter cancels)``: what yes does, not
+    "start it" (CRIT-05), one line of at most ``QUESTION_MAX`` cells with its colon (conventions
+    §4): a table name too long for it is counted instead (``1 table``). In the background or not,
+    the same words: the started line and its next: say what follows."""
+    question = confirm_question("yes", f"overwrite {_what(tables)} on the target")
+    if cells(question) + 1 > QUESTION_MAX:
+        question = confirm_question("yes", f"overwrite {count(len(tables), 'table')} on the target")
+    return question
 
 
 @dataclass(frozen=True)
@@ -292,9 +302,9 @@ def _running_refusal(what: str) -> ReplicatorError:
                            action="follow it; start another one once it has finished", commands=(dfr("status"),))
 
 
-# The next: of a resync started in the background: status --wait ends at READY by itself (D13 of
-# batch B); Ctrl-C there stops the wait, not the resync.
-RESYNC_WAIT_NOTE = "wait until status says READY (Ctrl-C stops only the wait)"
+# The next: of a resync started in the background: status --wait ends by itself once every table
+# is verified (D13 of batch B; the 2026-12-18 redesign's goal, G07, in status's words).
+RESYNC_WAIT_NOTE = "wait until every table is verified"
 
 
 def _hold(db: TargetDb, *, by: str, now: datetime) -> operation.Holder:
@@ -354,7 +364,7 @@ def _in_background(words: Words, unit: systemd.UnitState, *, out: TextIO, stdin:
         done.returncode == 0 or (done.returncode == _previewed() and bool((document.get("data") or {}).get("dry_run"))))
     if not previewed:
         if isinstance(document, dict) and "error" not in document:
-            out.write(render_text(from_json(document), verbose=verbose, color=color) + "\n")
+            print_report(from_json(document), out, verbose=verbose, color=color)
         if done.returncode == 0:
             # Nothing to show and nothing refused: say so, rather than end without a word.
             raise ReplicatorError("the resync's preview gave no report: nothing was started",
@@ -363,7 +373,8 @@ def _in_background(words: Words, unit: systemd.UnitState, *, out: TextIO, stdin:
         return int(done.returncode)         # the child printed its error, or its screen is shown
     report = replace(from_json(document), exit_code=0)      # a plan before the question, not a refusal
     tables = report.data.get("tables") or []
-    ask = prompt.Ask("yes", overwrite_question(tables, background=True), (words.command(yes=True),))
+    ask = prompt.Ask("yes", overwrite_question(tables, background=True), (words.command(yes=True),),
+                     again=(words.command(),))
     outcome = prompt.preview_then_ask(report, ask, yes=yes, out=out, stdin=stdin, verbose=verbose, interactive=True,
                                       color=color)
     if outcome != "go":
@@ -385,17 +396,16 @@ def _in_background(words: Words, unit: systemd.UnitState, *, out: TextIO, stdin:
             "the background resync did not start",
             why=systemd.describe(state, datetime.now(timezone.utc)) if state is not None
             else "systemd-run could not run", action="see why in the log", commands=(logs_command(errors=True),))
-    # What is happening, in words; the unit's name, which nothing here asks for, with --verbose.
-    started = (f"started: {_what(tables)} {'is' if len(tables) == 1 else 'are'} reloading from DSQL in the "
-               "background" + (f" (unit{GLUE}{RESYNC_UNIT})" if verbose else ""))
-    shown = prose_lines(started, indent=0, hang=2, width=WIDTH)
-    # started: green, or yellow under the preview's "! overwrites" when it was shown (V2-02; --yes
-    # shows none).
-    looked = not yes and looks(report, verbose=verbose)
-    out.write("\n".join([lead(shown[0], color=color, phrases=False, look=looked), *shown[1:]]) + "\n")
-    # It ends by itself at READY (D13 of batch B); the plan has no time estimate: 24h at most.
-    out.write("\n".join(_next_lines(RESYNC_WAIT_NOTE, (dfr("status", "--wait", "--timeout", "24h"),), color=color))
-              + "\n")
+    # What is happening, in words, as line 1 (a lead: the 2026-12-18 redesign); the unit's name,
+    # which nothing here asks for, in the record and with --verbose.
+    are = "is" if len(tables) == 1 else "are"
+    out.write(state_line("running", [f"{_what(tables)} {are} reloading from DSQL in the background",
+                                     f"{count(len(tables), 'table')} {are} reloading from DSQL in the background"],
+                         color=color) + "\n")
+    unit_line = f"  unit  {RESYNC_UNIT}\n"
+    activity.show(out, unit_line if verbose else "", full=unit_line)
+    # It ends by itself once every table is verified (D13 of batch B; status --wait's limit, 24h).
+    out.write("\n".join(_next_lines(RESYNC_WAIT_NOTE, (dfr("status", "--wait"),), color=color)) + "\n")
     activity.note(f"started in the background ({RESYNC_UNIT})")
     return ExitCode.OK
 
@@ -558,7 +568,7 @@ def preview_report(plan: Plan, words: Words, *, config: str) -> Report:
             checks.append(t.composite)
         checks.append(Check("info", t.key, f"DSQL {count(t.dsql_count, 'row')} · target "
                             f"{count(t.target_count, 'row')}", verbose=True))
-    facts = [Fact("what it does", SNAPSHOT_EFFECT),
+    facts = [Fact("what it does", SNAPSHOT_EFFECT), Fact("guide", OVERWRITES_GUIDE),
              Fact("reads", f"{count(words.chunk_rows, 'DSQL row')} at a time, written "
                            f"{min(PIECE_ROWS, words.chunk_rows):,} per target transaction"),
              Fact("resync", plan.run_id + (" (the interrupted one, taken over)" if plan.adopted else ""))]
@@ -610,7 +620,7 @@ def _here(cfg: ReplicatorConfig, services: Services, words: Words, *, out: TextI
                 out.write(json.dumps(document, indent=2, default=str) + "\n")
                 return _previewed()
             ask = prompt.Ask("yes", overwrite_question([t.key for t in plan.work], background=False),
-                             (words.command(yes=True),))
+                             (words.command(yes=True),), again=(words.command(),))
             outcome = prompt.preview_then_ask(preview, ask, yes=False, out=out, stdin=stdin, verbose=verbose,
                                               interactive=terminal, color=color)
             if outcome == "previewed":
@@ -789,11 +799,20 @@ def _resync(session: Session, services: Services, plan: Plan, words: Words, *, o
     except KeyboardInterrupt:
         end("stopped: interrupted")
         if not as_json:
-            done = len(results) + len(plan.tables) - len(plan.work)
-            out.write(f"interrupted: {done} of {count(len(plan.tables), 'table')} done\n")
+            # The stop's screen (conventions §6): line 1 how far it got, what is done and what is
+            # left by name, the command that goes on from there, then where the details are.
+            after_ctrl_c(out)
+            finished = {r.table for r in results} | {t.key for t in plan.tables if t.skip}
+            done = [t.key for t in plan.tables if t.key in finished]
+            to_do = [t.key for t in plan.tables if t.key not in finished]
             again = words.command(restart=False)        # --restart again would start over
-            out.write("\n".join(_next_lines("run it again to go on where it stopped", (again,), color=color))
-                      + "\n")
+            lines = [state_line("stopped (Ctrl-C)", f"{len(done)} of {count(len(plan.tables), 'table')} reloaded",
+                                color=color),
+                     *stop_rows(listed(done, 5) if done else None, listed(to_do, 5) if to_do else None),
+                     "", *next_block(GO_ON_AGAIN, again, color=color)]
+            out.write("\n".join(lines) + "\n")
+            say_details(out, color=color)
+            prompt.tell_own_stop()
         return ExitCode.INTERRUPTED
     except ReplicatorError as exc:
         end(f"stopped: {exc.what}")
@@ -816,7 +835,7 @@ def _resync(session: Session, services: Services, plan: Plan, words: Words, *, o
         document["tables"] = [r.__dict__ for r in results]
         out.write(json.dumps(document, indent=2, default=str) + "\n")
     else:
-        out.write(render_text(report, verbose=verbose, title=bool(config), color=color, look=look) + "\n")
+        print_report(report, out, verbose=verbose, color=color, title=bool(config), look=look)
     return ExitCode.OK
 
 
@@ -890,7 +909,11 @@ def _incomplete(r: TableResult) -> Check:
     else:
         note = "see them; run writes them once the value is free"
         commands = (dfr("status", "--verbose"),)
-    return Check("warn", r.table, " · ".join(parts) + "\n" + table_text(r), note, commands, "resync_incomplete")
+    # The default screen (the 2026-12-18 skeleton): one row, and next: the first step of the
+    # first such table, one command; the full rendering keeps the remedy as it was.
+    return Check("warn", r.table, " · ".join(parts) + "\n" + table_text(r), note, commands, "resync_incomplete",
+                 short=f"{r.table}: " + " · ".join(_missing(r)),
+                 step=("see them", commands[:1]))
 
 
 def resync_report(results: Sequence[TableResult], *, every: bool, skipped: Sequence[str] = (),
@@ -911,7 +934,12 @@ def resync_report(results: Sequence[TableResult], *, every: bool, skipped: Seque
     if missing:
         parts.append(f"{len(missing)} table{'s' if len(missing) != 1 else ''} "
                      f"{'has' if len(missing) == 1 else 'have'} rows not on the target yet")
+    # Line 1 one line (conventions §1): the counts alone when both clauses do not fit.
+    total = len(results) + len(skipped)
+    short = (f"{len(missing)} of {count(total, 'table')} {'has' if len(missing) == 1 else 'have'} rows not on the "
+             "target yet" if missing else "; ".join(parts))
     report = Report(command="admin resync", config=config, checks=checks, verdict="resync done: " + "; ".join(parts),
+                    state=state_line("done", ["; ".join(parts), short], record=False),
                     facts=[Fact("meanwhile", "run applies the changes made after each table's read")],
                     data={"tables_done": [r.table for r in results], "skipped": list(skipped)},
                     verbose_option=False)

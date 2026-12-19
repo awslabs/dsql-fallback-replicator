@@ -121,11 +121,14 @@ def test_unexpected_error_is_redacted_and_hides_trace_without_debug(
     monkeypatch.setattr(commands, "cmd_transactions_show", boom)
     assert main(["prod.yaml", "admin", "transactions", "show"]) == ExitCode.RUNTIME_ERROR
     err = capsys.readouterr().err
-    assert "hunter2" not in err and "password=***" in err
-    # E15: a bug in dfr, the exception's type in why, and where the report goes.
-    assert "error: unexpected internal error: a bug in dfr\n  why: RuntimeError: connect failed" in err
+    assert "hunter2" not in err
+    # E15: a bug in dfr, and where the report goes. The exception's type is the why, --verbose's
+    # since the 2026-12-18 skeleton; the trace file holds it, redacted.
+    assert "error: unexpected internal error: a bug in dfr\n  trace:" in err and "  why:" not in err
     assert "GitHub issue" in " ".join(err.split()) and "\n    dfr --version --verbose\n" in err
     assert "Traceback" not in err
+    trace = Path(err.split("  trace:", 1)[1].split()[0]).read_text()
+    assert "RuntimeError: connect failed: host=db password=***" in trace and "hunter2" not in trace
 
 
 def test_debug_shows_redacted_trace(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
@@ -144,7 +147,9 @@ def test_config_errors_exit_with_config_code(monkeypatch: pytest.MonkeyPatch, ca
 
     monkeypatch.setattr(commands, "cmd_transactions_show", bad)
     assert main(["prod.yaml", "admin", "transactions", "show"]) == ExitCode.CONFIG_ERROR
-    assert "  why: source.cluster_id: required value is missing" in capsys.readouterr().err
+    # Line 1 alone: the why is --verbose's (the 2026-12-18 skeleton).
+    err = capsys.readouterr().err
+    assert err.endswith("\nerror: the configuration is invalid\n") and "why:" not in err, err
 
 
 # ---------------------------------------------------------------- loading through the CLI
@@ -273,15 +278,27 @@ def test_a_file_name_without_an_extension_is_still_the_file(argv: list[str], cod
 
 
 def test_a_configuration_file_after_the_command_says_where_it_goes(capsys: pytest.CaptureFixture[str]) -> None:
+    """The default screen's next: says what to do (the 2026-12-18 skeleton prints no why:): put
+    the file first, with the command as it runs, the file moved."""
     # status's usage errors are "status unavailable" (3), never a verdict code (F97).
-    for argv, code in ((["status", "prod.yaml"], StatusExitCode.UNAVAILABLE),
-                       (["admin", "prod.yaml", "dlq", "list"], ExitCode.CONFIG_ERROR)):
+    for argv, code, offered in ((["status", "prod.yaml"], StatusExitCode.UNAVAILABLE,
+                                 "dsql-fallback-replicator prod.yaml status"),
+                                (["admin", "prod.yaml", "dlq", "list"], ExitCode.CONFIG_ERROR,
+                                 "dsql-fallback-replicator prod.yaml admin dlq list")):
         with pytest.raises(SystemExit) as caught:
             parse_args(argv)
         assert caught.value.code == code
-        # S27: the why line wraps at 76 columns.
-        assert "put the configuration file first: dsql-fallback-replicator prod.yaml status" in " ".join(
-            capsys.readouterr().err.split())
+        err = capsys.readouterr().err
+        assert err.endswith(f"\n\nnext: [host] put the configuration file first:\n    {offered}\n"), err
+        assert "why:" not in err, err
+        # S27: the why line wraps at 76 columns; it is --verbose's (the 2026-12-18 skeleton).
+        with pytest.raises(SystemExit) as caught:
+            parse_args([*argv, "--verbose"])
+        assert caught.value.code == code
+        err = capsys.readouterr().err
+        assert "why: the configuration file goes first, before the command" in err, err
+        assert f"put the configuration file first: {offered}" in " ".join(err.split())
+        assert max(len(line) for line in err.splitlines()) <= 76
 
 
 @pytest.mark.parametrize(("argv", "hint"), [
@@ -295,12 +312,24 @@ def test_a_configuration_file_after_the_command_says_where_it_goes(capsys: pytes
 def test_a_second_yaml_word_is_not_told_to_go_first(argv: list[str], hint: str | None,
                                                      capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as caught:
-        parse_args(argv)
+        parse_args([*argv, "--verbose"])             # the why is --verbose's (the 2026-12-18 skeleton)
     # c.yaml status other.yaml is a status command: its usage errors exit 3 (F97).
-    assert caught.value.code == (StatusExitCode.UNAVAILABLE if argv[1:2] == ["status"] else ExitCode.CONFIG_ERROR)
+    code = StatusExitCode.UNAVAILABLE if argv[1:2] == ["status"] else ExitCode.CONFIG_ERROR
+    assert caught.value.code == code
     err = capsys.readouterr().err
     assert "put the configuration file first" not in err
     assert hint is None or hint in " ".join(err.split())
+    if hint is None:
+        return
+    # What to do is the default screen's next: (no why: there): the command with only the file
+    # that was given first.
+    with pytest.raises(SystemExit) as caught:
+        parse_args(argv)
+    assert caught.value.code == code
+    err = capsys.readouterr().err
+    assert "why:" not in err and "put the configuration file first" not in err, err
+    assert err.endswith(f"\n\nnext: [host] give only one configuration file:\n"
+                        f"    dsql-fallback-replicator {argv[0]} status\n"), err
 
 
 @pytest.mark.parametrize("argv", [["c.yaml", "rollback", "--a"], ["c.yaml", "admin", "dlq", "purge", "--a", "--y"],
@@ -349,16 +378,17 @@ def _refused(argv: list[str], capsys: pytest.CaptureFixture[str]) -> str:
     ("words", "message", "action"),
     [
         (["run", "--duration", "120"], "--duration applies to run --dry-run only",
-         "next: add --dry-run to read without writing, for example:\n    dfr run --dry-run --duration 2m"),
+         "next: [host] add --dry-run to read without writing, for example:\n    dfr run --dry-run --duration 2m"),
         (["run", "--max-records", "10", "--json"], "--max-records and --json apply to run --dry-run only",
-         "next: add --dry-run"),
+         "next: [host] add --dry-run"),
         # A block of 2 lines stands between the copy markers (R-A of the 2026-12-08 output batch).
         (["run", "--json"], "--json applies to run --check or --dry-run only",
-         "next: see whether run would start, or add --dry-run to read without writing:\n"
+         "next: [host] see whether run would start, or add --dry-run to read without writing:\n"
          f"  -- copy from here: 2 lines {'-' * 47}\n"
          "    dfr check\n    dfr run --dry-run --duration 2m\n"
          f"  -- to here {'-' * 63}"),
-        (["run", "--verbose"], "--verbose applies to run --check or --dry-run only", "next: see whether run would"),
+        (["run", "--verbose"], "--verbose applies to run --check or --dry-run only",
+         "next: [host] see whether run would"),
         (["run", "--check", "--duration", "5", "--max-records", "3"],
          "--duration and --max-records apply to run --dry-run only",
          "next: leave them out: the check reads no records"),
@@ -375,7 +405,7 @@ def _refused(argv: list[str], capsys: pytest.CaptureFixture[str]) -> str:
         (["admin", "transactions", "show", "--limit", "0"], "--limit must be at least 1", ""),
         # As rollback --apply's --reason: refused before the configuration is read (FE7).
         (["admin", "state", "unfreeze", "--yes"], "admin state unfreeze --yes needs --reason",
-         'next: say why, for the record kept with the unfreeze, confirmed:\n    dfr admin state unfreeze --yes '
+         'next: [host] say why, for the record kept with the unfreeze, confirmed:\n    dfr admin state unfreeze --yes '
          '--reason '
          '"<why you unfreeze>"'),
         (["admin", "state", "unfreeze", "--yes", "--reason", "  "], "admin state unfreeze --yes needs --reason", ""),
@@ -409,30 +439,26 @@ def _refused(argv: list[str], capsys: pytest.CaptureFixture[str]) -> str:
         # A change runs with the service's configuration: dfr config set is the lasting way, and
         # rollback's checks are accepted with --force and its word (the benchmark review of
         # 2026-12-09, item 11), before the command's words or after them.
+        # The why of each is --verbose's (the 2026-12-18 skeleton): test_an_ignored_option_s_why_is_verbose_s.
         (["start", "--set", "concurrency.workers=2"], "--set does not apply to start",
-         "why: this command acts with the configuration the service runs with "
-         "next: change it for the service (shown, asked, undoable):\n    dfr config set concurrency.workers=2"),
+         "next: [host] change it for the service (shown, asked, undoable):\n    dfr config set concurrency.workers=2"),
         (["service", "start", "--set", "concurrency.workers=2"], "--set does not apply to start",
          "dfr config set concurrency.workers=2"),
         (["--set", "concurrency.workers=2", "init"], "--set does not apply to init",
          "dfr config set concurrency.workers=2"),
         (["init", "--set", "concurrency.workers=2", "--set", "verify.chunk_rows=500"], "--set does not apply to init",
-         "next: change them for the service (shown, asked, undoable):\n"
+         "next: [host] change them for the service (shown, asked, undoable):\n"
          "    dfr config set concurrency.workers=2 verify.chunk_rows=500"),
         (["verify", "--set=concurrency.workers=2"], "--set does not apply to verify",
          "dfr config set concurrency.workers=2"),
         # Only what config set takes is offered back: a key it does not know, a section, a list or
         # KEY= (it takes the key out) says why and is left out (the review of the safety batch, W9).
-        (["start", "--set", "a.b=1"], "--set does not apply to start",
-         "why: this command acts with the configuration the service runs with a.b is not a configuration key "
-         "config set KEY=VALUE changes a value for the service next: leave it out"),
+        (["start", "--set", "a.b=1"], "--set does not apply to start", "next: leave it out"),
         (["init", "--set", "concurrency=2", "--set", "concurrency.workers=2"], "--set does not apply to init",
-         "concurrency is a section, not a key next: change it for the service (shown, asked, undoable):\n"
+         "next: [host] change it for the service (shown, asked, undoable):\n"
          "    dfr config set concurrency.workers=2"),
-        (["init", "--set", "concurrency.workers="], "--set does not apply to init",
-         "config set KEY=VALUE changes a value for the service next: leave it out"),
-        (["setup", "clone", "--set", "a.b=1"], "--set does not apply to setup",
-         "the admin shell gets the script from the host again, without it"),
+        (["init", "--set", "concurrency.workers="], "--set does not apply to init", "next: leave it out"),
+        (["setup", "clone", "--set", "a.b=1"], "--set does not apply to setup", "next: leave it out"),
         (["admin", "state", "unfreeze", "--set", "concurrency.workers=2"],
          "--set does not apply to admin state unfreeze", "dfr config set concurrency.workers=2"),
         (["admin", "state", "--set", "a.b=1", "unfreeze"], "--set does not apply to admin state unfreeze", ""),
@@ -441,22 +467,32 @@ def _refused(argv: list[str], capsys: pytest.CaptureFixture[str]) -> str:
         (["admin", "transactions", "ack", "--set", "a.b=1"], "--set does not apply to admin transactions ack", ""),
         (["rollback", "--apply", "--reason", "x", "--set", "rollback.lag_threshold_seconds=900"],
          "--set does not apply to rollback --apply",
-         "a check that fails is accepted with --force (in a terminal, by typing force), and recorded "
-         "rollback --dry-run takes it without --verify, to rehearse with the value "
-         "next: change it for the service (shown, asked, undoable):\n"
+         "next: [host] change it for the service (shown, asked, undoable):\n"
          "    dfr config set rollback.lag_threshold_seconds=900"),
         (["--set", "a.b=1", "rollback", "--dry-run", "--verify"], "--set does not apply to rollback --verify", ""),
         # A value that hides a secret is never offered back.
-        (["init", "--set", "target.password=hunter2"], "--set does not apply to init",
-         "config set KEY=VALUE changes a value for the service next: leave it out"),
+        (["init", "--set", "target.password=hunter2"], "--set does not apply to init", "next: leave it out"),
         (["verify", "--tables", "app.t", "--pk", "1", "--yes"], "--yes applies to a table verify only", ""),
         (["rollback", "--yes"], "--yes applies to rollback --apply and --verify only", "next: leave it out"),
         (["rollback", "--dry-run", "--yes"], "--yes applies to rollback --apply and --verify only", ""),
-        (["logs", "--activity", "-f", "--errors"], "--errors and -f apply to dfr logs without --activity", ""),
+        # G09 of the 2026-12-18 redesign: the options in the order typed, what they are for, and
+        # the command without them; line 1 within 76 cells however many (X and N more, N options).
+        (["logs", "--activity", "-f", "--errors"],
+         "error: -f and --errors are for the service's log (dfr logs), not --activity",
+         "next: [host] leave them out: dfr logs --activity"),
         # --since, --until and --grep filter the activity log too (other30); a unit's choice does not.
-        (["logs", "--activity", "--resync"], "--resync applies to dfr logs without --activity", ""),
-        (["logs", "--activity", "--service"], "--service applies to dfr logs without --activity", ""),
-        (["logs", "--activity", "--output", "json"], "--output FMT applies to dfr logs without --activity", ""),
+        (["logs", "--activity", "--resync"], "error: --resync is for the service's log (dfr logs), not --activity",
+         "next: [host] leave it out: dfr logs --activity"),
+        (["logs", "--activity", "--service"], "error: --service is for the service's log (dfr logs), not --activity",
+         "next: [host] leave it out: dfr logs --activity"),
+        (["logs", "--activity", "--errors", "-f", "--resync", "-p", "err", "-n", "3"],
+         "error: 4 options are for the service's log (dfr logs), not --activity",
+         "next: [host] leave them out: dfr logs --activity -n 3"),
+        (["logs", "--activity", "-x", "-r", "--errors", "-f", "--no-pager", "-e"],
+         "error: -x and 5 more are for the service's log (dfr logs), not --activity",
+         "next: [host] leave them out: dfr logs --activity"),
+        (["logs", "--activity", "--output", "json"], "error: --output takes no format with --activity",
+         "next: [host] leave out the format: dfr logs --activity --output"),
         (["verify", "--tables", "app.t", "--pk", "1", "--chunk-rows", "5", "--max-dsql-qps", "2", "--skip-extra-rows",
           "--wait-for-replication"],
          "--chunk-rows, --max-dsql-qps, --skip-extra-rows and --wait-for-replication apply to a table verify only",
@@ -466,26 +502,26 @@ def _refused(argv: list[str], capsys: pytest.CaptureFixture[str]) -> str:
         # No --apply: the advice is the command without the option (D108), not the --apply that
         # freezes replication; in a terminal rollback asks for the reason and force itself (D36).
         (["rollback", "--reason", "DSQL outage"], "--reason applies to --apply only",
-         "next: leave it out: in a terminal, rollback asks for the reason, and for force when a check fails:\n"
+         "next: [host] leave it out: in a terminal, rollback asks for the reason, and for force when a check fails:\n"
          "    dfr rollback"),
         (["rollback", "--force"], "--force applies to --apply only",
-         "next: leave it out: in a terminal, rollback asks for the reason, and for force when a check fails:\n"
+         "next: [host] leave it out: in a terminal, rollback asks for the reason, and for force when a check fails:\n"
          "    dfr rollback"),
         (["rollback", "--force", "--reason", "x"], "--force and --reason apply to --apply only",
-         "next: leave them out: in a terminal, rollback asks"),
+         "next: [host] leave them out: in a terminal, rollback asks"),
         (["rollback", "--force", "--verify"], "--force applies to --apply only", "fails:\n    dfr rollback --verify"),
         (["rollback", "--dry-run", "--force"], "--force applies to --apply only",
-         "next: leave it out: the dry run changes nothing but its audit record:\n    dfr rollback --dry-run"),
+         "next: [host] leave it out: the dry run changes nothing but its audit record:\n    dfr rollback --dry-run"),
         (["rollback", "--dry-run", "--force", "--reason", "quarterly"], "--force and --reason apply to --apply only",
-         "next: leave them out: the dry run changes nothing but its audit record:\n    dfr rollback --dry-run"),
+         "next: [host] leave them out: the dry run changes nothing but its audit record:\n    dfr rollback --dry-run"),
         # Without a terminal --apply asks nothing: the fix is a script's line, with --yes, confirmed
         # (A-S1 of batch A's review); the flags typed are carried (A-C6). In a terminal it is a
         # person's: test_rollback_apply_s_missing_reason_fix_follows_what_asks.
         (["rollback", "--apply"], "rollback --apply needs --reason",
-         'next: say why, for the incident record, confirmed:\n'
+         'next: [host] say why, for the incident record, confirmed:\n'
          '    dfr rollback --apply --yes --reason "<why you roll back>"'),
         (["rollback", "--apply", "--yes", "--force"], "rollback --apply needs --reason",
-         'next: say why, for the incident record, confirmed:\n'
+         'next: [host] say why, for the incident record, confirmed:\n'
          '    dfr rollback --apply --yes --force --reason "<why you roll back>"'),
         (["verify", "--tables", "app.a,app.b", "--pk", "1"], "one row needs exactly one table",
          "--tables SCHEMA.TABLE --pk VALUE"),
@@ -499,7 +535,32 @@ def test_options_that_would_be_ignored_are_refused(words: list[str], message: st
     err = _refused([str(tmp_path / "missing.yaml"), *words], capsys)
     flat = " ".join(err.split())              # S27: the error and its note wrap at 76 columns
     assert " ".join(message.split()) in flat and " ".join(action.split()) in flat
-    assert "Add --apply" not in err
+    assert "Add --apply" not in err and "why:" not in err and "hunter2" not in err
+    assert rendered_problems(err) == []
+
+
+@pytest.mark.parametrize(("words", "why"), [
+    (["start", "--set", "concurrency.workers=2"], "why: this command acts with the configuration the service runs with "
+                                                  "next: [host] change it"),
+    (["start", "--set", "a.b=1"], "why: this command acts with the configuration the service runs with a.b is not a "
+                                  "configuration key config set KEY=VALUE changes a value for the service "
+                                  "next: leave it out"),
+    (["init", "--set", "concurrency=2", "--set", "concurrency.workers=2"], "concurrency is a section, not a key"),
+    (["init", "--set", "concurrency.workers="], "config set KEY=VALUE changes a value for the service next: leave it out"),
+    (["setup", "clone", "--set", "a.b=1"], "the admin shell gets the script from the host again, without it"),
+    (["rollback", "--apply", "--reason", "x", "--set", "rollback.lag_threshold_seconds=900"],
+     "a check that fails is accepted with --force (in a terminal, by typing force), and recorded "
+     "rollback --dry-run takes it without --verify, to rehearse with the value "
+     "next: [host] change it for the service (shown, asked, undoable): dfr config set rollback.lag_threshold_seconds=900"),
+    (["init", "--set", "target.password=hunter2"], "config set KEY=VALUE changes a value for the service "
+                                                   "next: leave it out"),
+])
+def test_an_ignored_option_s_why_is_verbose_s(words: list[str], why: str, tmp_path: Path,
+                                              capsys: pytest.CaptureFixture[str]) -> None:
+    """The why of a refused option is --verbose's since the 2026-12-18 skeleton: the default
+    screen is the error, one blank line and next:."""
+    err = _refused([str(tmp_path / "missing.yaml"), *words, "--verbose"], capsys)
+    assert " ".join(why.split()) in " ".join(err.split()) and "hunter2" not in err, err
     assert rendered_problems(err) == []
 
 
@@ -579,15 +640,15 @@ class _Terminal(io.StringIO):
     (["rollback"], "rollback", "ask"), (["rollback", "--dry-run"], "dry-run", "go"),
     (["rollback", "--dry-run", "--json"], "dry-run", "go"), (["rollback", "--json"], "rollback", "ask"),
     (["rollback", "--verify"], "rollback", "ask"), (["rollback", "--verify", "--yes"], "rollback", "go"),
-    # --verify records a result: it asks verify with the dry run too (S44, S38).
-    (["rollback", "--dry-run", "--verify"], "dry-run", "ask"), (["rollback", "--dry-run", "--verify", "--yes"],
-                                                                "dry-run", "go"),
+    # verify asks nothing since the 2026-12-18 redesign: the dry run with --verify asks nothing either.
+    (["rollback", "--dry-run", "--verify"], "dry-run", "go"), (["rollback", "--dry-run", "--verify", "--yes"],
+                                                               "dry-run", "go"),
     (["rollback", "--apply", "--reason", "x"], "apply", "ask"),
 ])
 def test_rollback_reaches_run_cutback_in_its_mode(words: list[str], mode: str, gate: str,
                                                   monkeypatch: pytest.MonkeyPatch, loaded: None) -> None:
     """In a fake terminal: no flag is D36's flow (mode rollback, which asks); --dry-run is always
-    the dry run and its gate asks nothing (S44), unless --verify, which asks verify (S38)."""
+    the dry run and its gate asks nothing (S44), with --verify too (verify asks nothing)."""
     calls, _ = _record_calls(monkeypatch, "cutback_cmd", "run_cutback")
     monkeypatch.setattr(sys, "stdin", _Terminal())
     monkeypatch.setattr(sys, "stdout", _Terminal())
@@ -632,8 +693,10 @@ def test_the_shells_own_options_come_right_after_target_or_dsql(words: list[str]
 def test_the_handlers_gate_follows_yes_and_the_terminal(monkeypatch: pytest.MonkeyPatch, loaded: None) -> None:
     calls, _ = _record_calls(monkeypatch, "verify_cmd", "run_verify")
     monkeypatch.delenv("DFR_NO_PROMPT", raising=False)
+    # verify asks nothing in a terminal since the 2026-12-18 redesign (G08): its gate goes there;
+    # without a terminal --yes is still what compares.
     for terminal, words, mode in ((False, ["verify"], "preview"), (False, ["verify", "--yes"], "go"),
-                                  (True, ["verify"], "ask"), (True, ["verify", "--yes"], "go")):
+                                  (True, ["verify"], "go"), (True, ["verify", "--yes"], "go")):
         monkeypatch.setattr(sys, "stdin", _Terminal() if terminal else io.StringIO())
         monkeypatch.setattr(sys, "stdout", _Terminal() if terminal else io.StringIO())
         args = parse_args(["c.yaml", *words])
@@ -794,16 +857,17 @@ def test_status_tables_refuses_watch_as_status_does(tmp_path: Path, capsys: pyte
 
 @pytest.mark.parametrize(("words", "said"), [
     (["status", "--tables", "app.ordrs"],
-     "app.ordrs is not a DSQL table of this mapping next: did you mean: dfr status --tables app.orders"),
+     "app.ordrs is not a DSQL table of this mapping next: [host] did you mean: dfr status --tables app.orders"),
     (["status", "--tables", "app.orders,app.itms,app.orders"],
-     "app.itms is not a DSQL table of this mapping next: did you mean: dfr status --tables app.orders,app.items"),
-    (["status", "--tables", "shop.user"], "next: did you mean: dfr status --tables shop.users"),   # a target name
-    (["tables", "--table", "app.ordrs"], "next: did you mean: dfr status --tables app.orders"),     # the old name
+     "app.itms is not a DSQL table of this mapping next: [host] did you mean: dfr status --tables app.orders,app.items"),
+    (["status", "--tables", "shop.user"], "next: [host] did you mean: dfr status --tables shop.users"),   # a target name
+    (["tables", "--table", "app.ordrs"], "next: [host] did you mean: dfr status --tables app.orders"),     # the old name
     (["status", "--tables", "app.zzz"],
-     "app.zzz is not a DSQL table of this mapping next: these are the tables of this mapping: "
+     "app.zzz is not a DSQL table of this mapping next: [host] these are the tables of this mapping: "
      "dfr status --tables --verbose"),
     (["status", "--tables", "app.zzz,app.ordrs"],
-     "app.zzz, app.ordrs are not DSQL tables of this mapping why: did you mean app.orders for app.ordrs? next: "
+     # The why (did you mean app.orders for app.ordrs?) is --verbose's (the 2026-12-18 skeleton).
+     "app.zzz, app.ordrs are not DSQL tables of this mapping next: [host] "
      "these are the tables of this mapping: dfr status --tables --verbose"),
 ], ids=lambda value: " ".join(value) if isinstance(value, list) else None)
 def test_a_mistyped_table_is_refused_with_the_closest_names(
@@ -1201,8 +1265,12 @@ def test_dfr_alone_with_a_wrong_set_says_which_key(
     path.write_text(yaml.safe_dump(minimal))
     assert main([str(path), "--set", "target.port=abc"]) == ExitCode.CONFIG_ERROR
     err = capsys.readouterr().err
-    assert "set by --set target.port" in err and calls == []
+    assert "with --set target.port=abc" in err and " is invalid: 1 problem" in " ".join(err.split()) and calls == []
     assert rendered_problems(err, strict_width=True, tolerate=()) == []
+    # The problem's own line is the why, --verbose's since the 2026-12-18 skeleton.
+    assert main([str(path), "--set", "target.port=abc", "--verbose"]) == ExitCode.CONFIG_ERROR
+    err = capsys.readouterr().err
+    assert "set by --set target.port" in err and calls == []
     del minimal["target"]["host"]
     path.write_text(yaml.safe_dump(minimal))
     assert main([str(path), "--set", "target.port=abc"]) == 3       # run_next's, the state it names
@@ -1321,12 +1389,13 @@ def test_after_the_crash_limit_is_reset_next_is_the_start(monkeypatch: pytest.Mo
     out = capsys.readouterr().out
     # One blank line before the screen's first next: (R-D of the 2026-12-08 output batch); a block
     # of one line has no copy markers (R-A).
-    assert out.splitlines() == ["sentinel removed: /var/lib/dsql-fallback-replicator/crash-loop", "",
-                                "next: start replication again:", "    dfr start"]
+    # Line 1 in the skeleton's words (the 2026-12-18 redesign): what it did, not the file's path.
+    assert out.splitlines() == ["done: the restart stop is cleared", "",
+                                "next: [host] start replication again:", "    dfr start"]
     assert rendered_problems(out) == []
     sentinel.removed = False
     assert args.handler(args) == ExitCode.OK
-    assert capsys.readouterr().out.splitlines() == ["no sentinel: /var/lib/dsql-fallback-replicator/crash-loop"]
+    assert capsys.readouterr().out.splitlines() == ["nothing to do: no restart stop is set"]
 
 
 @pytest.mark.parametrize(("typed", "answer"), [("yes\n", True), ("y\n", False), ("no\n", False), ("\n", False),
@@ -1342,7 +1411,7 @@ def test_the_migration_question_names_the_target(typed: str, answer: bool, monke
                                              f"is {host})")
     # Only the word yes confirms it (D35), asked through prompt.preview_then_ask.
     assert "Type yes to confirm that the migration has finished, or press Enter to stop: " in text
-    assert text.endswith("nothing changed: yes was not typed\n") is not answer
+    assert ("cancelled: nothing changed (" in text) is not answer          # the cancel line (conventions §4)
     shown = text.split("or press Enter to stop: ", 1)[0]       # the screen until the answer
     assert rendered_problems(shown, strict_width=True, tolerate=()) == []          # 76 columns (S27)
     assert "    connector) applied its last change and is stopped" in shown.splitlines()
@@ -1351,12 +1420,13 @@ def test_the_migration_question_names_the_target(typed: str, answer: bool, monke
 def test_version_prints_the_build(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     from dsql_fallback_replicator import version
 
-    monkeypatch.setattr(version, "text", lambda info=None: "dsql-fallback-replicator 0.1.0 (build 7f3e2a1c9b04)")
+    # version.text's form since the 2026-12-18 redesign: the commit's 7 hex digits.
+    monkeypatch.setattr(version, "text", lambda info=None: "dsql-fallback-replicator 0.1.0 (commit 7f3e2a1)")
     for argv in (["--version"], ["prod.yaml", "--version"]):
         with pytest.raises(SystemExit) as caught:
             main(argv)
         assert caught.value.code == 0
-        assert capsys.readouterr().out == "dsql-fallback-replicator 0.1.0 (build 7f3e2a1c9b04)\n"
+        assert capsys.readouterr().out == "dsql-fallback-replicator 0.1.0 (commit 7f3e2a1)\n"
 
 
 def test_a_note_from_an_earlier_command_is_not_this_ones(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

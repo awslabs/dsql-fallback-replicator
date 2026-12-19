@@ -28,6 +28,9 @@ from ..target.db import TargetDb, as_utc
 COUNTS = ("missing", "different", "extra")
 # The reason for a table ``unsearched_since_match`` names: the pass before D91 did not keep one.
 UNSEARCHED_BEFORE = "a pass by an earlier version could not search it; `verify` gives the reason"
+# The detail's count of the differences on rows replication wrote (``TableReport.detail``, the
+# 2026-12-18 redesign): a mismatch recorded before it was kept has none.
+WRITTEN_DIFFERENCES = "differences_on_written_rows"
 
 
 @dataclass(frozen=True)
@@ -62,6 +65,15 @@ class Entry:
         match before it no longer vouches for that. A pass now records nothing in that case;
         the newest reason is in continuous verify's state (``verify.extra_rows_not_checked``)."""
         return self._after_match and self._empty
+
+    @property
+    def written_differences(self) -> Optional[int]:
+        """Of the recorded mismatch's differences, how many are on rows replication wrote; None
+        when the record does not say (recorded before the count was kept, or not a number). 0 is
+        what status and rollback need to say "only in rows replication never wrote" (canonical 4)."""
+        detail = self.mismatch_detail
+        value = detail.get(WRITTEN_DIFFERENCES) if isinstance(detail, dict) else None
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
 def unsearched(entries: Mapping[str, Entry], listed: Optional[Mapping[str, str]] = None) -> dict[str, str]:

@@ -150,9 +150,8 @@ def next_step(phase: systemd.Phase, *, existing: Optional[str] = None) -> tuple[
         return ("replication uses it when it starts" if existing else
                 "replication uses it when it starts, on the cut over day"), ()
     if phase == "active":
-        return ("apply it: this restarts replication with it (it checks, shows what it changes, then asks)",
-                (dfr("start"),))
-    return "apply it: this starts replication with it (it checks, then asks)", (dfr("start"),)
+        return "restart replication to apply it", (dfr("start"),)
+    return "start replication to apply it", (dfr("start"),)
 
 
 def _preview(path: Path, name: str, cfg: Any) -> str:

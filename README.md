@@ -115,15 +115,15 @@ systemd unit, and [examples/config.yaml](examples/config.yaml) explains every se
 
 On the host every command goes through `dfr` (the account needs full sudo with SETENV:
 [runbook](docs/runbook.md#access-and-sudo)). `dfr` alone says what to do next, and a command that
-changes something asks for a word first:
+cannot be undone shows what it changes and asks for a word first:
 
 ```text
 dfr                       # what to do next on this host; changes nothing
-dfr status                # is it safe to roll back now? one verdict, with what to do
+dfr status                # is replication current, does every table match DSQL?
 dfr check                 # would replication start now, and what would stop it
 dfr start                 # prepare the target if needed, check, then start replication
-dfr rollback --dry-run    # the rollback dry run: every check and the plan, recorded
-dfr rollback              # roll back: the checks, then it asks for the reason and the word
+dfr rollback --dry-run    # the rollback dry run: would it go ahead now? recorded
+dfr rollback              # roll back: what it changes, then the reason and the word
 dfr teardown              # take the fallback down, host first (then the admin shell)
 ```
 

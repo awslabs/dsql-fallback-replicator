@@ -134,7 +134,7 @@ def test_init_lists_every_independent_failure(target: DbTarget) -> None:
     code, out = init(target, aws)
     assert code == ExitCode.RUNTIME_ERROR
     assert out.count("✗") == 3, out
-    assert "next: fix the 3 items above, then run init again:" in out
+    assert "next: [host] fix the 3 items above, then run init again:" in out     # where to run it, tagged
     # A failing check phase writes nothing (S14, R3): the target side waits for the fixes.
     assert "✓ _dfr_meta" not in out
     db = open_db(target)

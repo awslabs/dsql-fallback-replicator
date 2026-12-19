@@ -5,10 +5,14 @@
 rollback, verify, config check, the admin commands that preview): a verdict, the items, the
 facts, one ``next:`` block (and a ``then:`` block for the other machine), and a ``More:`` hint.
 
-By default a screen shows only what the operator must know or do (D34): the verdict, the items
-that need a look, each with its commands, and ``next:``. The title, the facts, the passed checks
-and the items' further detail lines need ``--verbose``; ``--json`` has everything. Every command
-is on a line of its own at indent 4, wrapped with `` \\`` past 76 columns (D1, R5).
+By default a screen shows only what the operator must know or do (D34; the 2026-12-18 redesign:
+the screen shows only the essential, the details are in the log): the verdict, the items that need
+a look, and one ``next:``. No ``[code]``, no ``More:`` line and no ``then:`` on a default screen
+(conventions §9: R3, R4/R5/R8, R9 overridden); the codes stay in ``--verbose``, ``--json``, the log
+and ``RUNBOOK_CODES``. The title (for a configuration other than the service's only), the facts,
+the passed checks, the notes and the items' further detail lines are the full rendering's:
+``--verbose`` prints it and ``print_report`` keeps it in the command's activity record. Every
+command is on a line of its own at indent 4, wrapped with `` \\`` past 76 columns (D1, R5).
 
 On the start path's failure screens (``NOTES_WAIT``: init, check, ``run --check``, the dry run,
 start), the notes wait for ``--verbose`` and the More line counts them: the first item of a screen
@@ -21,9 +25,9 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Optional, TextIO, Union
 
 from .. import __version__
 from ..errors import KINDS, ReplicatorError
@@ -32,12 +36,14 @@ from ..runnable import HOST_CONFIG, Command, Where, shown
 # One test of "the same remedy" for both renderers (``output._remedy``, which Checklist.render uses):
 # two items whose remedies differ in any part are never merged (the review of K1).
 from .output import (_CHECK_MARKS, GLUE, TRACE_LEAD, WIDTH, Check, _remedy, apart, cells, cited, coded, command_lines,
-                     count, glued, is_copy_marker,
-                     lead, padded, paint, prose_lines, quiet, section_lines, step_note, steps, title_lines,
-                     trace_lines, unglued, wrap)
+                     count, glued, lead, next_block, padded, paint, prose_lines, section_lines, step_note,
+                     steps, title_lines, trace_lines, unglued, wrap)
 
 SCHEMA_VERSION = 1
 PROGRAM = "dsql-fallback-replicator"
+# A dry run's line 1 (``prompt.previewed``: no terminal to ask in, or stdout a pipe): its next:
+# gives the question's offer without ``, confirmed`` (G06); a ``refused:`` screen keeps the word.
+DRY_STATE = "dry run: nothing changed ("
 # The widest label an item's text waits for (R3): a longer one stands alone on its line.
 MAX_LABEL = 14
 # Report.command values that are not the command an operator types.
@@ -123,6 +129,17 @@ class Report:
     # Never an item's code: start matches the items' codes (``start_cmd._has``), and the kind of
     # error stays no [code] on a screen (E14).
     error_code: Optional[str] = None
+    # Screen-only fields of the 2026-12-18 redesign (never in the JSON document, which keeps its
+    # verdict and next note): line 1 as the screen says it (``state``: ``not yet: replication has
+    # not started``), next:'s phrase on the screen (``next_label``), and a value next: shows alone
+    # at indent 4 instead of a command (``next_value``: the writer endpoint after a rollback).
+    state: Optional[str] = None             # one line; a second after a line end (prompt.previewed)
+    next_label: Optional[str] = None
+    next_value: Optional[str] = None
+    # With --verbose (the full rendering): ``checks:`` over the items and ``facts:`` over the facts,
+    # and the screen's ✗/! rows (the items' ``short``) under line 1 first. A text in place of True
+    # heads the items with it: ``checks (16s)`` (its colon is added).
+    headings: Union[bool, str] = False
 
     @property
     def ok(self) -> bool:
@@ -132,6 +149,11 @@ class Report:
     def verdict_line(self) -> str:
         """The verdict as printed: the one given, or the one the items make."""
         return self.verdict if self.verdict is not None else verdict_text(self.subject or self.command, self.checks)
+
+    @property
+    def screen_line(self) -> str:
+        """Line 1 on the screen: ``state`` when given, else the verdict."""
+        return self.state if self.state is not None else self.verdict_line
 
 
 def _count(n: int, one: str, many: str) -> str:
@@ -161,17 +183,14 @@ def verdict_text(subject: str, checks: Sequence[Check], *, passed: str = "passed
 
 
 def _shown(check: Check, verbose: bool, *, failing: bool = False) -> bool:
-    """R6: without --verbose, what needs a look, and the notes that carry commands; on a failure
-    screen of ``NOTES_WAIT`` (``failing``) not the notes: the More line counts them (NS12, X5).
-    The 2026-12-07 output review's F3 asked instead to keep them there on one line without their
-    remedy, as status prints them; NS12 and X5 chose to leave them whole to --verbose, and one form
-    serves the three: a failing screen's first item is what blocks, and a note's command never
-    reads as the fix."""
+    """Without --verbose, only what needs a look or blocks (``!``, ``✗``): a note, with a command
+    or without, goes to the full rendering (--verbose and the record; the 2026-12-18 redesign,
+    which overrides R6: a note's command never reads as the fix). ``failing`` is kept for the
+    callers (R6's exception, NS12)."""
+    del failing
     if verbose:
         return True
-    if check.state in ("fail", "warn"):
-        return True
-    return check.state == "info" and bool(check.commands) and not check.verbose and not failing
+    return check.state in ("fail", "warn")
 
 
 def _failing(report: Report) -> bool:
@@ -180,10 +199,11 @@ def _failing(report: Report) -> bool:
 
 
 def _waiting(report: Report) -> int:
-    """The notes a failure screen left to --verbose: the More line counts them."""
+    """The notes with a command a failure screen left to --verbose (NS12): ``more_line`` counts
+    them (kept for its callers; no screen prints a More line since 2026-12-18)."""
     if not _failing(report):
         return 0
-    return sum(1 for check in report.checks if _shown(check, False) and not _shown(check, False, failing=True))
+    return sum(1 for check in report.checks if check.state == "info" and check.commands and not check.verbose)
 
 
 def looks(report: Report, *, verbose: bool = False) -> bool:
@@ -194,37 +214,69 @@ def looks(report: Report, *, verbose: bool = False) -> bool:
     return any(check.state in ("warn", "fail") for check in report.checks if _shown(check, verbose, failing=failing))
 
 
+def _alone(lines: list[str], *, width: Optional[int], lead: Optional[str] = None) -> list[str]:
+    """An item's wrapped text with a word too long for the row's text column (the wrap leaves it
+    alone on its line, past ``width``) alone on its own line at indent 4 instead (G06: the one-word
+    exemption, STYLE's long-path rule). After ``lead`` (``  ✓ target  ``) the label stays alone
+    on its line, the word under it. The words that fit stay at the text column."""
+    if width is None:
+        return lines
+    shown: list[str] = []
+    for number, line in enumerate(lines):
+        if cells(line) <= width:
+            shown.append(line)
+        elif number == 0 and lead:
+            shown += [lead.rstrip(), "    " + line[len(lead):]]
+        else:
+            shown.append("    " + line.lstrip())
+    return shown
+
+
 def _item_lines(check: Check, *, label_width: int, verbose: bool, color: bool, here: Optional[Where],
                 width: int, remedy: bool = True, times: int = 1) -> list[str]:
     """R3 and R4: the mark, the label padded (in cells, ``output.padded``), the first line wrapped
-    at the text column (and the further lines with --verbose), the code last (``output.coded``: it
-    wraps alone rather than drag the last word down, V2-06), then the remedy (``remedy`` False: the
-    next item has the same one, printed once under it). ``times``: the same item, repeated, folded
-    into one with its count (V2-06)."""
+    at the text column (and the further lines with --verbose; a word too long for that column
+    alone at indent 4, ``_alone``), the code last (``output.coded``: it wraps alone rather than
+    drag the last word down, V2-06), then the remedy (``remedy`` False: the next item has the same
+    one, printed once under it). ``times``: the same item, repeated, folded into one with its count
+    (V2-06)."""
     mark, tint = _CHECK_MARKS[check.state]
+    if check.short and not verbose:
+        # The short screen's row (conventions §2): one line, no label, no code, no remedy (next:
+        # carries the command); a word too long for the line stands alone at the text column.
+        row = prose_lines(check.short, indent=4, hang=4, width=width, lead=f"  {mark} ")
+        if color:
+            row[0] = f"  {paint(mark, tint, enabled=True)}{row[0][3:]}"
+        return row
     column = 4 + label_width + 2
     detail = check.detail.splitlines() or [""]
     first = detail[0] + (f" ({count(times, 'time')})" if times > 1 else "")
     alone = cells(check.label) > label_width
     lines: list[str] = [f"  {mark} {check.label}"] if alone else []
+    # The [code] only in the full rendering (the 2026-12-18 redesign, overriding R3): dfr help
+    # <code> still reads it, and --json and the log keep it.
+    shown_code = check.code if verbose else None
     if first:
         lead = None if alone else f"  {mark} {padded(check.label, label_width)}  "
-        lines += prose_lines(first, indent=column, hang=column, width=width, lead=lead)
-        lines = coded(lines, check.code, column=column, width=width, color=color)
+        lines += _alone(prose_lines(first, indent=column, hang=column, width=width, lead=lead), width=width,
+                        lead=lead)
+        lines = coded(lines, shown_code, column=column, width=width, color=color)
     else:                               # no text: the code in its place
-        code = paint(f"[{check.code}]", "dim", enabled=color) if check.code else ""
+        code = paint(f"[{shown_code}]", "dim", enabled=color) if shown_code else ""
         lines += ([" " * column + code] if code else []) if alone else \
             [f"  {mark} {padded(check.label, label_width)}  {code}".rstrip()]
     for further in detail[1:]:
         # A child's crash file (``trace: <path>``, STYLE rule 32) shows without --verbose too, as
-        # format_error shows it (``trace_lines``): the note under it says to attach it.
+        # format_error shows it (``trace_lines``): the note under it says to attach it. A path too
+        # long for the line at indent 4, as there (STYLE rule 32).
         if further.startswith(TRACE_LEAD):
-            lines += trace_lines(further[len(TRACE_LEAD):], width=width, color=color, indent=column)
+            lines += _alone(trace_lines(further[len(TRACE_LEAD):], width=width, color=color, indent=column),
+                            width=width)
         elif verbose:
-            lines += prose_lines(further, indent=column, hang=column, width=width)
+            lines += _alone(prose_lines(further, indent=column, hang=column, width=width), width=width)
     if check.hint:
         # When it passes by waiting (STYLE rule 33): under the text, before the remedy; screen only.
-        lines += prose_lines(f"→ {check.hint}", indent=column, hang=column + 2, width=width)
+        lines += _alone(prose_lines(f"→ {check.hint}", indent=column, hang=column + 2, width=width), width=width)
     if color:
         lines[0] = f"  {paint(mark, tint, enabled=True)}{lines[0][3:]}"
     if remedy:
@@ -237,6 +289,8 @@ def _item_lines(check: Check, *, label_width: int, verbose: bool, color: bool, h
             groups = steps(commands)
             lines += command_lines(note, groups[0][1] if groups else (), here=here, label="→",
                                    label_indent=column, width=width, color=color)
+            if not verbose:
+                continue                # no then: on a default screen (2026-12-18): the next screen says it
             for (_, done), (_, group) in zip(groups, groups[1:]):
                 lines += command_lines(step_note(done[-1], group[0]), group, here=None, label="then:",
                                        label_indent=column, width=width, color=color)
@@ -310,42 +364,102 @@ def more_lines(report: Report, *, width: Optional[int] = WIDTH) -> list[str]:
     return [head, *prose_lines(said, indent=2, hang=2, width=width)]
 
 
+def _stepped(report: Report, items: Sequence[Check]) -> Optional[Check]:
+    """The item whose ``step`` is a default screen's ``next:`` (conventions §2: next: clears the
+    first blocker): the first ``✗`` shown with a step, else the first ``!``; only on a screen with
+    no ``next:`` of its own. None otherwise."""
+    if report.next or report.next_note or report.next_value is not None or report.closing:
+        return None
+    for state in ("fail", "warn"):
+        for check in items:
+            if check.state == state and check.step is not None:
+                return check
+    return None
+
+
+def _first_step(commands: Sequence[Command]) -> tuple[Command, ...]:
+    """The commands of a default screen's one ``next:`` (conventions §3: no second step, no
+    ``then:``; the next screen gives that step): the first step's (``output.steps``)."""
+    groups = steps(commands)
+    return tuple(groups[0][1]) if groups else ()
+
+
 def render_text(report: Report, *, verbose: bool = False, color: bool = False, here: Optional[Where] = "host",
                 width: int = WIDTH, title: bool = True, facts: bool = True, more: bool = True,
                 show_next: bool = True, preview: bool = False, look: bool = False) -> str:
-    """The screen of R1–R10: the title (with --verbose, or for a configuration other than the
-    service's), the verdict, the items, the sections, the facts (with --verbose), ``next:`` and
-    ``then:``, and the More line when the screen left something out. Every line is wrapped at
-    ``width`` (S27), the title too (a long file name goes on a line of its own).
+    """A judging command's screen (the 2026-12-18 skeleton, conventions' anatomy): line 1 (the
+    verdict, or ``state`` when given), the items that need a look or block (``_shown``), the
+    sections, one blank line and one ``next:``. Every line is wrapped at ``width`` (S27).
 
-    Every block of commands is one to copy (``output.copy_block``: copy markers around 2 or more
-    lines, bold with ``color``), a section's too (``output.section_lines``: the document keeps a
-    section's lines plain and unmarked); one blank line goes before the first ``next:``
-    (``output.apart``).
+    Default (``verbose`` False): no ``[code]``, no notes, no passed checks, no facts, no ``then:``
+    (the first step of ``next`` only, ``report.then`` and the items' later steps left out) and no
+    ``More:`` line (``more`` is kept for the callers and ignored). The full rendering
+    (``verbose``) has all of them: the codes, every item, the facts, ``then:``, with
+    ``report.headings`` a ``checks:`` heading over the items and ``facts:`` over the facts.
+    ``print_report`` prints the default and keeps the full rendering in the command's record.
+
+    The title line only for a configuration other than the service's (``title`` False: never).
 
     The only ``✗`` item, when it is a "not yet" (``LIFTED``: no clone, the AWS preparation, the
-    state store), gives its step as the screen's ``next:`` (V2-10 b), unless the screen has one.
+    state store), gives its step as the screen's ``next:`` (V2-10 b), unless the screen has one;
+    under a ``not yet:`` line 1 it prints no row (a planned state gets no ``✗``), and the full
+    rendering shows it as a note (``·``).
+
+    ``next_value`` (the writer endpoint after a rollback): ``next: <next_label or next_note>:``
+    and the value alone at indent 4, bold with ``color``, no tag (no machine runs a value).
+
+    Every block of commands is one to copy (``output.copy_block``: copy markers around 2 or more
+    lines, bold with ``color``), a section's too (``output.section_lines``); one blank line goes
+    before the first ``next:`` (``output.apart``).
 
     A screen with nothing to run (``closing``) ends with its closing sentence where ``next:`` would
     be, without the label (V2-10 a); the document keeps ``next_note``.
 
-    With ``color``, only the verdict's outcome phrase is painted (``output.lead``; V2-01, V2-02):
-    an ok word takes the look hue when an item shown is ``!`` or ``✗``, or when ``look`` says one
-    was shown above the report on the same screen (a step's ``!`` line, its preview's items:
-    ``looks``), and ``preview`` (the screen before a question) makes it a plan, bold with no hue:
-    nothing is green before the answer (V2-13). Guide citations and the More line are dim (V2-09,
-    V2-11)."""
+    With ``color``, only line 1's lead or outcome phrase is painted (``output.lead``; V2-01,
+    V2-02): an ok word takes the look hue when an item shown is ``!`` or ``✗``, or when ``look``
+    says one was shown above the report on the same screen, and ``preview`` (the screen before a
+    question) makes it a plan, bold with no hue: nothing is green before the answer (V2-13)."""
+    del more                            # no More: line on any screen (conventions §9, R9 overridden)
     lines: list[str] = []
-    if title and (verbose or report.config and report.config != HOST_CONFIG):
+    if title and report.config and report.config != HOST_CONFIG:
         lines += title_lines(report.command, report.config, color=color, width=width)
     failing = _failing(report)
     items = [check for check in report.checks if _shown(check, verbose, failing=failing)]
+    first_line = report.screen_line
+    lifted = _lifted(report, items) if show_next else None
+    hushed = lifted                     # the item whose remedy is next:, printed there and not under it
+    if lifted is not None and first_line.startswith("not yet:"):
+        # A planned state gets no ✗ (conventions §9, shared 1): no row on the screen, a note in
+        # the full rendering.
+        if verbose:
+            hushed = replace(lifted, state="info")
+            items = [hushed if check is lifted else check for check in items]
+        else:
+            items = [check for check in items if check is not lifted]
     looked = look or any(check.state in ("warn", "fail") for check in items)
-    verdict = prose_lines(report.verdict_line, indent=0, hang=0, width=width, clauses=True)
+    # A dry run's next: is the command with its flag, under the offer alone (G06; ``DRY_STATE``).
+    dry = (report.state or "").startswith(DRY_STATE)
+    if report.state is not None:
+        # Line 1 as given, never wrapped (conventions §1); a second line (a preview's own line 1
+        # under ``dry run: nothing changed (no terminal to ask in)``, prompt.previewed) wraps.
+        first, _, more_lines_ = report.state.partition("\n")
+        verdict = [first, *(line for part in more_lines_.splitlines() if part
+                            for line in prose_lines(part, indent=0, hang=0, width=width, clauses=True))]
+    else:
+        verdict = prose_lines(first_line, indent=0, hang=0, width=width, clauses=True)
     lines += [lead(verdict[0], color=color, look=looked, preview=preview), *verdict[1:]]
     head = len(lines)
-    lifted = _lifted(report, items) if show_next else None
     label_width = min(MAX_LABEL, max((cells(check.label) for check in items), default=0))
+    if verbose and report.headings and items:
+        # The full rendering starts with what the screen showed (G10-09): the ✗ and ! rows of the
+        # items with a short form, then the heading over every item (``checks:``, or the text
+        # given: ``checks (16s)``, G06).
+        for check in items:
+            if check.short and check.state in ("fail", "warn"):
+                lines += _item_lines(check, label_width=label_width, verbose=False, color=color, here=here,
+                                     width=width, remedy=False)
+        heading = report.headings if isinstance(report.headings, str) else "checks"
+        lines += ["", f"{heading.rstrip(':')}:"]
     # Consecutive items with one remedy (Kinesis and CDC stream denied, both fixed by the
     # preparation) print it once, under the last of them, as Checklist.render does (the
     # 2026-12-07 output review, NS6); the same item twice is one, with its count (V2-06).
@@ -353,7 +467,7 @@ def render_text(report: Report, *, verbose: bool = False, color: bool = False, h
     for (check, times), following in zip(shown, [*(item for item, _ in shown[1:]), None]):
         shared = following is not None and _remedy(check) is not None and _remedy(following) == _remedy(check)
         lines += _item_lines(check, label_width=label_width, verbose=verbose, color=color, here=here, width=width,
-                             remedy=not shared and check is not lifted, times=times)
+                             remedy=not shared and check is not hushed, times=times)
     for heading, section in report.sections:
         # A section of its own after one blank line (V2-04): a plan, "would change:". A section
         # without a heading right under the verdict is the verdict's own list (config set's rows).
@@ -363,36 +477,69 @@ def render_text(report: Report, *, verbose: bool = False, color: bool = False, h
         lines += section_lines(section, color=color)
     if verbose and facts and report.facts:
         fact_width = max(cells(fact.label) for fact in report.facts)
-        lines.append("")
+        lines += ["", "facts:"] if report.headings else [""]
         for fact in report.facts:
             lines += prose_lines(fact.value, indent=0, hang=fact_width + 4, width=width,
                                  lead=f"  {padded(fact.label, fact_width)}  ")
-    if lifted is not None:
-        # The lone "not yet" item's step, as the screen's next: (V2-10 b; mockup 10 of the visual
-        # style v2), the admin shell's commands tagged and the host's after them under then:.
-        lines += command_lines(lifted.action, lifted.commands, here=here, label="next:", label_indent=0,
+    if not show_next:
+        pass
+    elif report.next_value is not None:
+        # A value to copy, no command (canonical 8): the writer endpoint after a rollback.
+        lines += next_block(report.next_label or report.next_note or "", value=report.next_value, color=color,
+                            width=width)
+    elif ((stepped := _stepped(report, items)) is not None and stepped.step is not None
+          and (not verbose or not stepped.remedies)):
+        # The first blocker's step (Check.step: screen only), as the one next:; in the full
+        # rendering too when the item prints no remedy of its own (one next: either way).
+        commands = stepped.step[1] if verbose else _first_step(stepped.step[1])
+        lines += command_lines(stepped.step[0], commands, here=None, label="next:", label_indent=0, width=width,
+                               color=color)
+    elif lifted is not None:
+        # The lone "not yet" item's step, as the screen's next: (V2-10 b), tagged; the host's
+        # steps after it under then: in the full rendering only.
+        commands = lifted.commands if verbose else _first_step(lifted.commands)
+        lines += command_lines(lifted.action, commands, here=here, label="next:", label_indent=0,
                                width=width, then_label="then:", color=color)
-    elif show_next and report.closing:
+    elif report.closing:
         # Nothing to run: the closing sentence, one blank line under the screen as next: would be
         # (R-D), its citation dim (V2-10 a, V2-09).
         lines += ["", *prose_lines(report.closing, indent=0, hang=0, width=width)]
-    elif show_next:
-        # R8: a command of next: for the other machine goes in a then: block of its own.
-        lines += command_lines(report.next_note, report.next, here=here, label="next:", label_indent=0, width=width,
-                               then_label="then:", color=color)
-        lines += command_lines(report.then_note, report.then, here=here, label="then:", label_indent=0, width=width,
-                               color=color)
-        lines += command_lines(report.alternative_note, report.alternative, here=here, label="next:", label_indent=0,
-                               width=width, then_label="then:", color=color)
-    if more and not verbose and report.verbose_option and _hidden(report, items, facts=facts):
-        # More: is a section of its own (V2-04): a blank line under a next: or a closing sentence
-        # too, not only under a command line (apart's); a compact screen has neither, and a closing
-        # copy marker is a separator already.
-        if (lifted is not None or show_next and (report.closing or report.next_note or report.next)) \
-                and lines and lines[-1].strip() and not is_copy_marker(lines[-1]):
-            lines.append("")
-        lines += [quiet(line, color=color) for line in more_lines(report, width=width)]
+    else:
+        # R8: a command of next: for the other machine goes in a then: block of its own: in the
+        # full rendering only (conventions §3: no second step on a screen).
+        commands = report.next if verbose else _first_step(report.next)
+        lines += command_lines(report.next_label or report.next_note, commands, here=here, label="next:",
+                               label_indent=0, width=width, then_label="then:", color=color, say_confirmed=not dry)
+        if verbose:
+            lines += command_lines(report.then_note, report.then, here=here, label="then:", label_indent=0,
+                                   width=width, color=color)
+        if verbose:
+            # The other way on (a piped preview's confirmed command): the full rendering's; a
+            # default screen has exactly one next: (conventions' anatomy).
+            lines += command_lines(report.alternative_note, report.alternative, here=here, label="next:",
+                                   label_indent=0, width=width, then_label="then:", color=color,
+                                   say_confirmed=not dry)
     return "\n".join(cited(line, color=color) for line in apart(lines))
+
+
+def print_report(report: Report, stream: TextIO, *, verbose: bool = False, color: bool = False,
+                 here: Optional[Where] = "host", **options: Any) -> str:
+    """Print ``report``'s screen to ``stream`` and keep its full rendering in the command's
+    activity record (decision 1: the log holds what left the screen): without ``verbose``, the
+    default screen goes to the terminal and ``render_text(verbose=True)`` (plain) to the record
+    (``activity.show``); with it, the full rendering to both. ``options`` are ``render_text``'s
+    (``title``, ``facts``, ``show_next``, ``preview``, ``look``, ``width``). Line 1
+    (``Report.screen_line``) is recorded as the command's (``activity.said``), except a preview's
+    (``preview``: a question follows, and its answer says how it ended). Returns the screen's text
+    (no line end)."""
+    from .. import activity
+
+    if not options.get("preview"):
+        activity.said(report.screen_line)
+    screen = render_text(report, verbose=verbose, color=color, here=here, **options)
+    full = None if verbose else render_text(report, verbose=True, color=False, here=here, **options)
+    activity.show(stream, screen + "\n", full=None if full is None else full + "\n")
+    return screen
 
 
 def _command_json(command: Command) -> dict[str, Any]:
@@ -597,7 +744,7 @@ _TYPED_WORD = re.compile(r"(?P<head>Type )(?P<word>\S+)(?= )")
 # A question's way out after its last comma (``or press Enter to stop``, ``or no to stop``, ``or
 # press Enter to keep it``): one word to the wrap, so that it never leaves ``to stop:`` alone on a
 # line of its own (UX-12 of batch A's review).
-_WAY_OUT = re.compile(r"(?<=, )or (?:press Enter|no) [^,:()]{1,30}$")
+_WAY_OUT = re.compile(r"(?<=, )or (?:press Enter|no) [^,:()]{1,30}$|\(Enter (?:cancels|keeps it)\)$")
 
 
 def question_lines(question: str, *, width: int = WIDTH, color: bool = False) -> str:
@@ -615,5 +762,5 @@ def question_lines(question: str, *, width: int = WIDTH, color: bool = False) ->
 
 
 __all__ = ["CANNOT_TELL", "LIFTED", "NOTES_WAIT", "RUNBOOK_CODES", "SCHEMA_VERSION", "Fact", "Report", "cannot_tell", "command_lines",
-           "error_json", "from_json", "json_header", "looks", "more_line", "more_lines", "question_lines",
-           "render_json", "render_text", "told_why", "verdict_text"]
+           "error_json", "from_json", "json_header", "looks", "more_line", "more_lines", "print_report",
+           "question_lines", "render_json", "render_text", "told_why", "verdict_text"]

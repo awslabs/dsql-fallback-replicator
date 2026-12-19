@@ -771,15 +771,27 @@ def test_runbook_commands_are_for_a_person_to_type() -> None:
 
 def test_runbook_explains_read_only_and_write_commands() -> None:
     """The section the user's principle asks for: the principle, the classes, the words asked,
-    ``--yes`` for scripts, the previewed exit code, and what the read-only shell guards."""
-    from dsql_fallback_replicator.cli import surface
+    ``--yes`` for scripts, the previewed exit code, and what the read-only shell guards. Since the
+    2026-12-18 redesign a cancel says what it got (``cancelled: nothing changed (got …, not
+    <word>)``) and offers the command again, the no-terminal preview's line 1 says why it is one,
+    and the writes that ask nothing (verify, a later start, the rollback dry run, a shell's
+    --write) are a row of their own, with no word in the word table."""
+    from dsql_fallback_replicator.cli import prompt, surface
+    from dsql_fallback_replicator.cli.output import NO_TERMINAL, RUN_AGAIN, cancelled_line
 
     section = " ".join(_runbook_section("## Read-only and write commands").split())
-    for text in ("changes nothing", "activity log", "| read-only |", "| write: shows, then asks |", "| machine |",
-                 "nothing changed: <word> was not typed", "dry run: nothing changed", "scripts give `--yes`",
-                 "not a security boundary", "never carries `--yes`",
-                 "`dfr rollback --dry-run` is the one write command"):
+    for text in ("changes nothing", "activity log", "| read-only |", "| write: shows, then asks |",
+                 "| write: asks nothing |", "| machine |",
+                 cancelled_line(prompt.GOT_EMPTY, "<word>"), f"next: [host] {RUN_AGAIN}:", NO_TERMINAL,
+                 "scripts give `--yes`", "not a security boundary", "never carries `--yes`",
+                 "`dfr rollback --dry-run`, `dfr verify` and a later `dfr start` ask nothing"):
         assert text in section, text
+    # verify asks nothing (G08): it is in the row that asks nothing, and no word is listed for it.
+    asks = section.split("| write: shows, then asks |", 1)[1].split("|", 1)[0]
+    nothing = section.split("| write: asks nothing |", 1)[1].split("|", 1)[0]
+    assert "`verify`" not in asks and "`verify`" in nothing and "`shell --write`" in nothing
+    assert "| `dfr verify`" not in section and "Type yes to" not in section
+    assert [leaf.word for leaf in surface.LEAVES if leaf.path == ("verify",)] == [None]
     # Every write previews with exit 2: S5's 0 for teardown and the older admin previews is gone
     # (the benchmark review of 2026-12-09, rank 10), and the runbook's list of them with it.
     assert [leaf.path for leaf in surface.LEAVES if leaf.cls == "write" and leaf.previewed_exit != 2] == []
@@ -788,22 +800,33 @@ def test_runbook_explains_read_only_and_write_commands() -> None:
 def test_runbook_shells_are_read_only_sessions_not_a_boundary() -> None:
     """S22, S23: the SQL shells are psql or mysql with read-only session settings, a guard against
     mistakes and not a security boundary; DSQL's terminal is not guarded; the old 'always
-    read-write' is gone."""
+    read-write' is gone. Since the 2026-12-18 redesign (G12) the shell asks nothing: --write
+    prints one line before the client starts, the one shell_cmd prints, in a terminal or without
+    one."""
+    from dsql_fallback_replicator.cli import shell_cmd
+
     section = " ".join(_runbook_section("## SQL shells").split())
+    write_line = "read-write on DSQL" + shell_cmd.dsql_write_line(shell_cmd.NOT_FROZEN)
     for text in ("default_transaction_read_only=on", "--init-command=SET SESSION TRANSACTION READ ONLY",
                  "`BEGIN READ ONLY` … `ROLLBACK`", "In a terminal nothing guards it", "not a security boundary",
-                 "dfr shell dsql --write -c", "Type yes to open it read-write", "`-X`"):
+                 "dfr shell dsql --write -c", f"`{write_line}`", "A read prints nothing of dfr's own", "`-X`"):
         assert text in section, text
+    assert write_line == "read-write on DSQL, the application's database: writes replicate"
+    assert "Type yes to" not in section and "each asks" not in section
     assert "always read-write" not in RUNBOOK
 
 
 def test_runbook_rehearses_the_rollback_with_its_dry_run() -> None:
-    """(l) is the dry run (S44, S45): its command, its audit record, the writes look, the reminder
-    and its key; every link to (l) resolves; the old word is gone."""
+    """(l) is the dry run (S44, S45): its command, its audit record, its line 1 as the dry run
+    prints it (G10-02, G10-01), the reminder and its key; every link to (l) resolves; the old word
+    is gone. The writes look is the record's and --json's, not the screen's (G10-03)."""
     section = _runbook_section("### (l) Rollback dry run")
-    for text in ("dfr rollback --dry-run", "`dry_run`", "dry run recorded: rollback would proceed", "! writes",
+    for text in ("dfr rollback --dry-run", "`dry_run`", "dry run: a rollback would go ahead (every table matches DSQL)",
+                 "dry run: a rollback now would be refused (6 of 7 tables not proven equal)",
+                 "next: [host] only on a rollback day, once the application stops writing:",
                  "`dry_run_overdue`", "`rollback.dry_run_reminder_days`", "\"on_apply\": \"fail\""):
         assert text in section, text
+    assert "dry run recorded" not in RUNBOOK and "More:" not in section
     assert not [line for line in RUNBOOK.splitlines() if "drill" in line.lower()]
 
 
@@ -865,10 +888,16 @@ def test_runbook_screens_fit_76_columns() -> None:
 
 def test_runbook_teardown_screens_are_the_tools() -> None:
     """(m) quotes the host part's question and its end as ``dfr teardown`` prints them (the
-    screens ``test_teardown.py`` pins): the same lines, wrapped where the tool wraps them, with the
-    one blank line the screen has before its first next: (``output.apart``, R-D of the 2026-12-08
-    output batch: added here when the pinned screen does not have it yet, never doubled)."""
-    from dsql_fallback_replicator.cli.output import apart
+    screens ``test_teardown.py`` pins, G11-02 and G11-03): the preview with the word typed, then
+    the end, ``done: the host part is taken down`` and the one next: to the AWS part, with the one
+    blank line before it. The end's lines are teardown_cmd's own: its state line's reason and
+    ``AWS_PART_NOTE`` under next:, so the runbook follows the tool, not the other way round. The
+    host part's older end (``host part done: …``, its More: line and its citation) is gone."""
+    import inspect
+
+    from dsql_fallback_replicator.cli import teardown_cmd
+    from dsql_fallback_replicator.cli.output import next_block, state_line
+    from dsql_fallback_replicator.runnable import HOST_CONFIG, run_command
 
     from .test_teardown import DONE, NO_CLONE_DONE, PREVIEW
 
@@ -876,11 +905,24 @@ def test_runbook_teardown_screens_are_the_tools() -> None:
     preview = PREVIEW.splitlines()
     preview[-1] += "teardown"                        # the word typed at the question
     assert preview in blocks
-    for screen in (DONE.format(dir="/var/lib/dsql-fallback-replicator"), NO_CLONE_DONE):   # before the clone too
-        done = screen.splitlines()
-        end = apart(done[[i for i, line in enumerate(done) if line.startswith("host part done:")][0]:])
-        assert end in blocks
-        assert end[end.index(next(line for line in end if line.startswith("next:"))) - 1] == ""
+    # What teardown_cmd prints at the host part's end (its _end: the state line, then next_block).
+    source = inspect.getsource(teardown_cmd)
+    assert '"done", "the host part is taken down"' in source
+    first = state_line("done", "the host part is taken down", record=False)
+    steps = next_block(teardown_cmd.AWS_PART_NOTE, run_command("teardown", HOST_CONFIG))
+    printed = [first, "", *steps]
+    assert printed == [
+        "done: the host part is taken down",
+        "",
+        "next: [admin shell] delete the AWS resources:",
+        "    cd ~/dfr-setup && ./dfr-run teardown"]
+    assert printed == DONE.splitlines()              # the screen test_teardown pins, run through the tool
+    assert printed in blocks
+    # Before the clone the same end, its line 1 with the note, which (m) names in its prose.
+    no_clone = NO_CLONE_DONE.splitlines()
+    assert no_clone[1:] == printed[1:] and f"`{no_clone[0]}`" in _runbook_section("### (m) Taking the fallback down")
+    assert not [line for line in RUNBOOK.splitlines() if line.strip().startswith(("host part done:", "More:"))]
+    assert "take the AWS part down; it shows what it deletes" not in RUNBOOK
 
 
 def test_the_unit_says_to_change_it_with_systemctl_edit() -> None:

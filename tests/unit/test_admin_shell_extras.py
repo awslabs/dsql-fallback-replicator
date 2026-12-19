@@ -57,6 +57,7 @@ from .test_admin_shell_sections import (
     _expired_prepare,
     _stops_after_its_values,
     _terminal,
+    _tools_5_view,
     blank_problems,
     sections,
     shown,
@@ -120,6 +121,14 @@ def _split(directory: Path, env: dict[str, str], words: Sequence[str], *,
     return got.decode(errors="replace").replace("\r\n", "\n"), other.read_text(), status
 
 
+def _ended(log: str, code: int) -> str:
+    """A script that asks itself: its log without dfr-run's last line, which says when it ended and
+    its exit status ``code`` (G05-clone-ready), checked."""
+    rest, _, last = log.rstrip("\n").rpartition("\n")
+    assert re.fullmatch(rf"# ended \d{{4}}-\d\d-\d\d \d\d:\d\d UTC, exit {code}", last), last
+    return rest + "\n"
+
+
 # --------------------------------------------------------------------------- 1. TERM=dumb
 
 
@@ -127,18 +136,19 @@ def test_term_dumb_keeps_every_escape_off_the_terminal_and_the_log(tmp_path: Pat
     """A dumb terminal (an editor's shell, a serial console) gets no color from dfr-run's values
     and none from the script, which dfr-run then runs without DFR_COLOR; the script moves no cursor
     either (its live line's clearing, say's ``live ""``): no escape at all, on the screen and in the
-    log, and the same lines as on a terminal with its colors off."""
+    log, and the same lines as on a terminal with its colors off (G04: the preview, then the stop's
+    end; the steps are in the log)."""
     directory, screen, status = _expired_prepare(tmp_path, {"TERM": "dumb"})
     assert status == 1, screen
-    assert ESCAPE not in screen and "\r\x1b" not in screen, screen
+    assert ESCAPE not in screen and "\r" not in screen.replace("\r\n", "\n"), screen
     text = shown(screen)
-    log = logged(directory / "prepare.log")
+    log = _ended(logged(directory / "prepare.log"), 1)
     assert ESCAPE not in log
-    running = "dfr-run: running dfr-prepare.sh (logged to ~/dfr-setup/prepare.log)\n\n"
-    assert text.split(running, 1)[1] == log
-    assert text.splitlines()[-1] == "preparation not done: stopped at the Kinesis stream"
+    end = "stopped at the Kinesis stream: this shell's AWS credentials expired\n"
+    assert text.startswith("would create in ") and end in text and log.endswith(text.split(end, 1)[1])
+    assert text.splitlines()[-1] == "details: ~/dfr-setup/prepare.log"
     _, colored, _ = _expired_prepare(tmp_path / "colored")
-    assert shown(colored).split(running, 1)[1] == log            # the same lines on a color terminal
+    assert shown(colored) == text                                # the same lines on a color terminal
     assert ESCAPE in colored
 
 
@@ -157,23 +167,24 @@ def test_term_dumb_shows_no_live_line_during_a_wait(tmp_path: Path) -> None:
 
 def test_term_dumb_ends_the_teardown_s_question_without_a_cursor_up(tmp_path: Path) -> None:
     """ask_word takes the terminal's echo of Enter back with a cursor up (``\\e[A``) on a terminal;
-    a dumb one cannot move it, so the question gets one newline after the echo: on the screen the
-    question, one blank line, the refusal, without an escape. Known: on a dumb terminal the screen
-    has a blank line after the answer that the log and other terminals do not (re-test Q-04: the
-    refusal follows the answer directly there)."""
+    a dumb one cannot move it, so no cursor up: on the screen the question with its answer, the
+    cancel right under it (G11-08, as on other terminals and in the log), next:, without an
+    escape."""
     script = setup_forms.render_teardown(clone_config(), SERVICE_CONFIG, record=record())
     directory, env = _home(tmp_path, "dfr-teardown.sh", script, [*ACCOUNT, *DEFAULTS])
+    question = "Type teardown to delete them (Enter cancels): "
     screen, status = _terminal(directory, {**env, "TERM": "dumb"}, ["teardown", "--local"], answer=b"no\n",
-                               after="Type teardown to delete them: ")
+                               after=question)
     assert status == 0, screen
     assert ESCAPE not in screen, screen
     text = shown(screen)
-    assert sections(text.split("would delete:", 1)[1])[-2:] == [["Type teardown to delete them: no"],
-                                                               ["nothing changed: teardown was not typed"]]
+    cancel = 'cancelled: nothing changed (got "no", not teardown)'
+    end = [[question + "no", cancel], ["next: [admin shell] to go ahead after all, run it again:",
+                                       "    cd ~/dfr-setup && ./dfr-run teardown"]]
+    assert sections(text.split("would delete in ", 1)[1])[-2:] == end, text
     assert blank_problems(text) == [] and printed_problems(text) == []
-    log = (directory / "teardown.log").read_text()
-    assert ESCAPE not in log and log.endswith("Type teardown to delete them: \nnothing changed: teardown was not"
-                                              " typed\n"), log
+    log = _ended((directory / "teardown.log").read_text(), 0)
+    assert ESCAPE not in log and sections(log)[-2:] == end, log
 
 
 @pytest.mark.parametrize("refused", [False, True], ids=["blocks", "verdict"])
@@ -197,9 +208,11 @@ def test_older_tools_on_a_dumb_terminal_run_a_script_that_paints_nothing(tmp_pat
     head, ran, log = runs["dumb"]
     assert ESCAPE in head                                 # tools 4's own heading: theirs, not the script's
     assert ESCAPE not in ran and ran == log, ran
-    painted = f"{BOLD_RED}not ready{OFF}" if refused else f"{BOLD_CYAN}next:{OFF}"
+    painted = f"{BOLD_RED}stopped at the CDC stream:{OFF}" if refused else f"{BOLD_CYAN}next:{OFF}"
     if refused:
-        assert "  ✗ " in log and log.splitlines()[-1].startswith("CDC stream not ready: stopped "), log
+        # The 2026-12-18 end: the stop's line, then next: last.
+        assert "  ✗ " in log and "\nstopped at the CDC stream: this shell's AWS credentials expired\n" in log, log
+        assert log.splitlines()[-1] == "    cd ~/dfr-setup && ./dfr-run stream", log
     else:
         assert _blocks(log) and "\nnext: " in log, log
     _, colored, colored_log = runs["xterm-256color"]
@@ -251,16 +264,19 @@ def test_an_empty_value_with_its_note_is_the_script_s_and_one_without_is_red(tmp
 def test_the_scripts_empty_values_are_the_script_s_on_the_screen(tmp_path: Path) -> None:
     """The scripts' empty values each have their note: the stream's CDC_ROLE and DELETE_FAILED,
     and the CDC_STREAM of a teardown before the clone (its record names no CDC stream), cyan;
-    the clone's placeholders printed off the host stay red; NAME.log has no escape."""
+    the clone's placeholders printed off the host stay red (tools 5's view: its own has them in
+    clone.log); NAME.log has no escape."""
     stream, _ = _value_colors(tmp_path / "stream", _stops_after_its_values(stream_script()))
     assert stream["CDC_ROLE"] == stream["DELETE_FAILED"] == CYAN, stream
     before = teardown_script(final_reports={}, canary=None, cdc_stream_id=None)
-    directory, env = _home(tmp_path / "teardown", "dfr-teardown.sh", _stops_after_its_values(before), [])
+    # As tools 5's view showed it: its own has its values in teardown.log (G11).
+    directory, env = _home(tmp_path / "teardown", "dfr-teardown.sh",
+                           _stops_after_its_values(_tools_5_view(before)), [])
     screen, status = _terminal(directory, env, ["teardown", "--local"])
     assert status == 0, screen
     assert _colored(screen)["CDC_STREAM"] == CYAN and "  CDC_STREAM=''" in shown(screen).splitlines()
     assert ESCAPE not in (directory / "teardown.log").read_text()
-    clone, _ = _value_colors(tmp_path / "clone", _stops_after_its_values(OFF_HOST_CLONE()), "clone")
+    clone, _ = _value_colors(tmp_path / "clone", _stops_after_its_values(_tools_5_view(OFF_HOST_CLONE())), "clone")
     assert clone["HOST_INSTANCE"] == clone["HOST_GROUPS"] == clone["REPLICATOR_ROLE"] == RED, clone
 
 
@@ -284,48 +300,54 @@ VERDICTS = [("preparation not done", "prepare", "not done"), ("clone not ready",
 @pytest.mark.parametrize("verdict, name, words", VERDICTS)
 def test_the_verdict_s_fail_words_are_bold_red_after_the_wrap(tmp_path: Path, verdict: str, name: str,
                                                                words: str) -> None:
-    """end's verdict paints its fail words, only them, bold red (1;31, V2-02) once the line is
-    wrapped: a long place where it stopped wraps as the plain text does, and its words stay plain;
-    without DFR_COLOR no escape at all."""
+    """end's line 1 paints its lead, up to its first colon, bold red (1;31, V2-02; conventions
+    §1) once the line is wrapped: a long place where it stopped wraps as the plain text does, and
+    the lead is painted on each of its lines, after the indent; the cause stays plain. Without
+    DFR_COLOR no escape at all. Every form's: their verdicts (``VERDICTS``, before the 2026-12-18
+    end) are gone, and its run line runs the form again."""
+    del words
     at = "while the clone's instance ecommerce-production-fallback-1 was\x1fcreating, for a long while"
-    body = f'trap \'end $? "{verdict}" {name}\' EXIT; :>dfr-aws.err\nWHERE="{at}"; false\n'
+    body = f'{setup_cmd._trap(verdict, name, SERVICE_CONFIG)}\nWHERE="{at}"; false\n'
     plain = run_script(_probe(body), tmp_path / "plain", defaults=(), name="probe.sh")
     colored = run_script(_probe(body), tmp_path / "colored", defaults=(), name="probe.sh", env={"DFR_COLOR": "1"})
     assert plain.code == colored.code == 1 and ESCAPE not in plain.err, plain.err
     assert ANSI.sub("", colored.err) == plain.err and printed_problems(plain.err) == []
-    first = verdict.removesuffix(words)
     lines = colored.err.splitlines()
-    assert lines[-2] == f"{first}{BOLD_RED}{words}{OFF}: stopped while the clone's instance", lines
-    assert lines[-1] == "ecommerce-production-fallback-1 was creating, for a long while"
-    assert colored.err.count(BOLD_RED) == 1
+    assert lines[1:3] == [f"{BOLD_RED}stopped while the clone's instance ecommerce-production-fallback-1{OFF}",
+                          f"  {BOLD_RED}was creating, for a long while:{OFF} a step failed"], lines
+    assert colored.err.count(BOLD_RED) == 2 and verdict not in plain.err
+    assert plain.err.splitlines()[-1] == f"    cd ~/dfr-setup && ./dfr-run {name}"
 
 
 def test_a_failed_run_paints_its_verdict_s_words_on_the_terminal_only(tmp_path: Path) -> None:
-    """Through dfr-run in a terminal: ``preparation not done`` with ``not done`` bold red; the log
-    and a terminal with NO_COLOR or TERM=dumb get the plain verdict."""
+    """Through dfr-run in a terminal: the stop's lead ``stopped at the Kinesis stream:`` bold red
+    (G04-prepare-failed); the log and a terminal with NO_COLOR or TERM=dumb get it plain."""
     directory, screen, status = _expired_prepare(tmp_path)
     assert status == 1, screen
-    raw = screen.replace("\r\n", "\n").replace(CLEAR, "")            # say's clearing of the live line
-    assert raw.endswith(f"\npreparation {BOLD_RED}not done{OFF}: stopped at the Kinesis stream\n"), raw[-200:]
+    raw = screen.replace("\r\n", "\n").replace(CLEAR, "")            # the live line's clearing
+    stop = "stopped at the Kinesis stream: this shell's AWS credentials expired"
+    assert f"{BOLD_RED}stopped at the Kinesis stream:{OFF} this shell's AWS credentials expired\n" in raw, raw[-400:]
     log = (directory / "prepare.log").read_text()
-    assert log.endswith("\n\npreparation not done: stopped at the Kinesis stream\n") and ESCAPE not in log
+    assert f"\n\n{stop}\n" in log and ESCAPE not in log
     for n, env in enumerate(({"NO_COLOR": "1"}, {"TERM": "dumb"})):
         _, quiet, code = _expired_prepare(tmp_path / f"quiet{n}", env)
         # No color (NO_COLOR: the live line's clearing stays, it moves the cursor; TERM=dumb: none).
         assert code == 1 and ANSI.search(quiet) is None and (ESCAPE not in quiet or "NO_COLOR" in env), quiet
-        assert shown(quiet).splitlines()[-1] == "preparation not done: stopped at the Kinesis stream"
+        assert stop in shown(quiet).splitlines() and shown(quiet).splitlines()[-1] == "details: ~/dfr-setup/prepare.log"
 
 
 def test_a_ctrl_c_s_verdict_paints_its_words_too(tmp_path: Path) -> None:
-    """The Ctrl-C verdict (``stopped (Ctrl-C)``) is end's, painted the same; the log is plain."""
+    """The Ctrl-C stop (``stopped (Ctrl-C)``) is end's line 1, painted bold, not red: the person
+    stopped it, nothing failed (conventions §1); the log is plain."""
     directory, env = _home(tmp_path, "dfr-prepare.sh", _prepare(), [CREATING, *PREPARE, *DEFAULTS])
     screen, status = _terminal(directory, env, ["prepare", "--yes", "--local"],
-                               stop_at="◌ the Kinesis stream dfr-cdc: CREATING")
+                               stop_at="◌ creating the Kinesis stream, ")
     assert status == 130, screen
     raw = screen.replace("\r\n", "\n").replace(CLEAR, "")
-    assert f"\npreparation {BOLD_RED}not done{OFF}: stopped (Ctrl-C) while the Kinesis stream dfr-cdc\n" in raw
+    assert f"{BOLD}stopped (Ctrl-C) at the Kinesis stream{OFF}\n  done   nothing yet" in raw, raw[-400:]
+    assert BOLD_RED not in raw
     log = (directory / "prepare.log").read_text()
-    assert ESCAPE not in log and "\npreparation not done: stopped (Ctrl-C) while the Kinesis stream dfr-cdc\n" in log
+    assert ESCAPE not in log and "\n\nstopped (Ctrl-C) at the Kinesis stream\n  done   nothing yet" in log
 
 
 # --------------------------------------------------------------------------- 4. the tools' own next:
@@ -802,11 +824,12 @@ def test_cmd_paints_each_line_only_with_dfr_color(tmp_path: Path) -> None:
 
 def test_the_canary_s_sql_stays_plain_and_its_dfr_command_is_bold(tmp_path: Path) -> None:
     """SQL statements are not commands to paste into the admin shell (R-A's exception): the canary's
-    item prints them plain, without markers, while the host's dfr teardown above them is bold."""
+    item prints them plain, without markers, while the host's dfr help m under the end's next: is
+    bold."""
     ran = run_form(teardown_script(canary="unchecked"), tmp_path, ACCOUNT, env={"TEARDOWN": "yes", "DFR_COLOR": "1"})
     assert ran.code == 1, ran.err
     lines = ran.out.splitlines()
-    assert f"    {BOLD}dfr teardown{OFF}" in lines
+    assert f"    {BOLD}dfr help m{OFF}" in lines
     sql = [line for line in lines if line.lstrip().startswith(("SELECT ", "DROP "))]
     assert len(sql) == 3 and all(ESCAPE not in line for line in sql), sql
     assert _blocks(ran.out) == [block for block in _blocks(ran.out) if not block[0].lstrip().startswith("SELECT")]
@@ -875,6 +898,19 @@ def test_say_paints_then_and_the_host_tag_as_the_host_s_labelled(tmp_path: Path)
     assert colored.out.splitlines() == [_labelled(line) for line in plain.out.splitlines()]
     assert colored.out.count(BOLD_BLUE) == 3 and colored.out.count(BOLD_CYAN) == 4
     assert plain.out.splitlines()[2] == "newstream1 and load every table again:"       # the wrap's, plain
+
+
+def test_the_canary_s_preview_row_is_painted_as_a_bang_row(tmp_path: Path) -> None:
+    """G11-06's variant: a canary the host part did not drop is one ! row of the preview (and of
+    the dry run), its mark yellow as every ! step's, no "first, [host]:" block of its own before
+    the question; plain without DFR_COLOR."""
+    row = "the DSQL canary is not dropped: run dfr teardown on the host first"
+    colored = run_form(teardown_script(canary="unchecked"), tmp_path / "colored", ACCOUNT, env={"DFR_COLOR": "1"})
+    plain = run_form(teardown_script(canary="unchecked"), tmp_path / "plain", ACCOUNT)
+    assert colored.code == plain.code == 2, colored.out + plain.out
+    assert f"\n  \x1b[33m!{OFF} {row}\n" in colored.out, colored.out
+    assert f"\n  ! {row}\n" in plain.out and ESCAPE not in plain.out, plain.out
+    assert "first, [host]" not in plain.out + colored.out
 
 
 @pytest.mark.parametrize("env", [{}, {"NO_COLOR": "1"}, {"TERM": "dumb"}])

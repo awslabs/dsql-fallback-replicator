@@ -58,7 +58,7 @@ from ..meta import checkpoint
 from ..record import reassembly
 from ..record.envelope import ChangeRecord, EnvelopeError, Fragment, parse_record
 from ..redact import redact
-from ..runnable import dfr
+from ..runnable import Command, dfr
 from ..services import Services
 from ..source import scan
 from ..source.kinesis import IteratorPosition, KinesisRecord, KinesisThrottled, KinesisUnavailable
@@ -66,8 +66,8 @@ from ..source.retention import initial_position
 from ..startup import StartupPlan, startup_plan
 from ..target.db import TargetDb
 from .check_cmd import login_report, margin_facts, no_clone_check, not_yet_sections
-from .output import Check, count, format_duration, listed, printable, prose_lines
-from .report import Report, cannot_tell, render_json, render_text, verdict_text
+from .output import Check, cells, count, format_duration, listed, printable, prose_lines
+from .report import Report, cannot_tell, print_report, render_json, verdict_text
 from .startup_report import plan_checks, plan_report
 
 CHUNK = 500
@@ -89,6 +89,12 @@ UNPARSEABLE_NOTE = ("run sets such records aside as dead letters (runbook, Dead 
                     "record's error")
 UNMAPPED_NOTE = ("run reads the DSQL catalog again when it meets them; a table created in DSQL after the cut "
                  "over is not replicated until it is added (runbook, Adding and excluding tables)")
+# The default screen's form of those three items (the 2026-12-18 redesign): a one-line row and one
+# next:, the help of the item's code; the notes above, which point to --verbose and cite the
+# guide, are the full rendering's (--verbose) and the record's. The next: of start's own sample
+# when it fails (start_cmd's "read what to do").
+READ_WHAT_TO_DO = "read what to do"
+ROW_CELLS = 76 - len("  ✗ ")          # a row's text on one line, after its mark
 NO_RECORDS_NOTE = "write a test row in DSQL, then run the dry run again"
 UNREACHABLE_NOTES = {True: "try the dry run again once the target answers",
                      False: "Kinesis is out of reach or limits the calls: try the dry run again in a minute"}
@@ -209,7 +215,9 @@ def run_shadow(cfg: ReplicatorConfig, services: Services, *, seconds: float, rec
         # Additive (FE2): the report's keys, then the earlier document's, with their names and meanings.
         out.write(json.dumps({**render_json(report), **document}, indent=2, default=str) + "\n")
     else:
-        out.write(render_text(report, verbose=verbose, color=color) + "\n")
+        # Line 1 recorded and the full rendering kept where the record keeps any (print_report);
+        # run --dry-run's own record holds no output (its samples' positions: main._captured).
+        print_report(report, out, verbose=verbose, color=color)
     return report.exit_code
 
 
@@ -396,10 +404,23 @@ def _codes(failed: dict[str, int]) -> str:
     return ", ".join(f"{code} {n:,}" for code, n in sorted(failed.items()))
 
 
+def _row(*forms: str) -> str:
+    """The first of ``forms`` (longest first) that fits a row's one line, else the last."""
+    return next((form for form in forms if cells(form) <= ROW_CELLS), forms[-1])
+
+
+def _help_step(code: str) -> tuple[str, tuple[Command, ...]]:
+    """An item's step on the default screen: the help of its code (``dfr help <code>``), what the
+    runbook's row says to do."""
+    return READ_WHAT_TO_DO, (dfr("help", code),)
+
+
 def conversion_checks(doc: dict[str, Any]) -> list[Check]:
     """What the read found, as report items: records that did not convert (one item for every
     table), records that are not CDC records, tables the catalog cache does not know, and no record
-    of a replicated table at all; a passed item when every record converted."""
+    of a replicated table at all; a passed item when every record converted. The first three have
+    a one-line row and a step for the default screen (``Check.short``, ``Check.step``); their notes,
+    the samples and the codes are the full rendering's."""
     checks: list[Check] = []
     tables = doc["tables"]
     failing = {name: t for name, t in tables.items() if t["failed"]}
@@ -410,8 +431,10 @@ def conversion_checks(doc: dict[str, Any]) -> list[Check]:
         # No colon in the item's lines: a wrapped line ending in one reads as a remedy's label.
         first = f"{count(failed, 'record')} did not convert in {listed(names, 3)}"
         samples = [_sample_line(s, table=True) for s in doc["failure_samples"] if s["table"] in failing]
+        short = _row(first, f"{count(failed, 'record')} did not convert in {listed([printable(n) for n in failing], 3)}",
+                     f"{count(failed, 'record')} did not convert in {count(len(failing), 'table')}")
         checks.append(Check("fail", "conversion", "\n".join([first, *samples]), CONVERSION_NOTE, (AGAIN,),
-                            "conversion_failed"))
+                            "conversion_failed", short=short, step=_help_step("conversion_failed")))
     elif converted:
         replicated = sum(1 for t in tables.values() if t["converted"])
         checks.append(Check("ok", "conversion",
@@ -421,11 +444,14 @@ def conversion_checks(doc: dict[str, Any]) -> list[Check]:
         unparseable = doc["unparseable"]
         what = "is not a CDC record" if unparseable == 1 else "are not CDC records"
         first = f"{count(unparseable, 'record')} {what} run can read"
-        checks.append(Check("fail", "records", "\n".join([first, *samples]), UNPARSEABLE_NOTE, (), "unparseable"))
+        checks.append(Check("fail", "records", "\n".join([first, *samples]), UNPARSEABLE_NOTE, (), "unparseable",
+                            short=first, step=_help_step("unparseable")))
     if doc["unmapped"]:
         names = [f"{printable(name)} {n:,}" for name, n in doc["unmapped"].items()]
         text = f"records of {count(len(names), 'table')} the DSQL catalog cache does not know ({listed(names, 3)})"
-        checks.append(Check("warn", "tables", text, UNMAPPED_NOTE, (), "unmapped_tables"))
+        short = _row(text, f"records of {count(len(names), 'table')} the DSQL catalog cache does not know")
+        checks.append(Check("warn", "tables", text, UNMAPPED_NOTE, (), "unmapped_tables", short=short,
+                            step=_help_step("unmapped_tables")))
     if converted + failed == 0:
         text = ("no CDC record was read: the conversion of your tables was not checked" if not doc["records"]
                 else f"no CDC record of a replicated table was read ({doc['records']:,} read): the conversion of "

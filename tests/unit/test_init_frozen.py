@@ -326,11 +326,11 @@ def test_init_on_a_frozen_target_warns_of_saved_triggers_the_application_lacks(i
 
 
 @pytest.mark.parametrize(("target", "expected"), [
-    (Target(states=[lease(running=True)], triggers=()), ["next: run is running; to see how it is doing:",
+    (Target(states=[lease(running=True)], triggers=()), ["next: [host] see how it is doing:",
                                                          "    dfr status"]),
-    (Target(triggers=(), consumed=False), ["next: start replication before {deadline} (in 6d 23h); it tries",
-                                           "the conversion first:", "    dfr start"]),
-    (Target(triggers=()), ["next: start run:", "    dfr start"]),
+    (Target(triggers=(), consumed=False), ["next: [host] start replication before {deadline} (in 6d 23h); it",
+                                           "tries the conversion first:", "    dfr start"]),
+    (Target(triggers=()), ["next: [host] start run:", "    dfr start"]),
 ], ids=["running", "not started", "started, stopped since"])
 def test_the_next_line_follows_what_init_found(init: Any, target: Target, expected: list[str]) -> None:
     """The commands to run, each on a line of its own, through the wrapper (D108). Before, every
@@ -357,7 +357,7 @@ def test_the_first_init_asks_in_a_terminal_instead_of_failing(init: Any) -> None
     assert "✓ migration complete (confirmed)" in lines(text)
     code, text = init(Target(triggers=(), consumed=False), ask_migration_complete=answer(False))
     assert code == ExitCode.RUNTIME_ERROR
-    assert "✗ migration not confirmed complete [migration_not_confirmed]" in lines(text)
+    assert "✗ migration not confirmed complete" in lines(text)      # the [code] is --verbose's
     code, text = init(Target(triggers=(), consumed=False), forward_cdc_stopped=True,
                       ask_migration_complete=answer(True), verbose=True)
     assert code == ExitCode.OK and asked == [True, False], text      # the option: not asked
@@ -369,7 +369,7 @@ def test_failed_items_come_first_unless_the_target_is_frozen(init: Any) -> None:
     code, text = init(target)                                       # the first init needs --confirm-migration-complete
     assert code == ExitCode.RUNTIME_ERROR
     assert text.splitlines()[1] == "init failed: 1 item blocks it"
-    assert next_lines(text) == ["next: fix the item above, then run init again:",
+    assert next_lines(text) == ["next: [host] fix the item above, then run init again:",
                                 "    dfr init"]           # in a terminal it asks whether the migration finished
     # On a frozen target an item about replicating from DSQL needs no fix: before, init said to fix
     # it and re-run, while the runbook says to stop there (DSQL is often down after a rollback).
@@ -399,7 +399,7 @@ def test_on_a_frozen_target_the_binlog_rule_is_only_for_triggers_cutback_must_cr
     assert ("rollback cannot re-create the saved triggers" in text) is fails and target.dropped == [], text
     assert code == (ExitCode.RUNTIME_ERROR if fails else ExitCode.OK)
     if fails:
-        assert next_lines(text) == ["next: fix the item above, then run init again:", "    dfr init"]
+        assert next_lines(text) == ["next: [host] fix the item above, then run init again:", "    dfr init"]
 
 
 def test_on_a_frozen_postgresql_target_triggers_that_fire_for_replicated_changes_are_not_warned(

@@ -21,7 +21,10 @@ What a topic names, tried in this order:
    English title in brackets) is the Korean guide's section (``korean``).
 2. A runbook letter: ``m``, ``(m)``, ``runbook (m)``.
 3. A code of the runbook's tables (``codes``: the first column of "Status reasons", "Why run
-   does not start" and the configuration files' codes): its rows.
+   does not start" and the configuration files' codes): the runbook's paragraph for it when it
+   has one (``paragraphs``: the paragraph that opens with the code, ``**`verify_mismatch`**
+   (DEGRADED): …``, which says what to do), else its rows. A screen whose blocker no command
+   clears gives ``dfr help <code>`` (the 2026-12-18 redesign: ``dfr help verify_mismatch``).
 4. A key of the mapping that has no heading of its own (``include_schemas``, ``exclude_tables``,
    ``exclude_columns``, bare or with ``mapping.``): the runbook's section that sets it
    (``ALIASES``, re-test P-24).
@@ -30,8 +33,9 @@ What a topic names, tried in this order:
 A title or a letter shows its section, from its heading down to the next heading of its level
 or a higher one: through ``less`` in a terminal (``PAGER_ENV``: no shell escape, no editor, no
 log file, no history; ``-FRXMK``: one screen prints and returns), else printed. Its first line
-names the document, the heading and the file. A code's rows are printed in either case, with the
-table's heading and header row, and a ``More:`` line with the section's topic. The lines are the
+names the document, the heading and the file. A code's paragraph is shown so too, under its
+section's title and the file; a code's rows (a code with no paragraph) are printed in either
+case, with the table's heading and header row, and a ``More:`` line with the section's topic. The lines are the
 documents' own, not dfr's: they are not wrapped at 76 columns (STYLE rule 40).
 
 None found: ``error: no section is named "…"`` with the closest titles in ``why:`` (at most 3,
@@ -87,6 +91,12 @@ _LETTER = re.compile(r"^(?:runbook,? )?\(?([a-z])\)?$")
 _CITED = re.compile(r"^(?P<doc>getting started|runbook), (?P<title>.+)$")
 _CODE = re.compile(r"^[a-z][a-z0-9_]*$")
 _CELL_CODE = re.compile(r"`([a-z][a-z0-9_]*)`")
+# A paragraph of the runbook that a code opens: ``**`verify_mismatch`** (DEGRADED): …``,
+# ``` `canary_lag` (DEGRADED): …```, ``` `headroom_low` (DEGRADED) and `headroom_critical` (BROKEN): …```
+# (each code before the paragraph's first ``: `` followed by its parenthesis).
+_PARAGRAPH_CODE = re.compile(r"(?:\*\*)?`([a-z][a-z0-9_]*)`(?:\*\*)? \(")
+# What ends a code's text: a run-in heading (``**How a match is recorded.**``), a table, a rule.
+_RUN_IN = re.compile(r"^\*\*[^*]+[.:]\*\*")
 
 
 @dataclass(frozen=True)
@@ -180,6 +190,39 @@ def _row_codes(row: str) -> list[str]:
     return _CELL_CODE.findall(first)
 
 
+def paragraphs(document: Document) -> dict[str, tuple[Section, int, int]]:
+    """The runbook's paragraphs that a code opens (``_PARAGRAPH_CODE``), by code: each with its
+    section and its lines (``start``, ``end``): from the paragraph down to the next paragraph a code
+    opens, a run-in heading, a table, a rule or a heading (``**To clear it**`` and its list belong to
+    the code above them). The first paragraph of a code a document has twice."""
+    found: dict[str, tuple[Section, int, int]] = {}
+    lines = document.lines
+    # Each section from its heading to the next heading of any level: the one a paragraph is in.
+    for section, after in zip(document.sections, [*document.sections[1:], None]):
+        stop = after.start if after is not None else len(lines)
+        number = section.start + 1
+        while number < stop:
+            if lines[number - 1].strip() or not _PARAGRAPH_CODE.match(lines[number]):
+                number += 1
+                continue
+            text = " ".join(row.strip() for row in lines[number:number + 4])
+            named = _PARAGRAPH_CODE.findall(text.split(": ", 1)[0])
+            end = number + 1
+            while end < stop:
+                row = lines[end]
+                if row.startswith("|") or row.strip() == "---":
+                    break
+                if not lines[end - 1].strip() and (_PARAGRAPH_CODE.match(row) or _RUN_IN.match(row)):
+                    break
+                end += 1
+            while end > number and not lines[end - 1].strip():
+                end -= 1
+            for code in named:
+                found.setdefault(code, (section, number, end))
+            number = end
+    return found
+
+
 def codes(document: Document) -> frozenset[str]:
     """Every code in the first column of the runbook's code tables (``tables``)."""
     return frozenset(code for _, rows in tables(document) for row in rows[2:] for code in _row_codes(row))
@@ -214,6 +257,8 @@ class Found:
     sections: tuple[tuple[Document, Section], ...] = ()
     code: Optional[str] = None
     rows: tuple[tuple[Document, Section, tuple[str, ...]], ...] = ()
+    # A code's paragraph (``paragraphs``): its document, section and lines.
+    paragraph: Optional[tuple[Document, Section, tuple[str, ...]]] = None
 
 
 def _normal(text: str) -> str:
@@ -281,6 +326,10 @@ def resolve(topic: str, documents: dict[str, Document]) -> Optional[Found]:
             return Found(sections=(found[0],))
     if _CODE.fullmatch(title) and RUNBOOK in documents:
         runbook = documents[RUNBOOK]
+        said = paragraphs(runbook).get(title)
+        if said is not None:
+            section, start, end = said
+            return Found(code=title, paragraph=(runbook, section, tuple(runbook.lines[start:end])))
         rows = tuple((runbook, section, (table[0], *(row for row in table[2:] if title in _row_codes(row))))
                      for section, table in tables(runbook) if any(title in _row_codes(row) for row in table[2:]))
         if rows:
@@ -362,6 +411,14 @@ def section_text(document: Document, section: Section) -> str:
     return "\n".join(lines) + "\n"
 
 
+def paragraph_text(found: Found) -> str:
+    """A code's paragraph (``paragraphs``): the document and its section's title, the file on a
+    line of its own (as ``section_text``), one blank line, then the paragraph as written."""
+    assert found.paragraph is not None
+    document, section, lines = found.paragraph
+    return "\n".join([f"{LABELS[document.file]}, {section.title}", f"({document.path})", "", *lines]) + "\n"
+
+
 def code_text(found: Found) -> str:
     """Each table's heading, its file on the next line (as ``section_text``), its header row and
     the code's rows as the runbook has them (a row is as wide as it is written: STYLE rule 40), then
@@ -408,6 +465,9 @@ def show(topic: str, *, out: Optional[TextIO] = None, directory: Optional[str] =
     found = resolve(topic, documents)
     if found is None:
         raise refusal(topic, documents)
+    if found.paragraph is not None:
+        page(paragraph_text(found), out)
+        return
     if found.code is not None:
         out.write(code_text(found))
         return
@@ -419,5 +479,5 @@ def show(topic: str, *, out: Optional[TextIO] = None, directory: Optional[str] =
 
 
 __all__ = ["CODE_HEADERS", "DOCS", "FILES", "GUIDE", "KOREAN_GUIDE", "PAGER", "PAGER_ENV", "RUNBOOK", "Document",
-           "Found", "Section", "codes", "korean", "page", "pager_environ", "read", "refusal", "resolve", "section_text", "sections",
-           "show", "tables", "title_of"]
+           "Found", "Section", "codes", "korean", "page", "pager_environ", "paragraph_text", "paragraphs", "read",
+           "refusal", "resolve", "section_text", "sections", "show", "tables", "title_of"]

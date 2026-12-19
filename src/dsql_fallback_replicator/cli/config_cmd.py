@@ -31,6 +31,7 @@ import io
 import json
 import math
 import os
+import re
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -61,6 +62,7 @@ from ..config.layers import (
 from ..config.model import ReplicatorConfig, cutover_hint, cutover_refusal
 from ..errors import ConfigError, ReplicatorError
 from ..exit_codes import ExitCode
+from ..host_state import alone
 from ..runnable import (
     HOST_CONFIG,
     Command,
@@ -73,12 +75,14 @@ from ..runnable import (
     quote,
     run_commands,
     set_password_command,
+    shown,
 )
 from ..source import retention
 from . import surface
-from .output import Check, apart, cells, color_enabled, command_lines, count, prose_lines, quiet, when
-from .prompt import GO, Ask, Gate, through
-from .report import Fact, Report, render_json, render_text
+from .output import next_block as next_lines
+from .output import Check, apart, cells, color_enabled, command_lines, count, prose_lines, when
+from .prompt import GO, Ask, Gate, confirm_question, through
+from .report import Fact, Report, print_report, render_json, render_text
 from .report import _item_lines as report_item_lines
 
 VIEW = "config"
@@ -95,14 +99,14 @@ SETUP_ACCESS = "setup-access"
 ACCESS_ONLY = "target.access is the access script's record: only ./dfr-run access writes it"
 # What a missing label stands for: a candidate on standard input from a caller other than the wrapper.
 STDIN_LABEL = Path("(standard input)")
-def more_line() -> str:
-    """The view's More line, its command as this context prints it (``runnable.shown``: ``dfr
-    --config NAME config --verbose`` for a rehearsal's; D-C2 of batch D's review)."""
-    from ..runnable import shown
-
-    return f"More: {shown('dfr config --verbose')} (every value and where it comes from)"
+# dfr config's next: when nothing needs a look (G03-config-ok): bare dfr names the host's step.
+LEFT_TO_DO = "see what is left to do"
+# The service's configuration not there yet, in bare dfr's words (G01-dfr-not-configured).
+NOT_WRITTEN = "not yet: the configuration is not written"
+WRITE_IT = "write the configuration"
 SET_WORD = "yes"
-SET_QUESTION = "Type yes to write it"
+# The one question form (conventions §4): Type yes to write it (Enter cancels).
+SET_QUESTION = confirm_question(SET_WORD, "write it")
 CUTOVER_KEY = "baseline.cutover_at"
 # How long a write waits for Kinesis to say when the stream was created (best effort: no answer,
 # no item; init and check judge it again).
@@ -147,13 +151,13 @@ def run_config(action: str, *, config_path: str, file: Optional[str], label: Opt
 
 def _refuse_changes(keys: Sequence[str]) -> None:
     """S18: ``dfr config KEY=VALUE`` is a change typed without ``set``: refused with the command
-    that makes it (it shows the change, then asks)."""
+    that makes it."""
     changes = [key for key in keys if "=" in key]
     if not changes:
         return
     what = " ".join(changes)
     raise ConfigError(f"dfr config only shows values: {what} {'is a change' if len(changes) == 1 else 'are changes'}",
-                      action="to make it (it shows the change, then asks)", commands=(config_set(*changes),))
+                      action="to make it", commands=(config_set(*changes),))
 
 
 # --------------------------------------------------------------------------- shared helpers
@@ -396,12 +400,42 @@ def _resolves(dotted: str) -> bool:
     return True
 
 
+# A row's text after its "  ! " (conventions §2: one line each).
+ROW_ROOM = WIDTH - 4
+# A dotted key after a space (not a file name: one followed by ":", "/" or "." is left whole).
+_LATER_KEY = re.compile(r"(?<=\s)(?:[a-z_]+\.)+(?!ya?ml\b|json\b)([a-z_]+)(?=[\s,;)]|$)")
+
+
+def _fitting_row(forms: Sequence[str]) -> str:
+    """The first of ``forms`` (longest first) that fits one row; past them, the last cut at a word
+    with ``…`` (the whole text is the record's and --verbose's)."""
+    for form in forms:
+        if cells(form) <= ROW_ROOM:
+            return form
+    last = forms[-1]
+    return last[:ROW_ROOM - 1].rsplit(" ", 1)[0] + "…"
+
+
+def _first_clause(text: str) -> str:
+    """The row a default screen prints for a text, on one line: up to its first ``: `` or ``; ``,
+    else up to its first parenthesis or comma; a dotted key after the first named by its last part
+    when that is what fits (``rollback.drill_reminder_days is the old name of
+    dry_run_reminder_days``)."""
+    ends = [index for index in (text.find(": "), text.find("; ")) if index > 0]
+    first = text[:min(ends)] if ends else text
+    forms = [first, *(first[:index] for index in (first.find(" ("), first.find(", ")) if index > 0)]
+    shorter = [_LATER_KEY.sub(lambda m: m.group(1), form) for form in forms]
+    return _fitting_row(list(dict.fromkeys(item for pair in zip(forms, shorter) for item in pair)))
+
+
 def _warning_item(text: str) -> Check:
-    """One of ``ReplicatorConfig.warnings()``: its key as the label when it starts with one."""
+    """One of ``ReplicatorConfig.warnings()``: its key as the label when it starts with one. The
+    default screen's row is its first clause (``target.credentials.secret_arn has no -XXXXXX
+    suffix``); the record and --verbose keep the whole text."""
     first, _, rest = text.partition(" ")
     if "." in first and rest:
-        return Check("warn", first, rest, code="config_warning")
-    return Check("warn", "warning", text, code="config_warning")
+        return Check("warn", first, rest, code="config_warning", short=_first_clause(text))
+    return Check("warn", "warning", text, code="config_warning", short=_first_clause(text))
 
 
 def _replaced_item(found: Replacement, loaded: LoadedConfig) -> Check:
@@ -422,22 +456,33 @@ def _replaced_item(found: Replacement, loaded: LoadedConfig) -> Check:
     kind = "list" if isinstance(found.value, list) else "value"
     action: Optional[str]
     commands: tuple[Command, ...] = ()
+    # The default screen's row and next: (conventions §2 and §3): the key and what replaces it, and
+    # the step that lets config.yaml's value apply; the record and --verbose keep the item whole.
+    label: Optional[str] = None
     if found.kind == "local":
         action = f"to let config.yaml's {kind} apply again, take it out of {LOCAL_DROP_IN}"
+        label = f"take {found.dotted} out of {LOCAL_DROP_IN}"
         if _resolves(found.dotted):
             commands = (config_unset(found.dotted),)
     elif found.kind == "operator" and found.winner.file is not None:
         action = f"{found.winner.file.name} sets it, so an edit of config.yaml does nothing here"
+        label = f"change it in {found.winner.file.name}"
         commands = (Command(f"sudoedit {quote(str(found.winner.file))}"),)
     elif found.kind == "environment" and found.winner.file is not None:
         action = (f"the variable {found.winner.name} in {found.winner.file} (line {found.winner.line}) replaces it; "
                   "take that line out to let config.yaml's value apply")
+        label = f"take {found.winner.name} out of the env file"
         commands = (Command(f"sudoedit {quote(str(found.winner.file))}"),)
     elif found.kind == "environment":
         action = f"the variable {found.winner.name} of this shell replaces it"
     else:
         action = f"{found.winner.name or '--set'} on the command line replaces it"
-    return Check("warn", found.dotted, detail, action, commands, "config_replaced")
+    return Check("warn", found.dotted, detail, action, commands, "config_replaced",
+                 short=_fitting_row([f"{found.dotted}: {winner} replaces {line}",
+                                     f"{found.dotted}: {winner.rsplit('/', 1)[-1]} replaces {line}",
+                                     f"{found.dotted}: {winner.rsplit('/', 1)[-1]} replaces it",
+                                     f"{found.dotted} is replaced"]),
+                 step=(label, commands) if label is not None and commands else None)
 
 
 def _files(loaded: LoadedConfig, candidate: Optional[Path], *, long: bool) -> str:
@@ -449,6 +494,26 @@ def _files(loaded: LoadedConfig, candidate: Optional[Path], *, long: bool) -> st
     if candidate is not None:
         return f"{main} and {named} installed" if drop_ins else f"{main} (no drop-in installed yet)"
     return f"{main} and {named}" if drop_ins else f"{main} (no drop-ins)"
+
+
+def _files_line(loaded: LoadedConfig, candidate: Optional[Path]) -> str:
+    """Line 1 of a configuration that loads with nothing to look at, on the screen (G03-config-ok):
+    the drop-ins by file name only (``config OK: config.yaml and 1 drop-in (50-clone.yaml)``), the
+    count alone past 76 columns; who wrote each and when are the record's (``facts``). The JSON's
+    verdict keeps its words (``_files(long=True)``)."""
+    base, drop_ins = loaded.base, loaded.drop_ins()
+    main = str(candidate) if candidate is not None else loaded.layers[0].label(base)
+    counted = _count(drop_ins)
+    named = f"{counted} ({', '.join(layer.path.name for layer in drop_ins)})"
+    if candidate is not None:
+        # A candidate's path may be long: its name alone, last (line 1 never wraps).
+        forms = [form for name in (main, candidate.name) for form in (
+            [f"{name} and {named} installed", f"{name} and {counted} installed"] if drop_ins else
+            [f"{name} (no drop-in installed yet)"])]
+    else:
+        forms = [f"{main} and {named}", f"{main} and {counted}"] if drop_ins else [f"{main} (no drop-ins)"]
+    lines = [f"config OK: {form}" for form in forms]
+    return next((line for line in lines if cells(line) <= WIDTH), lines[-1])
 
 
 def _ok_report(loaded: LoadedConfig, *, config_path: str, config: str, candidate: Optional[Path]) -> Report:
@@ -473,6 +538,7 @@ def _ok_report(loaded: LoadedConfig, *, config_path: str, config: str, candidate
             next_note, following = "install it", (install_config_command(str(candidate), config_path),)
     return Report(command=VIEW, config=config, checks=checks, facts=facts, verdict=verdict, subject="config",
                   next_note=next_note, next=following, exit_code=int(ExitCode.OK),
+                  state=None if looks else _files_line(loaded, candidate),
                   data={"files": [_file_json(layer, base) for layer in loaded.layers],
                         "candidate": candidate is not None})
 
@@ -568,11 +634,13 @@ def _print(report: Report, loaded: Optional[LoadedConfig], out: TextIO, *, keys:
     lines: list[str] = []
     if loaded is not None and (keys or changed):
         # The values asked for, under the verdict: the looks of those keys only (no --file here).
-        looks = [item for item in report.checks if item.state == "warn" and (not keys or _matches(item.label, keys))]
+        # Each look whole, its remedy under it: the values follow, so no next: (a lookup).
+        looks = [dataclasses.replace(item, short=None, step=None) for item in report.checks
+                 if item.state == "warn" and (not keys or _matches(item.label, keys))]
         verdict = report.verdict if looks else f"config OK: {_files(loaded, None, long=False)}"
-        shown = Report(command=report.command, config=report.config, checks=looks, verdict=verdict,
+        asked = Report(command=report.command, config=report.config, checks=looks, verdict=verdict,
                        subject=report.subject)
-        lines.append(render_text(shown, verbose=False, color=color, more=False, width=WIDTH))
+        lines.append(render_text(asked, verbose=False, color=color, more=False, width=WIDTH))
         for dotted, value, origin in rows:
             lines += value_lines(dotted, value, origin, _over(loaded, dotted), base)
         if keys and not rows:
@@ -580,19 +648,39 @@ def _print(report: Report, loaded: Optional[LoadedConfig], out: TextIO, *, keys:
         out.write("\n".join(lines) + "\n")
         return report.exit_code
     if isinstance(report, _NotThere):
-        report = dataclasses.replace(report, checks=[])
-    # A configuration that does not load: its More line when --verbose shows more (R9, E11).
-    lines.append(render_text(report, verbose=verbose, color=color, more=loaded is None, width=WIDTH))
-    if loaded is not None and verbose:
-        lines.append("")
-        lines.append("values (each with the file and line that set it):")
-        for dotted, value, origin in rows:
-            lines += value_lines(dotted, value, origin, _over(loaded, dotted), base)
-    elif loaded is not None:
-        # In a rehearsal's context its command is dfr --config NAME config (D-C2 of batch D's review).
-        lines.append(quiet(more_line(), color=color))      # the whole More: line dim (V2-11)
-    out.write("\n".join(lines) + "\n")
+        # Bare dfr's words for a host with no configuration (G01, G02); the JSON keeps the verdict.
+        report = dataclasses.replace(report, checks=[], state=NOT_WRITTEN, next_label=WRITE_IT)
+    if loaded is None:
+        # A configuration that does not load: the screen, and its full rendering in the record.
+        print_report(report, out, verbose=verbose, color=color, width=WIDTH)
+        return report.exit_code
+    # A configuration that loads (G03-config-ok): no More line; the full rendering, every value
+    # with the file and line that set it, is --verbose's and the record's. The one next: is the
+    # first look's step when one has it, else bare dfr's for the host (P3-3 of the guide: the
+    # AWS resources).
+    stepped = next((item for item in report.checks if item.state == "warn" and item.step is not None), None)
+    # A candidate (--file) has its own next: (install it), or none when it is the installed file.
+    own = bool(report.next or report.next_note) or stepped is not None or bool(report.data.get("candidate"))
+    bare = Command(shown(alone(config_path_of(loaded)).text))
+    following = [] if own else next_lines(LEFT_TO_DO, bare, color=color)
+    plain = [] if own else next_lines(LEFT_TO_DO, bare)
+    values = ["", "values (each with the file and line that set it):",
+              *(line for dotted, value, origin in rows for line in value_lines(dotted, value, origin,
+                                                                               _over(loaded, dotted), base))]
+    activity.said(report.screen_line)
+    full = "\n".join(apart([render_text(report, verbose=True, color=False, width=WIDTH), *values, *plain]))
+    if verbose:
+        screen = "\n".join(apart([render_text(report, verbose=True, color=color, width=WIDTH), *values, *following]))
+        out.write(screen + "\n")
+    else:
+        screen = "\n".join(apart([render_text(report, verbose=False, color=color, width=WIDTH), *following]))
+        activity.show(out, screen + "\n", full=full + "\n")
     return report.exit_code
+
+
+def config_path_of(loaded: LoadedConfig) -> str:
+    """The main file a loaded configuration was read from (its candidate's installed path)."""
+    return str(loaded.inputs.path if loaded.inputs is not None else loaded.path)
 
 
 def show(config_path: str, *, keys: Sequence[str], changed: bool, environ: Mapping[str, str], out: TextIO,
@@ -917,9 +1005,17 @@ def refused(exc: ConfigInvalid, assignments: Sequence[str], edits: Sequence[conf
     one = key in every
     note = "set another value; its value now and where it is set" if one else \
         "set other values; the values now and where they are set"
-    return ConfigError(f"{' '.join(assignments)} would make the configuration invalid; nothing was written",
-                       why=exc.problems_text(leave_out=candidate, base=loaded.base), action=note,
-                       commands=(dfr("config", key),))
+    error = ConfigError(f"{' '.join(assignments)} would make the configuration invalid; nothing was written",
+                        why=exc.problems_text(leave_out=candidate, base=loaded.base), action=note,
+                        commands=(dfr("config", key),))
+    # Each problem is a ✗ row on the screen (conventions §2): the why is --verbose's otherwise.
+    error.rows = problem_rows(error.why)
+    return error
+
+
+def problem_rows(why: Optional[str]) -> list[str]:
+    """The model's line for each problem (``problems_text``), as an error's ``✗`` rows."""
+    return [f"✗ {line.strip()}" for line in (why or "").splitlines() if line.strip()]
 
 
 def _number_why(text: str, now: datetime) -> Optional[str]:
@@ -1082,7 +1178,10 @@ def change(*, config_path: str, assignments: Sequence[str], by: Optional[str], e
     items = cutover_items(shown.changes, loaded.config, stream=stream)
     report = preview_report(shown, loaded, config_path=config_path, verdict=f"would change {name}:",
                             extra=_take_out_notes(edits, shown) + _item_lines(items, color=gate.color))
-    ask = Ask(SET_WORD, SET_QUESTION, (dfr("config", "set", *assignments, *by_words, "--yes"),))
+    ask = Ask(SET_WORD, SET_QUESTION, (dfr("config", "set", *assignments, *by_words, "--yes"),),
+              # The service's command to run it again after a cancel (another file's goes as root:
+              # the cancel line alone, as the refusal above has no command for it).
+              again=(dfr("config", "set", *assignments, *by_words),) if config_path == HOST_CONFIG else ())
     outcome = through(gate, report, ask)
     if outcome == "declined":
         return ExitCode.OK
@@ -1103,7 +1202,7 @@ def change(*, config_path: str, assignments: Sequence[str], by: Optional[str], e
     return ExitCode.OK
 
 
-__all__ = ["ACCESS_AGAIN_KEYS", "ACCESS_AGAIN_NOTE", "ACCESS_ONLY", "CHECK", "access_block", "SET", "SETUP_ACCESS", "more_line", "SHOW", "VIEW", "candidate_report", "change",
+__all__ = ["ACCESS_AGAIN_KEYS", "ACCESS_AGAIN_NOTE", "ACCESS_ONLY", "CHECK", "access_block", "SET", "SETUP_ACCESS", "SHOW", "VIEW", "candidate_report", "change",
            "change_lines", "change_rows", "check", "check_report", "existing_assignments", "next_block",
            "refuse_locked", "switched", "preview_report", "refused", "replication_started",
            "run_config", "show", "unit_phase", "value_lines", "value_text", "view"]

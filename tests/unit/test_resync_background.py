@@ -152,35 +152,35 @@ def test_in_a_terminal_as_root_it_previews_as_dfr_asks_and_starts_the_unit() -> 
                        "--setenv=DFR_NO_PROMPT=1", "--setenv=DFR_RESYNC_UNIT=dsql-fallback-replicator-resync",
                        "--collect", "--quiet", "--", *program, CONFIG, "admin", "resync", "--all", "--yes",
                        "--foreground"]
-    # What yes does, in the question; what is happening, in the started line, the unit's name
-    # with --verbose only (CRIT-05).
+    # What yes does, in the question, one line (conventions §4); what is happening, in the
+    # running: line, the unit's name with --verbose only (CRIT-05); waiting is a command.
     assert text.splitlines() == [
         "resync would replace app.orders with DSQL's rows (about 1,000,004 rows);",
         "run keeps running",
         "  ! overwrites  every column takes DSQL's value, NULLs included, and the",
         "                target rows DSQL lacks are deleted: only when DSQL holds the",
         "                right data",
-        "                (getting started, When verification reports differences)",
         "",
-        "Type yes to overwrite app.orders on the target (in the background; dfr",
-        "status follows it): started: app.orders is reloading from DSQL in the background",
+        "Type yes to overwrite app.orders on the target (Enter cancels): "
+        "running: app.orders is reloading from DSQL in the background",
         "",                                             # one blank line before next: (R-D)
-        "next: wait until status says READY (Ctrl-C stops only the wait):",
-        "    dfr status --wait --timeout 24h"]
+        "next: [host] wait until every table is verified:",
+        "    dfr status --wait"]
     assert rendered_problems(text) == []
     assert activity._notes == ["started in the background (dsql-fallback-replicator-resync)"]
 
 
 def test_started_is_yellow_under_the_preview_s_look_item_and_green_without_one() -> None:
-    """V2-02: the preview's "! overwrites" is on the screen the started: line ends, so its ok word
-    takes the look hue; with --yes no preview is printed, and it is green (the review of the visual
-    style v2, F1). The plain text is the same."""
+    """The lead running: is a planned state, bold with no hue (conventions §1), under the
+    preview's "! overwrites" and with --yes alike: nothing is green before the resync has done
+    anything. The plain text is the same."""
     code, text = resync(runner=Runner(), color=True)
     assert code == ExitCode.OK and "\x1b[33m!\x1b[0m overwrites" in text
-    assert "\x1b[33mstarted:\x1b[0m app.orders is reloading" in text and "\x1b[32m" not in text
+    assert "\x1b[1mrunning:\x1b[0m app.orders is reloading" in text and "\x1b[32m" not in text
     assert plain(text) == resync(runner=Runner())[1]
     code, text = resync(runner=Runner(), yes=True, typed="", color=True)
-    assert code == ExitCode.OK and text.startswith("\x1b[32mstarted:\x1b[0m app.orders is reloading")
+    assert code == ExitCode.OK and text.startswith("\x1b[1mrunning:\x1b[0m app.orders is reloading")
+    assert "\x1b[32m" not in text
 
 
 @pytest.mark.parametrize("typed", ["no\n", "y\n", "\n", ""])
@@ -188,7 +188,11 @@ def test_without_the_word_nothing_starts(typed: str) -> None:
     runner = Runner()
     code, text = resync(runner=runner, typed=typed)
     assert code == ExitCode.OK and runner.named("systemd-run") == []
-    assert text.splitlines()[-1].endswith("nothing changed: yes was not typed")
+    # The cancel says what it got (the 2026-12-18 skeleton), then the same command to run again.
+    got = {"no\n": 'got "no"', "y\n": 'got "y"', "\n": "got an empty line", "": "got no answer"}[typed]
+    assert text.splitlines()[-4].endswith(f"cancelled: nothing changed ({got}, not yes)")
+    assert text.splitlines()[-3:] == ["", "next: [host] to go ahead after all, run it again:",
+                                      "    dfr admin resync --all"]
     assert activity._notes == ["declined at the prompt"]
 
 
@@ -196,8 +200,8 @@ def test_yes_in_a_terminal_starts_the_unit_without_asking() -> None:
     runner = Runner(child=preview_document(("app.orders", "app.users")))
     code, text = resync(runner=runner, yes=True, tables="app.orders,app.users", typed="")
     assert code == ExitCode.OK and "Type yes" not in text
-    assert text.splitlines()[:3] == ["started: 2 tables are reloading from DSQL in the background", "",
-                                     "next: wait until status says READY (Ctrl-C stops only the wait):"]
+    assert text.splitlines()[:3] == ["running: 2 tables are reloading from DSQL in the background", "",
+                                     "next: [host] wait until every table is verified:"]
     assert runner.named("runuser")[0][-4:] == ["resync", "--tables", "app.orders,app.users", "--json"]
     assert runner.named("systemd-run")[0][-6:] == ["admin", "resync", "--tables", "app.orders,app.users", "--yes",
                                                    "--foreground"]
@@ -270,12 +274,12 @@ def test_the_started_line_wraps_at_80() -> None:
     runner = Runner(child=preview_document(("app.order_lines",)))
     code, text = resync(runner=runner, yes=True, typed="")
     assert code == ExitCode.OK and all(len(line) <= 80 for line in text.splitlines())
-    assert text.splitlines()[:3] == ["started: app.order_lines is reloading from DSQL in the background", "",
-                                     "next: wait until status says READY (Ctrl-C stops only the wait):"]
+    assert text.splitlines()[:3] == ["running: app.order_lines is reloading from DSQL in the background", "",
+                                     "next: [host] wait until every table is verified:"]
     code, text = resync(runner=Runner(child=preview_document(("app.order_lines",))), yes=True, typed="", verbose=True)
-    # With --verbose the unit's name, never cut from the word "unit".
-    assert text.splitlines()[:2] == ["started: app.order_lines is reloading from DSQL in the background",
-                                     "  (unit dsql-fallback-replicator-resync)"]
+    # With --verbose the unit's name, a row of its own.
+    assert text.splitlines()[:2] == ["running: app.order_lines is reloading from DSQL in the background",
+                                     "  unit  dsql-fallback-replicator-resync"]
 
 
 def test_a_unit_that_did_not_start_says_where_to_look() -> None:
@@ -395,18 +399,17 @@ def test_without_a_terminal_the_preview_is_a_dry_run_that_exits_2(monkeypatch: p
     seen = here_env(monkeypatch)
     code, text = here()
     assert code == PREVIEWED and seen["resynced"] == 0 and seen["mapping"] and seen["session"].closed
+    # Line 1 the dry run and why, the preview's verdict under it (the 2026-12-18 skeleton).
     assert text.splitlines() == [
-        "dry run: nothing changed; resync would replace app.orders with DSQL's rows",
-        "(about 4 rows); run keeps running",
+        "dry run: nothing changed (no terminal to ask in)",
+        "resync would replace app.orders with DSQL's rows (about 4 rows);",
+        "run keeps running",
         "  ! overwrites  every column takes DSQL's value, NULLs included, and the",
         "                target rows DSQL lacks are deleted: only when DSQL holds the",
         "                right data",
-        "                (getting started, When verification reports differences)",
         "",
-        "next: overwrite app.orders on the target, confirmed:",
-        "    dfr admin resync --tables app.orders --yes",
-        "",
-        "More: dfr admin resync --tables app.orders --verbose"]
+        "next: [host] overwrite app.orders on the target:",        # the offer alone (G06)
+        "    dfr admin resync --tables app.orders --yes"]
     assert rendered_problems(text) == []
     # With --yes: the resync, here.
     assert here(yes=True)[0] == ExitCode.OK and seen["resynced"] == 1 and seen["unit"] is None
@@ -415,22 +418,17 @@ def test_without_a_terminal_the_preview_is_a_dry_run_that_exits_2(monkeypatch: p
 def test_a_pipe_on_a_terminal_s_output_says_why_and_names_the_command_that_asks(
         monkeypatch: pytest.MonkeyPatch) -> None:
     """``dfr admin resync --tables app.orders | tee``: D35 keeps asking only with both ends a
-    terminal; the preview says why, then the command without --yes, then the confirmed one (the
-    benchmark review of 2026-12-09, rank 10)."""
+    terminal; the preview says why, then the command without --yes (the benchmark review of
+    2026-12-09, rank 10); the confirmed one is the full rendering's (one next:)."""
     seen = here_env(monkeypatch)
     code, text = here(piped=True)
     assert code == PREVIEWED and seen["resynced"] == 0
-    assert text.splitlines()[:2] == [
-        "dry run: nothing changed: stdout is not a terminal (a pipe?); resync would",
-        "replace app.orders with DSQL's rows (about 4 rows); run keeps running"]
+    assert text.splitlines()[:3] == [
+        "dry run: nothing changed (stdout is a pipe, not a terminal)",
+        "resync would replace app.orders with DSQL's rows (about 4 rows);", "run keeps running"]
     assert text.split("\n\n", 1)[1] == (
-        "next: run it without the pipe to be asked:\n"
-        "    dfr admin resync --tables app.orders\n"
-        "\n"
-        "next: or overwrite app.orders on the target, confirmed:\n"
-        "    dfr admin resync --tables app.orders --yes\n"
-        "\n"
-        "More: dfr admin resync --tables app.orders --verbose\n")
+        "next: [host] run it without the pipe to be asked:\n"
+        "    dfr admin resync --tables app.orders\n")
     assert rendered_problems(text) == []
 
 
@@ -441,9 +439,12 @@ def test_in_a_terminal_here_it_asks_first(monkeypatch: pytest.MonkeyPatch) -> No
     # Its preview showed "! overwrites": the result's ok word takes the look hue (V2-02); --yes
     # shows no preview.
     assert seen["look"] is True
-    assert "Type yes to overwrite app.orders on the target: " in text and "next:" not in text
+    assert "Type yes to overwrite app.orders on the target (Enter cancels): " in text and "next:" not in text
     code, text = here(terminal=True, typed="Yes\n")
-    assert code == ExitCode.OK and seen["resynced"] == 1 and text.endswith("nothing changed: yes was not typed\n")
+    assert code == ExitCode.OK and seen["resynced"] == 1
+    assert text.endswith('cancelled: nothing changed (got "Yes", not yes)\n\n'
+                         "next: [host] to go ahead after all, run it again:\n"
+                         "    dfr admin resync --tables app.orders\n")
     here(yes=True)
     assert seen["resynced"] == 2 and seen["look"] is False
 

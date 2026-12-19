@@ -49,7 +49,6 @@ from dsql_fallback_replicator.cli.output import (
 from dsql_fallback_replicator.cli.prompt import Ask, preview_then_ask
 from dsql_fallback_replicator.cli.report import Report, render_text
 from dsql_fallback_replicator.runnable import HOST_CONFIG, Command, dfr
-from dsql_fallback_replicator.supervisor.health import Reason, Verdict
 
 from .runnable_checks import rendered_problems
 from .test_status import CACHE, CFG, LABEL, NOW, ROUND, VERIFIED, _installed, report
@@ -102,24 +101,28 @@ def test_no_word_is_left_alone_on_the_last_line() -> None:
                        width=50)
     assert said == ["the last change was applied a little while ago, at", "14:32 UTC (4s ago)"]
     # A code is no word: one word alone with only its [code] after it still takes the word before.
-    coded = render_text(Report(command="check", config=HOST_CONFIG, verdict="check: x", checks=[
+    # Codes are --verbose's (the 2026-12-18 redesign); the default screen has the text alone.
+    screen = Report(command="check", config=HOST_CONFIG, verdict="check: x", checks=[
         Check("warn", "configuration", "changed since init passed at 2026-12-02 07:00 UTC (baseline)",
-              code="config_not_checked")]), more=False).splitlines()
+              code="config_not_checked")])
+    coded = render_text(screen, more=False, verbose=True).splitlines()
     assert coded[1:] == ["  ! configuration  changed since init passed at",
                          "                   2026-12-02 07:00 UTC (baseline) [config_not_checked]"]
+    assert render_text(screen, more=False).splitlines()[1:] == [
+        "  ! configuration  changed since init passed at", "                   2026-12-02 07:00 UTC (baseline)"]
     cited = prose_lines("create the clone once the migration's replication has stopped "
                         "(getting started, Create the clone):", indent=0, hang=0, width=64)
     assert cited[-1] == "(getting started, Create the clone):"
 
 
 def test_a_headline_of_two_lines_breaks_at_its_last_clause_that_fits() -> None:
-    """The mockup's READY with tables not verified yet: after ``yet:``, the continuation under the
-    text after the verdict word; at the word break it left ``a rollback`` on line 1."""
+    """The mockup's READY with tables not verified yet took two lines; line 1 is one state within
+    76 cells now (the 2026-12-18 redesign). prose_lines still breaks other headlines at their last
+    clause that fits."""
     cache = copy.deepcopy(CACHE)
     cache["verify"] = copy.deepcopy(ROUND)
     lines = status_cmd.render(_installed(2, cache=cache)).splitlines()
-    assert lines[:2] == ["READY  replication is current; 43 of 46 tables not verified yet:",
-                         "       a rollback refuses them until they match"]
+    assert lines[0] == "READY  replication is current; verifying tables (3 of 46 done)" and lines[1] == ""
     # Not when a clause would leave fewer than 3 words on a line: then by words.
     assert prose_lines("start: " + "x" * 60 + "; one two three", indent=0, hang=0, width=76, clauses=True) == \
         ["start: " + "x" * 60 + "; one", "two three"]
@@ -134,12 +137,16 @@ def test_a_headline_of_two_lines_breaks_at_its_last_clause_that_fits() -> None:
 
 
 def test_the_not_yet_status_continues_under_the_text_after_its_verdict_word() -> None:
+    """Line 1 never wraps (conventions §1): a state past 76 cells is cut at its clause that
+    explains, and what it left off is a ✗ row; the why's lines are --verbose's."""
     err = host_state.NotYet("not yet: the AWS preparation is not done", why="the preparation creates it")
     err.state = "not yet: the AWS preparation is not done (the Kinesis stream dfr-cdc does not exist in ap-northeast-2)"
     lines = status_cmd.render_not_yet(err, config_label=HOST_CONFIG).splitlines()
-    # At 13, under "not yet:": at 2 the continuation ran into the why line below it.
-    assert lines[0].startswith("UNAVAILABLE  not yet: ") and lines[1].startswith(" " * 13)
-    assert lines[1][13] != " " and lines[2] == "  the preparation creates it"
+    assert lines[:2] == ["UNAVAILABLE  not yet: the AWS preparation is not done",
+                         "  ✗ the Kinesis stream dfr-cdc does not exist in ap-northeast-2"]
+    assert "the preparation creates it" not in lines
+    verbose = status_cmd.render_not_yet(err, config_label=HOST_CONFIG, verbose=True).splitlines()
+    assert "  the preparation creates it" in verbose
 
 
 # --------------------------------------------------------------------------- sections (V2-04, V2-11)
@@ -184,19 +191,19 @@ def test_the_blank_line_before_more_goes_first_at_the_cap() -> None:
 
 
 def test_status_s_degraded_screen_and_its_watch_frame_end_as_the_mockups_do() -> None:
+    """G07: line 1, the ✗ rows, one blank line, next: last; READY alone is one line."""
     cache = copy.deepcopy(CACHE)
     cache["verify"] = copy.deepcopy(VERIFIED)
     lines = status_cmd.render(report(cache=cache, holds=3, dlq_pending=1)).splitlines()
-    assert lines[-4:] == ["                  → see the dead letters:", "    dfr admin dlq", "",
-                          "More: dfr status --verbose"]
-    assert "    dfr status --verbose" in lines and lines[lines.index("    dfr status --verbose") + 1].startswith(
-        "  ! dead letters  ")
+    assert lines[-3:] == ["", "next: [host] see the holds:", "    dfr status --verbose"]
     assert lines.count("") == 1 and rendered_problems("\n".join(lines), strict_width=True, tolerate=()) == []
-    # READY with one note stays compact: no blank line.
-    assert "" not in status_cmd.render(report(cache=cache)).splitlines()
+    # READY with every table verified: line 1 alone.
+    assert status_cmd.render(report(cache=cache)).splitlines() == [
+        "READY  replication is current; every table matches DSQL"]
 
 
 def test_a_screen_at_its_30_lines_keeps_its_content_and_loses_the_blank_line() -> None:
+    """At its cap a screen loses ✗ rows from its end; line 1, the blank line and next: stay."""
     cache = copy.deepcopy(CACHE)
     cache["verify"] = copy.deepcopy(VERIFIED)
     result = report(cache=cache, holds=3, dlq_pending=1)
@@ -207,7 +214,7 @@ def test_a_screen_at_its_30_lines_keeps_its_content_and_loses_the_blank_line() -
         capped = status_cmd.render(result).splitlines()
     finally:
         status_cmd.SCREEN_LINES = status_cmd_lines
-    assert capped == [line for number, line in enumerate(full) if number != len(full) - 2]
+    assert capped == [line for line in full if not line.startswith("  ✗ ")]
 
 
 def test_one_blank_line_before_a_question_and_none_after_its_answer() -> None:
@@ -242,9 +249,9 @@ def test_status_verbose_headings_end_in_a_colon_and_are_bold_with_color() -> Non
     cache = copy.deepcopy(CACHE)
     cache["verify"] = copy.deepcopy(VERIFIED)
     text = status_cmd.render(report(cache=cache), verbose=True)
-    assert "\n  Kinesis shards:\n" in text and "\n  Tables that are not plainly ok:\n" in text
+    assert "\n  Kinesis shards (2 of 3 active):\n" in text and "\n  Tables that are not plainly ok:\n" in text
     shown = tags(status_cmd.render(report(cache=cache), verbose=True, color=True))
-    assert "\n  <bold>Kinesis shards:</bold>\n" in shown
+    assert "\n  <bold>Kinesis shards (2 of 3 active):</bold>\n" in shown
 
 
 # --------------------------------------------------------------------------- items (V2-06)
@@ -252,20 +259,29 @@ def test_status_verbose_headings_end_in_a_colon_and_are_bold_with_color() -> Non
 def test_a_code_that_does_not_fit_wraps_alone() -> None:
     text = "x " * 28 + "word"           # one line of 72 cells: " [table_warnings]" would make it 89
     item = Check("warn", "tables", text, code="table_warnings")
-    lines = render_text(Report(command="check", config=HOST_CONFIG, checks=[item], verdict="check: x"),
-                        more=False).splitlines()
+    screen = Report(command="check", config=HOST_CONFIG, checks=[item], verdict="check: x")
+    lines = render_text(screen, more=False, verbose=True).splitlines()             # codes are --verbose's
     assert lines[1:] == ["  ! tables  " + text, " " * 12 + "[table_warnings]"]      # "word" stays on its line
+    assert render_text(screen, more=False).splitlines()[1:] == ["  ! tables  " + text]
 
 
 def test_the_sentinel_s_quoted_error_goes_on_lines_of_its_own() -> None:
-    message = ("run refuses to start: 5 consecutive fatal exits, the last at 2026-11-01 14:02:11 UTC: FatalApplyError: "
-               "the target rejected a batch: mysql:1142 — INSERT command denied to user 'dfr_run'@'10.0.1.5'")
-    lines = status_cmd._item_lines(Reason(Verdict.BROKEN, "sentinel", message), label_width=8, color=False, doc={})
-    assert lines[:5] == ["  ✗ sentinel  run refuses to start: 5 consecutive fatal exits, the last at",
-                         "              2026-11-01 14:02:11 UTC:",
-                         "                FatalApplyError: the target rejected a batch: mysql:1142 —",
-                         "                INSERT command denied to user 'dfr_run'@'10.0.1.5'",
-                         "                [sentinel]"]                # alone, at the quoted text's column
+    """The sentinel's row is the cause of the stop: whole, wrapped under its text (blocker_row),
+    with no label and no [code] (the 2026-12-18 redesign)."""
+    from dataclasses import replace as dc_replace
+
+    from .test_status import inputs
+
+    detail = ("5 consecutive fatal exits, the last at 2026-11-01 14:02:11 UTC: FatalApplyError: the target "
+              "rejected a batch: mysql:1142 — INSERT command denied to user 'dfr_run'@'10.0.1.5'")
+    result = status_cmd.assemble(CFG, dc_replace(inputs(alive=False, sentinel=True), sentinel_detail=detail),
+                                 config_label=LABEL, now=NOW)
+    lines = status_cmd.render(result).splitlines()
+    assert lines[1:5] == ["  ✗ run refuses to start: 5 consecutive fatal exits, the last at",
+                          "    2026-11-01 14:02:11 UTC: FatalApplyError: the target rejected a batch:",
+                          "    mysql:1142 — INSERT command denied to user 'dfr_run'@'10.0.1.5'",
+                          ""]
+    assert "[sentinel]" not in "\n".join(lines)
 
 
 def test_the_same_item_twice_is_one_with_its_count() -> None:
@@ -294,10 +310,14 @@ def test_a_hangul_table_name_in_a_status_keeps_76_cells_and_its_columns() -> Non
     named = [line for line in lines if line.startswith(f"    {HANGUL}") or line.startswith("    app.a ")]
     # A table with warnings only says how many (the hands-on re-test, Q-64), in the same column.
     assert [cells(line[:line.index(word)]) for line, word in zip(named, ("1 warning", "infeasible"))] == [36, 36]
-    reason = Reason(Verdict.DEGRADED, "verify_stale", f"{HANGUL} was last verified 2026-10-30 09:15 UTC; "
-                                                      "continuous verification is off")
-    item = "\n".join(status_cmd._item_lines(reason, label_width=14, color=False, doc={}))
-    assert _wide(item) == [] and rendered_problems(item, strict_width=True, tolerate=()) == []
+    # A ✗ row of a Hangul name keeps 76 cells too (blocker_row counts cells).
+    from .test_status import _installed as installed
+
+    off = copy.deepcopy(CACHE)
+    off["verify"] = {**copy.deepcopy(VERIFIED), "enabled": False, "verified": 44, "unverified": 1,
+                     "unverified_tables": [HANGUL], "mismatching": 1, "mismatching_tables": [HANGUL]}
+    text = status_cmd.render(installed(72, cache=off))
+    assert _wide(text) == [] and rendered_problems(text, strict_width=True, tolerate=()) == [], text
 
 
 def test_a_hangul_name_in_a_check_item_and_as_a_label_keeps_76_cells() -> None:
@@ -355,15 +375,19 @@ def test_a_dead_letter_s_hangul_error_keeps_76_cells_and_its_three_lines() -> No
 
 def test_the_other_host_wrappers_count_cells() -> None:
     """V2-16: every host wrapper counts cells (STYLE rule 16), the admin state previews, dfr shell's
-    banner and configure's lines too; on ASCII they wrap as textwrap did."""
+    one line (it never wraps: a name too wide gives way, G12) and configure's lines too; on ASCII
+    they wrap as textwrap did."""
+    from types import SimpleNamespace
+
     from dsql_fallback_replicator.cli import admin_meta, configure_cmd, shell_cmd
 
     line = f"  this drops the replication state of 주문데이터베이스 on 고객관리서버 for {HANGUL} and the canary"
     shown = admin_meta._lines(line)
     assert len(shown) == 2 and all(cells(each) <= WIDTH for each in shown) and shown[1].startswith(" " * 4 + "a")
-    banner = shell_cmd.wrapped(f"Connected to 주문데이터베이스 on 고객관리서버.example as 운영자: {line.strip()}\n"
-                               "    \\q")
-    assert all(cells(each) <= WIDTH for each in banner.splitlines()) and banner.endswith("\n    \\q\n")
+    name = "주문데이터베이스주문데이터"           # 69 code points as "the database …", 82 cells
+    hangul = SimpleNamespace(clone_of=None, existing=name, host="x", noun=lambda: name)
+    said = shell_cmd.target_line(hangul, shell_cmd.NOT_FROZEN)                  # type: ignore[arg-type]
+    assert said == f"read-write on {name}: replication writes here too" and cells(said) <= WIDTH
     wrapped = configure_cmd._wrapped(f"{line.strip()} (getting started, Create the AWS resources)", "  1. ")
     assert all(cells(each) <= WIDTH for each in wrapped) and wrapped[-1].endswith("(getting started, Create the "
                                                                                   "AWS resources)")
@@ -383,18 +407,28 @@ def test_the_title_is_one_line_dim_for_the_host_s_own_configuration() -> None:
     long = "/home/ssm-user/" + "r" * 60 + ".yaml"
     assert title_lines("status", long) == ["dfr 0.1.0 status:", long]     # alone, whole
     assert title_lines(None, HOST_CONFIG) == ["dfr 0.1.0: /etc/dsql-fallback-replicator/config.yaml"]
+    # The service's own status has no title, --verbose neither (G07); another file's has it.
     cache = copy.deepcopy(CACHE)
     cache["verify"] = copy.deepcopy(VERIFIED)
-    assert status_cmd.render(report(cache=cache), verbose=True).splitlines()[0] == title_lines("status", LABEL)[0]
+    assert status_cmd.render(report(cache=cache), verbose=True).splitlines()[0].startswith("READY  ")
+    other = status_cmd.assemble(CFG, inputs_with(cache), config_label="/home/ssm-user/rehearsal.yaml", now=NOW)
+    assert status_cmd.render(other).splitlines()[0] == title_lines("status", "/home/ssm-user/rehearsal.yaml")[0]
 
 
 def test_dfr_verbose_names_the_configuration_s_files_relative_to_the_title() -> None:
-    answer = next_cmd.Next("running", "replication is running (pid 4123)", note="to see how it is doing",
+    """The service's screen has no title (the 2026-12-18 redesign): its files are named relative
+    to /etc/dsql-fallback-replicator; a rehearsal keeps its title, and its files relative to it."""
+    answer = next_cmd.Next("running", "running: replication is on (since 03:06 UTC)", note="see how it is doing",
                            commands=(dfr("status"),))
-    reads = {"configuration": f"{HOST_CONFIG} and /etc/dsql-fallback-replicator/config.d/90-local.yaml"}
+    reads = {"configuration": f"{HOST_CONFIG} + /etc/dsql-fallback-replicator/config.d/90-local.yaml"}
     lines = next_cmd.render(answer, config_path=HOST_CONFIG, service=True, verbose=True, reads=reads).splitlines()
-    assert lines[0] == "dfr 0.1.0: /etc/dsql-fallback-replicator/config.yaml"
-    assert "  configuration  config.yaml and config.d/90-local.yaml" in lines
+    assert lines[0] == "running: replication is on (since 03:06 UTC)"
+    assert "  configuration  config.yaml + config.d/90-local.yaml" in lines
+    rehearsal = "/home/ssm-user/rehearsal/config.yaml"
+    reads = {"configuration": f"{rehearsal} + /home/ssm-user/rehearsal/config.d/90-local.yaml"}
+    lines = next_cmd.render(answer, config_path=rehearsal, service=False, verbose=True, reads=reads).splitlines()
+    assert lines[0] == "dfr 0.1.0: /home/ssm-user/rehearsal/config.yaml"
+    assert "  configuration  config.yaml + config.d/90-local.yaml" in lines
 
 
 # --------------------------------------------------------------------------- the watch (V2-07, V2-14)
@@ -426,9 +460,10 @@ def test_the_watch_keeps_its_label_column_and_redraws_in_place() -> None:
     lines = frames[0].split("\n")
     assert all(line.startswith(status_cmd.ERASE_LINE) for line in lines[:-1]) and lines[-1] == status_cmd.ERASE_DOWN
     shown = [line.removeprefix(status_cmd.ERASE_LINE) for line in lines[:-1]]
-    assert shown[1] == "  ! holds           3 records wait on a UNIQUE conflict [hold]"     # MAX_LABEL wide
-    assert shown[-4:] == ["    dfr admin dlq", "", "More: dfr status --verbose",
-                          "  read 14:32:10 UTC · refreshes every 5s · Ctrl-C to exit"]
+    # The screen, one blank line, the footer (G07-status-watch-degraded).
+    assert shown == ["DEGRADED  3 records wait on a UNIQUE conflict", "  ✗ 1 dead-letter record is pending", "",
+                     "next: [host] see the holds:", "    dfr status --verbose", "",
+                     "  read 14:32:10 UTC · refreshes every 5s · Ctrl-C to exit"]
 
 
 class _Terminal(io.StringIO):
@@ -477,51 +512,47 @@ def test_the_first_frame_scrolls_the_screen_up_before_it_goes_home(monkeypatch: 
 
 def test_a_watch_ends_with_the_verification_sentence_not_a_command_to_watch() -> None:
     """The hands-on re-test, Q-57: a watch at READY with tables not verified said ``next: …; to
-    follow it:`` / ``dfr status --watch``, the watch it is in. It ends with the sentence alone,
-    its time left kept, then More:. Not in a watch, and with verification off, as before."""
+    follow it:`` / ``dfr status --watch``, the watch it is in. The watch is the wait: line 1 says
+    the round's progress and no next: follows (G07-status-watch-ready-unverified). Not in a watch,
+    the wait is next:; with verification off, verify."""
     cache = copy.deepcopy(CACHE)
     cache["verify"] = {**copy.deepcopy(ROUND), "round_eta_seconds": 7_512}
     result = _installed(2, cache=cache)
     framed = status_cmd.render(result, watch=True)
-    lines = framed.splitlines()
-    assert not any(line.startswith("next:") for line in lines) and "dfr status --watch" not in framed
-    assert lines[-4:] == ["", "continuous verification compares them now, about 2h 5m left",
-                          "(around 16:40 UTC)", "More: dfr status --verbose"]
-    assert rendered_problems(framed, strict_width=True, tolerate=()) == []
+    assert framed.splitlines() == ["READY  replication is current; verifying tables (3 of 46 done)"]
     verbose = status_cmd.render(result, watch=True, verbose=True)
     assert "next:" not in verbose and "dfr status --watch" not in verbose
-    assert "    dfr status --watch" in status_cmd.render(result).splitlines()          # not a watch: as before
-    one = copy.deepcopy(cache)
-    one["verify"].update(verified=45, unverified=1)
-    assert status_cmd.render(_installed(2, cache=one), watch=True).splitlines()[-2] == \
-        "continuous verification compares it now, about 2h 5m left (around 16:40 UTC)"
+    assert status_cmd.render(result).splitlines()[-1] == "    dfr status --wait"         # not a watch
     off = copy.deepcopy(cache)
     off["verify"].update(enabled=False)
     framed_off = status_cmd.render(_installed(2, cache=off), watch=True)
-    assert framed_off.splitlines()[-4:] == [
-        "next: continuous verification is off: verify them while DSQL is up:",
-        "    dfr verify", "", "More: dfr status --verbose"]
+    assert framed_off.splitlines()[-3:] == [
+        "", "next: [host] verify them while DSQL is up (verification is off):", "    dfr verify"]
     assert rendered_problems(framed_off, strict_width=True, tolerate=()) == []
 
 
 def test_the_watch_frame_fits_the_terminal_s_rows() -> None:
+    """A frame loses ✗ rows from its end to fit the terminal's rows; line 1 and next: stay. A
+    narrow terminal counts the rows a wrapped line takes."""
     cache = copy.deepcopy(CACHE)
-    cache["verify"] = copy.deepcopy(VERIFIED)
-    result = report(cache=cache, holds=3, dlq_pending=1)
-    drawn = _watch(result, clear_screen=True, room=lambda: (8, 80))
-    frame = [line.removeprefix(status_cmd.ERASE_LINE) for line in drawn.split(status_cmd.HOME)[1].split("\n")[:-1]]
-    screen = frame[:-1]                         # without the footer
-    assert len(screen) <= 8 and screen[0].startswith("DEGRADED  ")
-    assert screen[-1] == "More: dfr status --verbose (1 more item)"
-    # A narrow terminal counts the rows a wrapped line takes: in 40 columns the second item no
-    # longer fits 14 rows (it would in 80); the first one is always shown. (14, not 16: the hold's
-    # note is 2 lines since P3, V2-10 c.)
-    wide = _watch(result, clear_screen=True, room=lambda: (14, 80))
-    narrow = _watch(result, clear_screen=True, room=lambda: (14, 40))
-    frames = [[line.removeprefix(status_cmd.ERASE_LINE) for line in drawn.split(status_cmd.HOME)[1].split("\n")[:-1]]
-              for drawn in (wide, narrow)]
-    assert frames[0][-2] == "More: dfr status --verbose" and rows(frames[0][:-1], 80) <= 14
-    assert frames[1][-2] == "More: dfr status --verbose (1 more item)" and frames[1][0].startswith("DEGRADED  ")
+    cache["stream"]["status"] = "IMPAIRED"
+    cache["lag"]["canary_seconds"] = 30.0
+    cache["tables"]["unmapped_new"] = 1
+    cache["invariants"]["lww_skip_ratio_anomaly"] = True
+    result = report(cache=cache, holds=1, dlq_pending=1)
+
+    def frame(room: tuple[int, int]) -> list[str]:
+        drawn = _watch(result, clear_screen=True, room=lambda: room)
+        return [line.removeprefix(status_cmd.ERASE_LINE) for line in drawn.split(status_cmd.HOME)[1].split("\n")[:-1]]
+
+    full, small, narrow = frame((40, 80)), frame((6, 80)), frame((8, 40))
+    assert sum(line.startswith("  ✗ ") for line in full) == 5
+    for screen, room in ((small, (6, 80)), (narrow, (8, 40))):
+        body = screen[:-2]                      # without the blank line and the footer
+        assert rows(body, room[1]) <= room[0] and body[0].startswith("DEGRADED  ")
+        assert body[-2:] == full[-4:-2]         # next: and its command stay
+    assert sum(line.startswith("  ✗ ") for line in small) == 2
+    assert sum(line.startswith("  ✗ ") for line in narrow) == 1
 
 
 def test_under_term_dumb_the_watch_appends_each_frame_after_one_blank_line() -> None:
@@ -531,7 +562,7 @@ def test_under_term_dumb_the_watch_appends_each_frame_after_one_blank_line() -> 
     appended = _watch(result, appended=True)
     assert "\x1b[" not in appended
     footer = "  read 14:32:10 UTC · refreshes every 5s · Ctrl-C to exit"
-    frame = status_cmd.render(result, watch=True) + "\n" + footer + "\n"
+    frame = status_cmd.render(result, watch=True) + "\n\n" + footer + "\n"       # a blank line before the footer
     assert appended == frame + "\n" + frame
     piped = _watch(result)
     assert piped == 2 * (status_cmd.render(result, watch=True) + "\n")       # a pipe: as it always was
@@ -615,8 +646,9 @@ def test_the_configuration_s_line_is_only_in_a_framed_watch(tmp_path: Any) -> No
         changed = NOW.timestamp() - 50 + index
         os.utime(path, (changed, changed))
 
-    appended = _watch_config(tmp_path, touch, appended=True)
-    assert CHANGED not in appended[0] and appended[1][-2:] == [CHANGED, FOOTER]
+    appended = "\n".join("\n".join(frame) for frame in _watch_config(tmp_path, touch, appended=True))
+    frames = appended.split(FOOTER)
+    assert CHANGED not in frames[0] and frames[1].endswith(CHANGED + "\n")
     piped = _watch_config(tmp_path, touch)                  # a pipe: as it always was
     assert not any(line.startswith("  ! the configuration") for frame in piped for line in frame)
     shown = _watch_config(tmp_path, touch, clear_screen=True, color=True, room=lambda: (40, 80))
@@ -655,32 +687,37 @@ def test_the_watch_s_stamps_take_the_environment_file_it_read(tmp_path: Any) -> 
 
 
 def test_start_s_stages_are_the_live_line_on_a_real_terminal() -> None:
+    """G06-start-first-progress: each stage is the live line's text on a real terminal, taken away
+    before the screen goes on; the steps' ✓ lines are the record's, not the screen's."""
     primary, secondary = os.openpty()
     try:
         with os.fdopen(secondary, "w", encoding="utf-8", closefd=True) as tty:
             flow = SimpleNamespace(show_progress=True, err=tty, err_color=False, step=None,
                                    live=start_cmd.live.Live(tty, interval=3600.0))
-            start_cmd._Start.progress(flow, "checking as run would…")       # type: ignore[arg-type]
-            assert flow.step == "checking as run would…" and flow.live.what == "checking as run would"
-            start_cmd._Start.progress(flow, "  ✓ run would start")          # type: ignore[arg-type]
+            start_cmd._Start.progress(flow, "checking the clone and DSQL…")     # type: ignore[arg-type]
+            assert flow.step == "checking the clone and DSQL…" and flow.live.what == "checking the clone and DSQL"
+            start_cmd._Start.progress(flow, "checking that recent changes convert…")   # type: ignore[arg-type]
+            assert flow.live.what == "checking that recent changes convert"
+            start_cmd._Start.quiet(flow)                                        # type: ignore[arg-type]
             tty.flush()
             written = os.read(primary, 4096).decode("utf-8")
     finally:
         os.close(primary)
-    assert "checking as run would…" not in written and "  ◌ checking as run would, 0s" in written
-    assert written.endswith(f"{start_cmd.live.CLEAR}  ✓ run would start\r\n")
-    # A stand-in terminal (the tests') keeps its lines.
+    assert "…" not in written and "  ◌ checking the clone and DSQL, 0s" in written
+    assert "  ◌ checking that recent changes convert, 0s" in written and "✓" not in written
+    assert written.endswith(start_cmd.live.CLEAR)                  # taken away: nothing stays on the screen
+    # A stand-in terminal (the tests') shows nothing: there is no live line there.
     lines = io.StringIO()
     flow = SimpleNamespace(show_progress=True, err=lines, err_color=False, step=None, live=None)
-    start_cmd._Start.progress(flow, "checking as run would…")               # type: ignore[arg-type]
-    assert lines.getvalue() == "checking as run would…\n"
+    start_cmd._Start.progress(flow, "checking the clone and DSQL…")             # type: ignore[arg-type]
+    assert lines.getvalue() == "" and flow.step == "checking the clone and DSQL…"
 
 
 def test_the_live_line_never_reaches_the_activity_log() -> None:
     """activity_log_verbose keeps a write command's screen through a Tee, which says isatty() and
     fileno() of its terminal: the live line writes past it, to the terminal, so no repaint (dfr
-    start's "starting, 3s" while systemd starts run, one a second) becomes a line of the log; the
-    lines the command prints stay in it (the review of the visual style v2, SAFE-2)."""
+    start's "starting, 3s" while systemd starts run, one a second) becomes a line of the log (the
+    review of the visual style v2, SAFE-2). The steps' lines are the record's own (G06)."""
     from dsql_fallback_replicator import activity
 
     primary, secondary = os.openpty()
@@ -695,14 +732,15 @@ def test_the_live_line_never_reaches_the_activity_log() -> None:
             start_cmd._Start.progress(flow, "starting…")                    # type: ignore[arg-type]
             for _ in range(3):
                 line._draw()                                                # the second's ticks
-            start_cmd._Start.progress(flow, "started: run is running")      # type: ignore[arg-type]
+            start_cmd._Start.quiet(flow)                                    # type: ignore[arg-type]
+            tee.write("done: replication is on\n")                         # the screen after it
             tty.flush()
             written = os.read(primary, 4096).decode("utf-8")
     finally:
         os.close(primary)
     assert "  ◌ starting, 3s" in written
-    assert "".join(kept) == "started: run is running\n" and "◌" not in "".join(kept)
-    assert activity.output_lines("".join(kept)) == f"{activity.OUTPUT_PREFIX}started: run is running\n"
+    assert "".join(kept) == "done: replication is on\n" and "◌" not in "".join(kept)
+    assert activity.output_lines("".join(kept)) == f"{activity.OUTPUT_PREFIX}done: replication is on\n"
 
 
 @pytest.mark.parametrize("width", [76])
@@ -712,3 +750,9 @@ def test_every_new_layout_line_is_within_76_cells(width: int) -> None:
     for result in (report(cache=cache, holds=3, dlq_pending=1), report(alive=False, sentinel=True), report()):
         for verbose in (False, True):
             assert _wide(status_cmd.render(result, verbose=verbose, watch=True)) == []
+
+
+def inputs_with(cache: Any) -> Any:
+    from .test_status import inputs
+
+    return inputs(cache=cache)

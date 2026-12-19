@@ -246,7 +246,8 @@ def test_a_second_run_with_the_same_values_changes_only_the_policy_and_the_recor
 def test_each_read_stop_changes_nothing(tmp_path: Path, facts: str, words: str) -> None:
     ran = _run(tmp_path, _script(), account(facts=facts))
     assert ran.code == 1 and words in _said(ran), _said(ran)
-    assert "nothing was changed" in _said(ran) and "access not done: stopped while reading reporting-db" in _said(ran)
+    # The stop's line says where (the 2026-12-18 end), and why when the script names it.
+    assert "nothing was changed" in _said(ran) and "stopped while reading reporting-db: " in _said(ran)
     assert _writes(ran) == []
 
 
@@ -319,8 +320,8 @@ def test_the_master_user_s_secret_needs_master_secret_yes(tmp_path: Path) -> Non
                       " dfr setup sql") \
         < said.index("then, [host] put its username and password in a secret (runbook, Database accounts) and point"
                      ' dfr at it: dfr config set "target.credentials.secret_arn=<secret-arn>"') \
-        < said.index("next: run it again once that is done")
-    assert "access not done: stopped while checking the secrets" in said
+        < said.index("next: [admin shell] run it again once that is done")
+    assert "stopped while checking the secrets: a step failed" in said
     assert "or, to accept the master user's secret instead: cd ~/dfr-setup && MASTER_SECRET=yes ./dfr-run access" \
         in said
     assert ran.code == 1 and _writes(ran) == []
@@ -395,19 +396,20 @@ def test_a_shared_group_is_named_and_refused_without_shared_group_yes(tmp_path: 
     said = _said(ran)
     assert f"INGRESS_GROUP={SHARED_GROUP} also serves other resources (above)" in said and ran.code == 1
     # The group that serves only the database first; the shared one second, after what it lets in (F-UX-05).
-    assert said.index(f"next: name {DB_GROUP}, which serves only reporting-db (it continues from there):"
-                      f" cd ~/dfr-setup && INGRESS_GROUP={DB_GROUP} ./dfr-run access") \
+    # The stop's line, then next: (the 2026-12-18 end).
+    assert said.index("stopped while checking INGRESS_GROUP: a step failed") \
+        < said.index(f"next: [admin shell] name {DB_GROUP}, which serves only reporting-db:"
+                     f" cd ~/dfr-setup && INGRESS_GROUP={DB_GROUP} ./dfr-run access") \
         < said.index(f"or, to accept {SHARED_GROUP}, whose rule lets the host reach those resources too:"
-                     f" cd ~/dfr-setup && INGRESS_GROUP={SHARED_GROUP} SHARED_GROUP=yes ./dfr-run access") \
-        < said.index("access not done: stopped while checking INGRESS_GROUP")
+                     f" cd ~/dfr-setup && INGRESS_GROUP={SHARED_GROUP} SHARED_GROUP=yes ./dfr-run access")
     assert _writes(ran) == []
     ran = _run(tmp_path / "yes", _script(), cases, env={"INGRESS_GROUP": SHARED_GROUP, "SHARED_GROUP": "yes"})
     assert ran.code == 0, _said(ran)
 
 
 @pytest.mark.parametrize("only, next_line", [
-    ((), "next: ask reporting-db's owner to attach a group that serves only reporting-db, then name it"),
-    (("sg-0eee5555ffff6666a",), f"next: name one of {DB_GROUP}, sg-0eee5555ffff6666a, which serve only"
+    ((), "next: [admin shell] ask reporting-db's owner to attach a group that serves only reporting-db, then name it"),
+    (("sg-0eee5555ffff6666a",), f"next: [admin shell] name one of {DB_GROUP}, sg-0eee5555ffff6666a, which serve only"
      " reporting-db"),
 ])
 def test_a_shared_group_s_stop_names_no_group_it_cannot_tell(tmp_path: Path, only: tuple[str, ...],
@@ -437,10 +439,9 @@ def test_a_group_that_is_not_the_database_s_or_in_another_vpc_stops(tmp_path: Pa
     said = _said(ran)
     assert f"INGRESS_GROUP={DB_GROUP} is in vpc-2, the host in vpc-1" in said
     # Every group of the database is in its VPC: no group to name (F-UX-16).
-    assert ("next: reporting-db's owner routes between the two VPCs (peering or a transit gateway) and adds a rule"
-            " (runbook, Using an existing database); then run it again without INGRESS_GROUP (it continues from"
-            " there): cd ~/dfr-setup && ./dfr-run access") in said
-    assert "name a group in" not in said and "access not done: stopped while checking INGRESS_GROUP" in said
+    assert ("next: [admin shell] reporting-db's owner routes between the two VPCs (peering or a transit gateway) and adds a rule"
+            " (runbook, Using an existing database); then run it again without INGRESS_GROUP: cd ~/dfr-setup && ./dfr-run access") in said
+    assert "name a group in" not in said and "stopped while checking INGRESS_GROUP: a step failed" in said
     assert _writes(ran) == []
 
 
@@ -522,9 +523,9 @@ def test_another_group_than_the_recorded_rule_s_stops_before_a_second_rule(tmp_p
     assert ran.code == 1 and _writes(ran) == [], said
     assert (f"INGRESS_GROUP={other} is not the group of dfr's recorded rule {NEW_RULE} ({DB_GROUP}): a second"
             " rule would go unrecorded, and stay at teardown: nothing was changed") in said
-    assert (f"next: run it again without INGRESS_GROUP, which keeps the recorded rule; to use {other} instead,"
-            f" revoke {NEW_RULE} first (it continues from there): cd ~/dfr-setup && ./dfr-run access") in said
-    assert "access not done: stopped while checking the recorded rule" in said
+    assert (f"next: [admin shell] run it again without INGRESS_GROUP, which keeps the recorded rule; to use {other} instead,"
+            f" revoke {NEW_RULE} first: cd ~/dfr-setup && ./dfr-run access") in said
+    assert "stopped while checking the recorded rule: a step failed" in said
     # Its own group, as before.
     ran = _run(tmp_path / "same", _script(record=record), cases, env={"INGRESS_GROUP": DB_GROUP})
     assert ran.code == 0 and "is not the group of dfr's recorded rule" not in _said(ran), _said(ran)
@@ -541,7 +542,7 @@ def test_a_partial_secret_arn_is_told_its_full_one(tmp_path: Path) -> None:
     assert (f"target.credentials.secret_arn is a partial ARN, which the target policy would not match: the host"
             f" could not read dfr-run: nothing was changed first, [host] set its full ARN: dfr config set"
             f" target.credentials.secret_arn={SECRET_ARN}") in said
-    assert "access not done: stopped while checking the secrets" in said
+    assert "stopped while checking the secrets: a step failed" in said
     bad = _run(tmp_path / "bad", _script(cfg), account(secrets={partial: "dfr-run\\tNone\\tarn;x"}))
     assert bad.code == 1 and "dfr config set" not in _said(bad) and _writes(bad) == []
 
@@ -729,8 +730,8 @@ def test_the_preparation_in_existing_mode_makes_no_parameter_group() -> None:
         assert f"dfr-{H8}" not in script
         assert ('step · "the target exists (target.existing): no parameter group is made for it (init checks its'
                 ' settings)"') in script
-        assert "next: grant the host's access to reporting-db (getting started, Grant access to an existing" \
-            in script.replace("\x1f", " ")
+        # G04-prepare-done: the next step for a database that exists now (no citation: the guide's step).
+        assert 'next: [admin shell] grant the host access to the database:"' in script.replace("\x1f", " ")
         assert "./dfr-run access" in script
         assert "# 4. The host's base policy (the access script writes the target policy)." in script
     clone = ReplicatorConfig.model_validate({**copy.deepcopy(_MINIMAL), "target": {
@@ -746,7 +747,7 @@ def test_the_preparation_in_existing_mode_makes_no_parameter_group() -> None:
 
 def test_ctrl_c_while_the_reach_probe_waits_stops_before_anything_is_changed(tmp_path: Path) -> None:
     """Ctrl-C while the script waits on the host's reach probe (a Session Manager command still
-    InProgress): the verdict follows the ^C, says the access is not done and that it stopped,
+    InProgress): the verdict follows the ^C, says where it stopped (the 2026-12-18 end),
     dfr-run ends with 130, and no call that changes something was made (the reads come first)."""
     from .test_script_stops import _after_the_stop, _home, _in_terminal
 
@@ -756,7 +757,7 @@ def test_ctrl_c_while_the_reach_probe_waits_stops_before_anything_is_changed(tmp
                                   stop_at="the host's own group: sg-0ccc3333dddd4444e")
     assert status == 130, screen
     after = " ".join(" ".join(_after_the_stop(screen)).split())
-    assert "access not done: stopped (Ctrl-C)" in after and "./dfr-run access" in after, screen
+    assert "stopped (Ctrl-C) " in after and "./dfr-run access" in after, screen
     calls = (tmp_path / "calls").read_text().splitlines()
     assert [call for call in calls if WRITES.search(call)] == [], calls
     assert any("send-command" in call for call in calls), calls          # it stopped in the probe's wait

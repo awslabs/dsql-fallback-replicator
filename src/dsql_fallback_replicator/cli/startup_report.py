@@ -125,7 +125,7 @@ def next_step(plan: StartupPlan, now: datetime) -> tuple[Optional[str], tuple[Co
     if plan.blocked:
         return None, ()
     if plan.running:
-        return "run is running; to see how it is doing", (dfr("status"),)
+        return "see how it is doing", (dfr("status"),)
     if plan.start_before is not None:
         return deadline_note(plan.start_before, now), start_commands()
     return ("start replication" if not plan.started else "start run"), start_commands()

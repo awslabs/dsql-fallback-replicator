@@ -137,18 +137,20 @@ def test_a_kinesis_denial_is_the_compact_form_with_the_preparation() -> None:
                        "allows it")
     assert [(c.text, c.where) for c in err.commands] == [("cd ~/dfr-setup && ./dfr-run prepare", "admin shell")]
     text = format_error(err)
+    # The 2026-12-18 skeleton: line 1, one blank line, one next: line; the why is --verbose's.
     assert text == (
         "error: this host may not read Kinesis stream dfr-cdc\n"
-        "  why: role dfr-example-host lacks kinesis:DescribeStreamSummary: no policy\n"
-        "       of the role allows it\n"
         "\n"
-        "  next: [admin shell] run the preparation again: it writes this host's\n"
-        "        policy (it shows what it creates, then asks):\n"
+        "next: [admin shell] run the preparation again: it writes this host's policy:\n"
         "    cd ~/dfr-setup && ./dfr-run prepare")
     fits(text)
     # AWS's whole answer only with --verbose: the ARNs once, never in the default screen.
     assert "arn:aws" not in text and "An error occurred" not in text
     verbose = format_error(err, verbose=True)
+    assert verbose.startswith(
+        "error: this host may not read Kinesis stream dfr-cdc\n"
+        "  why: role dfr-example-host lacks kinesis:DescribeStreamSummary: no policy\n"
+        "       of the role allows it\n")
     assert "\n  detail: An error occurred (AccessDeniedException)" in verbose
     fits(verbose)
 
@@ -231,13 +233,14 @@ def test_a_secret_denial_after_the_clone_names_the_clones_script() -> None:
     text = format_error(err)
     assert text == (
         "error: this host may not read the target's secret\n"
-        "  why: role dfr-example-host lacks secretsmanager:GetSecretValue on secret\n"
-        "       dsql-migrator/app-original-AbCdEf: no policy of the role allows it\n"
         "\n"
-        "  next: [admin shell] the clone's script gives the host's role this\n"
-        "        permission: run it again (getting started, Create the clone):\n"
+        "next: [admin shell] run the clone's script again: it grants this permission:\n"
         "    cd ~/dfr-setup && ./dfr-run clone")
     fits(text)
+    assert format_error(err, verbose=True).startswith(
+        "error: this host may not read the target's secret\n"
+        "  why: role dfr-example-host lacks secretsmanager:GetSecretValue on secret\n"
+        "       dsql-migrator/app-original-AbCdEf: no policy of the role allows it\n")
     assert "assumed-role" not in text and "An error occurred" not in text
     # A rehearsal's file: its own clone script.
     rehearsal = secret_error(exc, SECRET, SecretPlace(clone=True, script="/etc/dsql-fallback-replicator/r.yaml"))
@@ -344,9 +347,11 @@ def test_run_check_gives_a_secret_error_its_own_item(minimal: dict[str, Any]) ->
     assert check.code == SECRET_CODE and check.state == "fail" and report.exit_code == 1
     assert [c.text for c in check.commands] == ["cd ~/dfr-setup && ./dfr-run clone"]
     text = render_text(report)
-    assert "[target_secret]" in text and "An error occurred" not in text
+    # The code is --verbose's since the 2026-12-18 redesign, like AWS's whole answer.
+    assert "[target_secret]" not in text and "An error occurred" not in text
     fits(text)
-    assert "An error occurred (AccessDeniedException)" in render_text(report, verbose=True)
+    verbose = render_text(report, verbose=True)
+    assert "[target_secret]" in verbose and "An error occurred (AccessDeniedException)" in verbose
 
 
 # --------------------------------------------------------------------------- the target refuses (E6, E7)
@@ -384,6 +389,12 @@ def test_only_run_says_how_it_retries_and_says_it_once() -> None:
     assert "run retries" not in (caught.value.action or "") and caught.value.failover
     assert [c.text for c in caught.value.commands] == ["dfr config target.host"]
     fits(format_error(caught.value))
+    # next:'s label on one line (the 2026-12-18 skeleton); the failover is the why's last line,
+    # with --verbose and in the record.
+    assert format_error(caught.value).splitlines()[-2:] == [
+        "next: [host] run it again in a minute, or check target.host:", "    dfr config target.host"]
+    assert (caught.value.why or "").splitlines()[-1] == connect.WRITER_WHY
+    assert "a failover" in format_error(caught.value, verbose=True)
     outage = secret_error(NoCredentialsError(), SECRET)
     assert (outage.action or "").endswith(f"; {RUN_RETRIES}")
     journal = with_restarts(outage.action)
@@ -397,7 +408,9 @@ def test_only_run_says_how_it_retries_and_says_it_once() -> None:
 def test_a_not_yet_has_no_error_prefix_and_a_long_why_hangs_in() -> None:
     err = NotYet("not yet: the clone is configured; replication has not started",
                  why="the first line of the why, long enough to wrap past the seventy-six columns\nthe second")
-    text = format_error(err)
+    # The why is --verbose's (the 2026-12-18 skeleton): the default screen is line 1 alone.
+    assert format_error(err) == "not yet: the clone is configured; replication has not started"
+    text = format_error(err, verbose=True)
     assert text.splitlines()[:4] == [
         "not yet: the clone is configured; replication has not started",
         "  why: the first line of the why, long enough to wrap past the",
@@ -405,7 +418,7 @@ def test_a_not_yet_has_no_error_prefix_and_a_long_why_hangs_in() -> None:
         "       the second"]
     # One line of why keeps its column.
     plain = format_error(ReplicatorError("it broke", why="a single line of why that is long enough to wrap past "
-                                                         "the seventy-six columns"))
+                                                         "the seventy-six columns"), verbose=True)
     assert plain.splitlines()[0] == "error: it broke" and plain.splitlines()[2] == "       seventy-six columns"  # V2-03
 
 
@@ -463,7 +476,7 @@ def test_a_usage_error_names_the_commands_own_help(words: list[str], usage: str,
     assert caught.value.code == code
     err = capsys.readouterr().err
     assert err.startswith(usage) and "\nerror: " in err, err
-    assert err.endswith(f"\n  next: see its options:\n    {again}\n"), err
+    assert err.endswith(f"\n\nnext: [host] see its options:\n    {again}\n"), err
     assert rendered_problems(err) == [], err
 
 
@@ -472,38 +485,53 @@ def test_a_wrong_choice_lists_the_choices_in_why(monkeypatch: pytest.MonkeyPatch
     """argparse's ``(choose from …)`` wrapped at hang 0 after the verdict, leaving its tail at
     column 0 like a line of its own: the choices go in why (the review of K1, HELP-1)."""
     monkeypatch.setenv("DFR_WRAPPER", "1")
+    # The why is --verbose's (the 2026-12-18 skeleton): the default screen has no choices.
     with pytest.raises(SystemExit) as caught:
         main([CONFIG, "setup", "nosuch"])
     assert caught.value.code == ExitCode.CONFIG_ERROR
     lines = capsys.readouterr().err.splitlines()
     error = next(number for number, line in enumerate(lines) if line.startswith("error: "))
+    assert lines[error:] == ["error: argument FORM: invalid choice: 'nosuch'", "", "next: [host] see its options:",
+                             "    dfr setup --help"]
+    with pytest.raises(SystemExit) as caught:
+        main([CONFIG, "setup", "nosuch", "--verbose"])
+    assert caught.value.code == ExitCode.CONFIG_ERROR
+    lines = capsys.readouterr().err.splitlines()
+    error = next(number for number, line in enumerate(lines) if line.startswith("error: "))
     assert lines[error] == "error: argument FORM: invalid choice: 'nosuch'"
     assert lines[error + 1].startswith("  why: choose from ") and "'clone'" in lines[error + 1]
-    # No line of it at column 0; the one blank line is the one before next: (R-D).
-    assert all(line.startswith(" ") for line in lines[error + 1:] if line), lines
+    # No line of the why at column 0; the one blank line is the one before next: (R-D).
+    assert all(line.startswith(" ") for line in lines[error + 1:-2] if line), lines
     assert [lines[number + 1] for number in range(error, len(lines) - 1) if not lines[number]] \
-        == ["  next: see its options:"], lines
+        == ["next: [host] see its options:"], lines
     fits("\n".join(lines))
 
 
 # --------------------------------------------------------------------------- Ctrl-C (CRIT-01)
 
 
-def test_ctrl_c_says_whether_anything_changed() -> None:
+def test_ctrl_c_says_whether_anything_changed(monkeypatch: pytest.MonkeyPatch) -> None:
+    from dsql_fallback_replicator import activity
+
     prompt.reset()
     status = parse_args([CONFIG, "status"])
-    assert interrupted_text(status, "read-only", terminal=True) == "\nstopped (Ctrl-C): nothing changed (it only reads)"
+    assert interrupted_text(status, "read-only", terminal=True) == "\nstopped (Ctrl-C): nothing changed"
     start = parse_args([CONFIG, "start"])
     prompt.asked = True
-    assert interrupted_text(start, "write", terminal=False) == "stopped (Ctrl-C) at the question: nothing changed"
+    # At a question: cancelled, then the same next: to run it again, the words typed (the
+    # 2026-12-18 skeleton; main sets activity.words).
+    again = "cancelled (Ctrl-C): nothing changed\n\nnext: [host] to go ahead after all, run it again:\n    dfr "
+    monkeypatch.setattr(activity, "words", ["start"])
+    assert interrupted_text(start, "write", terminal=False) == again + "start"
     configure = parse_args([CONFIG, "configure"])
-    assert interrupted_text(configure, "write", terminal=False) == ("stopped (Ctrl-C) at the questions: nothing "
-                                                                    "was written")
+    monkeypatch.setattr(activity, "words", ["configure"])
+    assert interrupted_text(configure, "write", terminal=False) == again + "configure"
+    monkeypatch.setattr(activity, "words", ["start"])
     prompt.went_on = True
     text = interrupted_text(start, "write", terminal=False)
     assert text == ("stopped (Ctrl-C) while dfr start ran: it may have changed something\n"
                     "\n"
-                    "next: see where it stands and what to run (it changes nothing):\n"
+                    "next: [host] see where it stands and what to run:\n"
                     "    dfr")
     fits(text)
     prompt.reset()
@@ -514,13 +542,17 @@ def test_ctrl_c_at_apply_s_question_says_nothing_changed(monkeypatch: pytest.Mon
     benchmark): at its question nothing changed. With --json, or its output piped, it is refused
     before the checks there (re-test batch 1, P-26): nothing changed either. Without a terminal or
     with --yes it asks nothing and rolls back at once: it may have changed something."""
+    from dsql_fallback_replicator import activity
+
     words = [CONFIG, "rollback", "--apply", "--reason", "DSQL incident"]
+    monkeypatch.setattr(activity, "words", words[1:])          # main sets them
     prompt.reset()
     monkeypatch.setattr(prompt, "interactive", lambda *args, **kwargs: True)
     monkeypatch.setattr(prompt, "piped", lambda *args, **kwargs: False)
     prompt.asked = True
-    assert interrupted_text(parse_args(words), "write", terminal=True) == ("\nstopped (Ctrl-C) at the question: "
-                                                                          "nothing changed")
+    assert interrupted_text(parse_args(words), "write", terminal=True) == (
+        "\ncancelled (Ctrl-C): nothing changed\n\nnext: [host] to go ahead after all, run it again:\n"
+        '    dfr rollback --apply --reason "DSQL incident"')
     assert "it may have changed something" in interrupted_text(parse_args([*words, "--yes"]), "write",
                                                                terminal=True)
     prompt.asked = False
@@ -542,26 +574,51 @@ def test_ctrl_c_at_apply_s_question_says_nothing_changed(monkeypatch: pytest.Mon
     prompt.reset()
 
 
-def test_ctrl_c_after_configures_yes_does_not_say_nothing_was_written() -> None:
-    """configure's own yes/no gate goes on like the others: a Ctrl-C while it writes the file or
-    the password is not "at the questions" (CRIT-01, the review of K1)."""
+def test_ctrl_c_after_configures_last_answer_does_not_say_nothing_was_written(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """configure asks no final question since the 2026-12-18 redesign (decision 2): after the last
+    answer it goes on as after a yes, so a Ctrl-C while it writes the file or the password is not
+    "at the questions" (CRIT-01, the review of K1); one at a question is, and writes nothing."""
     import io
 
     from dsql_fallback_replicator.cli import configure_cmd
-    from dsql_fallback_replicator.cli.prompt import Ask, Gate
-    from dsql_fallback_replicator.cli.report import Report
+    from dsql_fallback_replicator.cli.prompt import Gate
+    from dsql_fallback_replicator.config import write as config_write
 
+    class Terminal(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    class Stopped(Terminal):
+        def readline(self, *args: Any) -> str:
+            raise KeyboardInterrupt
+
+    def interrupted(*args: Any, **kwargs: Any) -> Any:
+        raise KeyboardInterrupt
+
+    answers = ("aurora-mysql\n\n\nexampleclusterid0123456789\n\n\n"
+               "app.cluster-c1a2b3c4d5e6.us-east-1.rds.amazonaws.com\n\n1\n"
+               "arn:aws:secretsmanager:us-east-1:111122223333:secret:rds!cluster-1a2b-AbC123\napp\n\n")
+    target = tmp_path / "config.yaml"
+
+    def configure(stdin: Terminal) -> None:
+        configure_cmd.run_configure(Terminal(), stdin=stdin, err=io.StringIO(), place=("us-east-1", "111122223333"),
+                                    target=configure_cmd.ConfigTarget(target),
+                                    environ={"DFR_ENV_FILE": str(tmp_path / "env")},
+                                    gate=Gate("ask", io.StringIO(), io.StringIO()), has_mysql=lambda env: True,
+                                    state=tmp_path / "state")
+
+    monkeypatch.setattr(config_write, "install_main", interrupted)
     prompt.reset()
-    gate = Gate("ask", io.StringIO("yes\n"), io.StringIO())
-    question = Ask("yes", "Type yes to write it", ())
-    report = Report(command="configure", config=CONFIG, verdict="configure would write 1 file", exit_code=0,
-                    checks=[])
-    assert configure_cmd._ask_yes_or_no(gate, report, question) == "go" and prompt.went_on
+    with pytest.raises(KeyboardInterrupt):
+        configure(Terminal(answers))
+    assert prompt.went_on
     text = interrupted_text(parse_args([CONFIG, "configure"]), "write", terminal=False)
     assert text.startswith("stopped (Ctrl-C) while dfr configure ran: it may have changed something\n")
     prompt.reset()
-    no = Gate("ask", io.StringIO("no\n"), io.StringIO())
-    assert configure_cmd._ask_yes_or_no(no, report, question) == "declined" and not prompt.went_on
+    with pytest.raises(KeyboardInterrupt):
+        configure(Stopped())
+    assert not prompt.went_on and not target.exists()
     prompt.reset()
 
 

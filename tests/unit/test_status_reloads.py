@@ -66,7 +66,9 @@ def report(*, cfg: ReplicatorConfig = NOTIFIED, reloads: Optional[dict[str, Any]
 
 
 def test_right_after_the_start_it_is_starting_never_ready() -> None:
-    """H20: an empty clone read READY "safe to roll back" seconds after dfr start."""
+    """H20: an empty clone read READY "safe to roll back" seconds after dfr start. The 2026-12-18
+    redesign (G07-status-starting): line 1 says it is starting, and the wait goes on until every
+    table is verified (decision 2)."""
     from dataclasses import replace as dc_replace
 
     from dsql_fallback_replicator.meta.lease import LeaseState
@@ -76,16 +78,13 @@ def test_right_after_the_start_it_is_starting_never_ready() -> None:
     result = assemble(NOTIFIED, dc_replace(inputs(cache=None), lease=fresh), config_label=LABEL, now=NOW)
     assert result.assessment.codes == ("starting",) and result.exit_code == StatusExitCode.DEGRADED
     text = render(result)
-    # S18 (the 2026-12-07 output review): a watch follows it, where "look again" left it to the operator.
-    assert text.splitlines() == ["DEGRADED  run started 20s ago and has not judged replication yet", "",
-                                 # The wait ends by itself at READY (batch B's review, B-C4).
-                                 "next: it judges replication within a minute; wait until it is READY:",
-                                 "    dfr status --wait", "", "More: dfr status --verbose"]
+    assert text.splitlines() == ["DEGRADED  replication is starting", "",
+                                 "next: [host] wait until every table is verified:",
+                                 "    dfr status --wait"]
     assert rendered_problems(text) == []
-    # A watch waits for READY too: its sentence alone, not another command that waits (the review's F3).
+    # A watch is the wait: line 1 alone (G07-status-watch-starting).
     framed = render(result, watch=True)
-    assert framed.splitlines() == ["DEGRADED  run started 20s ago and has not judged replication yet", "",
-                                   "it judges replication within a minute", "More: dfr status --verbose"]
+    assert framed.splitlines() == ["DEGRADED  replication is starting"]
     assert "next:" not in render(result, watch=True, verbose=True) and rendered_problems(framed) == []
     # Later the same is status_stale: run should have written its status by then.
     late = dc_replace(fresh, acquired_at=NOW - timedelta(minutes=5))
@@ -97,13 +96,13 @@ def test_a_snapshot_baseline_not_loaded_is_broken() -> None:
     result = report(cfg=SNAPSHOT, reloads={"trust": trust(unverified=19, not_loaded=19, state="never"),
                                             "resync": None, "return_to_dsql": None})
     assert result.assessment.codes[0] == "baseline_not_loaded" and result.exit_code == StatusExitCode.BROKEN
-    lines = render(result).splitlines()
-    assert lines[:4] == [
-        "BROKEN  the target is not a copy of DSQL yet: not safe to roll back",
-        "  ✗ baseline  baseline.mode is snapshot and 19 of 19 tables are not",
-        "              loaded yet [baseline_not_loaded]",
-        "              → load them (run keeps running):"]
-    assert lines[4] == "    dfr admin resync --all"                # it asks in a terminal (S4)
+    assert render(result).splitlines() == [
+        "BROKEN  the target is not a copy of DSQL yet",
+        "  ✗ baseline.mode is snapshot and 19 of 19 tables are not loaded yet",
+        "  ✗ 19 tables not verified yet (first init 60d ago)",
+        "",
+        "next: [host] load every table from DSQL:",
+        "    dfr admin resync --all"]                # it asks in a terminal (S4)
     # One table loaded, and one created in DSQL after the load: verification judges them, not this.
     partly = report(cfg=SNAPSHOT, reloads={"trust": trust(unverified=18, not_loaded=18, state="never"),
                                            "resync": None, "return_to_dsql": None})
@@ -120,23 +119,22 @@ def test_a_resync_s_row_estimate_of_one_is_singular() -> None:
     """"of about 1 rows" (V6d of the 2026-12-08 changes): the noun agrees with the estimate."""
     running = resync(running=True, done=3)
     running["current"].update(rows=0, estimate=1)
-    lines = " ".join(render(report(reloads={"trust": trust(unverified=16), "resync": running})).split())
+    lines = " ".join(render(report(reloads={"trust": trust(unverified=16), "resync": running}),
+                            verbose=True).split())
     assert "app.orders 0 of about 1 row · started" in lines, lines
 
 
 def test_a_running_resync_is_degraded_and_says_where_it_is() -> None:
     """H21: the resync's progress was only in its own output; a rollback now freezes a half-reloaded
-    table, so READY is not said either (A3)."""
+    table, so READY is not said either (A3). Line 1 is its progress; the wait goes on until every
+    table is verified (decision 2); --verbose's Resync row has the rows and who started it."""
     result = report(reloads={"trust": trust(unverified=16), "resync": resync(running=True, done=3)})
     assert result.assessment.codes[0] == "resync_running" and result.assessment.verdict is Verdict.DEGRADED
-    lines = render(result).splitlines()
-    assert lines[:6] == [
-        "DEGRADED  a resync is reloading tables: not safe to roll back until it ends",
-        "  ! resync  3 of 19 tables done · app.orders 1,204,331 of about 4,000,000",
-        "            rows · started 14:12 UTC by ssm-user [resync_running]",
-        "            → wait until it ends and status says READY:",
-        "    dfr status --wait --timeout 24h",
-        ""]
+    assert render(result).splitlines() == [
+        "DEGRADED  a resync is reloading tables (3 of 19 done)",
+        "",
+        "next: [host] wait until every table is verified:",
+        "    dfr status --wait"]
     verbose = render(result, verbose=True).splitlines()
     at = verbose.index("  Resync              3 of 19 tables done · app.orders 1,204,331 of about")
     assert verbose[at + 1:at + 3] == ["                      4,000,000 rows · started 14:12 UTC (20m ago)",
@@ -146,14 +144,16 @@ def test_a_running_resync_is_degraded_and_says_where_it_is() -> None:
 
 def test_a_running_resync_says_how_long_it_has_left() -> None:
     """other6 (batch D's D22): run's ``eta_seconds`` (the rows left at the rate of the rows copied
-    so far) is shown rounded up to 5 minutes; without it the row is as before."""
+    so far) is shown rounded up to 5 minutes, on line 1 and the Resync row; without it, neither."""
     running = resync(running=True, done=3)
     running["eta_seconds"] = 3_720
-    lines = " ".join(render(report(reloads={"trust": trust(unverified=16), "resync": running})).split())
-    assert "of about 4,000,000 rows · about 1h 5m left · started 14:12 UTC by ssm-user" in lines, lines
+    result = report(reloads={"trust": trust(unverified=16), "resync": running})
+    assert render(result).splitlines()[0] == "DEGRADED  a resync is reloading tables (3 of 19 done, about 1h 5m left)"
+    lines = " ".join(render(result, verbose=True).split())
+    assert "of about 4,000,000 rows · about 1h 5m left · started 14:12 UTC (20m ago) by ssm-user" in lines, lines
     del running["eta_seconds"]
-    assert " left " not in " ".join(render(report(reloads={"trust": trust(unverified=16),
-                                                           "resync": running})).split())
+    assert " left" not in " ".join(render(report(reloads={"trust": trust(unverified=16), "resync": running}),
+                                          verbose=True).split())
 
 
 def test_an_interrupted_resync_is_broken_with_the_command_that_resumes_it() -> None:
@@ -163,15 +163,15 @@ def test_an_interrupted_resync_is_broken_with_the_command_that_resumes_it() -> N
     text = render(result)
     assert text.splitlines() == [
         "BROKEN  an interrupted resync left 1 table half-reloaded",
-        "  ✗ resync  app.orders: upsert phase since 2026-10-31 14:32 UTC, 1,204,331",
-        "            rows copied [resync_unfinished]",
-        "            → run it again (it resumes when that is still correct):",
-        "    dfr admin resync --tables app.orders",
+        "  ✗ app.orders: upsert phase since 2026-10-31 14:32 UTC, 1,204,331",
+        "    rows copied",
         "",
-        "More: dfr status --verbose"]
+        "next: [host] run the resync again:",
+        "    dfr admin resync --tables app.orders"]
     assert rendered_problems(text, strict_width=True, tolerate=()) == []
     two = report(reloads={"resync": resync(unfinished=[*INTERRUPTED, {**INTERRUPTED[0], "table": "app.users"}])})
     assert "; 1 more table" in two.assessment.reasons[0].message
+    assert render(two).splitlines()[0] == "BROKEN  an interrupted resync left 2 tables half-reloaded"
     assert [c.text for c in commands_for("resync_unfinished", two.doc)] == [
         "dfr admin resync --tables app.orders,app.users"]
 
@@ -180,12 +180,13 @@ def test_an_unfreeze_after_a_rollback_needs_a_full_resync() -> None:
     back = {"unfrozen_at": (NOW - timedelta(hours=1)).isoformat(), "by": "ssm-user", "reason": "back to DSQL"}
     result = report(reloads={"trust": trust(), "resync": resync(finished=True), "return_to_dsql": back})
     assert result.assessment.codes == ("resync_required",) and result.exit_code == StatusExitCode.BROKEN
-    assert render(result).splitlines()[:5] == [
-        "BROKEN  the target needs a full resync from DSQL: not safe to roll back",
-        "  ✗ resync  the target was unfrozen after a rollback at 13:32 UTC: it is not",
-        "            a copy of DSQL until a full resync [resync_required]",
-        "            → rebuild the target from DSQL",
-        "              (runbook, Returning to DSQL after a rollback):"]
+    assert render(result).splitlines() == [
+        "BROKEN  the target needs a full resync from DSQL",
+        "  ✗ the target was unfrozen after a rollback at 13:32 UTC: it is not a copy",
+        "    of DSQL until a full resync",
+        "",
+        "next: [host] rebuild the target from DSQL:",
+        "    dfr admin resync --all"]
     # Only while run runs (the recipe starts it), and not while the resync that settles it runs.
     assert "resync_required" not in report(alive=False, reloads={"return_to_dsql": back}).assessment.codes
     running = report(reloads={"resync": resync(running=True), "return_to_dsql": back})
@@ -193,34 +194,25 @@ def test_an_unfreeze_after_a_rollback_needs_a_full_resync() -> None:
 
 
 def test_ready_says_safe_to_roll_back_only_when_every_table_is_verified_since_its_reload() -> None:
+    """S6, then the 2026-12-18 redesign: the verdict and exit code stay READY (H20, D39); line 1
+    is the round's progress until every table matches, and next: waits for it (decision 2)."""
     since_reload = report(reloads={"trust": trust(unverified=19), "resync": resync(finished=True)})
     assert since_reload.assessment.verdict is Verdict.READY
-    # S6 (the 2026-12-07 output review): the verdict and exit code stay READY (H20, D39); the
-    # headline says what that means for a rollback, wraps under its text, and next: follows the
-    # verification that lifts it.
     assert render(since_reload).splitlines() == [
-        "READY  replication is current; 19 of 19 tables not verified since their",
-        "       reload: a rollback refuses them until they match",
+        "READY  replication is current; verifying tables (0 of 19 done)",
         "",
-        "next: continuous verification compares them now; to follow it:",
-        "    dfr status --watch",
-        "",
-        "More: dfr status --verbose"]
+        "next: [host] wait until every table is verified:",
+        "    dfr status --wait"]
     mixed = copy.deepcopy(trust(unverified=3, state="never"))
-    assert render(report(reloads={"trust": mixed, "resync": resync(finished=True)})).splitlines()[:2] == [
-        "READY  replication is current; 3 of 19 tables not verified yet:",
-        "       a rollback refuses them until they match"]
-    # One table is "it" (the review of 2026-12-08: "1 of 1 tables ... refuses them").
+    assert render(report(reloads={"trust": mixed, "resync": resync(finished=True)})).splitlines()[0] == (
+        "READY  replication is current; verifying tables (16 of 19 done)")
     one = copy.deepcopy(trust(unverified=1))
-    assert render(report(reloads={"trust": one, "resync": resync(finished=True)})).splitlines()[:4] == [
-        "READY  replication is current; 1 of 19 tables not verified since its reload:",
-        "       a rollback refuses it until it matches", "",
-        "next: continuous verification compares it now; to follow it:"]
+    assert render(report(reloads={"trust": one, "resync": resync(finished=True)})).splitlines()[0] == (
+        "READY  replication is current; verifying tables (18 of 19 done)")
     verified = report(reloads={"trust": trust(), "resync": resync(finished=True)})
-    assert render(verified).splitlines() == ["READY  replication is current (lag 1.8s): safe to roll back",
-                                             "More: dfr status --verbose"]
-    # Without an SNS topic, the third line is the notices note (D48).
-    assert len(render(report(cfg=CFG, reloads={"trust": trust()})).splitlines()) == 3
+    assert render(verified).splitlines() == ["READY  replication is current; every table matches DSQL"]
+    # Without an SNS topic too: no notices line (conventions §2).
+    assert len(render(report(cfg=CFG, reloads={"trust": trust()})).splitlines()) == 1
 
 
 def test_verbose_names_the_unverified_tables_and_what_is_being_verified() -> None:

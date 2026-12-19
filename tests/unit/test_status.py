@@ -46,7 +46,6 @@ CFG = ReplicatorConfig.model_validate({
 })
 TOPIC = "arn:aws:sns:ap-northeast-2:111122223333:dfr-alerts"
 NOTIFIED = CFG.model_copy(update={"observability": CFG.observability.model_copy(update={"sns_topic_arn": TOPIC})})
-NO_TOPIC = "  · notices  no SNS topic: nobody is told when the verdict changes"
 VERIFIED = {"enabled": True, "tables": 45, "verified": 45, "unverified": 0, "mismatching": 0,
             "oldest_last_match_at": (NOW - timedelta(hours=3)).isoformat(), "oldest_table": "app.orders"}
 
@@ -112,50 +111,39 @@ def report(now: datetime = NOW, cfg: ReplicatorConfig = CFG, **kwargs: Any) -> A
     return assemble(cfg, inputs(**kwargs), config_label=LABEL, now=now)
 
 
-def items(text: str) -> list[str]:
-    """The screen without its notices line and More line: the verdict and the reasons."""
-    return [line for line in text.splitlines() if line != NO_TOPIC and not line.startswith("More: ")]
-
-
 def test_ready_layout() -> None:
-    """D34: by default READY is the verdict and the More line, and the notices line when no SNS
-    topic is set (D48); --verbose keeps today's rows, the Service row in the Process row's place."""
+    """The 2026-12-18 redesign: READY with every table verified is line 1 alone, with or without
+    an SNS topic (G07-status-ready-safe); --verbose adds the figure rows under a blank line,
+    and no next: as nothing is to be done."""
     cache = copy.deepcopy(CACHE)
     cache["verify"] = copy.deepcopy(VERIFIED)
     assert render(report(cache=cache, cfg=NOTIFIED)).splitlines() == [
-        "READY  replication is current (lag 1.8s): safe to roll back",
-        "More: dfr status --verbose"]
+        "READY  replication is current; every table matches DSQL"]
     assert render(report(cache=cache)).splitlines() == [
-        "READY  replication is current (lag 1.8s): safe to roll back",
-        NO_TOPIC,
-        "More: dfr status --verbose"]
+        "READY  replication is current; every table matches DSQL"]
     text = render(report(cache=cache), verbose=True)
-    assert text.splitlines()[:22] == [
-        f"dfr 0.1.0 status: {LABEL}",                      # one line above the headline (V2-09)
-        "READY  replication is current (lag 1.8s): safe to roll back",
+    assert text.splitlines()[:17] == [
+        "READY  replication is current; every table matches DSQL",
         "",
         # Moments as output.when writes them, today's at the minute (STYLE rule 4); the Kinesis
         # retention in hours, its AWS and configuration unit.
         "  Lag                 1.8s · last change applied 14:32 UTC (4s ago)",
         "  Changes applied     61,330 in the last hour",
         "  Not applied yet     0 held · 0 dead letters · 0 incomplete transactions",
-        "  Shards              2 of 3 active",
-        "  Tables              45 ok · 0 with warnings · 0 infeasible · 1 excluded",
+        "  Tables              45 replicated · 1 excluded",
         "  Last verified       45 of 45 tables verified",
         "                      · oldest match 11:32 UTC (3h ago): app.orders",
         "  CDC stream          ACTIVE",
         "  Service             pid 4123 · up 3d 2h",
         "  Safety margin       6d 23h until unapplied changes expire (retention 168h)",
         "  Notices             no SNS topic: nobody is told when the verdict changes",
-        "                      → to be told, set one, then run the preparation again",
-        "                        (runbook, Infrastructure):",
-        '    dfr config set "observability.sns_topic_arn=<sns-topic-arn>"',
-        "  Updated by run      14:31 UTC (12s ago)",
+        "  Updated             14:31 UTC (12s ago)",
         "",
-        "  Kinesis shards:",                                # a heading ends in a colon (V2-05)
-        "    shardId-000000000000    closed (fully consumed)",
-        "                            last record 14:32 UTC (5s ago)",
+        "  Kinesis shards (2 of 3 active):",               # a heading ends in a colon (V2-05)
+        "    shardId-000000000000  closed (fully consumed)",
+        "                          last record 14:32 UTC (5s ago)",
     ]
+    assert "next:" not in text
     assert rendered_problems(text, strict_width=True, tolerate=()) == []
     assert "  Notices             verdict changes go to dfr-alerts (ap-northeast-2)" in render(
         report(cache=cache, cfg=NOTIFIED), verbose=True).splitlines()
@@ -163,16 +151,13 @@ def test_ready_layout() -> None:
 
 def test_a_rehearsal_s_configuration_is_named_by_default() -> None:
     """D34: the title is shown without --verbose when the configuration is not the service's,
-    and counts in the 30 lines. With no context (the program run with the file directly, an alias
-    of before batch D), its More names no command: dfr status --verbose is the service's (other1,
-    D12; tests/unit/test_context.py has the rehearsal's own)."""
+    and counts in the 30 lines; the service's own has none (canonical 1)."""
     cache = copy.deepcopy(CACHE)
     cache["verify"] = copy.deepcopy(VERIFIED)
     rehearsal = assemble(NOTIFIED, inputs(cache=cache), config_label="rehearsal.yaml", now=NOW)
     assert render(rehearsal).splitlines() == [
         "dfr 0.1.0 status: rehearsal.yaml",
-        "READY  replication is current (lag 1.8s): safe to roll back",
-        "More: the same command with --verbose"]
+        "READY  replication is current; every table matches DSQL"]
     assert render(report(cache=cache, cfg=NOTIFIED)).splitlines()[0].startswith("READY  ")
 
 
@@ -185,17 +170,13 @@ def test_no_sns_topic_is_a_note_not_a_reason() -> None:
     assert without.assessment == with_topic.assessment and without.exit_code == 0
     assert to_json(without)["notifications"] == {"sns_topic_arn": None}
     assert to_json(with_topic)["notifications"] == {"sns_topic_arn": TOPIC}
-    assert "notices" not in render(with_topic) and "Notices" in render(with_topic, verbose=True)
-    # On READY's default screen only (S11, the 2026-12-07 output review): under DEGRADED or BROKEN
-    # reasons it is noise during an incident, and --verbose's Notices row keeps it with its command.
-    # Never on a frozen target.
-    verified = copy.deepcopy(CACHE)
-    verified["verify"] = copy.deepcopy(VERIFIED)
-    assert render(report(cache=verified)).splitlines()[-2] == NO_TOPIC
-    for other in (report(holds=1), report(alive=False), report(frozen=True)):
-        assert "notices" not in render(other)
+    # Never on a default screen (the 2026-12-18 redesign: only what blocks); --verbose's Notices
+    # row keeps it, on every verdict.
+    for other in (without, report(holds=1), report(alive=False), report(frozen=True)):
+        assert "SNS" not in render(other) and "notices" not in render(other)
     assert "  Notices             no SNS topic: nobody is told when the verdict changes" in render(
         report(holds=1), verbose=True).splitlines()
+    assert "Notices" in render(with_topic, verbose=True)
 
 
 def test_a_run_document_without_its_time_shows_a_dash() -> None:
@@ -204,30 +185,28 @@ def test_a_run_document_without_its_time_shows_a_dash() -> None:
     cache = copy.deepcopy(CACHE)
     del cache["updated_at"]
     text = render(report(cache=cache), verbose=True)
-    assert "  Updated by run      -" in text.splitlines() and "None" not in text
+    assert "  Updated             -" in text.splitlines() and "None" not in text
 
 
 def test_degraded_lists_reasons_with_commands_on_lines_of_their_own() -> None:
-    """R3 and R4: the label, the reason and its code; the note after →; each command at indent 4,
-    never inside the sentence (D108). The rows are --verbose's."""
+    """The 2026-12-18 redesign: line 1 is the first reason, a ✗ row each for the others (no label,
+    no [code], no → note), and one next: with its command at indent 4 (D108). --verbose has the
+    same rows, then the figures under a Reasons row of every code."""
     text = render(report(holds=3, dlq_pending=1))
     assert text.splitlines() == [
-        "DEGRADED  replication running; check 2 items before a rollback",
-        "  ! holds         3 records wait on a UNIQUE conflict [hold]",
-        "                  → wait a few minutes; for one that stays, see the holds:",
-        "    dfr status --verbose",
-        "  ! dead letters  1 dead-letter record is pending [dlq_pending]",
-        "                  → see the dead letters:",
-        "    dfr admin dlq",
+        "DEGRADED  3 records wait on a UNIQUE conflict",
+        "  ✗ 1 dead-letter record is pending",
         "",
-        "More: dfr status --verbose",
+        "next: [host] see the holds:",
+        "    dfr status --verbose",
     ]
     assert rendered_problems(text, strict_width=True, tolerate=()) == []
     verbose = render(report(holds=3, dlq_pending=1), verbose=True)
     # Each count whole on a line: a wrap breaks only at the " · " (S8, the 2026-12-07 output review).
     assert ("  Not applied yet     3 held (oldest 2m 10s) · 1 dead letter ·\n"
             "                      0 incomplete transactions\n") in verbose
-    assert verbose.splitlines()[1:8] == text.splitlines()[:7]            # every reason, as by default
+    assert verbose.splitlines()[:4] == [*text.splitlines()[:3], "  Reasons             hold · dlq_pending"]
+    assert verbose.splitlines()[-3:] == text.splitlines()[-3:]          # next: last
 
 
 def test_a_hold_younger_than_two_minutes_is_not_a_reason() -> None:
@@ -288,16 +267,12 @@ def test_verbose_holds_name_their_constraint_and_what_to_do() -> None:
 
 def test_without_run_the_first_reason_says_so() -> None:
     result = report(alive=False)
-    lines = render(result).splitlines()
     assert result.assessment.verdict is Verdict.BROKEN and result.exit_code == StatusExitCode.BROKEN
-    # The duration as format_duration spells it (S16, S24: "1h 0m" before). dfr start asks, so it
-    # is the last line of its block: dfr logs is a block of its own under then: (the asking-last rule).
-    assert lines[:6] == ["BROKEN  replication is not running",
-                         "  ✗ run  run is not running, last heartbeat 1h ago [process_down]",
-                         "         → start it, then see what it logs:",
-                         "    dfr start",
-                         "         then: [host] read the log:",
-                         "    dfr logs"]
+    # One next: dfr start; the log is the next screen's (dfr start's own end says where to look).
+    assert render(result).splitlines() == ["BROKEN  replication is not running",
+                                           "",
+                                           "next: [host] start replication:",
+                                           "    dfr start"]
     assert "  Service             not running (1h)" in render(result, verbose=True).splitlines()
 
 
@@ -310,41 +285,37 @@ def test_status_before_run_ever_ran() -> None:
 
 
 def test_frozen_wins_and_exits_4() -> None:
-    """D95: the freeze is said with its time, who and why, and what it left; nothing else is a
-    reason. Before, run's health rules kept going: "run is not running → systemctl start", a
-    countdown to data loss, then admin resync and a rollback rehearsal, all refused on a frozen target."""
+    """D95: the freeze is said with its time; nothing else is a reason. Before, run's health rules
+    kept going: "run is not running → systemctl start", a countdown to data loss, then admin resync
+    and a rollback rehearsal, all refused on a frozen target."""
     result = report(frozen=True, holds=1)
     assert result.assessment.verdict is Verdict.FROZEN and result.exit_code == 4
     text = render(result)
-    # The only commands are the first half of the return to DSQL, with the note saying when (FE5).
+    # What the freeze left unapplied is a ! row (the application on the target lacks it); the
+    # return to DSQL is help's to explain (FE5), from its precondition.
     assert text.splitlines() == [
         "FROZEN  rollback completed at 14:31 UTC (55s ago)",
-        # The frozen state is a note (·), no sixth mark (V2-06); its → note 2 lines at most (V2-10 c).
-        "  · frozen  the target belongs to the application; do not start run (frozen",
-        "            by rollback; reason: rollback --apply); left at the freeze: 1",
-        "            hold, listed with --verbose [frozen]",
-        "            → only once the application is back on DSQL",
-        "              (runbook, Returning to DSQL after a rollback):",
-        "    dfr admin state reset",                            # it asks: the last of its block
-        "            then: [host] lift the freeze:",
-        "    dfr admin state unfreeze",
+        "  ! left at the freeze: 1 hold, listed with --verbose",
         "",
-        "More: dfr status --verbose"]
+        "next: [host] once the application is back on DSQL, read how to return:",
+        "    dfr help frozen"]
     assert rendered_problems(text, strict_width=True, tolerate=()) == []
     lines = render(result, verbose=True).splitlines()
+    assert "  Reasons             frozen" in lines
     # run's last document is from before the freeze: its lag and throughput are not current.
     assert ["  Lag                 n/a (frozen) · last change applied 14:32 UTC (4s ago)"] == lines[lines.index(
         next(line for line in lines if line.startswith("  Lag "))):][:1]
     at = lines.index("  Left at the freeze  1 held (oldest 2m 10s) · 0 dead letters ·")
     assert lines[at + 1] == "                      0 incomplete transactions"
-    # Nothing replicates any more: no shard, throughput, verification or data-loss lines to act on.
-    assert not [line for line in lines if line.startswith(("  Shards  ", "  Changes applied", "  Last verified",
+    # Nothing replicates any more: no throughput, verification or data-loss lines to act on.
+    assert not [line for line in lines if line.startswith(("  Changes applied", "  Last verified",
                                                             "  Safety margin", "  Notices"))]
     assert all(len(line) <= WIDTH for line in lines)
     # Forty days on, with run long gone, the data-loss horizon passed and no dry run: still only the freeze.
     later = report(now=NOW + timedelta(days=40), frozen=True, alive=False, last_dry_run_at=None,
                    progress=shards(last_arrival=NOW - timedelta(days=3), parent_arrival=NOW - timedelta(days=4)))
     assert later.assessment.codes == ("frozen",) and later.exit_code == 4
+    assert render(later).splitlines()[0] == "FROZEN  rollback completed at 2026-11-01 14:31 UTC (40d 55s ago)"
     text = render(later, verbose=True)
     assert rendered_problems(text, strict_width=True, tolerate=()) == []
     assert "systemctl" not in text and "snapshot" not in text and "--dry-run" not in text and "EXPIRED" not in text
@@ -359,16 +330,14 @@ def test_a_cutback_that_stopped_after_the_freeze_is_not_completed() -> None:
     application at the target when it does: its first inserts then collide on keys."""
     result = report(frozen=True, applied=(FROZEN_AT, None))
     assert result.assessment.codes == ("cutback_unfinished", "frozen") and result.exit_code == 4
-    lines = render(result).splitlines()
-    assert lines[:6] == [
+    assert render(result).splitlines() == [
         "FROZEN  rollback not finished; frozen at 14:31 UTC (1m ago)",
-        "  ✗ rollback  rollback --apply has not finished: sequences or triggers may",    # V2-06: no ■
-        "              not be ready for the application's writes [cutback_unfinished]",
-        "              → finish it before the application writes: it shows what is",
-        "                left, then asks; completed steps are skipped:",
+        "  ✗ rollback --apply has not finished: sequences or triggers may not be",
+        "    ready for the application's writes",
+        "",
+        "next: [host] finish the rollback before the application writes:",
         "    dfr rollback",
     ]
-    assert all(len(line) <= 76 for line in lines)
     document = to_json(result)
     assert document["cutback"] == {"started_at": FROZEN_AT.isoformat(), "finished_at": None}
     assert [r["code"] for r in document["reasons"]] == ["cutback_unfinished", "frozen"]
@@ -400,6 +369,8 @@ def test_status_verbose_on_a_frozen_target_has_no_countdown_and_no_hold_advice()
 
 
 def test_at_most_five_reasons_unless_verbose() -> None:
+    """Line 1 says the first reason; at most five ✗ rows follow by default, each on one line (the
+    message up to the clause that explains); --verbose has every row whole and every code."""
     cache = copy.deepcopy(CACHE)
     cache["stream"]["status"] = "IMPAIRED"
     cache["lag"]["canary_seconds"] = 30.0
@@ -408,10 +379,19 @@ def test_at_most_five_reasons_unless_verbose() -> None:
     result = report(cache=cache, holds=1, dlq_pending=1)
     assert len(result.assessment.reasons) == 6
     lines = render(result).splitlines()
-    assert lines[-1] == "More: dfr status --verbose (1 more item)"
-    assert sum(1 for line in lines if line.endswith("]")) == 5
+    assert lines[:6] == [
+        "DEGRADED  1 table exists in DSQL but is not replicated",
+        "  ✗ rollback would lose it",                  # what line 1 left off, not the message again
+        "  ✗ replication lag is at least 30.0s, above 5s",
+        "  ✗ 1 record waits on a UNIQUE conflict",
+        "  ✗ 1 dead-letter record is pending",
+        "  ✗ the CDC stream is IMPAIRED (no reason)",
+    ]
+    assert lines[6] == "" and lines[7].startswith("next: ") and "More" not in "\n".join(lines)
     verbose = render(result, verbose=True)
-    assert "more item" not in verbose and all(f"[{r.code}]" in verbose for r in result.assessment.reasons)
+    assert sum(1 for line in verbose.splitlines() if line.startswith("  ✗ ")) == 6
+    assert ("  Reasons             unmapped_new · canary_lag · hold · dlq_pending ·\n"
+            "                      stream_impaired · lww_anomaly\n") in verbose
 
 
 def test_sentinel_and_ledger_untracked_lines() -> None:
@@ -456,8 +436,8 @@ def test_verbose_shows_shards_tables_and_failing_jobs() -> None:
     cache = copy.deepcopy(CACHE)
     cache["jobs"]["catalog"] = {"runs": 3, "failures": 2, "last_error": "DSQL timeout"}
     text = render(report(cache=cache), verbose=True)
-    assert "    shardId-000000000000    closed (fully consumed)" in text
-    assert "    shardId-000000000001    behind 1.2s" in text
+    assert "    shardId-000000000000  closed (fully consumed)" in text
+    assert "    shardId-000000000001  behind 1.2s · last record 14:32 UTC (2s ago)" in text
     # CFG names no rule that leaves app.audit out: run's mapping did, under a configuration since changed.
     assert "    1 excluded on purpose (mapping.exclude_tables, include_schemas):\n      app.audit" in text
     assert "    catalog       2 failures · DSQL timeout" in text           # no "(s)" (X15)
@@ -486,10 +466,9 @@ def test_a_table_with_warnings_only_is_one_line_with_their_count() -> None:
 
 
 def test_the_list_counts_and_names_tables_as_the_screen_it_points_at_does() -> None:
-    """The review's F2, F6 and F9: past the table_warnings note's 30 days nothing pointed at the
-    warnings a count stands for, so the list does (only then: the note's own → is one of a kind
-    on the screen); a note shared by columns counts once, as dfr status --tables --verbose shows
-    it; a new table is ``new``, the Tables row's word."""
+    """The review's F2, F6 and F9: a note shared by columns counts once, as dfr status --tables
+    --verbose shows it; a new table is ``new``, the Tables row's word. The list names no command
+    (the 2026-12-18 redesign: one next: per screen, the list's commands are the tables screen's)."""
     cache = copy.deepcopy(CACHE)
     cache["tables"]["warnings"] = 1
     cache["tables"]["listed"] = [
@@ -498,17 +477,16 @@ def test_the_list_counts_and_names_tables_as_the_screen_it_points_at_does() -> N
                       "column id: values out of range are rejected"]},
         {"table": "app.coupons", "classification": "unmapped-new", "target": None, "reasons": ["no target table"],
          "warnings": []}]
-    pointer = ["    → each table's warnings:", "    dfr status --tables --verbose"]
-    for days, pointed in ((60, True), (2, False)):
+    for days, noted in ((60, False), (2, True)):
         result = _installed(days * 24, cache=cache)
-        assert ("table_warnings" in result.assessment.codes) is not pointed
+        assert ("table_warnings" in result.assessment.codes) is noted
         text = render(result, verbose=True)
         lines = text.splitlines()
         at = lines.index("  Tables that are not plainly ok:")
         assert lines[at + 1:at + 4] == ["    app.orders                      2 warnings",
                                         "    app.coupons                     new",
                                         "      no target table"]
-        assert (lines[at + 4:at + 6] == pointer) is pointed and text.count("dfr status --tables --verbose") == 1
+        assert "dfr status --tables" not in text
         assert rendered_problems(text, strict_width=True, tolerate=()) == []
 
 
@@ -573,18 +551,20 @@ def test_the_table_warnings_note_points_at_the_screen_that_lists_them() -> None:
 
 
 def test_the_table_warnings_note_is_one_line_with_its_tag() -> None:
-    """The hands-on re-test, Q-56: ``… replicate with warnings (listed for 30 days)`` pushed its
-    ``[table_warnings]`` to a line of its own; the 30 days are nothing to do (the guide says
-    them). The note and its tag are one line on the screen, in a watch's wider label column too."""
+    """The hands-on re-test, Q-56, then the 2026-12-18 redesign: table warnings are never a row
+    (conventions §2), so a READY with them is line 1 alone, in a watch too; --verbose's Reasons
+    row names the note."""
     cache = copy.deepcopy(CACHE)
     cache["verify"] = copy.deepcopy(VERIFIED)
     cache["tables"]["warnings"] = 6
     result = _installed(72, cache=cache)
-    for watch, label in ((False, "  · tables   "), (True, "  · tables          ")):
-        lines = render(result, watch=watch).splitlines()
-        assert lines[1:3] == [f"{label}6 tables replicate with warnings [table_warnings]",
-                              f"{' ' * len(label)}→ see them:"], watch
-    assert "listed for 30 days" not in render(result, verbose=True)
+    assert "table_warnings" in result.assessment.codes
+    for watch in (False, True):
+        assert render(result, watch=watch).splitlines() == [
+            "READY  replication is current; every table matches DSQL"], watch
+    verbose = render(result, verbose=True)
+    assert "  Reasons             table_warnings (a note)" in verbose.splitlines()
+    assert "listed for 30 days" not in verbose
 
 
 def test_every_reasons_commands_run_as_printed() -> None:
@@ -625,10 +605,15 @@ def test_the_dry_run_reminder_counts_from_the_first_init_when_there_was_none() -
     assert "dry_run_overdue" not in [r.code for r in report().assessment.reasons]
     thirty = report(last_dry_run_at=NOW - timedelta(days=30))
     assert "dry_run_overdue" not in [r.code for r in thirty.assessment.reasons]
-    text = render(old)
-    assert "  · dry run  no rollback dry run for 31 days [dry_run_overdue]" in text.splitlines()
-    assert "    dfr rollback --dry-run" in text.splitlines() and "drill" not in text
-    assert rendered_problems(text, strict_width=True, tolerate=()) == []
+    # A note: next: only once nothing else is to be done (every table verified), with the days.
+    verified = copy.deepcopy(CACHE)
+    verified["verify"] = copy.deepcopy(VERIFIED)
+    text = render(report(cache=verified, last_dry_run_at=NOW - timedelta(days=31)))
+    assert text.splitlines() == ["READY  replication is current; every table matches DSQL",
+                                 "",
+                                 "next: [host] rehearse the rollback (none for 31 days):",
+                                 "    dfr rollback --dry-run"]
+    assert render(old).splitlines()[-1] == "    dfr status --wait" and "drill" not in text
     # The configuration's days decide (rollback.dry_run_reminder_days).
     strict = CFG.model_copy(update={"rollback": CFG.rollback.model_copy(update={"dry_run_reminder_days": 7})})
     eight = assemble(strict, inputs(last_dry_run_at=NOW - timedelta(days=8)), config_label=LABEL, now=NOW)
@@ -744,7 +729,11 @@ def test_a_note_agrees_with_the_count_of_its_reason(changes: dict[str, Any], cod
     result = report(cache=_with(**changes))
     [reason] = [r for r in result.assessment.reasons if r.code == code]
     assert (reason.message, action_for(code, result.doc)) == (message, note)
-    assert note in " ".join(render(result).split())
+    # The note is the JSON's (and SNS's); the screen has the message, line 1 up to the clause that
+    # explains and that clause on its row, and one next: (the 2026-12-18 redesign).
+    lines = render(result).splitlines()
+    first = lines[0].removeprefix("DEGRADED  ")
+    assert message.startswith(first) and lines[1].startswith(("  ✗ ", "")) and lines[-2].startswith("next: [host] ")
     assert to_json(result)["reasons"][0]["action"] == note
 
 
@@ -831,28 +820,29 @@ def test_the_tables_that_differ_are_not_listed_again_as_not_verified() -> None:
                        "mismatching_tables": ["app.b", "app.c"], "by_state": {"verified": 1, "differs": 2, "never": 4},
                        "unverified_tables": ["app.b", "app.c", "app.d", "app.e"]}
     line = last_verified(render(report(cache=cache), verbose=True))
-    assert line.startswith("Last verified 1 of 7 tables verified · 2 differ now")
-    assert line.endswith("· never verified: app.d, app.e … and 2 more")
-    # Not the whole list (20 named of 25): every name stays, as before.
+    assert line == ("Last verified 1 of 7 tables verified · 2 differ: app.b, app.c · never verified: app.d, "
+                    "app.e … and 2 more")
+    # Not the whole list (20 named of 25): the 20 are named once, with how many more differ.
     many = [f"app.t{n:02}" for n in range(30)]
     cache["verify"] = {"enabled": True, "tables": 31, "verified": 1, "unverified": 30, "mismatching": 25,
                        "mismatching_tables": many[:20], "by_state": {"verified": 1, "differs": 25, "never": 5},
                        "unverified_tables": many[:20]}
     line = last_verified(render(report(cache=cache), verbose=True))
-    assert line.endswith("· not verified: " + ", ".join(many[:20]) + " … and 10 more")
-    # The whole list, but the tables that differ fill the 20 names: taken out, the 5 never verified
-    # would go unnamed and uncounted, so the list stays as it was (the review's B4-S1).
+    assert line.endswith("· 25 differ: " + ", ".join(many[:20]) + " … and 5 more · never verified: 5 other tables")
+    # The tables that differ fill the 20 names: the 5 never verified are still counted (the
+    # review's B4-S1: those went unnamed and uncounted).
     cache["verify"] = {"enabled": True, "tables": 26, "verified": 1, "unverified": 25, "mismatching": 20,
                        "mismatching_tables": many[:20], "by_state": {"verified": 1, "differs": 20, "never": 5},
                        "unverified_tables": many[:20]}
     line = last_verified(render(report(cache=cache), verbose=True))
-    assert line.endswith("· not verified: " + ", ".join(many[:20]) + " … and 5 more")
-    # Every table not verified differs: "2 differ now" says them all, and no list follows.
+    assert line.endswith("· 20 differ: " + ", ".join(many[:20]) + " · never verified: 5 other tables")
+    assert line.count("app.t00") == 1
+    # Every table not verified differs: the differ part says them all, and no list follows.
     cache["verify"] = {"enabled": True, "tables": 3, "verified": 1, "unverified": 2, "mismatching": 2,
                        "mismatching_tables": ["app.b", "app.c"], "by_state": {"verified": 1, "differs": 2},
                        "unverified_tables": ["app.b", "app.c"]}
     line = last_verified(render(report(cache=cache), verbose=True))
-    assert line.startswith("Last verified 1 of 3 tables verified · 2 differ now") and "app.b" not in line
+    assert line == "Last verified 1 of 3 tables verified · 2 differ: app.b, app.c"
 
 
 def test_a_table_whose_extra_rows_cannot_be_searched_is_explained_not_called_a_mismatch(
@@ -927,7 +917,7 @@ def test_a_shard_caught_up_after_the_document_is_current() -> None:
     result = report(cache=_lag_cache(50, {SHARD_1: 213_000}), cache_age=50, progress=_caught_up(SHARD_1, 45))
     assert result.doc["lag"]["max_millis_behind"] == 0
     assert result.assessment.verdict is Verdict.READY
-    assert "    shardId-000000000001    behind 0.0s" in render(result, verbose=True)
+    assert "    shardId-000000000001  behind 0.0s" in render(result, verbose=True)
     assert to_json(result)["shards"]["list"][1]["millis_behind"] == 0
 
 
@@ -954,7 +944,7 @@ def test_the_backlog_of_a_closed_parent_stays_on_a_child_not_read_yet() -> None:
     result = report(cache=_lag_cache(50, {SHARD_0: 50_000, SHARD_1: 0}), cache_age=50)
     assert result.doc["lag"]["shard_millis_behind"] == {SHARD_1: 0, SHARD_2: 50_000}
     assert result.assessment.codes == ("shard_behind",)
-    assert "    shardId-000000000002    behind 50.0s" in render(result, verbose=True)
+    assert "    shardId-000000000002  behind 50.0s" in render(result, verbose=True)
     listed = {s["shard_id"]: s["millis_behind"] for s in to_json(result)["shards"]["list"]}
     assert listed == {SHARD_0: None, SHARD_1: 0, SHARD_2: 50_000}
 
@@ -977,57 +967,62 @@ def _installed(hours: float, **kwargs: Any) -> Any:
 def test_ready_with_tables_never_verified_does_not_say_safe_to_roll_back() -> None:
     """Two hours into the first round, 43 of 46 tables unverified: status said "READY replication
     is current: safe to roll back" while rollback --apply refuses every one of them. The verdict,
-    the exit code and the JSON stay those of READY."""
+    the exit code and the JSON stay those of READY (decision 2 of the 2026-12-18 redesign: line 1
+    is the round's progress, and waiting for it is the next step)."""
     cache = copy.deepcopy(CACHE)
     cache["verify"] = copy.deepcopy(ROUND)
     result = _installed(2, cache=cache)
     assert result.assessment.verdict is Verdict.READY and result.exit_code == StatusExitCode.READY
-    lines = render(result).splitlines()
-    # S6 (the 2026-12-07 output review): what the unverified tables mean for a rollback, and a
-    # next: that follows the round (or runs verify, with verification off).
-    assert lines[:2] == ["READY  replication is current; 43 of 46 tables not verified yet:",
-                         "       a rollback refuses them until they match"]
-    assert lines[-4:] == ["next: continuous verification compares them now; to follow it:",
-                          "    dfr status --watch", "", "More: dfr status --verbose"]
+    assert render(result).splitlines() == ["READY  replication is current; verifying tables (3 of 46 done)",
+                                           "",
+                                           "next: [host] wait until every table is verified:",
+                                           "    dfr status --wait"]
     document = to_json(result)
     assert document["verdict"] == "READY" and document["reasons"] == []
     cache["verify"].update(verified=46, unverified=0, round_tables_left=None)
-    verified = render(_installed(2, cache=cache)).splitlines()
-    assert verified[0] == "READY  replication is current (lag 1.8s): safe to roll back"
-    assert not any(line.startswith("next:") for line in verified)
+    assert render(_installed(2, cache=cache)).splitlines() == [
+        "READY  replication is current; every table matches DSQL"]
     # Without a verification figure at all (run's first document), not safe either (H20).
-    assert render(report()).splitlines()[:2] == [
-        "READY  replication is current; no table verified yet:",
-        "       a rollback refuses the tables until they match"]
-    assert render(report()).splitlines()[-4] == "next: continuous verification compares them now; to follow it:"
+    assert render(report()).splitlines() == ["READY  replication is current; verifying tables",
+                                             "",
+                                             "next: [host] wait until every table is verified:",
+                                             "    dfr status --wait"]
     # That document has no verify block: whether verification is on is the configuration's word.
     no_verify = CFG.model_copy(update={"verify": CFG.verify.model_copy(update={"enabled": False})})
-    assert render(report(cfg=no_verify)).splitlines()[-4:] == [
-        "next: continuous verification is off: verify them while DSQL is up:",
-        "    dfr verify", "", "More: dfr status --verbose"]
+    assert render(report(cfg=no_verify)).splitlines() == [
+        "READY  replication is current; no table verified yet",
+        "",
+        "next: [host] verify them while DSQL is up (verification is off):",
+        "    dfr verify"]
     # Verification off: nothing compares them, so the step is verify itself.
     off = copy.deepcopy(cache)
     off["verify"].update(enabled=False, verified=3, unverified=43)
-    assert render(_installed(2, cache=off)).splitlines()[-4:] == [
-        "next: continuous verification is off: verify them while DSQL is up:",
-        "    dfr verify", "", "More: dfr status --verbose"]
+    assert render(_installed(2, cache=off)).splitlines() == [
+        "READY  replication is current; 43 of 46 tables not verified yet",
+        "",
+        "next: [host] verify them while DSQL is up (verification is off):",
+        "    dfr verify"]
 
 
 def test_the_first_round_s_next_line_says_how_long_it_has_left() -> None:
     """other6 (batch D's D22): run writes ``round_eta_seconds`` once the round has 60 active seconds
     and 10,000 rows; status takes off the time since the document was written (12 seconds here)
-    and rounds up to 5 minutes, the clock time too. No figure, or one that ran out: today's line."""
+    and rounds up to 5 minutes. Line 1 says it when it fits 76 cells (G07); no figure, or one
+    that ran out: the progress alone."""
     cache = copy.deepcopy(CACHE)
-    cache["verify"] = {**copy.deepcopy(ROUND), "round_eta_seconds": 7_512}
+    cache["verify"] = {**copy.deepcopy(ROUND), "tables": 7, "verified": 1, "unverified": 6, "round_tables_left": 6,
+                       "round_eta_seconds": 300}
     result = _installed(2, cache=cache)
-    # "(around" stays with its time: a wrap never ends a line with it.
-    assert render(result).splitlines()[-5:-2] == [
-        "next: continuous verification compares them now, about 2h 5m left",
-        "(around 16:40 UTC); to follow it:", "    dfr status --watch"]
-    assert to_json(result)["verify"]["round_eta_seconds"] == 7_512
+    assert render(result).splitlines()[0] == (
+        "READY  replication is current; verifying tables (1 of 7 done, about 5m left)")
+    assert to_json(result)["verify"]["round_eta_seconds"] == 300
+    many = copy.deepcopy(CACHE)
+    many["verify"] = {**copy.deepcopy(ROUND), "round_eta_seconds": 7_512}     # 46 tables: no room
+    assert render(_installed(2, cache=many)).splitlines()[0] == (
+        "READY  replication is current; verifying tables (3 of 46 done)")
     cache["verify"]["round_eta_seconds"] = 10                        # written 12 seconds ago: run out
-    assert render(_installed(2, cache=cache)).splitlines()[-4] == \
-        "next: continuous verification compares them now; to follow it:"
+    assert render(_installed(2, cache=cache)).splitlines()[0] == (
+        "READY  replication is current; verifying tables (1 of 7 done)")
     del cache["verify"]["round_eta_seconds"]
     ran = _installed(2, cache=cache)
     assert "left" not in render(ran) and "round_eta_seconds" not in to_json(ran)["verify"]
@@ -1063,7 +1058,9 @@ def test_tables_not_verified_yet_stay_stale_with_verification_off_and_wait_for_t
 
 def test_a_sentinel_comes_first_with_its_cause_and_the_steps_that_work() -> None:
     """Every sentinel incident started with "systemctl start dsql-fallback-replicator", which exits 3
-    at once while the sentinel is there."""
+    at once while the sentinel is there. The 2026-12-18 redesign: one cause, one row (the error
+    that stopped it), and next: the log from the last fatal exit on; dfr start is the next screen's
+    (its start clears the stop, after showing the last error)."""
     from dataclasses import replace as dc_replace
 
     detail = ("5 consecutive fatal exits, the last at 2026-11-01 14:02:11 UTC: FatalApplyError: the target "
@@ -1072,33 +1069,19 @@ def test_a_sentinel_comes_first_with_its_cause_and_the_steps_that_work() -> None
                       config_label=LABEL, now=NOW)
     assert result.assessment.codes == ("sentinel", "process_down")      # both stay in --json
     text = render(result)
-    # The journal from the time of the last fatal exit on, which the sentinel's line gives; then
-    # the start, each a line of its own. process_down says the same, so the default screen folds
-    # it into "More:" and --verbose keeps it (S7, the 2026-12-07 output review); no "(sentinel)"
-    # and no "crash limit": the restart stop is what the operator sees.
     assert text.splitlines() == [
-        "BROKEN  replication is not running; restarts are suppressed",
-        "  ✗ sentinel  run refuses to start: 5 consecutive fatal exits, the last at",
-        "              2026-11-01 14:02:11 UTC:",
-        "                FatalApplyError: the target rejected a batch: mysql:1142 —",
-        "                INSERT command denied to user 'dfr_run'@'10.0.1.5' for",
-        "                table 'orders' [sentinel]",
-        "              → fix the error its log shows, then start run (the start",
-        "                clears the restart stop):",
-        "    dfr logs --since '2026-11-01 14:02:11 UTC'",       # it pages: the last of its block
-        "              then: [host] start replication:",
-        "    dfr start",
+        "BROKEN  replication is not running: it stopped after repeated errors",
+        "  ✗ run refuses to start: 5 consecutive fatal exits, the last at",
+        "    2026-11-01 14:02:11 UTC: FatalApplyError: the target rejected a batch:",
+        "    mysql:1142 — INSERT command denied to user 'dfr_run'@'10.0.1.5' for",
+        "    table 'orders'",
         "",
-        "More: dfr status --verbose (1 more item)"]
+        "next: [host] read the error that stopped replication:",
+        "    dfr logs --since '2026-11-01 14:02:11 UTC'"]
     assert rendered_problems(text, strict_width=True, tolerate=()) == []
     verbose = render(result, verbose=True).splitlines()
-    # Right after the sentinel's last block, dfr start (R-A of the 2026-12-08 output batch).
-    assert verbose[9:12] == ["    dfr logs --since '2026-11-01 14:02:11 UTC'", "              then: [host] start replication:",
-                             "    dfr start"] and verbose[12:16] == [
-        "  ✗ run       run is not running, last heartbeat 1h ago [process_down]",
-        "              → start it: the start clears the restart stop, after showing",
-        "                the last error:",
-        "    dfr start"]
+    assert verbose[:5] == text.splitlines()[:5] and "  Reasons             sentinel · process_down" in verbose
+    assert verbose[-2:] == text.splitlines()[-2:]
     document = to_json(result)
     assert document["sentinel"] is True and document["sentinel_detail"] == detail
     assert [r["code"] for r in document["reasons"]] == ["sentinel", "process_down"]
@@ -1117,21 +1100,25 @@ def test_during_a_dsql_outage_lag_is_not_shown_as_measured() -> None:
     assert reason.code == "canary_writer"
     assert reason.message == ("the canary cannot be written to DSQL (OperationalError: connection to server at "
                               "abc.dsql.ap-north…): lag not measured (last 1.8s); the furthest shard is 0.0s behind")
-    # Both cases in the section it cites: the shard lag while DSQL is down, else source.database_role's
-    # DSQL access (the rollback's section, cited before, has no word of the role; the review of
-    # the visual style v2, F3). SNS notices have no --verbose: the citation is what they keep.
+    # SNS notices have no --verbose: the citation is what they keep; the screen has none.
     assert ACTIONS["canary_writer"] == "expected while DSQL is down: decide on the shard lag (runbook, Canary writer)"
     assert [c.text for c in COMMANDS["canary_writer"]] == ["dfr status --verbose"]
+    assert render(result).splitlines() == [
+        "DEGRADED  the canary cannot be written to DSQL",
+        "  ✗ lag not measured (last 1.8s); the furthest shard is 0.0s behind",
+        "",
+        "next: [host] decide on the shard lag while DSQL is down:",
+        "    dfr status --verbose"]
     text = render(result, verbose=True)
     assert "  Lag                 not measured · last change applied 14:32 UTC (4s ago)" in text.splitlines()
-    # V2-10 c: 2 lines at most.
-    assert "(runbook, Canary writer):" in text and all(len(line) <= WIDTH for line in text.splitlines())
+    assert "runbook" not in text and all(len(line) <= WIDTH for line in text.splitlines())
     assert result.doc["lag"]["canary_seconds"] == 1.8                    # the JSON keeps the figure
 
 
 def test_a_mismatch_names_its_tables_and_comes_first() -> None:
     """With lag, holds, a dead letter and an IMPAIRED stream, the mismatch was the sixth reason,
-    under "… 1 more", and its tables were named only in --json."""
+    under "… 1 more", and its tables were named only in --json. It is line 1 now, its tables the
+    first ✗ row, and next: help's explanation of how to decide (no command clears it)."""
     cache = copy.deepcopy(CACHE)
     cache["stream"]["status"] = "IMPAIRED"
     cache["lag"]["canary_seconds"] = 30.0
@@ -1142,13 +1129,76 @@ def test_a_mismatch_names_its_tables_and_comes_first() -> None:
     assert result.assessment.codes[0] == "verify_mismatch" and len(result.assessment.reasons) == 6
     assert result.assessment.reasons[0].message == (
         "4 tables differed from DSQL at their last verification: app.orders, app.payments, app.refunds, …")
-    text = render(result)
-    assert "app.payments" in text and text.splitlines()[-1] == "More: dfr status --verbose (1 more item)"
-    assert "    dfr verify --tables app.orders,app.payments,app.refunds,app.users" in text.splitlines()
-    # No pronoun without its noun ("see the differences", re-test P-13): its command compares again.
-    assert "→ compare again:" in [line.strip() for line in text.splitlines()]
-    assert "46 of 46 tables verified · 4 differ now · oldest match 13:58 UTC (34m ago): app.orders" \
-        in last_verified(render(result, verbose=True))
+    assert render(result).splitlines() == [
+        "DEGRADED  4 of 46 tables differ from DSQL",
+        "  ✗ app.orders, app.payments, app.refunds and app.users",
+        "  ✗ replication lag is at least 30.0s, above 5s",
+        "  ✗ 1 record waits on a UNIQUE conflict",
+        "  ✗ 1 dead-letter record is pending",
+        "  ✗ the CDC stream is IMPAIRED (no reason)",
+        "",
+        "next: [host] read what to do:",
+        "    dfr help verify_mismatch"]
+    assert "46 of 46 tables verified · oldest match 13:58 UTC (34m ago): app.orders · 4 differ: app.orders, " \
+           "app.payments, app.refunds, app.users" in last_verified(render(result, verbose=True))
+
+
+NEVER_WROTE_TABLES = ["ecommerce.inventory", "ecommerce.order_items", "ecommerce.orders", "ecommerce.products",
+                      "ecommerce.users"]
+
+
+def _never_wrote_cache(**changes: Any) -> dict[str, Any]:
+    """Every table compared, 5 of 7 differ, each only outside its watermarks (verify.summary's
+    ``mismatching_unwritten``, canonical 4)."""
+    cache = copy.deepcopy(CACHE)
+    cache["verify"] = {**ROUND, "tables": 7, "verified": 7, "unverified": 0, "round_tables_left": None,
+                       "mismatching": 5, "mismatching_unwritten": 5, "mismatching_tables": NEVER_WROTE_TABLES,
+                       **changes}
+    return cache
+
+
+def _first_init(cache: dict[str, Any], at: datetime, **kwargs: Any) -> Any:
+    """status's report with the first init (``meta_version.installed_at``) passed ``at``."""
+    from dataclasses import replace
+
+    return assemble(CFG, replace(inputs(cache=cache, **kwargs), installed_at=at), config_label=LABEL, now=NOW)
+
+
+def test_a_mismatch_only_in_rows_replication_never_wrote_says_so_and_how_to_decide() -> None:
+    """Canonical 4 on status (walkthrough steps 14 and 16): every difference outside the
+    watermarks, the first init inside verify's WATERMARK_HORIZON and nothing held. Line 1 and the
+    step are verify's own words (verify_cmd.NEVER_WROTE, DECIDE, DECIDE_HELP); the key is the
+    screen's alone, the document keeps its schema."""
+    from dsql_fallback_replicator.cli.verify_cmd import DECIDE, DECIDE_HELP, NEVER_WROTE, WATERMARK_HORIZON
+
+    result = _first_init(_never_wrote_cache(), NOW - timedelta(hours=1))
+    assert render(result).splitlines() == [
+        "DEGRADED  5 tables differ from DSQL, only in rows replication never wrote",
+        "  ✗ ecommerce.inventory, ecommerce.order_items, ecommerce.orders and 2 more",
+        "",
+        "next: [host] decide which side is right; read how:",
+        "    dfr help verify_mismatch"]
+    assert NEVER_WROTE in render(result).splitlines()[0]
+    assert f"next: [host] {DECIDE}:" in render(result).splitlines() and DECIDE_HELP.text == "dfr help verify_mismatch"
+    assert result.exit_code == int(StatusExitCode.DEGRADED)
+    assert rendered_problems(render(result), strict_width=True) == []
+    assert "mismatching_unwritten" not in json.dumps(to_json(result))
+    plain = ["DEGRADED  5 of 7 tables differ from DSQL",
+             "  ✗ ecommerce.inventory, ecommerce.order_items, ecommerce.orders and 2 more",
+             "",
+             "next: [host] read what to do:",
+             "    dfr help verify_mismatch"]
+    # It cannot be claimed: an old record without the key, a table that differs on a row
+    # replication wrote, the first init older than the horizon (watermark GC), or a hold.
+    old = _never_wrote_cache()
+    del old["verify"]["mismatching_unwritten"]
+    assert render(_first_init(old, NOW - timedelta(hours=1))).splitlines() == plain
+    assert render(_first_init(_never_wrote_cache(mismatching_unwritten=4), NOW - timedelta(hours=1))).splitlines() \
+        == plain
+    assert render(_first_init(_never_wrote_cache(), NOW - WATERMARK_HORIZON - timedelta(minutes=1))).splitlines() \
+        == plain
+    held = render(_first_init(_never_wrote_cache(), NOW - timedelta(hours=1), holds=1)).splitlines()
+    assert held[0] == plain[0] and held[-2:] == plain[-2:], held
 
 
 def test_degraded_reasons_that_change_what_a_rollback_brings_back_come_first() -> None:
@@ -1165,25 +1215,25 @@ def test_degraded_reasons_that_change_what_a_rollback_brings_back_come_first() -
 
 
 def test_every_reason_shows_its_code_dimmed_and_the_json_action_has_none() -> None:
-    """The runbook's and the guide's tables are keyed by code, and the screen never printed one:
-    canary_stalled and canary_unmeasured read almost alike and lead to different sections."""
+    """The runbook's and the guide's tables are keyed by code: --verbose's Reasons row names every
+    code (G07), the default screen none (decision 1); line 1 is painted by its verdict."""
     result = report(cache=_with(lag__canary_seconds=None))
-    lines = render(result).splitlines()
-    assert lines[1:5] == ["  ! canary  no canary has reached the target yet: lag is not measured",
-                          "            [canary_unmeasured]",
-                          "            → wait for the first canary; if it never comes, see the runbook",
-                          "              (Changes not flowing)"]
+    assert render(result).splitlines() == [
+        "DEGRADED  no canary has reached the target yet: lag is not measured",
+        "",
+        "next: [host] wait for the first canary:",
+        "    dfr status --wait"]
+    assert "  Reasons             canary_unmeasured" in render(result, verbose=True).splitlines()
     colored = render(result, color=True).splitlines()
-    assert colored[0] == "\x1b[33mDEGRADED\x1b[0m  replication running; check 1 item before a rollback"
-    assert colored[2] == "            \x1b[2m[canary_unmeasured]\x1b[0m"                # alone (V2-06)
-    assert colored[1].startswith("  \x1b[33m!\x1b[0m canary")
+    assert colored[0] == "\x1b[33mDEGRADED\x1b[0m  no canary has reached the target yet: lag is not measured"
+    assert "[canary_unmeasured]" not in render(result, color=True)
     assert to_json(result)["reasons"][0]["action"] == ACTIONS["canary_unmeasured"]
     assert to_json(result)["reasons"][0]["commands"] == []
 
 
 def test_the_last_verified_row_keeps_to_two_lines_of_80_columns() -> None:
-    """It was one line of a hundred columns and more; wrapped whole it took five. The screen keeps
-    two lines, what cutback's check rests on first, and ``--verbose`` has every part."""
+    """It was one line of a hundred columns and more; wrapped whole it took five. Each part is a
+    line of its own under the first, what cutback's check rests on first; the rows are --verbose's."""
     cache = copy.deepcopy(CACHE)
     cache["verify"] = {**ROUND, "mismatching": 2, "mismatching_tables": ["app.a", "app.b"], "round_tables_left": 9,
                        "extra_rows_not_checked": {"app.codes": "why"}, "extra_rows_not_checked_count": 1,
@@ -1194,7 +1244,7 @@ def test_the_last_verified_row_keeps_to_two_lines_of_80_columns() -> None:
     lines = text.splitlines()
     start = next(i for i, line in enumerate(lines) if line.startswith("  Last verified"))
     assert lines[start:start + 7] == [
-        "  Last verified       3 of 46 tables verified · 2 differ now",
+        "  Last verified       3 of 46 tables verified · 2 differ: app.a, app.b",
         "                      · oldest match 13:58 UTC (34m ago): app.orders",
         "                      · verify process down (2 restarts, exit -9)",
         "                      · round: 9 of 46 left",
@@ -1275,44 +1325,48 @@ def _screens() -> dict[str, Any]:
 
 @pytest.mark.parametrize("name", ["outage", "heavy", "sentinel", "tables"])
 def test_a_long_state_still_fits_one_screen(name: str) -> None:
+    """The 2026-12-18 redesign: line 1 says the most severe reason, a ✗ row each for the others
+    (five at most, one line each but the cause of a stop), one next:; no [code], no More:.
+    --verbose has every row whole and every code on its Reasons row."""
     result = _screens()[name]
     lines = render(result).splitlines()
     assert len(lines) <= 30 and all(len(line) <= WIDTH for line in lines), "\n".join(lines)
-    # The most severe reason is there, and the rest are counted, not lost.
-    first = result.assessment.reasons[0]
-    assert f"[{first.code}]" in "\n".join(lines)
-    shown = sum(1 for r in result.assessment.reasons if f"[{r.code}]" in "\n".join(lines))
-    more = len(result.assessment.reasons) - shown
-    assert lines[-1] == "More: dfr status --verbose" + (f" ({more} more item{'s' if more > 1 else ''})" if more else "")
+    assert lines[0].startswith(f"{result.assessment.verdict.value}  ")
+    assert sum(1 for line in lines if line.startswith("  ✗ ")) <= 5
+    assert lines[-3] == "" and lines[-2].startswith("next: [host] ")
+    assert not [line for line in lines if line.startswith("More:") or line.rstrip().endswith("]")]
     assert rendered_problems("\n".join(lines), strict_width=True, tolerate=()) == []
     verbose = render(result, verbose=True)
-    assert all(f"[{r.code}]" in verbose for r in result.assessment.reasons)
+    reasons = " ".join(verbose.split()).split("Reasons ", 1)[1]
+    assert all(r.code in reasons for r in result.assessment.reasons)
     # --verbose too: every line within 76 columns (S27), every command as printed (S4).
     assert rendered_problems(verbose, strict_width=True, tolerate=()) == [], verbose
 
 
 def test_every_reason_s_screen_fits_76_columns_and_names_no_old_command() -> None:
-    """S27 and §8.5: each reason as status prints it, its note and its commands filled in from a
-    document that names tables, slots and the sentinel's time, in a screen of every width check;
-    no reason prints dfr restart, an old name, --yes or rollback --drill."""
+    """S27 and §8.5: each reason's next: as status prints it, its commands filled in from a
+    document that names tables, slots and the sentinel's time; the label fits one line with its
+    tag, and no reason prints dfr restart, an old name, --yes or rollback --drill."""
+    from dsql_fallback_replicator.cli.output import next_block
+    from dsql_fallback_replicator.cli.status_cmd import _reason_step
+
     doc = {"tables": {"unmapped_new_tables": ["app.new"], "columns_not_replicated": {"app.orders": ["note"]}},
            "verify": {"mismatching_tables": ["app.a"], "failing_tables": {"app.b": "boom"}},
            "aurora": {"inactive_slots": ["dfr_slot"]},
            "resync": {"unfinished": [{"table": "app.orders", "phase": "upsert"}]},
-           "config": {"changed": ["mapping"]},
+           "config": {"changed": ["mapping"]}, "process": {"alive": True},
            "sentinel_detail": "3 consecutive fatal exits, the last at 2026-11-27 10:00:00 UTC: boom"}
-    from dsql_fallback_replicator.cli.status_cmd import _item_lines
-    from dsql_fallback_replicator.supervisor.health import Reason
-
+    base = report()
     for code in ACTIONS:
-        reason = Reason(Verdict.DEGRADED, code, "a reason long enough to wrap once or twice at the text column "
-                                                "of the screen, as the longest reasons do")
-        lines = _item_lines(reason, label_width=14, color=False, doc=doc)
+        label, command = _reason_step(SimpleNamespace(doc=doc, existing=base.existing), code)  # type: ignore[arg-type]
+        lines = next_block(label, command)
+        assert lines[0].startswith("next: [") and lines[0].endswith(":") and len(lines[0]) <= WIDTH, (code, lines)
         text = "\n".join(lines)
         assert rendered_problems(text, strict_width=True, tolerate=()) == [], (code, text)
         printed = " ".join(c.text for c in commands_for(code, doc))
         assert "dfr restart" not in printed and "--yes" not in printed and "--drill" not in printed, code
         assert "dfr tables" not in printed and "dlq list" not in printed and "transactions show" not in printed
+        assert "runbook" not in label and "then" not in label.split(), (code, label)
 
 
 def test_the_tables_rows_keep_their_classification_aligned_within_76_columns() -> None:
@@ -1380,17 +1434,19 @@ def test_a_long_list_of_tables_is_split_over_tables_options_that_fit_the_line() 
 
 
 def test_the_code_ends_the_reason_and_the_command_has_a_line_of_its_own() -> None:
-    lines = render(report(cache=_with(lag__max_millis_behind=95_000))).splitlines()
-    assert lines[1:4] == ["  ! lag  a shard is 1m 35s behind the stream tip [shard_behind]",
-                          "         → wait for the shard to catch up before a rollback:",
-                          "    dfr status --verbose"]
+    """The reason alone on line 1, its wait on next: with the command at indent 4 (D108)."""
+    assert render(report(cache=_with(lag__max_millis_behind=95_000))).splitlines() == [
+        "DEGRADED  a shard is 1m 35s behind the stream tip",
+        "",
+        "next: [host] wait until the shard catches up:",
+        "    dfr status --wait"]
 
 
 def test_shard_lag_is_not_shown_as_current_while_run_is_down() -> None:
     """The runbook decides a rollback during a DSQL outage on every open shard showing behind
     0.0s; with run down that figure is run's last, from before it stopped."""
     text = render(report(alive=False), verbose=True)
-    assert "    shardId-000000000001    not measured (run down)" in text
+    assert "    shardId-000000000001  not measured (run down)" in text.splitlines()
     assert "behind 0.0s" not in text and "behind 1.2s" not in text
 
 
@@ -1418,25 +1474,16 @@ def test_the_lag_and_changes_rows_are_not_run_s_last_figures_while_it_is_down() 
 
 
 def test_a_failed_cdc_stream_says_which_commands_run_where() -> None:
-    """S3 (the 2026-12-07 output review): the host's three commands sat under a bare "→" below
-    the admin shell's, so they read as more admin shell commands. "then: [host]:" heads them, as
-    init's and check's item lists do (NS5; the review of 2026-12-08, R5-E)."""
+    """S3 (the 2026-12-07 output review), then the 2026-12-18 redesign: one next:, the first
+    step, with its place ([admin shell]); the steps after it are the next screens' (the stream
+    script's end says them)."""
     result = report(cache=_with(stream__status="FAILED"))
     text = render(result)
     assert text.splitlines() == [
-        "BROKEN  replication cannot be trusted now: 1 problem",
-        "  ✗ CDC stream  the CDC stream is FAILED (no reason given) [stream_failed]",
-        "                → [admin shell] create a new CDC stream, then take it on",
-        "                  this host (runbook, CDC stream FAILED):",
-        "    cd ~/dfr-setup && ./dfr-run stream",
-        "                then: [host] accept the new stream:",
-        "    dfr admin checkpoint reset --all --to oldest --accept-stream-replaced",
-        "                then: [host] start replication:",      # each of the three asks: a block each
-        "    dfr start",
-        "                then: [host] load every table from DSQL:",
-        "    dfr admin resync --all",
+        "BROKEN  the CDC stream is FAILED (no reason given)",
         "",
-        "More: dfr status --verbose"]
+        "next: [admin shell] create a new CDC stream:",
+        "    cd ~/dfr-setup && ./dfr-run stream"]
     assert rendered_problems(text, strict_width=True, tolerate=()) == []
     assert "in the admin shell" not in ACTIONS["stream_failed"]
 
@@ -1468,9 +1515,9 @@ def test_a_sentinel_cut_inside_a_character_does_not_make_status_unavailable(tmp_
 
 
 def test_the_notices_line_wraps_the_same_with_color() -> None:
-    """F8 of the review of 2026-12-08: the notices line is wrapped plain, then its · painted: its
-    color's bytes once counted toward the width, and a 72-column line under the 13-column label
-    "configuration" broke 8 columns early, a line more on the screen."""
+    """F8 of the review of 2026-12-08: a row is wrapped plain, then painted: its color's bytes
+    once counted toward the width. No notices line on the default screen any more (conventions
+    §2); the Notices row of --verbose wraps the same with color."""
     from dsql_fallback_replicator.config.digest import all_digests
     from dsql_fallback_replicator.cli.output import plain
 
@@ -1479,16 +1526,17 @@ def test_the_notices_line_wraps_the_same_with_color() -> None:
     cache["config"] = {"digests": {**all_digests(CFG), "mapping": "0000000000000000"}, "loaded_at": None,
                        "files": []}
     result = report(cache=cache)
-    notices = "  · notices        no SNS topic: nobody is told when the verdict changes"
-    assert notices in render(result).splitlines() and len(notices) == 72
-    colored = render(result, color=True)
-    assert plain(colored) == render(result)
-    assert "  \x1b[2m·\x1b[0m notices        no SNS topic: nobody is told when the verdict changes" in colored
+    assert "SNS" not in render(result)
+    for verbose in (False, True):
+        assert plain(render(result, color=True, verbose=verbose)) == render(result, verbose=verbose)
+    assert "  Notices             no SNS topic: nobody is told when the verdict changes" in render(
+        result, verbose=True).splitlines()
 
 
 def test_a_configuration_run_has_not_loaded_yet_is_a_note_with_what_applies_it() -> None:
     """D21: status compares the digests run recorded when it loaded the files with its own load.
-    A change init checks needs init first; one it does not (concurrency) only the restart."""
+    A note: READY stays, and its next: is the restart once nothing else is to be done (G07: no
+    reassurance in the label, dfr start's own preview says what it changes)."""
     from dsql_fallback_replicator.config.digest import all_digests
 
     cache = copy.deepcopy(CACHE)
@@ -1499,15 +1547,10 @@ def test_a_configuration_run_has_not_loaded_yet_is_a_note_with_what_applies_it()
     assert result.assessment.codes == ("config_not_applied",) and result.exit_code == 0     # a note: still READY
     text = render(result)
     assert text.splitlines() == [
-        "READY  replication is current (lag 1.8s): safe to roll back",
-        "  · configuration  the configuration changed since run started (mapping);",
-        "                   run still uses the old one [config_not_applied]",
-        "                   → apply it: this checks the mapping, then restarts",     # CFG-SET-3
-        "                     replication with it (it shows what it changes,",
-        "                     then asks):",
-        "    dfr start",
+        "READY  replication is current; every table matches DSQL",
         "",
-        "More: dfr status --verbose"]
+        "next: [host] restart replication to apply the changed configuration:",
+        "    dfr start"]
     assert rendered_problems(text, strict_width=True, tolerate=()) == []
     assert to_json(result)["configuration"]["changed"] == ["mapping"]
     cache["config"]["digests"].update(mapping=all_digests(NOTIFIED)["mapping"], concurrency="0000000000000000")

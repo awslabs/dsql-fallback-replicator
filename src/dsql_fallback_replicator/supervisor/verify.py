@@ -140,9 +140,11 @@ class TableReport:
             self.samples.append(f"{display_pk(key)} ({what})")
 
     def detail(self) -> dict[str, Any]:
+        # differences_on_written_rows: whether replication wrote any of the rows that differ, so
+        # that status can say what verify said of a mismatch (the 2026-12-18 redesign, G08).
         return {"missing": self.missing, "different": self.different, "extra": self.extra,
                 "columns": self.columns, "samples": self.samples, "ranges": self.ranges[:MAX_SAMPLES],
-                **self.recheck_counts()}
+                verify_log.WRITTEN_DIFFERENCES: self.written_differ, **self.recheck_counts()}
 
     def recheck_counts(self) -> dict[str, int]:
         """The re-check's counts, only after one: ``verify`` and ``rollback --verify`` print
@@ -1237,13 +1239,19 @@ def summary(db: TargetDb, table_keys: Iterable[str], verifier: Optional[_HasStat
     matched = [e for e in found.values() if e.last_match_at is not None]
     oldest = min(matched, key=lambda e: e.last_match_at) if matched else None  # type: ignore[arg-type,return-value]
     state = verifier.state() if verifier is not None else {}
+    mismatching = [e for e in found.values() if e.mismatching]
     return {
         "enabled": enabled,
         "tables": len(keys),
         "verified": len(matched),
         "unverified": len(keys) - len(matched),
-        "mismatching": sum(1 for e in found.values() if e.mismatching),
-        "mismatching_tables": sorted(e.table_key for e in found.values() if e.mismatching)[:20],
+        "mismatching": len(mismatching),
+        # Of them, those whose differences are all on rows replication never wrote (canonical 4):
+        # status says so only when this equals ``mismatching`` (``status_cmd._never_wrote``). A
+        # record from before ``differences_on_written_rows`` is not counted: not known. Status's
+        # --json leaves the key out (its schema does not change).
+        "mismatching_unwritten": sum(1 for e in mismatching if e.written_differences == 0),
+        "mismatching_tables": sorted(e.table_key for e in mismatching)[:20],
         "oldest_last_match_at": oldest.last_match_at.isoformat() if oldest and oldest.last_match_at else None,
         "oldest_table": oldest.table_key if oldest else None,
         **state,

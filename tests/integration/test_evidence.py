@@ -14,10 +14,12 @@ from typing import Any
 
 import pytest
 
+from dsql_fallback_replicator import activity
 from dsql_fallback_replicator.apply.applier import Applier, RetryPolicy
 from dsql_fallback_replicator.apply.batch import BufferedRecord, build_batch
 from dsql_fallback_replicator.apply.encoding import EncodePolicy
 from dsql_fallback_replicator.cli.ledger_cmd import run_ledger_ack, run_ledger_show
+from dsql_fallback_replicator.cli.output import NO_TERMINAL
 from dsql_fallback_replicator.errors import ConfigError
 from dsql_fallback_replicator.meta import checkpoint, ledger
 from dsql_fallback_replicator.source.kinesis import ShardInfo
@@ -120,15 +122,19 @@ def test_show_and_ack(target: DbTarget) -> None:
         env.db.rollback()
         cfg, services = env.target.config(), make_services(env.target)
         out = io.StringIO()
+        activity.kept_text()                                # what an earlier test kept
         assert run_ledger_show(cfg, services, statuses=["incomplete"], limit=50, as_json=False, out=out) == 0
-        text = out.getvalue()
+        text, kept = out.getvalue(), activity.kept_text()
         assert "2 incomplete" in text and "1 of 2 records" in text and "1 of 3 records" in text
-        # The replay of their table, from a minute before the first record arrived, ready to run.
-        assert f"    dfr admin checkpoint replay --table {env.schema}.orders --since " in " ".join(text.split("\\\n"))
-        # Both shown: their ids (it said "--tx TX_ID (or --all)", which does not run); a person's
-        # command, which shows them and asks (S4).
-        assert ("next: or, once the cause is known, acknowledge them instead:\n"
-                "    dfr admin transactions ack --tx A --tx B\n") in text
+        # The replay of their table, from a minute before the first record arrived, ready to run:
+        # the screen's one next: (--since keeps its value on its line, G06).
+        assert f"    dfr admin checkpoint replay --table {env.schema}.orders \\\n      --since " in text
+        # Both by their ids (it said "--tx TX_ID (or --all)", which does not run); a person's
+        # command, which shows them and asks (S4). The other way out is the full rendering's (the
+        # record), not a second next: on the screen (the 2026-12-18 redesign).
+        assert "acknowledge them instead" not in text
+        assert ("next: [host] or, once the cause is known, acknowledge them instead:\n"
+                "    dfr admin transactions ack --tx A --tx B\n") in kept
         out = io.StringIO()
         run_ledger_show(cfg, services, statuses=["incomplete"], limit=50, as_json=True, out=out)
         document = json.loads(out.getvalue())
@@ -139,14 +145,17 @@ def test_show_and_ack(target: DbTarget) -> None:
         # Without --yes and a terminal: a preview, nothing acknowledged (D14).
         out = io.StringIO()
         assert run_ledger_ack(cfg, services, tx_ids=[], ack_all=True, out=out, stdin=io.StringIO()) == 2  # a write that only previewed exits 2 (the benchmark review, rank 10)
-        assert out.getvalue().startswith("dry run: nothing changed;\ntransactions ack would acknowledge 2 incomplete")
-        assert out.getvalue().endswith("next: acknowledge them, confirmed:\n"
+        # Line 1 the dry run and why, the preview's verdict under it; next: the offer alone (G06).
+        assert out.getvalue().startswith(f"{NO_TERMINAL}\ntransactions ack would acknowledge 2 incomplete")
+        assert out.getvalue().endswith("next: [host] acknowledge them:\n"
                                        "    dfr admin transactions ack --all --yes\n")
         assert ledger.counts(env.db)["incomplete"] == 2
         env.db.rollback()
         out = io.StringIO()
         run_ledger_ack(cfg, services, tx_ids=["A", "C", "nope"], ack_all=False, out=out, yes=True)
-        assert "acknowledged 1 " in out.getvalue() and "were not incomplete" in out.getvalue()
+        # Line 1 a lead (the 2026-12-18 skeleton), the ones not acknowledged a row under it.
+        assert out.getvalue() == ("done: 1 incomplete transaction acknowledged\n"
+                                  "  ! some were not incomplete (already complete, acknowledged or unknown)\n")
         run_ledger_ack(cfg, services, tx_ids=[], ack_all=True, out=io.StringIO(), yes=True)
         assert ledger.counts(env.db) == {"open": 0, "complete": 1, "incomplete": 0, "acked": 2}
         env.db.rollback()

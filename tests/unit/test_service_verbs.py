@@ -120,6 +120,7 @@ def log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     path = tmp_path / "activity.log"
     monkeypatch.setattr(activity, "current", activity.Settings(str(path), False))
     monkeypatch.setattr(activity, "_notes", [])
+    monkeypatch.setattr(activity, "_kept", [])       # what the record holds beyond the screen
     monkeypatch.delenv(activity.OFF_ENV, raising=False)
     return path
 
@@ -160,7 +161,7 @@ def test_stop_declined_at_the_prompt_changes_nothing() -> None:
     assert code == 0 and runner.calls == []
     # F18 (the 2026-12-07 output review): the question says what Enter does.
     assert screen.endswith("Type yes to stop replication, or press Enter to keep it running: \n"
-                           "nothing changed: yes was not typed\n")
+                           "cancelled: nothing changed (got an empty line, not yes)\n")
     assert activity._notes == ["declined at the prompt"]
 
 
@@ -169,8 +170,9 @@ def test_stop_without_a_terminal_previews_and_exits_2() -> None:
     code, screen = stop(runner, Units(RUNNING), gate="preview")
     assert code == ExitCode.CONFIG_ERROR and runner.calls == []
     # "since <day> HH:MM UTC" stays on one line (batch B's review, B-UX-12).
-    assert screen.startswith("dry run: nothing changed; stop: run is running (pid 41234,\nsince 2026-11-29 03:12 UTC")
-    assert screen.endswith("next: stop replication, confirmed:\n    dfr stop --yes\n")
+    assert screen.startswith("dry run: nothing changed (no terminal to ask in)\n"
+                             "stop: run is running (pid 41234, since 2026-11-29 03:12 UTC, 3d 2h);\n")
+    assert screen.endswith("next: [host] stop replication:\n    dfr stop --yes\n")
     assert rendered_problems(screen, strict_width=True) == []
     assert activity._notes == ["previewed (no terminal)"]
 
@@ -199,7 +201,7 @@ def test_disable_on_a_stopped_enabled_unit_asks_to_keep_it_off_at_boot() -> None
     assert runner.calls == [["systemctl", "disable", "--now", UNIT]]
     assert activity._notes == ["disabled"]
     _, preview = stop(Runner(), Units(STOPPED), disable=True, gate="preview")
-    assert preview.endswith("next: keep it off at boot, confirmed:\n    dfr stop --disable --yes\n")
+    assert preview.endswith("next: [host] keep it off at boot:\n    dfr stop --disable --yes\n")
     assert rendered_problems(preview, strict_width=True) == []
 
 
@@ -223,7 +225,7 @@ def test_disable_that_leaves_it_enabled_says_so() -> None:
     # F15 (the 2026-12-07 output review): what is still so, in words, and where to look next.
     assert screen == ("not disabled: run is stopped but still starts at boot\n"
                       "\n"
-                      "next: see what systemd says:\n"
+                      "next: [host] see what systemd says:\n"
                       "    sudo systemctl status dsql-fallback-replicator\n")
     assert rendered_problems(screen, strict_width=True) == []
 
@@ -245,15 +247,18 @@ def test_a_stop_whose_systemctl_times_out_says_it_did_not_stop_in_time(disable: 
 
 
 def test_a_start_whose_systemctl_times_out_still_prints_systemctl_s_line() -> None:
-    """A start still waiting for run's READY when systemctl gives up: the systemctl line stays."""
+    """A start still waiting for run's READY when systemctl gives up: line 1 says so (G06: stopped
+    at starting replication), and the record keeps systemctl's line."""
     out = io.StringIO()
     timeout = subprocess.TimeoutExpired(["systemctl"], service_cmd.SYSTEMCTL_SECONDS)
     code = service_cmd.act("start", out=out, runner=Runner(systemctl_error=timeout),
                            read_unit=Units(unit("activating", "start", pid=41234, since=SINCE)), wait_seconds=0.0,
                            sleep=lambda s: None, clock=lambda: NOW, began=NOW)
     assert code == 1
-    assert "systemctl did not finish within 2m\n" in out.getvalue(), out.getvalue()
+    assert out.getvalue().startswith("stopped at starting replication: systemctl did not finish within 2m\n\n"
+                                     "next: [host] see what it logged:\n"), out.getvalue()
     assert "systemctl: systemctl" not in out.getvalue()
+    assert activity.kept_text() == "systemctl did not finish within 2m\n"
 
 
 # --------------------------------------------------------------------------- refusals
@@ -349,12 +354,16 @@ def _fake(monkeypatch: pytest.MonkeyPatch, function: Any, **given: Any) -> None:
 
 
 @pytest.mark.parametrize(("words", "units", "check", "result"), [
-    (["start", "--yes"], (STOPPED, RUNNING), (0, check_document()), "exit 0 · {s} · running, pid 41234"),
-    (["start"], (STOPPED,), (0, check_document()), "exit 2 · {s} · previewed (no terminal)"),
+    (["start", "--yes"], (STOPPED, RUNNING), (0, check_document()),
+     "exit 0 · {s} · running, pid 41234 · said: done: replication is on"),
+    # A later start asks nothing, so without a terminal it just runs (G06-start-after-stop).
+    (["start"], (STOPPED, RUNNING), (0, check_document()),
+     "exit 0 · {s} · running, pid 41234 · said: done: replication is on"),
     (["stop", "--yes"], (RUNNING, STOPPED), (0, ""), "exit 0 · {s} · stopped"),
     (["stop", "--disable", "--yes"], (STOPPED, NEVER), (0, ""), "exit 0 · {s} · disabled"),
     (["disable", "--yes"], (STOPPED, NEVER), (0, ""), "exit 0 · {s} · disabled"),
-    (["restart", "--yes"], (STOPPED, RUNNING), (0, check_document()), "exit 0 · {s} · running, pid 41234"),
+    (["restart", "--yes"], (STOPPED, RUNNING), (0, check_document()),
+     "exit 0 · {s} · running, pid 41234 · said: done: replication is on"),
 ], ids=lambda value: " ".join(value) if isinstance(value, list) else None)
 def test_one_activity_line_per_verb(words: list[str], units: tuple[UnitState, ...], check: tuple[int, str],
                                     result: str, log: Path, monkeypatch: pytest.MonkeyPatch,

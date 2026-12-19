@@ -17,12 +17,13 @@ from __future__ import annotations
 
 import io
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from typing import Any, Optional
 
 import pytest
 
-from dsql_fallback_replicator import host_state
+from dsql_fallback_replicator import activity, host_state
 from dsql_fallback_replicator.cli import check_cmd, init_cmd
 from dsql_fallback_replicator.cli.output import Check, lead_span
 from dsql_fallback_replicator.cli.report import Fact, Report, from_json, render_json, render_text
@@ -55,6 +56,9 @@ CHANGES = [
     {"where": PLACE, "what": "record that init passed", "names": [], "verbose": True},
 ]
 
+# The stream init read (its describe answer): the first start's deadline (G06-check-before-init).
+KINESIS = SimpleNamespace(created_at=datetime(2026, 11, 20, tzinfo=timezone.utc), retention_hours=168)
+
 
 def mysql(**sections: Any) -> ReplicatorConfig:
     target = {"engine": "aurora-mysql", "host": HOST}
@@ -83,8 +87,8 @@ class CheckServices(Services):
 def init_checks() -> list[Check]:
     """What init's check phase reports on a host where every check passes."""
     return [Check("ok", "configuration", "loaded"), Check("ok", "Kinesis stream", "ACTIVE"),
-            Check("ok", "CDC stream", "str-abc123 ACTIVE"), Check("ok", "DSQL", "connected to abc.dsql"),
-            Check("ok", "target", f"connected to {HOST} (writer)")]
+            Check("ok", "CDC stream", "str-abc123 ACTIVE"), Check("ok", "DSQL", "connected as admin to abc.dsql"),
+            Check("ok", "target", f"connected as dfr_admin (writer) to {HOST}")]
 
 
 class FakeInit:
@@ -92,16 +96,19 @@ class FakeInit:
 
     def __init__(self, checks: Optional[list[Check]] = None, *, changes: Any = None, digest: Optional[str] = DIGEST,
                  data: Optional[dict[str, Any]] = None, facts: Optional[list[Fact]] = None,
-                 more_note: Optional[str] = None) -> None:
+                 more_note: Optional[str] = None, kinesis: Any = None) -> None:
         self.checks = init_checks() if checks is None else checks
         self.data = {"first": True, "started": False, "frozen": False, "baseline": {},
                      "would_change": CHANGES if changes is None else changes, "digest": digest, **(data or {})}
         self.facts = facts or []
         self.more_note = more_note
+        self.kinesis = kinesis              # the stream init read (``seen``: the first start's deadline)
         self.calls: list[dict[str, Any]] = []
 
     def __call__(self, cfg: ReplicatorConfig, services: Services, **kwargs: Any) -> Report:
         self.calls.append(kwargs)
+        if self.kinesis is not None and "seen" in kwargs:
+            kwargs["seen"]["kinesis"] = self.kinesis
         return Report(command="init", config=kwargs["config_label"], checks=list(self.checks), facts=self.facts,
                       data=dict(self.data), subject="init", exit_code=0, more_note=self.more_note)
 
@@ -119,10 +126,19 @@ def full(monkeypatch: pytest.MonkeyPatch, cfg: ReplicatorConfig, services: Check
     return report
 
 
+def screen(report: Report, **options: Any) -> str:
+    """dfr check's default screen (``check_cmd.text_reports``: the 2026-12-18 redesign, G06)."""
+    return render_text(check_cmd.text_reports(report)[0], **options)
+
+
+def record(report: Report, **options: Any) -> str:
+    """What dfr check --verbose prints and its activity record keeps (canonical 3)."""
+    return render_text(check_cmd.text_reports(report)[1], verbose=True, **options)
+
+
 def screens_run(report: Report) -> None:
     """Every screen of the report: its commands run as printed, every line within 76 columns."""
-    for verbose in (False, True):
-        text = render_text(report, verbose=verbose)
+    for text in (screen(report), record(report)):
         assert rendered_problems(text, strict_width=True) == [], text
     assert problems([*report.next, *(c for check in report.checks for c in check.commands)]) == []
 
@@ -132,101 +148,93 @@ def screens_run(report: Report) -> None:
 
 def test_not_prepared_is_one_item_with_dfr_init_and_dfr_start_next(monkeypatch: pytest.MonkeyPatch,
                                                                    tmp_path: Any) -> None:
-    cfg = mysql(target={"clone_of": "app"})            # the clone is made: no "on the cut over day" (re-test Q-43)
+    """G06-check-before-init: a planned step blocks nothing: line 1 is not yet, no row, and next:
+    is bare dfr's label, the deadline closing it. --json keeps the fail item, its code and the
+    verdict; the record and --verbose show the item as a · row and what the start would change."""
+    cfg = mysql(target={"clone_of": "app"})
     patch_plan(monkeypatch, stored(cfg), schema_error=missing_meta())
     migration = Check("fail", "migration", "not confirmed complete", "confirm it", code="migration_not_confirmed")
-    fake = FakeInit([*init_checks(), migration])
+    fake = FakeInit([*init_checks(), migration], kinesis=KINESIS)
     report = full(monkeypatch, cfg, CheckServices(tmp_path=tmp_path), fake)
     assert report.exit_code == 1
-    # F5 (the 2026-12-07 output review): one command for one problem, dfr start; dfr init alone
-    # is a --verbose line of the item. No "the start" as a noun (STYLE, rules that stay).
-    assert render_text(report) == f"""\
-check: run would not start yet: the target is not prepared
-  ✗ prepared  init has not run on this target [not_prepared]
-              → starting replication prepares it: it shows the list below
-                and asks first
-
-init would change:
-  in DSQL
-    create the canary table dfr.dfr_canary
-  on {PLACE}
-    create _dfr_meta (schema version 9)
-    record the stream identity, the catalogs and the target's identity
-    save and drop 3 MySQL triggers (a rollback creates them again):
-      app.trg_audit, app.trg_stock, app.trg_total
-
-next: prepare the target and start replication:
-    dfr start
-
-More: dfr check --verbose (6 checks passed)"""
-    # A not yet, painted as a plan, not a failure (re-test Q-44); the ✗ and exit 1 stay.
+    assert screen(report) == ("not yet: replication has not started\n"
+                              "\n"
+                              "next: [host] start replication before 2026-12-09 07:54 UTC:\n"
+                              "    dfr start")
+    # The document's verdict is today's, painted as a plan (re-test Q-44); the ✗ and exit 1 stay.
+    assert report.verdict_line == "check: run would not start yet: the target is not prepared"
     assert lead_span(report.verdict_line) == (7, len("check: run would not start yet"), "planned")
+    [item] = [check for check in report.checks if check.state == "fail"]
+    assert item.code == "not_prepared" and "dfr init alone prepares it" in item.detail
     # init's check phase, with the row counts (not prepared), and nothing asked: the start asks.
     [call] = fake.calls
     assert call["phase"] == "check" and call["counts"] is True
     assert report.data["migration_needed"] is True and report.data["needs_init"] is True
     assert [item["code"] for item in report.data["not_prepared"]] == ["state_store"]
-    assert "record that init passed" not in render_text(report, verbose=True)
+    kept = record(report)
+    assert "  · prepared        not yet: _dfr_meta does not exist on the clone\n" in kept
+    assert ("would prepare the clone app-fallback for replication (one way):\n"
+            "  new table        dfr.dfr_canary in DSQL\n"
+            "  new database     _dfr_meta on the clone (schema version 9)\n") in kept
+    assert "  records          that init passed, in _dfr_meta\n" in kept
+    assert "More:" not in kept and "init would change:" not in kept
     screens_run(report)
-    # --verbose: which code made it, and the verbose changes.
-    report = full(monkeypatch, cfg, CheckServices(tmp_path=tmp_path), fake, verbose=True)
-    verbose = render_text(report, verbose=True)
-    assert "_dfr_meta does not exist on the target [state_store]" in verbose and "record that init passed" in verbose
-    assert "dfr init alone prepares it without starting replication" in verbose
-    screens_run(report)
+    # Without the stream's answer (or a cutover_at), the label has no deadline.
+    report = full(monkeypatch, cfg, CheckServices(tmp_path=tmp_path), FakeInit())
+    assert screen(report).splitlines()[2] == "next: [host] start replication:"
 
 
-@pytest.mark.parametrize("target, when", [
-    ({}, "on the cut over day, "),
+@pytest.mark.parametrize("target, label", [
+    ({}, "once the migration's replication has stopped"),
     ({"existing": "orders-db", "host": "orders-db.cluster-c1a2b3c4d5e6.us-east-1.rds.amazonaws.com"},
-     "once nothing replicates from orders-db into DSQL, "),
+     "once nothing replicates from orders-db into DSQL"),
 ])
 def test_not_prepared_without_a_clone_keeps_its_when(monkeypatch: pytest.MonkeyPatch, tmp_path: Any,
-                                                     target: dict[str, str], when: str) -> None:
-    """Re-test Q-43 drops "on the cut over day" for a clone only (target.clone_of), as dfr alone
-    does: a target of your own keeps the cut over day's timing (C-REV-1), and target.existing its
-    own condition, word for word."""
+                                                     target: dict[str, str], label: str) -> None:
+    """G06-check-before-init: next: by the target's kind: a target of your own waits for the
+    migration's replication, target.existing for its own condition; a clone's has the deadline."""
     cfg = mysql(target=target)
     patch_plan(monkeypatch, stored(cfg), schema_error=missing_meta())
-    report = full(monkeypatch, cfg, CheckServices(tmp_path=tmp_path), FakeInit())
-    flat = " ".join(render_text(report).split())
-    assert f"next: {when}prepare the target and start replication: dfr start" in flat
+    report = full(monkeypatch, cfg, CheckServices(tmp_path=tmp_path), FakeInit(kinesis=KINESIS))
+    assert screen(report) == f"not yet: replication has not started\n\nnext: [host] {label}:\n    dfr start"
+    name = "the database orders-db" if target else "the target app-fallback"
+    assert f"would prepare {name} for replication (one way):\n" in record(report)
     screens_run(report)
 
 
 @pytest.mark.parametrize("was_started", [True, False])
 def test_an_older_schema_s_next_step_says_its_migration_is_one_way(monkeypatch: pytest.MonkeyPatch, tmp_path: Any,
                                                                    was_started: bool) -> None:
-    """Batch C's review, C-1 (rank 14 (1) of the 2026-12-09 CLI benchmark): after an upgrade the
-    plan stops at the state store, before it reads whether replication started; init's check
-    phase read it. Started: migrate, one way, no cut over day; never started (a target of your
-    own whose _dfr_meta an older build made): the cut over day's step, one way too; a clone's
-    never-started step has no cut over day, as dfr alone's (re-test Q-43)."""
+    """Batch C's review, C-1, and G06: after an upgrade _dfr_meta needs a one-way update. check's
+    line 1 says so; its step is host_state's (``OLDER_ACTION``: start replication), and that the
+    update is one way is said where the decision is made: dfr start's preview and question
+    (G06-start-later-one-way-preview, test_start_flow's
+    test_a_migration_of_dfr_meta_is_one_way_in_init_s_list_and_in_the_question)."""
     cfg = mysql()
     older = schema.StateStoreVersionError("_dfr_meta is at schema version 1; this replicator needs 2")
     patch_plan(monkeypatch, stored(cfg), schema_error=older)
     fake = FakeInit(data={"first": False, "started": was_started})
     report = full(monkeypatch, cfg, CheckServices(tmp_path=tmp_path), fake)
-    text = render_text(report)
-    flat = " ".join(text.split())
     assert report.exit_code == 1 and [c.text for c in report.next] == ["dfr start"]
-    assert "✗ prepared _dfr_meta is at schema version 1; this replicator needs 2 [not_prepared]" in flat
+    assert screen(report) == ("not yet: _dfr_meta needs a one-way update\n"
+                              "\n"
+                              "next: [host] update it and start replication:\n"
+                              "    dfr start")
+    assert "  · prepared        not yet: _dfr_meta is at schema version 1; this\n" in record(report)
+    # The document's note: the timing first when replication never started, then the step.
     when = "" if was_started else "on the cut over day, once the migration's replication has stopped, "
-    assert (f"next: {when}migrate _dfr_meta and start replication, one way: an older version cannot read it "
-            "after; it asks first: dfr start") in flat
-    assert ("cut over day" in flat) is not was_started and "prepare the target" not in flat
+    assert host_state.OLDER_ACTION == "start replication"
+    assert report.next_note == f"{when}{host_state.OLDER_ACTION}"
     screens_run(report)
-    clone = mysql(target={"clone_of": "app"})
-    patch_plan(monkeypatch, stored(clone), schema_error=older)
-    report = full(monkeypatch, clone, CheckServices(tmp_path=tmp_path), FakeInit(data={"first": False,
-                                                                                         "started": was_started}))
-    assert ("next: migrate _dfr_meta and start replication, one way: an older version cannot read it after; it "
-            "asks first: dfr start") in " ".join(render_text(report).split())
-    # With another item to fix first: the start then migrates it, one way.
+    # With another item to fix first: a dry run; the start then migrates it, one way.
     other = Check("fail", "target", "the run account cannot connect", "fix it", code="run_account")
     report = full(monkeypatch, cfg, CheckServices(tmp_path=tmp_path), FakeInit([*init_checks(), other]))
-    assert ("next: fix the other item above; starting replication then migrates _dfr_meta, one way, after showing "
-            "what it changes: dfr start") in " ".join(render_text(report).split())
+    text = screen(report)
+    assert text.splitlines()[:2] == ["dry run: a start now would be refused (the run account cannot connect)",
+                                     "  ✗ target: the run account cannot connect"]
+    assert report.next_note == ("fix the other item above; starting replication then migrates _dfr_meta, one way, "
+                                "after showing what it changes")
+    assert "not yet" not in text.splitlines()[0]
 
 
 @pytest.mark.parametrize("state, reason", [
@@ -256,9 +264,9 @@ def test_each_code_of_not_prepared_becomes_the_one_item(monkeypatch: pytest.Monk
 def test_init_before_the_clone_says_no_clone_yet_and_connects_to_nothing(tmp_path: Any) -> None:
     """The 2026-12-07 hands-on test ran dfr init after the preparation: its target item said the
     instance profile could not read the secret, which only the clone's script lets it read. init
-    says what check says, and connects to nothing (a terminal's check phase too): not yet, not a
-    failure (STYLE rule 1), with the ✗ and exit 1. It reads the Kinesis stream once, as dfr does,
-    to see that the AWS preparation is done (NS1)."""
+    says what check says (not yet, no row: G06-start-before-clone), and connects to nothing (a
+    terminal's check phase too), exit 1. It reads the Kinesis stream once, as dfr does, to see that
+    the AWS preparation is done (NS1)."""
     cfg = mysql(target={"clone_of": "app"})
     label = str(tmp_path / "config.yaml")
     (tmp_path / "config.yaml").write_text("# the configuration's file: the drop-ins are beside it\n")
@@ -266,17 +274,10 @@ def test_init_before_the_clone_says_no_clone_yet_and_connects_to_nothing(tmp_pat
     out = io.StringIO()
     assert init_cmd.run_init(cfg, services, config_label=label, out=out) == 1
     assert services.aws.calls == 1 and services.opened == []  # type: ignore[attr-defined]
-    assert out.getvalue().split("\n", 2)[2] == """\
-init cannot run yet: no clone yet
-  ✗ prepared  not made yet: the clone's script makes it on the cut over day;
-              the target's checks wait for it [no_clone]
-
-next: [admin shell] create the clone once the migration's replication has
-stopped (getting started, Create the clone):
-    cd ~/dfr-setup && ./dfr-run clone-config
-
-More: dfr init --verbose
-"""
+    text = out.getvalue().split("\n", 2)[2]
+    assert text.startswith("not yet: no clone until the cut over day\n\nnext: [admin shell] ")
+    assert text.endswith("    cd ~/dfr-setup && ./dfr-run clone-config\n")
+    assert "✗" not in text and "More:" not in text
     check = init_cmd.init_report(cfg, services, config_label=label, phase="check")
     assert check.verdict == "init would not run yet: no clone yet" and check.data["blocked"] is True
     assert check.command == "init" and check.exit_code == 1
@@ -285,12 +286,12 @@ More: dfr init --verbose
 
     out = io.StringIO()
     assert init_cmd.run_init(cfg, services, config_label=label, out=out, gate=Gate("ask")) == 1
-    assert "\ninit cannot run yet: no clone yet\n" in out.getvalue()
+    assert "\nnot yet: no clone until the cut over day\n" in out.getvalue()
 
 
 def test_no_clone_yet_waits_and_connects_to_nothing(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
-    """host_state.no_clone's item (S15): the shared why (a secret, a password variable and IAM
-    alike) and the clone's script of this configuration."""
+    """host_state.no_clone's item (S15) and G06-start-before-clone's words: not yet, no row, and
+    next: the clone's script of this configuration, the precondition first, no citation."""
     cfg = mysql(target={"clone_of": "app"})
     path = tmp_path / "config.yaml"
     path.write_text("# the configuration's file: the drop-ins are beside it\n")
@@ -299,19 +300,16 @@ def test_no_clone_yet_waits_and_connects_to_nothing(monkeypatch: pytest.MonkeyPa
     report = full(monkeypatch, cfg, services, fake, config_label=str(path))
     assert report.exit_code == 1 and fake.calls == [] and services.opened == []
     assert services.aws.calls == 1  # type: ignore[attr-defined]
-    text = render_text(report, title=False)
-    assert text == """\
-check: run would not start yet: no clone yet
-  ✗ prepared  not made yet: the clone's script makes it on the cut over day;
-              the target's checks wait for it [no_clone]
-
-next: [admin shell] create the clone once the migration's replication has
-stopped (getting started, Create the clone):
-    cd ~/dfr-setup && ./dfr-run clone-config
-
-More: dfr check --verbose"""
-    # The lone not-yet item's step is the screen's next: (V2-10 b); --json keeps it on the item.
+    assert screen(report, title=False) == (
+        "not yet: no clone until the cut over day\n"
+        "\n"
+        "next: [admin shell] once the migration's replication has stopped:\n"
+        "    cd ~/dfr-setup && ./dfr-run clone-config")
+    assert "[no_clone]" in record(report, title=False)
+    # --json keeps the verdict and the item with host_state's note and command.
+    assert report.verdict_line == "check: run would not start yet: no clone yet"
     [item] = [c for c in report.checks if c.code == "no_clone"]
+    assert item.action == host_state.NO_CLONE_ACTION
     assert [c.text for c in item.commands] == ["cd ~/dfr-setup && ./dfr-run clone-config"]
     assert report.data["no_clone"] is True and report.data["prepared"] is False
     screens_run(report)
@@ -327,6 +325,8 @@ More: dfr check --verbose"""
 
 
 def test_a_prepared_target_exits_0_and_counts_no_rows(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    """G06-start-prepared-first-start's check: prepared, never started: not yet, and next: the
+    plan's deadline (5m before cutover_at, retention.START_MARGIN)."""
     cfg = mysql()
     patch_plan(monkeypatch, stored(cfg))
     fake = FakeInit(changes=[])
@@ -334,19 +334,20 @@ def test_a_prepared_target_exits_0_and_counts_no_rows(monkeypatch: pytest.Monkey
     [call] = fake.calls
     assert call["phase"] == "check" and call["counts"] is False
     assert report.exit_code == 0 and report.data["prepared"] is True and report.data["needs_init"] is False
-    lines = render_text(report).splitlines()
-    assert lines[0] == "check: run would start; init's checks pass"
-    assert lines[1] == ""                       # one blank line before next: (R-D)
-    # The floor is 5m before cutover_at (retention.START_MARGIN), and so is the deadline.
-    assert lines[2].startswith("next: start replication before 2026-12-09 07:54 UTC (in 6d 22h)")
-    assert lines[3:6] == ["    dfr start", "", "More: dfr check --verbose (10 checks passed)"]
-    assert "init would change:" not in render_text(report)
-    verbose = render_text(report, verbose=True)
+    assert report.verdict_line == "check: run would start; init's checks pass"
+    assert screen(report) == ("not yet: replication has not started\n"
+                              "\n"
+                              "next: [host] start replication before 2026-12-09 07:54 UTC:\n"
+                              "    dfr start")
+    verbose = record(report)
     assert "row counts not compared again" in verbose and "dfr start would start run" in verbose
+    assert "would prepare" not in verbose and "More:" not in verbose
     screens_run(report)
 
 
 def test_running_with_dsql_out_of_reach_exits_3_with_a_look(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    """G06-check-after-start's safety: DSQL out of reach is cannot tell (exit 3), its ! row stays,
+    and next: is the plan's (run does not need DSQL to go on)."""
     cfg = mysql()
     held = lease.LeaseState("dfr@i-0aaaaaaaaaaaaaaaa:4242:1800000000", None, None, None, 3.0, 60, 0, None, None, None)
     patch_plan(monkeypatch, started(cfg, lease=held))
@@ -357,12 +358,12 @@ def test_running_with_dsql_out_of_reach_exits_3_with_a_look(monkeypatch: pytest.
     checks = [check for check in init_checks() if check.label != "DSQL"] + [dsql]
     report = full(monkeypatch, cfg, CheckServices(tmp_path=tmp_path), FakeInit(checks, changes=[]))
     assert report.exit_code == 3 and report.data["could_not_check"] == ["DSQL"]
-    text = render_text(report)
-    assert text.splitlines()[:3] == [
-        "check: run would start;",
-        "DSQL could not be checked (run does not need it to start)",
-        "  ! DSQL  cannot connect to Aurora DSQL abc.dsql.us-east-1.on.aws as admin"]
-    assert "next: run is running; to see how it is doing:\n    dfr status" in text
+    assert screen(report) == ("cannot tell: DSQL does not answer\n"
+                              "  ! DSQL: cannot connect to Aurora DSQL abc.dsql.us-east-1.on.aws as admin\n"
+                              "\n"
+                              "next: [host] see how it is doing:\n"
+                              "    dfr status")
+    assert "dsql:DbConnectAdmin permission" in record(report)
     screens_run(report)
 
 
@@ -373,7 +374,9 @@ def test_frozen_exits_4_without_init(monkeypatch: pytest.MonkeyPatch, tmp_path: 
     fake = FakeInit()
     report = full(monkeypatch, cfg, CheckServices(tmp_path=tmp_path), fake)
     assert report.exit_code == 4 and fake.calls == [] and report.data["frozen"] is True
-    assert render_text(report).startswith("check: run would not start: replication is frozen by rollback\n")
+    assert report.verdict_line == "check: run would not start: replication is frozen by rollback"
+    assert screen(report).startswith("dry run: a start now would be refused (replication is frozen by rollback)\n"
+                                     "  ✗ replication: frozen at ")
     screens_run(report)
 
 
@@ -382,7 +385,8 @@ def test_the_target_out_of_reach_could_not_check(monkeypatch: pytest.MonkeyPatch
     fake = FakeInit()
     report = full(monkeypatch, mysql(), CheckServices(error=error, tmp_path=tmp_path), fake)
     assert report.exit_code == 3 and fake.calls == [] and report.data["could_not_check"] == ["target"]
-    assert render_text(report).splitlines()[0] == "check: run cannot tell: the target does not answer"   # X3
+    assert report.verdict_line == "check: run cannot tell: the target does not answer"   # X3
+    assert screen(report).splitlines()[0] == "cannot tell: the target does not answer (timeout)"
     assert set(check_cmd.DATA_KEYS) <= set(report.data)
 
 
@@ -397,9 +401,9 @@ def test_secrets_manager_out_of_reach_names_it_not_the_target(monkeypatch: pytes
                          "arn:aws:secretsmanager:ap-northeast-2:111122223333:secret:app-AbC123", SecretPlace(clone=True))
     fake = FakeInit()
     report = full(monkeypatch, mysql(), CheckServices(error=error, tmp_path=tmp_path), fake)
-    text = render_text(report)
+    text = screen(report)
     assert report.exit_code == 3 and report.data["could_not_check"] == ["target"]
-    assert text.splitlines()[0] == "check: run cannot tell: Secrets Manager does not answer", text
+    assert text.splitlines()[0].startswith("cannot tell: Secrets Manager does not answer"), text
     flat = " ".join(text.split())
     assert "network path to Secrets Manager" in flat and "security groups" not in flat, text
     assert rendered_problems(text, strict_width=True) == [], text
@@ -415,7 +419,8 @@ def test_kinesis_out_of_reach_could_not_check(monkeypatch: pytest.MonkeyPatch, t
     report = full(monkeypatch, cfg, CheckServices(tmp_path=tmp_path, aws=Aws(error)), FakeInit(init_items))
     fails = [check for check in report.checks if check.state == "fail"]
     assert [check.code for check in fails] == ["kinesis_unreachable"] and report.exit_code == 3
-    assert render_text(report).startswith("check: run cannot tell: cannot read Kinesis stream x")
+    assert report.verdict_line.startswith("check: run cannot tell: cannot read Kinesis stream x")
+    assert screen(report).startswith("cannot tell: the Kinesis stream does not answer")
 
 
 def test_a_refused_run_account_leaves_the_judgement_to_init(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
@@ -425,7 +430,8 @@ def test_a_refused_run_account_leaves_the_judgement_to_init(monkeypatch: pytest.
     report = full(monkeypatch, mysql(), CheckServices(error=error, tmp_path=tmp_path), fake)
     assert report.exit_code == 1 and fake.calls[0]["counts"] is True and report.data["plan"] is None
     assert report.data["prepared"] is None
-    assert render_text(report).startswith("check: run would not start: 1 item blocks it\n  ✗ run account")
+    assert screen(report).startswith("dry run: a start now would be refused\n"
+                                     "  ✗ run account: cannot connect to the target as dfr_run\n")
 
 
 def test_the_plan_s_items_init_added_as_if_are_not_repeated(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
@@ -447,6 +453,8 @@ def test_the_plan_s_items_init_added_as_if_are_not_repeated(monkeypatch: pytest.
 
 def test_a_config_change_after_the_start_is_a_look_and_counts_again(monkeypatch: pytest.MonkeyPatch,
                                                                      tmp_path: Any) -> None:
+    """Stopped after a start, with a changed configuration: a look, exit 0; the start applies it.
+    What init would record is the document's (only init's records: no preview in the text)."""
     checked = mysql()
     cfg = mysql(mapping={"exclude_tables": ["app.audit"]})
     patch_plan(monkeypatch, started(checked))
@@ -458,7 +466,14 @@ def test_a_config_change_after_the_start_is_a_look_and_counts_again(monkeypatch:
         "dfr start"]
     assert report.verdict_line == "check: run would start; init's checks pass; 1 item needs a look"
     assert report.data["needs_init"] is True and report.data["migration_needed"] is False
-    assert "init would change:" in render_text(report)
+    assert screen(report) == ("stopped: replication is off; 1 check needs a look\n"
+                              "  ! configuration: changed since init passed at\n"
+                              "    2026-12-02 07:00 UTC (mapping)\n"
+                              "\n"
+                              "next: [host] start replication:\n"
+                              "    dfr start")
+    assert "init would change:" not in record(report)
+    assert [title for title, _ in report.sections] == ["init would change:"]          # --json keeps it
     screens_run(report)
 
 
@@ -487,25 +502,19 @@ def test_a_drop_that_stands_names_the_rebuild(monkeypatch: pytest.MonkeyPatch, t
     fake = FakeInit()
     report = full(monkeypatch, cfg, CheckServices(tmp_path=tmp_path), fake)
     assert report.exit_code == 1 and fake.calls == []
-    assert render_text(report) == """\
-check: run would not start: the replication state of this target was dropped
-at 08:00 UTC (ops, dfr admin state drop)
-  ✗ prepared  a start does not prepare a target again after a drop
-              [state_dropped]
-              → rebuild it from DSQL
-                (runbook, Returning to DSQL after a rollback):
+    assert screen(report) == """\
+dry run: a start now would be refused (its replication state was dropped)
+  ✗ prepared: a start does not prepare a target again after a drop
+
+next: [host] rebuild it from DSQL:
   -- copy from here: 2 lines -----------------------------------------------
     dfr config set baseline.mode=snapshot baseline.start=at-timestamp \\
       baseline.cutover_at=2026-12-02T08:00:00Z
-  -- to here ---------------------------------------------------------------
-              then: [host] check and prepare the target:
-    dfr init
-              then: [host] start replication:
-    dfr start
-              then: [host] load every table from DSQL:
-    dfr admin resync --all
-              then: [host] compare with DSQL:
-    dfr verify"""
+  -- to here ---------------------------------------------------------------"""
+    # The rest of the rebuild is the record's (and --json's), each step in its order.
+    kept = record(report)
+    assert kept.index("    dfr init\n") < kept.index("    dfr start\n") < kept.index("    dfr admin resync --all\n")
+    assert report.verdict_line.startswith("check: run would not start: the replication state of this target")
     assert report.data["dropped"] == {"dropped_at": "2026-12-02T08:00:00Z", "by": "ops", "frozen": False}
     screens_run(report)
 
@@ -539,23 +548,31 @@ def test_for_start_carries_the_data_keys_and_counts_no_rows(monkeypatch: pytest.
     assert data["frozen"] is False and data["dropped"] is None and data["migration_needed"] is True
     assert data["plan"]["started"] is False and data["counted"] is False
     assert [item["code"] for item in document["items"] if item["mark"] == "fail"] == ["not_prepared"]
-    assert "row counts: init compares them once, after the question" in render_text(report, verbose=True)
+    assert "row counts: init compares them once, after the question" in record(report)
     assert from_json(json.loads(json.dumps(document, default=str))).exit_code == 1
 
 
 def test_run_full_check_prints_the_screen_or_the_document(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    """The screen, its record (canonical 3: check keeps its full rendering), or the document."""
     cfg = mysql()
     patch_plan(monkeypatch, stored(cfg), schema_error=missing_meta())
     monkeypatch.setattr(init_cmd, "init_report", FakeInit())
+    monkeypatch.setattr(activity, "_kept", [])
     out = io.StringIO()
     assert check_cmd.run_full_check(cfg, CheckServices(tmp_path=tmp_path), config_label=SERVICE, out=out) == 1
-    assert out.getvalue().startswith("check: run would not start yet: the target is not prepared\n")
+    assert out.getvalue() == ("not yet: replication has not started\n"
+                              "\n"
+                              "next: [host] once the migration's replication has stopped:\n"
+                              "    dfr start\n")
+    kept = activity.kept_text()
+    assert kept.startswith("not yet: replication has not started\n\nchecks:\n")
+    assert "would prepare the target app-fallback for replication (one way):\n" in kept
     out = io.StringIO()
     assert check_cmd.run_full_check(cfg, CheckServices(tmp_path=tmp_path), config_label=SERVICE, out=out,
                                     as_json=True) == 1
     document = json.loads(out.getvalue())
     assert document["command"] == "check" and document["exit_code"] == 1
-    # The section in the document has every change and every name (--json is verbose).
+    # The section in the document has every change and every name (--json is verbose), as before.
     [section] = document["sections"]
     assert section["title"] == "init would change:" and "    record that init passed" in section["lines"]
 
@@ -600,28 +617,29 @@ def test_again_reaches_an_init_report_that_takes_it(monkeypatch: pytest.MonkeyPa
 
 
 def test_init_s_target_unopened_says_its_checks_did_not_run(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
-    """F7 (the 2026-12-07 output review): the run account's secret cannot be read, so neither the
-    plan nor init's target checks ran: the More line says so, and with the note it counts (NS12)
-    and 12 checks passed it stays within 76 columns."""
+    """F7: the run account's secret cannot be read, so neither the plan nor init's target checks
+    ran: a dry run with its ✗ row; no More line, every line within 76 columns."""
     cfg = mysql()
     error = ReplicatorError(f"cannot read secret {SECRET_ARN}", why="AccessDeniedException")
     target = Check("fail", "target", f"cannot read secret {SECRET_ARN}", "check that the instance profile "
                    "allows secretsmanager:GetSecretValue", (), "target_secret")
     notices = Check("info", "notices", "no SNS topic: nobody is told when the verdict changes",
-                    "to be told, set one, then run the preparation again (runbook, Infrastructure)",
+                    "to be told, set one, then run the preparation again",
                     (dfr("config", "set", "observability.sns_topic_arn=<sns-topic-arn>"),))
     passed = [Check("ok", f"check {n}", "fine") for n in range(12)]
     fake = FakeInit([*passed, target, notices], changes=[], more_note=init_cmd.NOT_RUN)
     report = full(monkeypatch, cfg, CheckServices(error=error, tmp_path=tmp_path), fake)
     assert report.exit_code == 1
-    text = render_text(report)
-    assert text.splitlines()[-1] == "More: dfr check --verbose (1 note, 12 checks passed; target checks not run)"
-    assert len(text.splitlines()[-1]) <= 76 and rendered_problems(text, strict_width=True) == []
+    text = screen(report)
+    assert text.splitlines()[:2] == ["dry run: a start now would be refused", "  ✗ target: cannot read secret"]
+    assert "More:" not in text and "notices" not in text
+    assert rendered_problems(text, strict_width=True) == []
+    assert rendered_problems(record(report), strict_width=True) == []
 
 
 def test_not_prepared_with_dsql_out_of_reach_is_a_no(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
     """Exit 3 is for "only DSQL could not be checked": a target init has not prepared is a no (1),
-    with both items; next: the other item, then the start (F4)."""
+    a dry run whose fact is the other item's; next: the other item, then the start (F4)."""
     cfg = mysql()
     patch_plan(monkeypatch, stored(cfg, init=None))
     dsql = Check("fail", "DSQL", "cannot connect to Aurora DSQL abc.dsql.us-east-1.on.aws as admin",
@@ -633,11 +651,12 @@ def test_not_prepared_with_dsql_out_of_reach_is_a_no(monkeypatch: pytest.MonkeyP
                                 "showing what it changes")
     assert [check.code or check.label for check in report.checks if check.state == "fail"] == ["not_prepared", "DSQL"]
     assert report.data["could_not_check"] == [] and report.data["needs_init"] is True
-    # (rendered_problems would read the section's heading below DSQL's note as the note going on)
-    for verbose in (False, True):
-        lines = render_text(report, verbose=verbose).splitlines()
-        assert [line for line in lines if len(line) > 76 and " " in line.strip()] == []   # S27: one word may
-    assert problems([c for check in report.checks for c in check.commands]) == []
+    text = screen(report)
+    assert text.splitlines()[:2] == [
+        "dry run: a start now would be refused",
+        "  ✗ DSQL: cannot connect to Aurora DSQL abc.dsql.us-east-1.on.aws as admin"]
+    assert "prepared" not in text and "init has not passed" not in text
+    screens_run(report)
 
 
 def test_a_sentinel_names_dfr_start(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
@@ -701,3 +720,47 @@ def test_the_target_lost_during_init_s_checks_could_not_check(monkeypatch: pytes
     report = check_cmd.full_check_report(cfg, CheckServices(tmp_path=tmp_path), config_label=SERVICE, now=NOW)
     assert report.exit_code == 3 and report.data["could_not_check"] == ["target"]
     assert set(check_cmd.DATA_KEYS) <= set(report.data)
+
+
+def test_running_with_a_changed_configuration_says_restart_to_apply_it(monkeypatch: pytest.MonkeyPatch,
+                                                                       tmp_path: Any) -> None:
+    """G06-check-config-changed: replication runs, but not with the changed configuration: G02's
+    line 1 and next:, exit 0 (a look, not a failure)."""
+    checked = mysql()
+    cfg = mysql(mapping={"exclude_tables": ["app.audit"]})
+    held = lease.LeaseState("dfr@i-0aaaaaaaaaaaaaaaa:4242:1800000000", None, None, None, 3.0, 60, 0, None, None, None)
+    patch_plan(monkeypatch, started(checked, lease=held))
+    fake = FakeInit(changes=[{"where": HOST, "what": "record the tables excluded at init: app.audit"}])
+    report = full(monkeypatch, cfg, CheckServices(tmp_path=tmp_path), fake)
+    assert report.exit_code == 0
+    # Line 1 says it: no ! row that tells it again (the top rule; a row never wraps).
+    assert screen(report) == ("running: replication is on, but not with the changed configuration\n"
+                              "\n"
+                              "next: [host] restart replication to apply it:\n"
+                              "    dfr start")
+    kept = record(report)
+    # The record lists the look once, under checks:, never again above the heading.
+    assert kept.count("[config_not_checked]") == 1, kept
+    assert kept.index("checks:") < kept.index("changed since init passed")
+    assert kept.count("changed since init passed") == 1, kept
+    assert any(check.code == "config_not_checked" for check in report.checks)     # --json keeps it
+    screens_run(report)
+
+
+def test_running_with_every_check_passing(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    """G06-check-after-start: running, every check passes; the notices are the record's."""
+    cfg = mysql()
+    held = lease.LeaseState("dfr@i-0aaaaaaaaaaaaaaaa:4242:1800000000", None, None, None, 3.0, 60, 0, None, None, None)
+    patch_plan(monkeypatch, started(cfg, lease=held))
+    notices = Check("info", "notices", "no SNS topic: nobody is told when the verdict changes",
+                    "to be told, set one, then run the preparation again",
+                    (dfr("config", "set", "observability.sns_topic_arn=<sns-topic-arn>"),))
+    report = full(monkeypatch, cfg, CheckServices(tmp_path=tmp_path), FakeInit([*init_checks(), notices], changes=[]))
+    assert report.exit_code == 0
+    assert screen(report) == ("running: replication is on, and every check passes\n"
+                              "\n"
+                              "next: [host] see how it is doing:\n"
+                              "    dfr status")
+    kept = record(report)
+    assert "  · notices " in kept and "sns_topic_arn" in kept
+    screens_run(report)

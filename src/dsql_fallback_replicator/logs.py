@@ -11,8 +11,10 @@ The journal keeps the JSON, which programs read; ``dfr logs`` shows a person eac
 line (``render_journal``): ``01:49:39 UTC  ERROR  run stopped after a fatal error · code=2``,
 the message first, then the fields as ``key=value``, without the logger and the second time
 stamp, and a traceback indented under its line (the 2026-12-07 output review, finding S15). The
+heartbeat (``alive``, once a minute: most of the journal) is one line, the verdict and the lag
+first, then `` …`` after the last whole field that fits (G09 of the 2026-12-18 redesign). The
 wrapper reads ``journalctl -o json`` as root and pipes it through ``dfr logs --render``, as dfr;
-``dfr logs --output=cat`` (or ``-o json``) still gives journalctl's own lines.
+``dfr logs --output=cat`` (or ``-o json``) still gives journalctl's own lines, every field.
 """
 
 from __future__ import annotations
@@ -123,6 +125,13 @@ VIEW_WIDTH = 76
 # Holds a field's spaces while the line wraps (output.GLUE's way; a control character, so that it
 # is never in the text: _shown makes every one an escape first).
 _GLUE = "\x1f"
+# The heartbeat run logs every minute (supervisor.jobs' _heartbeat): one line in the view, its
+# fields in the order a person reads them (the verdict and the lag first; the JSON keeps its own),
+# then MORE after the last whole field that fits (G09). ``dfr logs -o cat`` shows every field.
+HEARTBEAT = "alive"
+HEARTBEAT_ORDER = ("verdict", "canary_lag_seconds", "max_millis_behind", "dlq_pending", "hold", "incomplete_tx",
+                   "received_1m", "applied_1m", "lww_skipped_1m", "record_balance", "workers", "owner")
+MORE = " …"
 
 
 def _shown(text: str) -> str:
@@ -205,17 +214,27 @@ def journal_lines(entry: Mapping[str, Any], now: datetime, *, width: int = VIEW_
     if record is not None:
         level = str(record.get("level") or "")
         level = _LEVELS.get(level, level)
-        # A field is one word to the wrap: a quoted value with spaces is never cut.
-        fields = [_shown(f"{key}={_value(value)}").replace(" ", _GLUE) for key, value in record.items()
-                  if key not in _NOT_FIELDS]
-        text = _shown(str(record.get("msg") or "")) + (" · " + " ".join(fields) if fields else "")
     else:
         level = _PRIORITIES.get(str(entry.get("PRIORITY", "")), "INFO")
-        text = _shown(text)
     lead = f"{_stamp(_moment(record, entry), now)}  {_shown(level):<5}  "
     if str(entry.get("_SYSTEMD_UNIT") or "").startswith(RESYNC_UNIT):
         lead += RESYNC_LEAD
     column = len(lead)
+    if record is not None:
+        message = _shown(str(record.get("msg") or ""))
+        keys = [key for key in record if key not in _NOT_FIELDS]
+        if message == HEARTBEAT and not record.get("exc"):
+            ordered = [key for key in HEARTBEAT_ORDER if key in keys]
+            ordered += [key for key in keys if key not in HEARTBEAT_ORDER]
+            return [_heartbeat(lead + message, [_shown(f"{key}={_value(record[key])}") for key in ordered], width)]
+        # A field is one word to the wrap, so that a quoted value with spaces is never cut, when it
+        # fits the room after the lead; a longer one breaks at its spaces (a word longer than the
+        # line, an ARN, stands alone on its line at the field column).
+        fields = [field.replace(" ", _GLUE) if len(field) <= width - column else field
+                  for field in (_shown(f"{key}={_value(record[key])}") for key in keys)]
+        text = message + (" · " + " ".join(fields) if fields else "")
+    else:
+        text = _shown(text)
     if record is None and text.startswith("    "):
         lines = [lead + text]                   # a command of an error block: whole, to copy it
     else:
@@ -225,6 +244,23 @@ def journal_lines(entry: Mapping[str, Any], now: datetime, *, width: int = VIEW_
     if record is not None and record.get("exc"):
         lines += [" " * column + _shown(line) for line in str(record["exc"]).splitlines()]
     return lines
+
+
+def _cells(text: str) -> int:
+    """A view line's columns, ``…`` as 2 (output.cells' ambiguous width)."""
+    return len(text) + text.count("…")
+
+
+def _heartbeat(head: str, fields: list[str], width: int) -> str:
+    """The heartbeat's one line: ``head`` (the lead and the message), `` · `` and its fields while
+    they fit ``width``, then ``MORE`` after the last whole one when some are left out."""
+    line = head
+    for number, field in enumerate(fields):
+        joined = f"{line}{' · ' if number == 0 else ' '}{field}"
+        if _cells(joined) + (0 if number == len(fields) - 1 else _cells(MORE)) > width:
+            return line + MORE
+        line = joined
+    return line
 
 
 def render_journal(lines: Iterable[str], out: TextIO, *,

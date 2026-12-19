@@ -15,6 +15,7 @@ import base64
 import gzip
 import re
 from pathlib import Path
+from typing import Optional
 
 import pytest
 
@@ -181,8 +182,8 @@ def test_setup_tools_is_a_form_of_its_own_read_as_tools_only(tmp_path: Path) -> 
     assert sent["tools"].out == sent["tools-only"].out
     assert gzip.decompress(base64.b64decode(sent["tools"].out)).decode().endswith("# dfr-end\n")
     for name in words:
-        assert (tmp_path / name / "activity.log").read_text().splitlines()[-1].endswith(
-            f"tools {surface.TOOLS_VERSION}")
+        # The record's tools note, then what was said (activity's capture: "said: …").
+        assert f" · tools {surface.TOOLS_VERSION} · " in (tmp_path / name / "activity.log").read_text().splitlines()[-1]
     args = parse_args([SERVICE_CONFIG, "setup", "tools", runnable.PACKED])
     assert (args.form, args.tools_only, args.packed, args.notice) == ("tools", False, True, None)
     older = parse_args([SERVICE_CONFIG, "setup", runnable.TOOLS_ONLY, runnable.PACKED])
@@ -201,23 +202,29 @@ def test_setup_tools_is_a_form_of_its_own_read_as_tools_only(tmp_path: Path) -> 
                          ids=["service", "rehearsal"])
 def test_setup_tools_typed_on_the_host_s_terminal_shows_the_tools_only_block(tmp_path: Path, words: list[str],
                                                                             config: str) -> None:
-    """Typed in a terminal on the host (batch C, benchmark rank 7 (a), D11): what the block is for
-    and the tools-only block (``runnable.admin_shell_tools``), noted SHOWN_BLOCK and never ``tools
-    N`` (a block was printed, not the tools); a rehearsal's names its file in the block and starts
-    ``dfr --config NAME setup tools prints``. In a pipe: the preparation script, its line the tools'."""
+    """Typed in a terminal on the host (batch C, benchmark rank 7 (a), D11; the 2026-12-18
+    redesign, G12-14): line 1 says what is shown and when it is needed, plain, the same for the
+    service and a rehearsal; then next: and the tools-only block (``runnable.admin_shell_tools``),
+    no More: line and no citation. Noted SHOWN_BLOCK and never ``tools N`` (a block was printed,
+    not the tools); a rehearsal's block names its file. In a pipe: the preparation script, its
+    line the tools'."""
+    from dsql_fallback_replicator.cli import commands
+
     screen = host_setup(tmp_path, clone_config(), words, stdout_terminal=True, stdin="terminal", config=config)
     shown = output.plain(screen.out)
-    flat = " ".join(shown.split())
-    # A rehearsal's file names its context, whichever way the program was run (D-C3).
-    said = "dfr setup tools" if config == SERVICE_CONFIG else "dfr --config rehearsal setup tools"
-    assert screen.code == 0 and flat.startswith(
-        f"{said} prints the block that writes the admin shell's tools (dfr-fetch and dfr-run) into ~/dfr-setup: for "
-        "a new admin shell, another PC or person, or CloudShell in another Region next: [admin shell] write the tools "
-        "on your PC or in CloudShell: the block gets them from this host (getting started, Where each command "
-        "runs):"), flat
-    assert _block_between_markers(screen.out) == runnable.admin_shell_tools(
-        INSTANCE, REGION, None if config == SERVICE_CONFIG else config)
+    block = runnable.admin_shell_tools(INSTANCE, REGION, None if config == SERVICE_CONFIG else config)
+    lines = shown.splitlines()
+    assert screen.code == 0 and lines[:4] == [
+        "the tools for a new admin shell (another PC or person, or another Region)", "",
+        "next: [admin shell] write the tools into ~/dfr-setup:",
+        output.copy_marker(len(block), indent=2)], shown
+    assert lines[4:] == [*(f"    {line}" for line in block), output.copy_marker(None, indent=2)], shown
+    assert (commands.TOOLS_FOR, commands.TOOLS_INTO) == (lines[0], "write the tools into ~/dfr-setup")
+    # The service's block is 23 lines (G12-14); a rehearsal's names the program and its file.
+    assert len(block) == 23 if config == SERVICE_CONFIG else any(line.startswith("F=") for line in block)
+    assert _block_between_markers(screen.out) == block
     assert "./dfr-run" not in shown and "More:" not in shown and "# dfr-end" not in shown
+    assert "(getting started" not in shown and "setup tools prints" not in shown
     assert max(len(line) for line in shown.splitlines()) <= 76
     assert rendered_problems(shown, here="host", strict_width=True) == []
     logged = (tmp_path / "activity.log").read_text()
@@ -226,6 +233,22 @@ def test_setup_tools_typed_on_the_host_s_terminal_shows_the_tools_only_block(tmp
     piped = host_setup(tmp_path, clone_config(), words, ancestors=OVER_SSH, config=config)
     assert piped.out.endswith("# dfr-end\n")
     assert (tmp_path / "activity.log").read_text().splitlines()[-1].endswith(f"tools {surface.TOOLS_VERSION}")
+
+
+@pytest.mark.parametrize("config", [None, "/etc/dsql-fallback-replicator/rehearsal.yaml"])
+def test_the_tools_only_block_refuses_as_the_bootstrap_block_does(config: Optional[str]) -> None:
+    """G12-14 and canonical 2: the tools-only block's W= form is the bootstrap block's, so a paste
+    on the host and a fetch that brought nothing say the same refusals in both (one shared
+    constant each: ``ON_THE_HOST``, ``NOTHING_CAME``). The tools alone create nothing: no
+    ``aws dsql create-stream`` probe in the tools-only block."""
+    tools = runnable.admin_shell_tools(INSTANCE, REGION, config)
+    setup = runnable.admin_shell_setup(INSTANCE, REGION, "prepare", config)
+    host = f'  W="{runnable.ON_THE_HOST}"'
+    last = f'else echo "${{W:-{runnable.NOTHING_CAME}}}"; false; fi'
+    for block in (tools, setup):
+        assert block[1] == f"I={INSTANCE} R={REGION} W=" and host in block and block[-1] == last, block
+    assert not any("create-stream" in line for line in tools)
+    assert any("create-stream" in line for line in setup)
 
 
 @pytest.mark.parametrize("into", ["pipe", "file"])
@@ -251,13 +274,15 @@ def test_setup_tools_read_by_a_person_on_the_host_is_no_tools_written(tmp_path: 
         packed = runnable.PACKED in words
         assert host_setup(tmp_path, clone_config(), words, stdin="terminal" if packed else "pipe",
                           ancestors=OVER_SSH).code == 0
-        assert (tmp_path / "activity.log").read_text().splitlines()[-1].endswith(f"tools {surface.TOOLS_VERSION}")
+        # The record's tools note, then what was said, if anything (activity's capture: "said: …").
+        assert re.search(rf" · tools {surface.TOOLS_VERSION}(?: · |$)", (tmp_path / "activity.log").read_text())
 
 
 def test_tools_is_in_setup_s_help_and_packed_is_not() -> None:
     """S26: dfr setup --help lists what a person types: tools since batch C, not --packed nor the
-    hidden --tools-only; a mistyped form lists tools among the choices (argparse's, in why:). No
-    top-level offer names either: tools is a form of setup, not a command."""
+    hidden --tools-only; a mistyped form is refused, with next: to setup's options, which list tools
+    (the 2026-12-18 host screens: no list of choices in the error). No top-level offer names either:
+    tools is a form of setup, not a command."""
     import contextlib
     import io
 
@@ -274,7 +299,8 @@ def test_tools_is_in_setup_s_help_and_packed_is_not() -> None:
     with contextlib.redirect_stderr(err), pytest.raises(SystemExit) as stopped:
         main([SERVICE_CONFIG, "setup", "tool"])
     assert stopped.value.code == 2
-    assert "invalid choice: 'tool'" in err.getvalue() and "'tools'" in err.getvalue()
+    assert "invalid choice: 'tool'" in err.getvalue()
+    assert err.getvalue().endswith("\n\nnext: [host] see its options:\n    dfr setup --help\n"), err.getvalue()
     for typed in ("tools", "tool", "toosl", "packed"):
         match = surface.closest(typed, surface.OFFERS)
         assert match is None or all("tools" not in offer.word and "packed" not in offer.word
@@ -344,8 +370,7 @@ def test_the_canary_teardown_is_refused_to_older_clients_with_its_then_line(tmp_
     assert (done.code, done.out) == (2, "")
     assert _block_between_markers(done.err) == runnable.admin_shell_tools(INSTANCE, REGION, LONG_PATH)
     flat = " ".join(done.err.split())
-    assert ("then: [admin shell] take the AWS part down with the new tools, not from a copy fetched before "
-            "(getting started, Taking the fallback down):") in flat
+    assert "then: [admin shell] delete the AWS resources with the new tools, not from a copy fetched before:" in flat
     assert rendered_problems(done.err, here="admin shell", strict_width=True) == []
 
 

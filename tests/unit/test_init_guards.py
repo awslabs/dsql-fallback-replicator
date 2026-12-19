@@ -132,12 +132,37 @@ def test_init_names_the_clone_and_its_original(init: Any) -> None:  # noqa: F811
     _, text = init(Target(triggers=(), consumed=False), cfg, forward_cdc_stopped=True, verbose=True)
     # The connection item says the connection only; the clone and its original are the target
     # fact's, here first: this fake has no writer, and it connected (re-test Q-45, Q-46).
-    [line] = [line for line in text.splitlines() if "✓ target " in line and "connected to" in line]
-    assert line.endswith("(writer)") and "clone db of app" not in line
+    [line] = [line for line in text.splitlines() if "✓ target " in line and "connected" in line]
+    assert "(writer)" in line and "clone db of app" not in line
     assert "target clone of app · TLS verify-full" in lines(text)     # the target fact
     _, text = init(Target(triggers=(), consumed=False), forward_cdc_stopped=True, verbose=True)
-    [line] = [line for line in text.splitlines() if "✓ target " in line and "connected to" in line]
-    assert line.endswith("(writer)")
+    [line] = [line for line in text.splitlines() if "✓ target " in line and "connected" in line]
+    assert "(writer)" in line
+
+
+def test_the_connection_rows_name_the_account_then_the_endpoint(init: Any,  # noqa: F811
+                                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    """G06-check-before-init-verbose: ``connected as appadmin (writer) to`` and ``connected as admin
+    to``, the endpoint last (a long name alone on its line), never ``connected to <endpoint> as …``."""
+    from .test_init_frozen import FakeDb
+
+    endpoint = "abcdefghijklmnopqrstuvwxyz.dsql.ap-northeast-2.on.aws"
+    writer = "dfr-handson-fallback.cluster-example0hash.ap-northeast-2.rds.amazonaws.com:3306"
+    monkeypatch.setattr(FakeDb, "description", f"{endpoint} as admin")       # the DSQL connection's
+    state = Target(triggers=(), consumed=False)
+
+    def open_target(cfg: ReplicatorConfig, admin: bool = False) -> Any:
+        db = FakeDb(state)
+        db.description = f"{writer} as appadmin"
+        return db
+
+    _, text = init(state, open_target=open_target, forward_cdc_stopped=True, verbose=True)
+    said = " ".join(text.split())
+    assert f"✓ DSQL connected as admin to {endpoint}" in said, text
+    assert f"✓ target connected as appadmin (writer) to {writer}" in said, text
+    rows = [line for line in text.splitlines() if line.startswith("  ✓ ") and "connected" in line]
+    assert rows == ["  ✓ DSQL            connected as admin to",
+                    "  ✓ target          connected as appadmin (writer) to"]
 
 
 # --------------------------------------------------------------------------- where run starts (finding 38)
@@ -161,7 +186,9 @@ def test_the_plan_s_start_items_are_init_s(init: Any) -> None:  # noqa: F811
     target = Target(triggers=(), consumed=False, plan_items=(trim,))
     code, text = init(target, forward_cdc_stopped=True)
     assert code == 1 and text.splitlines()[1] == "init failed: 1 item blocks it", text
-    assert "[declared_trim_horizon]" in text
+    assert "[declared_trim_horizon]" not in text           # the [code] is --verbose's and the record's
+    _, verbose = init(target, forward_cdc_stopped=True, verbose=True)
+    assert "[declared_trim_horizon]" in verbose
     assert '"baseline.cutover_at=<cut over time>"' in text and "→ set the time the clone was made" in text
     assert target.outcomes == []            # a failing check phase writes nothing, not even the failure (R3)
 
@@ -175,7 +202,7 @@ def test_the_first_init_shows_where_run_starts(init: Any) -> None:  # noqa: F811
                for line in facts), text
     # Without --verbose the deadline is in the next: note.
     _, text = init(Target(triggers=(), consumed=False), forward_cdc_stopped=True)
-    assert "reads from" not in text and "next: start replication before" in text
+    assert "reads from" not in text and "next: [host] start replication before" in text
 
 
 def reset_row(shard: str, position: Optional[str], committed: datetime) -> checkpoint.CheckpointRow:

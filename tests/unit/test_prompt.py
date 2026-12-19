@@ -104,18 +104,125 @@ def test_in_a_terminal_the_word_goes_on() -> None:
                               "Type purge to delete them: ")
 
 
-@pytest.mark.parametrize("typed", ["y\n", "\n", "no\n", "yes\n", ""])
-def test_in_a_terminal_anything_else_changes_nothing(typed: str) -> None:
+@pytest.mark.parametrize(("typed", "got"), [("y\n", '"y"'), ("\n", "an empty line"), ("no\n", '"no"'),
+                                           ("yes\n", '"yes"'), ("", "no answer"),
+                                           ("x" * 21 + "\n", "another answer"), ("a\tb\n", "another answer")])
+def test_in_a_terminal_anything_else_changes_nothing(typed: str, got: str) -> None:
+    """The cancel's words (the 2026-12-18 phrases): what came instead of the word, a short typed
+    text in quotes; without an ``again``, no next:."""
     out = Terminal()
     assert preview_then_ask(_preview(), PURGE, yes=False, out=out, stdin=_keyboard(typed)) == "declined"
-    assert out.getvalue().endswith("nothing changed: purge was not typed\n")
+    assert out.getvalue().endswith(f"cancelled: nothing changed (got {got}, not purge)\n")
     assert "next:" not in out.getvalue() and "More:" not in out.getvalue()
+
+
+def test_a_cancel_offers_the_command_again_and_the_record_never_quotes_the_answer() -> None:
+    """``Ask.again``: one blank line, then ``next: [host] to go ahead after all, run it again:``. The
+    typed text is quoted on the terminal only; the record says ``another answer`` (a password typed
+    at the wrong prompt stays off the disk), and its line 1 is the record's form."""
+    import sys
+
+    from dsql_fallback_replicator import activity
+    from dsql_fallback_replicator.cli import prompt
+
+    again = replace(PURGE, again=(dfr("admin", "dlq", "purge", "--replayed"),))
+    screen = Terminal()
+    saved = sys.stdout
+    sys.stdout = screen
+    capture = activity.Capture()
+    capture.start()
+    try:
+        assert preview_then_ask(_preview(), again, yes=False, out=sys.stdout, stdin=_keyboard("hunter2\n")) == \
+            "declined"
+    finally:
+        kept = capture.stop()
+        sys.stdout = saved
+    assert screen.getvalue().endswith('cancelled: nothing changed (got "hunter2", not purge)\n'
+                                      "\n"
+                                      "next: [host] to go ahead after all, run it again:\n"
+                                      "    dfr admin dlq purge --replayed\n")
+    assert "hunter2" not in kept and "(got another answer, not purge)" in kept
+    assert "next: [host] to go ahead after all, run it again:" in kept
+    assert activity.said_text() == "cancelled: nothing changed (got another answer, not purge)"
+    assert prompt.again == again.again          # a Ctrl-C at the question offers it too (main)
+    assert rendered_problems(screen.getvalue()) == []
+    prompt.reset()
+
+
+def test_the_answer_says_what_came() -> None:
+    from dsql_fallback_replicator.cli.prompt import Answer, ask_for, cancelled_text
+
+    assert [Answer(None).got, Answer("").got, Answer("y").got, Answer("가나다").got] == [
+        "no answer", "an empty line", '"y"', '"가나다"']
+    assert Answer("가" * 11).got == "another answer"                # 22 cells: past the 20 quoted
+    assert Answer('say "x"').got == "another answer"              # a quote in it
+    assert [Answer(None).got_logged, Answer("").got_logged, Answer("y").got_logged] == [
+        "no answer", "an empty line", "another answer"]
+    out = io.StringIO()
+    answer = ask_for("Type yes to go on (Enter cancels)", ["yes"], stdin=_keyboard("yes\n"), out=out)
+    assert (answer.text, answer.word) == ("yes", "yes")
+    assert out.getvalue() == "Type yes to go on (Enter cancels): "
+    assert cancelled_text("a reason", Answer("")) == "cancelled: nothing changed (got an empty line, not a reason)"
+    assert cancelled_text("yes") == "cancelled: nothing changed (not yes)"
+
+
+def test_the_question_forms() -> None:
+    from dsql_fallback_replicator.cli.output import cells
+    from dsql_fallback_replicator.cli.prompt import (QUESTION_MAX, choice_question, confirm_question, confirmed_note,
+                                                     offer_note)
+    from dsql_fallback_replicator.cli.report import question_lines
+
+    assert confirm_question("teardown", "delete them") == "Type teardown to delete them (Enter cancels)"
+    once = confirm_question("yes", once="the migration's replication has stopped")
+    assert once == "Type yes once the migration's replication has stopped (Enter cancels)"
+    assert cells(question_lines(once).rstrip()) <= QUESTION_MAX and "\n" not in question_lines(once)
+    assert choice_question("delete", "delete the clone too") == "Type delete to delete the clone too (Enter keeps it)"
+    assert confirmed_note(Ask("teardown", confirm_question("teardown", "delete them"), ())) == "delete them, confirmed"
+    assert confirmed_note(Ask("yes", once, ())) == "once the migration's replication has stopped, confirmed"
+    # The dry run's next: gives the offer alone (G06): line 1 says nothing changed; --yes is on it.
+    assert offer_note(Ask("teardown", confirm_question("teardown", "delete them"), ())) == "delete them"
+    assert offer_note(Ask("yes", once, ())) == "once the migration's replication has stopped"
+    with pytest.raises(ValueError):
+        confirm_question("yes")
+    # The way out stays whole on its line when a long question wraps.
+    long = question_lines(confirm_question("yes", "replicate the 7 tables of ecommerce into the target from now"))
+    assert long.splitlines()[-1].endswith("(Enter cancels): ")
+
+
+def test_a_watch_stopped_by_ctrl_c_says_whether_replication_goes_on() -> None:
+    from dsql_fallback_replicator import activity
+    from dsql_fallback_replicator.cli import prompt
+
+    assert prompt.watch_stopped(replication_on=True) == "stopped (Ctrl-C): replication goes on"
+    assert prompt.watch_stopped(replication_on=False) == "stopped (Ctrl-C): nothing changed"
+    activity.reset()
+    screen = Terminal()
+    prompt.say_watch_stopped(screen, replication_on=True)
+    assert screen.getvalue() == "\nstopped (Ctrl-C): replication goes on\n"        # the newline first
+    assert prompt.told and activity.said_text() == "stopped (Ctrl-C): replication goes on"
+    plain = io.StringIO()
+    prompt.say_watch_stopped(plain, replication_on=False)
+    assert plain.getvalue() == "stopped (Ctrl-C): nothing changed\n"               # no terminal: no newline
+    prompt.reset()
+    assert not prompt.told and prompt.replication_on is None and prompt.again == ()
+    # After a look its verdict stays line 1 (G09: the row reads DEGRADED); the stop is a note.
+    activity.reset()
+    activity.said("DEGRADED  5 tables differ from DSQL")
+    looked = Terminal()
+    prompt.say_watch_stopped(looked, replication_on=True)
+    assert looked.getvalue() == "\nstopped (Ctrl-C): replication goes on\n"        # the screen as before
+    assert activity.said_text() == "DEGRADED  5 tables differ from DSQL"
+    assert activity._notes == ["stopped (Ctrl-C): replication goes on"]
+    activity.reset()
+    prompt.reset()
 
 
 def test_a_declined_text_of_its_own_says_what_is_true() -> None:
     """Re-test P-23: Enter at start's force question after init passed said "nothing changed",
-    though init had changed the target. An Ask can carry what Enter says; without one, as before."""
-    assert declined(Ask("yes", "q", ())) == "nothing changed: yes was not typed"
+    though init had changed the target. An Ask can carry what Enter says; without one, the cancel."""
+    from dsql_fallback_replicator.cli.prompt import Answer
+
+    assert declined(Ask("yes", "q", ()), Answer("")) == "cancelled: nothing changed (got an empty line, not yes)"
     own = Ask("force", "Type force to start, or press Enter to stop", (),
               declined="not started: force was not typed; init's changes are made")
     assert declined(own) == "not started: force was not typed; init's changes are made"
@@ -180,22 +287,77 @@ def test_with_no_prompt_a_terminal_previews_like_a_pipe() -> None:
     out = Terminal()
     assert preview_then_ask(_preview(), PURGE, yes=False, out=out, stdin=_keyboard("purge\n"),
                             interactive=interactive(Terminal(), out, environ={NO_PROMPT_ENV: "1"})) == "previewed"
-    assert out.getvalue().startswith("dry run: nothing changed;\n")
+    assert out.getvalue().startswith("dry run: nothing changed (no terminal to ask in)\n")
 
 
 def test_without_a_terminal_it_previews_and_names_the_flag() -> None:
     out = io.StringIO()
     assert preview_then_ask(_preview(), PURGE, yes=False, out=out, stdin=io.StringIO("purge\n")) == "previewed"
     assert out.getvalue() == (
-        "dry run: nothing changed;\n"                    # two lines break at the clause (V2-03)
+        "dry run: nothing changed (no terminal to ask in)\n"     # line 1 (conventions §4)
         "dlq purge would delete 12 replayed dead letters (ids 3 to 14)\n"
         "  ! ids  3 to 14, the oldest 2026-11-30 10:00 UTC\n"
         "\n"                                            # one blank line before next: (R-D)
-        "next: delete them, confirmed:\n"
-        "    dfr admin dlq purge --replayed --yes\n"
-        "\n"                                            # a command not between markers (V2-11)
-        "More: dfr admin dlq purge --verbose (1 check passed)\n")
+        "next: [host] delete them:\n"                    # the offer alone: line 1 says dry run (G06)
+        "    dfr admin dlq purge --replayed --yes\n")      # no More: (conventions §9)
     assert rendered_problems(out.getvalue()) == []
+    # The document keeps its verdict as it was (--json is unchanged).
+    assert render_json(previewed(_preview(), PURGE))["verdict"].startswith("dry run: nothing changed; dlq purge")
+
+
+def test_without_a_terminal_a_would_header_gives_way_to_line_1() -> None:
+    """G04, G06, G11: without a terminal, line 1 and "the rows without their header"; the
+    preview's own next: phrase gives way to the confirmed command (S4)."""
+    from dsql_fallback_replicator import activity
+    from dsql_fallback_replicator.cli.output import preview_header, preview_rows
+    from dsql_fallback_replicator.cli.prompt import confirm_question
+
+    activity.reset()
+    ask = Ask("teardown", confirm_question("teardown", "take the host part down"), (dfr("teardown", "--yes"),),
+              again=(dfr("teardown"),))
+    preview = Report("teardown", "/etc/dsql-fallback-replicator/config.yaml", [],
+                     verdict="teardown would take the fallback down",
+                     state=preview_header("take the fallback down", note="cannot be undone"),
+                     sections=[("", preview_rows([("stop", "replication, and keep it off at boot")],
+                                                 stays="the original source-seoul-auroramysql"))],
+                     next_label="see where it stands first", next=(dfr("status"),))
+    out = io.StringIO()
+    assert preview_then_ask(preview, ask, yes=False, out=out, stdin=io.StringIO()) == "previewed"
+    assert out.getvalue() == (
+        "dry run: nothing changed (no terminal to ask in)\n"
+        "  stop   replication, and keep it off at boot\n"
+        "  stays  the original source-seoul-auroramysql\n"
+        "\n"
+        "next: [host] take the host part down:\n"
+        "    dfr teardown --yes\n")
+    assert rendered_problems(out.getvalue()) == []
+    assert activity.said_text() == "dry run: nothing changed (no terminal to ask in)"
+    # In a terminal the header stays: it is the preview above the question.
+    shown = Terminal()
+    assert preview_then_ask(preview, ask, yes=False, out=shown, stdin=_keyboard("\n")) == "declined"
+    assert shown.getvalue().startswith("would take the fallback down (cannot be undone):\n  stop   replication")
+    activity.reset()
+
+
+def test_a_choice_s_word_changes_nothing_yet() -> None:
+    """The clone question before teardown's preview (``choice_question``): its word goes on to the
+    preview, not to a change, so a Ctrl-C at the confirm question after it says cancelled
+    (``went_on`` stays False); the confirm word does go on."""
+    from dsql_fallback_replicator.cli import prompt
+    from dsql_fallback_replicator.cli.prompt import ask_for, choice, choice_question, confirm_question
+
+    prompt.reset()
+    question = choice_question("delete", "delete the clone too")
+    assert choice(question) and choice(question + ":") and not choice(confirm_question("yes", "go on"))
+    assert ask_for(question, ["delete"], stdin=_keyboard("delete\n"), out=io.StringIO()).word == "delete"
+    assert prompt.asked and not prompt.went_on
+    assert ask_for(question, ["delete"], stdin=_keyboard("delete\n"), out=io.StringIO(), goes=True).word == "delete"
+    assert prompt.went_on
+    prompt.reset()
+    assert ask_word(confirm_question("teardown", "delete them"), ["teardown"], stdin=_keyboard("teardown\n"),
+                    out=io.StringIO()) == "teardown"
+    assert prompt.went_on
+    prompt.reset()
 
 
 def test_a_terminal_whose_output_is_a_pipe_is_told_why_and_the_command_that_asks(
@@ -208,18 +370,17 @@ def test_a_terminal_whose_output_is_a_pipe_is_told_why_and_the_command_that_asks
     out = io.StringIO()
     assert preview_then_ask(_preview(), PURGE, yes=False, out=out, stdin=_keyboard("purge\n")) == "previewed"
     assert out.getvalue() == (
-        "dry run: nothing changed: stdout is not a terminal (a pipe?);\n"      # at the clause (V2-03)
+        "dry run: nothing changed (stdout is a pipe, not a terminal)\n"
         "dlq purge would delete 12 replayed dead letters (ids 3 to 14)\n"
         "  ! ids  3 to 14, the oldest 2026-11-30 10:00 UTC\n"
         "\n"
-        "next: run it without the pipe to be asked:\n"
-        "    dfr admin dlq purge --replayed\n"
-        "\n"                                            # the other way on, a second next: (CRIT-08)
-        "next: or delete them, confirmed:\n"
-        "    dfr admin dlq purge --replayed --yes\n"
-        "\n"
-        "More: dfr admin dlq purge --verbose (1 check passed)\n")
+        "next: [host] run it without the pipe to be asked:\n"
+        "    dfr admin dlq purge --replayed\n")         # one next:; the confirmed one is the record's
     assert rendered_problems(out.getvalue()) == []
+    from dsql_fallback_replicator.cli.report import render_text
+
+    full = render_text(previewed(_preview(), PURGE, piped=True), verbose=True)
+    assert "next: [host] or delete them, confirmed:\n    dfr admin dlq purge --replayed --yes" in full
     # Who says so: a terminal on standard input only, and DFR_NO_PROMPT not 1 (the units, scripts).
     assert piped(Terminal(), io.StringIO(), environ={}) is True
     assert piped(Terminal(), io.StringIO(), environ={NO_PROMPT_ENV: "1"}) is False
@@ -264,7 +425,8 @@ def test_the_confirmed_note_comes_from_the_question() -> None:
                    "or press Enter to stop",
                    (dfr("rollback", "--apply", "--force", "--reason", "<why you roll back>"),))
     preview_then_ask(_preview(), rollback, yes=False, out=out, stdin=io.StringIO(), interactive=False)
-    assert ("next: roll back although 1 check fails (it is recorded with the\nrollback), confirmed:\n"
+    # The offer alone (G06: line 1 says it is a dry run), wrapped at 76 with "the" kept to its word.
+    assert ("next: [host] roll back although 1 check fails (it is recorded with\nthe rollback):\n"
             '    dfr rollback --apply --force --reason "<why you roll back>"\n') in out.getvalue()
     assert rendered_problems(out.getvalue()) == []
 
@@ -297,6 +459,11 @@ def test_the_non_terminal_next_is_marked_confirmed(monkeypatch: pytest.MonkeyPat
     assert [command.confirmed for command in seen[-1].next] == [True]
     assert [command.text for command in seen[-1].next] == ["dfr admin dlq purge --replayed --yes"]
     assert PURGE.with_flag[0].confirmed is False
+    # The screen's label is the offer alone (G06), and the document still marks the command.
+    assert seen[-1].next_note == "delete them"
+    document = render_json(previewed(_preview(), PURGE))
+    assert document["next"] == {"note": "delete them", "commands": [
+        {"text": "dfr admin dlq purge --replayed --yes", "where": "host", "confirmed": True}]}
 
 
 def test_the_width_reaches_the_screen_and_the_question() -> None:
@@ -309,7 +476,8 @@ def test_the_width_reaches_the_screen_and_the_question() -> None:
     out = io.StringIO()
     preview_then_ask(_preview(), long, yes=False, out=out, stdin=io.StringIO(), width=76)
     assert max(len(line) for line in out.getvalue().splitlines()) <= 76
-    assert out.getvalue().startswith("dry run: nothing changed;\ndlq purge would delete 12 replayed dead letters (ids")
+    assert out.getvalue().startswith("dry run: nothing changed (no terminal to ask in)\n"
+                                     "dlq purge would delete 12 replayed dead letters (ids")
 
 
 def test_the_gate_comes_from_yes_and_the_terminal() -> None:
@@ -347,6 +515,8 @@ def test_through_does_what_the_gate_says(mode: str, typed: str, outcome: str) ->
         assert text == ""
     elif mode == "ask":
         assert "Type purge to delete them: " in text and "next:" not in text
+        text = text.replace(": cancelled", ":\ncancelled")    # a terminal echoes the Enter
     else:
-        assert text.startswith("dry run: nothing changed;\n") and "    dfr admin dlq purge --replayed --yes\n" in text
+        assert text.startswith("dry run: nothing changed (no terminal to ask in)\n")
+        assert "    dfr admin dlq purge --replayed --yes\n" in text
     assert all(len(line) <= 76 for line in text.splitlines())

@@ -126,7 +126,7 @@ def test_the_count_counts_every_line_continuations_included() -> None:
 
 def test_a_one_line_next_step_has_no_markers() -> None:
     assert command_lines("see it", (SHORT,), here="host", label="next:", label_indent=0) == [
-        "next: see it:", "    dfr status"]
+        "next: [host] see it:", "    dfr status"]
 
 
 def test_each_machine_s_block_is_marked_on_its_own() -> None:
@@ -165,9 +165,13 @@ def test_a_notice_and_the_journal_have_no_markers() -> None:
     journal = format_error(err, screen=False)
     assert not _markers(journal.splitlines())
     assert "\n\n" not in journal
+    # The journal is a log: the full rendering, the why too (foundation §6), without --verbose.
+    assert journal.startswith("error: it stopped\n  why: a reason\nnext: [host] start it again:\n"), journal
     screen = format_error(err)
     assert len(_markers(screen.splitlines())) == 2
-    assert "  why: a reason\n\n  next: start it again:\n" in screen
+    # The why is the full rendering's; next: at column 0, tagged (the 2026-12-18 skeleton).
+    assert "error: it stopped\n\nnext: [host] start it again:\n" in screen
+    assert "  why: a reason\n\nnext: [host] start it again:\n" in format_error(err, verbose=True)
 
 
 def test_sns_notice_lines_have_no_markers() -> None:
@@ -239,7 +243,7 @@ def test_a_report_s_items_keep_their_colors_and_the_remedy_block_is_marked() -> 
     assert [plain(line) for line in shown] == text.splitlines()
     assert "\x1b" not in text
     assert len(_markers(text.splitlines())) == 2
-    assert "\n\nnext: check again:\n    dfr check" in text
+    assert "\n\nnext: [host] check again:\n    dfr check" in text
     document = json.dumps(render_json(report))
     assert "\x1b" not in document and COPY_FROM not in document and "\\u001b" not in document
 
@@ -271,8 +275,8 @@ def test_one_blank_line_before_the_first_next_and_none_at_the_top() -> None:
 
 def test_an_error_s_next_has_one_blank_line_before_it() -> None:
     err = ReplicatorError("it stopped", action="see it", commands=(SHORT,))
-    assert format_error(err) == "error: it stopped\n\n  next: see it:\n    dfr status"
-    assert format_error(err, screen=False) == "error: it stopped\n  next: see it:\n    dfr status"
+    assert format_error(err) == "error: it stopped\n\nnext: [host] see it:\n    dfr status"
+    assert format_error(err, screen=False) == "error: it stopped\nnext: [host] see it:\n    dfr status"
 
 
 # --------------------------------------------------------------------------- what is never painted
@@ -360,7 +364,7 @@ def test_what_reads_a_child_s_last_line_passes_over_the_markers() -> None:
 def test_the_next_screen_s_json_keeps_the_block_as_it_is() -> None:
     from dsql_fallback_replicator.cli import next_cmd
 
-    answer = next_cmd.Next("not_prepared", "nothing is prepared yet", note="create the AWS resources",
+    answer = next_cmd.Next("aws_missing", "not yet: the AWS resources are not created", note="create the AWS resources",
                            block=tuple(BLOCK))
     screen = next_cmd.render(answer, config_path="/etc/x.yaml", service=True, verbose=False, reads={}, color=True)
     assert _between(screen.splitlines()) == [f"    {line}" for line in BLOCK]
@@ -386,7 +390,7 @@ def _configure(target: Path, *, color: bool) -> str:
         screen, stdin=Terminal(POSTGRES_ENV), err=io.StringIO(), place=PLACE, instance_id=INSTANCE,
         target=configure_cmd.ConfigTarget(target, False), environ={"DFR_ENV_FILE": str(target.parent / "env")},
         gate=Gate("ask", Terminal("yes\n"), screen, color=color), getpass=Typed(PASSWORD, PASSWORD),
-        has_mysql=lambda env: True)
+        has_mysql=lambda env: True, state=target.parent / "state")
     assert code == 0
     return screen.getvalue()
 
@@ -397,7 +401,9 @@ def test_configure_s_end_screen_block_is_marked_and_passes_bash_n(etc: Path, col
     target = etc / "config.yaml"
     screen = _configure(target, color=color)
     assert ("\x1b[" in screen) == color
-    after = plain(screen).split("or no to stop: ", 1)[1]
+    # No question since the 2026-12-18 redesign (decision 2): the screen is line 1, then the step.
+    after = plain(screen)
+    assert after.startswith(f"done: {configure_cmd.FOR_CLONE}\n")
     lines = after.splitlines()
     assert all(len(line) <= WIDTH for line in lines)
     marks = [line for line in lines if is_copy_marker(line)]
@@ -405,13 +411,13 @@ def test_configure_s_end_screen_block_is_marked_and_passes_bash_n(etc: Path, col
     block = configure_cmd._indented(admin_shell_setup(INSTANCE, "ap-northeast-2", "prepare", str(target)))
     assert _between(lines) == block
     assert marks[0].startswith(" " * (max(0, len(block[0]) - len(block[0].lstrip()) - 2)) + COPY_FROM)
-    assert re.search(r"\)\n\nnext: \[admin shell\] create the AWS resources", after)
+    assert re.search(r"day\n\nnext: \[admin shell\] create the AWS resources:\n", after)
     checked = subprocess.run(["bash", "-n"], input="\n".join(_between(lines)) + "\n", text=True,
                              capture_output=True, check=False)
     assert checked.returncode == 0, checked.stderr
     if color:
         assert "\x1b[1;36mnext:\x1b[0m \x1b[1;35m[admin shell]\x1b[0m" in screen
-        assert "\x1b[32m✓\x1b[0m configuration written" in screen
+        assert screen.startswith(f"\x1b[32mdone:\x1b[0m {configure_cmd.FOR_CLONE}\n")
 
 
 def test_output_lines_are_measured_plain() -> None:
@@ -445,14 +451,19 @@ def test_the_ledger_s_replays_are_a_block_each_and_its_first_next_is_apart() -> 
     lines = ledger_cmd.show_lines([row], counts, statuses=["incomplete"], limit=50, now=now)
     first = lines.index(next(line for line in lines if line.startswith("next:")))
     assert lines[first - 1] == "" and lines[first - 2] != ""
-    # Each replay asks, so each is a block of its own, the next under then: with its table
+    # One next:, the first table's replay (the 2026-12-18 skeleton). In the full rendering each
+    # replay asks, so each is a block of its own, the next under then: with its table
     # (output.steps, step_note): pasted as one block, the second was the first one's answer. The
     # ack: one line.
     assert not _markers(lines)
     replays = [number for number, line in enumerate(lines) if "checkpoint replay" in line]
-    assert len(replays) == 2 and lines[replays[1] - 1] == "then: the same for app.b:"
-    assert all(len(line) <= WIDTH for line in lines)
-    assert "\x1b" not in "\n".join(lines)
+    assert len(replays) == 1 and "then:" not in "\n".join(lines)
+    full = ledger_cmd.show_lines([row], counts, statuses=["incomplete"], limit=50, now=now, verbose=True)
+    replays = [number for number, line in enumerate(full) if "checkpoint replay" in line]
+    assert not _markers(full)
+    assert len(replays) == 2 and full[replays[1] - 1] == "then: the same for app.b:"
+    assert all(len(line) <= WIDTH for line in lines + full)
+    assert "\x1b" not in "\n".join(lines + full)
     painted = ledger_cmd.show_lines([row], counts, statuses=["incomplete"], limit=50, now=now, color=True)
     assert [plain(line) for line in painted] == lines
 
@@ -461,7 +472,7 @@ def test_a_resync_s_next_after_its_line_has_a_blank_line_before_it() -> None:
     from dsql_fallback_replicator.cli import admin_tables
 
     assert admin_tables._next_lines("follow it", (dfr("status", "--watch"),)) == [
-        "", "next: follow it:", "    dfr status --watch"]
+        "", "next: [host] follow it:", "    dfr status --watch"]
 
 
 def test_a_dlq_replay_s_marks_are_painted_the_dot_too() -> None:

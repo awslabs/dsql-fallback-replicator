@@ -1,36 +1,42 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""``verify`` and ``verify --row`` (requirements 13-1~7; design §8).
+"""``verify`` and ``verify --pk`` (requirements 13-1~7; design §8; the 2026-12-18 redesign, G08).
 
 They read DSQL directly, with the replicator's DSQL role, through the session of ``admin_tables``:
 a mapping derived from a fresh DSQL catalog and the live target catalog. ``verify`` does not need
 the lease.
 
-``verify`` prints one line per table as it ends (in a terminal, the table being compared every
-``PROGRESS_SECONDS`` too), then the report: the verdict and, by default, only the tables that
-need a look, each with its command (D34). A table that could not be compared is one item and the
-others go on; Ctrl-C reports the tables done and names the rest. It exits 0 when every table
-matches, 1 when a difference was found and 3 when a table could not be verified and none
-differed (D15); 130 when interrupted.
-
-Each table's result is recorded, so ``verify`` first says what it compares and, in a terminal,
-asks ``Type verify to compare them`` (``it`` for one table; S38, and the 2026-12-07 output review,
-finding S14); declined, it exits 0; without a terminal and without ``--yes`` it shows that preview
-and exits 2 (S5). ``verify --pk`` only reads and asks nothing.
+``verify`` asks nothing (the user's decision 2 of 2026-12-18: it only compares and records each
+table's result in ``_dfr_meta.verify_log``, which needs no undoing), in a terminal or without
+one; ``--yes`` is still taken and changes nothing. While it compares, one live line on stderr
+says which table, where it is among them and the run's time (``  ◌ comparing app.orders (2 of 3),
+1m 5s of about 11m · safe to Ctrl-C``), erased before the result. The result is a short screen
+(``_ending``): line 1 says the outcome (``done: 1 table differs from DSQL, only in rows
+replication never wrote``), one ``✗`` row a table, and the one ``next:``; the full rendering
+(each table's line, its columns, sample keys and origin, and the facts) is what ``--verbose``
+prints and what the command's activity record keeps (``dfr logs --activity --grep verify -n 1
+--output``). A table that could not be compared is a row and the others go on; Ctrl-C after a
+table has ended says what was done and what is left (``stopped (Ctrl-C) at …``), before that main
+says nothing was compared. It exits 0 when every table matches, 1 when a difference was found and
+3 when a table could not be verified and none differed (D15); 130 when interrupted. ``--json``
+writes ``verify_report``'s document, as before. ``verify --pk`` only reads, and asks nothing.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
+import shlex
+import sys
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional, TextIO
 
-from .. import activity, eta
+from .. import activity
 from ..apply.errors import classify
 from ..config.model import ReplicatorConfig
 from ..errors import ReplicatorError
@@ -38,22 +44,41 @@ from ..exit_codes import ExitCode
 from ..mapping.model import TableMapping
 from ..mapping.pk import display_pk
 from ..redact import redact
-from ..runnable import Command, dfr, dlq_list_command, tables_command
+from ..runnable import Command, dfr, dlq_list_command, quote, shown, tables_command
 from ..services import Services
 from ..supervisor import verify
 from ..target import rows as target_rows
+from ..target import server as target_server
 from ..target.db import TargetDb, as_utc
 from ..target.server import estimated_rows
 from . import prompt
 from .admin_tables import _table_list, open_session
-from .output import Check, count, dumb_terminal, format_duration, prose_lines
-from .report import Fact, Report, cannot_tell, render_json, render_text
+from .live_line import SAFE, LiveLine, fitted
+from .live_line import terminal as live_terminal
+from .output import (Check, WIDTH, after_ctrl_c, blocker_row, cells, count, format_duration, labelled_rows,
+                     listed, look_row, marked, next_block, padded, paint, prose_lines, say_details, state_line,
+                     stop_rows, total)
 from .prompt import GO, Gate
+from .report import Fact, Report, cannot_tell, render_json
 
 # D15: a table could not be verified, and none differed.
 NOT_VERIFIED = 3
-# How often a terminal shows the table being compared.
-PROGRESS_SECONDS = 5.0
+# How often the live line is drawn again (a test sets its own).
+TICK_SECONDS = 1.0
+# The rows a screen lists; the rest are counted (``✗ and 4 more tables``) and named in the log.
+MAX_ROWS = 10
+# A table name wider than this stands alone on its row (the one-word exemption).
+NAME_COLUMN = 30
+
+# A table that differs only in rows replication never wrote (canonical 4): the qualifier and the
+# one next:, the same words on verify's, status's and the rollback dry run's screens.
+NEVER_WROTE = "only in rows replication never wrote"
+DECIDE = "decide which side is right; read how"
+DECIDE_HELP = dfr("help", "verify_mismatch")
+# Where a verify's record is (the details: line): named, so that a later command does not hide it.
+RECORD = "verify"
+# The next: of a table that is not replicated (verify --tables, verify --pk): imperative (conventions §3).
+TABLES_LABEL = "see the replicated tables and how each maps to the target"
 
 
 @dataclass(frozen=True)
@@ -66,9 +91,14 @@ class Options:
     extra: bool = True
 
     def command(self, tables: Optional[Sequence[str]] = None, *more: str, wait: Optional[bool] = None) -> Command:
+        """``dfr verify`` with these options. Many tables go under repeated ``--tables`` (main's
+        ``_JoinTables`` joins them), each list short enough for its line (``_groups``)."""
+        return dfr(*self.words(tables, *more, wait=wait))
+
+    def words(self, tables: Optional[Sequence[str]] = None, *more: str, wait: Optional[bool] = None) -> list[str]:
         words = ["verify"]
-        if tables:
-            words += ["--tables", ",".join(tables)]
+        for group in _groups(list(tables or ())):
+            words += ["--tables", group]
         if self.chunk_rows:
             words += ["--chunk-rows", str(self.chunk_rows)]
         if self.rps:
@@ -77,7 +107,63 @@ class Options:
             words.append("--wait-for-replication")
         if not self.extra:
             words.append("--skip-extra-rows")
-        return dfr(*words, *more)
+        return [*words, *more]
+
+
+# The longest --tables list on a continuation line (``      --tables `` and `` \`` within 76
+# cells); the first line's is ``_groups``'.
+_LATER_TABLES = WIDTH - 2 - len("      --tables ")
+
+
+def _groups(names: list[str]) -> list[str]:
+    """``names`` comma-separated in as few lists as keep each on its line: the first after
+    ``dfr verify --tables`` (its rehearsal form, ``runnable.shown``, counted), the others on a
+    continuation line. Twenty names of 30 characters made one word of 600 columns."""
+    if not names:
+        return []
+    first = WIDTH - 2 - cells(f"    {shown('dfr verify')} --tables ")
+    groups = [names[0]]
+    for name in names[1:]:
+        room = first if len(groups) == 1 else _LATER_TABLES
+        if cells(groups[-1]) + 1 + cells(name) > room:
+            groups.append(name)
+        else:
+            groups[-1] += f",{name}"
+    return groups
+
+
+def command_block(command: Command) -> Optional[list[str]]:
+    """A ``dfr verify`` command's lines for ``next_block(block=…)``, each without its indent 4,
+    when it does not fit on one line: every ``--tables <list>`` and every option with its value
+    stay on one line (``runnable.wrap_command`` would end a line at ``--tables``). None when it
+    fits on one line (``next_block`` prints it as a command)."""
+    words = [quote(word) for word in shlex.split(command.text)]
+    head, units = " ".join(words[:2]), []
+    rest = words[2:]
+    while rest:
+        word = rest.pop(0)
+        if word.startswith("--") and rest and not rest[0].startswith("--"):
+            word += " " + rest.pop(0)
+        units.append(word)
+    lines, line = [], shown(head)
+    for position, unit in enumerate(units):
+        last = position == len(units) - 1
+        candidate = f"{line} {unit}"
+        if cells("    " + candidate) + (0 if last else 2) <= WIDTH:
+            line = candidate
+            continue
+        lines.append(line + " \\")
+        line = "  " + unit
+    lines.append(line)
+    return lines if len(lines) > 1 else None
+
+
+def next_lines(label: str, command: Command, *, color: bool = False) -> list[str]:
+    """The one ``next:`` with a ``dfr verify`` command, laid out by ``command_block``."""
+    block = command_block(command) if command.text.startswith("dfr verify") else None
+    if block is None:
+        return next_block(label, command, color=color)
+    return next_block(label, where=command.where, block=block, color=color)
 
 
 @dataclass
@@ -88,6 +174,9 @@ class Outcome:
     report: Optional[verify.TableReport]
     error: Optional[str] = None
     seconds: float = 0.0
+    # The driver's words when ``error`` is the user's (``the connection to DSQL was lost``): the
+    # record's line under the table's, and the JSON's error.
+    detail: Optional[str] = None
 
 
 @dataclass
@@ -98,6 +187,7 @@ class Result:
     outcomes: list[Outcome] = field(default_factory=list)
     interrupted: bool = False
     stopped_after: Optional[str] = None               # a connection stopped answering after this table's error
+    current: Optional[str] = None                     # the table being compared when Ctrl-C came
 
     @property
     def rest(self) -> list[str]:
@@ -121,31 +211,45 @@ class Result:
         return int(ExitCode.OK)
 
 
+def _not_replicated(unknown: Sequence[str]) -> str:
+    """Line 1 of ``verify --tables`` naming tables that are not replicated (G08-F3): the names on
+    line 1 (the why stays off the default screen), as many as fit after ``error: ``, the rest
+    counted; none when even one does not fit."""
+    n = len(unknown)
+    be = "is" if n == 1 else "are"
+    forms = [f"{count(n, 'table')} {be} not replicated: {listed(list(unknown), k)}" for k in (3, 2, 1)]
+    return next((form for form in forms if cells(form) <= WIDTH - len("error: ")),
+                f"{count(n, 'table')} {be} not replicated")
+
+
 def run_verify(cfg: ReplicatorConfig, services: Services, *, tables: Optional[str], chunk_rows: Optional[int],
                rps: Optional[float], as_of_replicated: bool, extra: bool, out: TextIO, as_json: bool = False,
                verbose: bool = False, progress: Optional[bool] = None,
-               clock: Callable[[], float] = time.monotonic, gate: Gate = GO) -> int:
-    """``progress``: show the table being compared (None: when ``out`` is a terminal and not
-    ``as_json``). ``clock``: seconds, for the durations and the progress. ``gate``: in a terminal
-    it shows what it compares and asks ``Type verify to compare them`` (S38); without one and
-    without ``--yes`` that preview, nothing compared or recorded, exit 2 (S5); ``GO`` (the
-    default: ``--yes``, and the rollback's own calls, D36) asks nothing."""
+               clock: Callable[[], float] = time.monotonic, gate: Gate = GO, err: Optional[TextIO] = None,
+               screen: bool = True) -> int:
+    """Compare ``tables`` (None: every replicated one) and record each table's result.
+
+    It asks nothing, in a terminal or without one (G08; the 2026-12-18 decisions): ``gate`` gives
+    only the color, whatever its mode. ``progress``: the live line on ``err`` (None: when ``err``
+    is a terminal and not ``as_json``). ``clock``: seconds, for the durations and the live line.
+    ``screen`` False (a caller's own screen, the rollback's): nothing on ``out`` but what the
+    record keeps, and no stop screen of its own."""
+    err = sys.stderr if err is None else err
+    color = gate.color
     options = Options(chunk_rows, rps, as_of_replicated, extra)
+    rows_per_chunk = chunk_rows or cfg.verify.chunk_rows
     session = open_session(cfg, services)
     try:
         keys = _table_list(session, tables)
         unknown = [k for k in keys if k not in session.mappings.tables or not session.mappings.tables[k].replicable
                    or k not in session.dsql_catalog.tables]
         if unknown:
-            raise ReplicatorError("these tables are not replicated", why=", ".join(unknown),
-                                  action="these are the tables and how each maps to the target",
+            raise ReplicatorError(_not_replicated(unknown), why=", ".join(unknown), action=TABLES_LABEL,
                                   commands=(tables_command(every=True),))
         rate = rps or cfg.verify.source_rps
-        if gate.mode != "go":
-            asked = _ask_first(session, keys, options, gate, rate=rate, chunk_rows=chunk_rows or cfg.verify.chunk_rows,
-                               out=out, as_json=as_json, named=bool(tables))
-            if asked is not None:
-                return asked
+        each = _estimates(session.db, {k: session.mappings.tables[k] for k in keys})
+        found = None if each is None else (sum(each.values()), _seconds(len(keys), sum(each.values()), rate=rate,
+                                                                        chunk_rows=rows_per_chunk, extra=extra))
         last = [0.0]
 
         def pace() -> None:
@@ -154,44 +258,70 @@ def run_verify(cfg: ReplicatorConfig, services: Services, *, tables: Optional[st
                 time.sleep(wait)
             last[0] = time.monotonic()
 
-        # The progress line rewrites itself (\r\033[K): not under TERM=dumb (V2-17).
-        terminal = (not as_json and _isatty(out) and not dumb_terminal()) if progress is None else progress
-        screen = _Screen(out, keys, enabled=not as_json, terminal=terminal, clock=clock)
-        if gate.mode == "go":
-            # After the question the preview above said what is compared, and at what rate (S14).
-            screen.header(rate, "--max-dsql-qps" if rps else "verify.source_rps")
-        wait = verify.wait_for_canary(lambda: services.open_target(cfg)) if as_of_replicated else None
+        terminal = (not as_json and live_terminal(err)) if progress is None else progress
+        live = _Progress(err, keys, enabled=terminal, clock=clock, rate=rate, chunk_rows=rows_per_chunk,
+                         extra=extra, rows=each, color=color)
+        long = (terminal and not as_json and screen and long_verify_line(found) is not None
+                and not (os.environ.get("TMUX") or os.environ.get("STY")))
+        if long:
+            # Printed once, before anything long has happened, and kept above the result (G08).
+            err.write(look_row(long_verify_line(found) or "", color=color) + "\n")
+            err.flush()
+        wait = None
+        if as_of_replicated:
+            canary_wait = verify.wait_for_canary(lambda: services.open_target(cfg))
+
+            def wait(ts_ns: int) -> bool:
+                # A wait of up to a minute a chunk: the live line says so, so it does not look hung.
+                live.waiting_for_replication(True)
+                try:
+                    return canary_wait(ts_ns)
+                finally:
+                    live.waiting_for_replication(False)
         result = Result(keys)
+        stop: Optional[KeyboardInterrupt] = None
+        started = clock()
+        live.start()
         try:
             for key in keys:
-                started = clock()
-                screen.start(key)
+                result.current = key
+                began = clock()
+                live.table(key)
                 verifier = verify.TableVerifier(dsql=session.dsql, target=session.db,
                                                 info=session.dsql_catalog.tables[key],
                                                 mapping=session.mappings.tables[key], mappings=session.mappings,
                                                 engine=cfg.target.engine, policy=session.policy, wait=wait,
-                                                pace=pace, on_chunk=screen.chunk)
+                                                pace=pace, on_chunk=live.chunk)
                 try:
-                    report = verifier.run(chunk_rows or cfg.verify.chunk_rows, counts=True, reverse=extra)
+                    report = verifier.run(rows_per_chunk, counts=True, reverse=extra)
                     verify.record(session.db, report)
                 except Exception as exc:  # noqa: BLE001 - one table's error does not stop the others
-                    outcome = Outcome(key, None, error_text(exc), clock() - started)
-                    result.outcomes.append(outcome)
-                    screen.done(outcome)
-                    if not _usable(session.dsql) or not _usable(session.db):
+                    dsql_ok, db_ok = _usable(session.dsql), _usable(session.db)
+                    text, detail = error_text(exc), None
+                    if classify(exc).connection and not (dsql_ok and db_ok):
+                        # A lost connection in the user's words; the driver's in the record (F2).
+                        side = "to DSQL" if not dsql_ok else "to the target"
+                        text, detail = f"the connection {side} was lost", text
+                    result.outcomes.append(Outcome(key, None, text, clock() - began, detail=detail))
+                    if not dsql_ok or not db_ok:
                         result.stopped_after = key
                         break
                     continue
-                outcome = Outcome(key, report, None, clock() - started)
-                result.outcomes.append(outcome)
-                screen.done(outcome)
-        except KeyboardInterrupt:
-            result.interrupted = True
-            screen.stop()
+                result.outcomes.append(Outcome(key, report, None, clock() - began))
+            result.current = None
+        except KeyboardInterrupt as exc:
+            result.interrupted, stop = True, exc
+        finally:
+            live.clear()
+        took = clock() - started
+        if stop is not None and not result.outcomes and not as_json:
+            # Before the first table ended nothing was compared: main says so (its newline first),
+            # with the command again.
+            raise stop
         context = _origin_context(session.db, result.reports)
         report = verify_report(result, options, context, rate=rate, source="--max-dsql-qps" if rps else
-                               "verify.source_rps", chunk_rows=chunk_rows or cfg.verify.chunk_rows,
-                               config=_config_label(cfg), named=bool(tables))
+                               "verify.source_rps", chunk_rows=rows_per_chunk, config=_config_label(cfg),
+                               named=bool(tables))
         if as_json:
             document = render_json(report)
             document.update({"ok": result.exit_code == ExitCode.OK, "interrupted": result.interrupted,
@@ -200,44 +330,71 @@ def run_verify(cfg: ReplicatorConfig, services: Services, *, tables: Optional[st
             out.write(json.dumps(document, indent=2, default=str) + "\n")
             if result.interrupted:
                 # A program reads the JSON (rollback --verify): Ctrl-C stops it too, as before,
-                # instead of handing it the tables done as if they were every table.
-                raise KeyboardInterrupt
-        else:
-            # No title: with --verbose it came after the tables' lines, above the verdict (re-test
-            # P-18); the JSON keeps the configuration.
-            out.write(render_text(report, verbose=verbose, title=False, color=gate.color) + "\n")
+                # instead of handing it the tables done as if they were every table. A hangup
+                # stays one (main exits 128 + its signal).
+                raise stop if stop is not None else KeyboardInterrupt()
+            return result.exit_code
+        if stop is not None and not live.enabled:
+            after_ctrl_c(err)
+        facts = _facts(result, options, context, found=found, rate=rate,
+                       source="--max-dsql-qps" if rps else "verify.source_rps", chunk_rows=rows_per_chunk)
+        _show(out, result, options, context, facts=facts, took=took, verbose=verbose, color=color, screen=screen,
+              stop=stop, apart=long)
+        if stop is not None:
+            if screen:
+                prompt.tell_own_stop()          # the stop screen is printed: main adds nothing
+            raise stop
         return result.exit_code
     finally:
         session.close()
 
 
-# What a verification records (S38): verify's and rollback --verify's preview say it, in words
-# that do not make a comparison sound like a write of the tables, nor name the state's schema
-# (the 2026-12-07 output review, finding S14). A heading that keeps its list on its line: a
-# continuation hangs at 2 (V2-05).
+# --------------------------------------------------------------------------- the estimate
+
+
+# What a verification records (S38): rollback --verify's preview says it (cutback_cmd), in words
+# that do not make a comparison sound like a write of the tables, nor name the state's schema (the
+# 2026-12-07 output review, finding S14).
 WOULD_RECORD = ("would change: only the record of each table's result on the target (status and the rollback "
                 "trust a match); no table's rows")
-# verify's previewed exit (S5): it compared without a question before this change.
-PREVIEWED_EXIT = int(ExitCode.CONFIG_ERROR)
+# The same as the record's fact (G08): verify asks nothing, so it is a fact, not a preview.
+RECORDED = "each table's result: status and the rollback trust a match"
 
 
 def _row_count(rows: int) -> str:
     return f"{rows / 1_000_000:.1f} M" if rows >= 1_000_000 else f"{rows:,}"
 
 
+def _seconds(tables: int, rows: int, *, rate: float, chunk_rows: int, extra: bool) -> float:
+    """The seconds a comparison takes at ``rate``: two DSQL queries per chunk (its read time, then
+    its rows), as many again to search for extra rows."""
+    queries = 2 * (2 if extra else 1) * (tables + rows // max(chunk_rows, 1))
+    return max(queries / rate, 1.0)
+
+
 def estimate(db: TargetDb, tables: Sequence[TableMapping], *, rate: float, chunk_rows: int,
              extra: bool) -> Optional[tuple[int, float]]:
     """The target's row estimate of ``tables`` (``estimated_rows``) and the seconds a comparison
-    takes at ``rate``: two DSQL queries per chunk (its read time, then its rows), as many again to
-    search for extra rows; None without estimates."""
+    takes at ``rate`` (``_seconds``); None without estimates."""
     try:
         rows = estimated_rows(db, [(m.target_schema, m.target_table) for m in tables])
-    except Exception:  # noqa: BLE001 - an estimate is a help: the question is asked without it
+    except Exception:  # noqa: BLE001 - an estimate is a help: the run goes on without it
         return None
     if rows is None:
         return None
-    queries = 2 * (2 if extra else 1) * (len(tables) + rows // max(chunk_rows, 1))
-    return rows, max(queries / rate, 1.0)
+    return rows, _seconds(len(tables), rows, rate=rate, chunk_rows=chunk_rows, extra=extra)
+
+
+def _estimates(db: TargetDb, tables: dict[str, TableMapping]) -> Optional[dict[str, int]]:
+    """Each table's row estimate from the target's statistics; None without them."""
+    try:
+        each = target_server.estimated_rows_each(db, [(m.target_schema, m.target_table) for m in tables.values()])
+        db.rollback()
+    except Exception:  # noqa: BLE001 - an estimate is a help: the run goes on without it
+        return None
+    if each is None:
+        return None
+    return {key: each.get((m.target_schema, m.target_table), 0) for key, m in tables.items()}
 
 
 _UNREAD: Any = object()
@@ -246,8 +403,9 @@ _UNREAD: Any = object()
 def estimate_text(db: TargetDb, tables: Sequence[TableMapping], *, rate: float, chunk_rows: int, extra: bool,
                   when: str = "now", found: Optional[tuple[int, float]] = _UNREAD) -> str:
     """``45 tables with DSQL now: about 2.1 M rows, 12m at 30 DSQL queries per second``, from
-    ``estimate`` (``found``: its answer, read already). Without estimates, the rate only."""
-    what = f"{_count(len(tables), 'table', 'tables')} with DSQL {when}"
+    ``estimate`` (``found``: its answer, read already). Without estimates, the rate only. The
+    rollback's own verify question says it (cutback_cmd)."""
+    what = f"{count(len(tables), 'table')} with DSQL {when}"
     if found is _UNREAD:
         found = estimate(db, tables, rate=rate, chunk_rows=chunk_rows, extra=extra)
     if found is None:
@@ -259,13 +417,10 @@ def estimate_text(db: TargetDb, tables: Sequence[TableMapping], *, rate: float, 
 
 # A verify estimated longer than this (other17 of the 2026-12-09 CLI benchmark, D40) outlasts what
 # a Session Manager tab is trusted to stay open for (its idle timeout is 20 minutes by default):
-# the preview says so in one ! line, and asks nothing more. ``--background`` is deferred.
+# one ! row says so before the live line, in a terminal outside tmux and screen. How to install
+# tmux is the runbook's ((a) Infrastructure, Long commands and idle sessions: dfr help a).
 LONG_VERIFY_SECONDS = 15 * 60
-# The way to it, with its command (the review of batch D, D-UX-11): tmux, installed if it is not
-# there, and the same verify inside it; the time to the nearest 5 minutes, as an estimate is.
-LONG_VERIFY_NOTE = ("a closed Session Manager tab stops it; run it inside tmux, which this starts (runbook, "
-                    "Infrastructure):")
-TMUX = Command("sudo dnf install -y tmux && tmux")
+LONG_VERIFY_NOTE = "closing this tab stops it, tmux does not; Ctrl-C is safe"
 
 
 def _about(seconds: float) -> str:
@@ -273,58 +428,102 @@ def _about(seconds: float) -> str:
     return format_duration(max(LONG_VERIFY_SECONDS, round(seconds / 300) * 300))
 
 
-def long_verify_lines(found: Optional[tuple[int, float]], *, width: Optional[int]) -> list[str]:
-    """``  ! about 40m for 4.1 M rows: a closed Session Manager tab stops it; run it inside tmux,
-    which this starts (runbook, Infrastructure):`` and ``TMUX`` under it when ``estimate`` found
-    more than ``LONG_VERIFY_SECONDS``; else nothing (no estimate: nothing either)."""
+def long_verify_line(found: Optional[tuple[int, float]]) -> Optional[str]:
+    """``about 25m: closing this tab stops it, tmux does not; Ctrl-C is safe`` (the ! row's text)
+    when ``estimate`` found more than ``LONG_VERIFY_SECONDS``; else None (no estimate: None)."""
     if found is None or found[1] <= LONG_VERIFY_SECONDS:
-        return []
-    rows, seconds = found
-    return [*prose_lines(f"about {_about(seconds)} for {_row_count(rows)} {'row' if rows == 1 else 'rows'}: "
-                         f"{LONG_VERIFY_NOTE}", indent=2, hang=4, width=width, lead="  ! "), f"    {TMUX.text}"]
-
-
-def _ask_first(session: Any, keys: Sequence[str], options: Options, gate: Gate, *, rate: float, chunk_rows: int,
-               out: TextIO, as_json: bool, named: bool) -> Optional[int]:
-    """What verify compares and records, then ``Type verify to compare them`` (S38). None to go on;
-    else the exit code: 0 when the word was not typed, ``PREVIEWED_EXIT`` previewed (no terminal
-    and no ``--yes``, or ``--json``, whose document asks nothing). A comparison estimated over
-    ``LONG_VERIFY_SECONDS`` gets ``long_verify_lines`` after what it records (D40)."""
-    tables = [session.mappings.tables[k] for k in keys]
-    found = estimate(session.db, tables, rate=rate, chunk_rows=chunk_rows, extra=options.extra)
-    what = estimate_text(session.db, tables, rate=rate, chunk_rows=chunk_rows, extra=options.extra, found=found)
-    sections = [("", prose_lines(WOULD_RECORD, indent=0, hang=2, width=gate.width))]
-    long = long_verify_lines(found, width=gate.width)
-    if long:
-        sections.append(("", long))
-    report = Report(command="verify", config="", checks=[], verdict=f"verify: compare {what}",
-                    sections=sections, verbose_option=False, json_option=False)
-    ask = prompt.Ask("verify", f"Type verify to compare {'it' if len(keys) == 1 else 'them'}",
-                     (options.command(list(keys) if named else None, "--yes"),))
-    gate = replace(gate, out=out if gate.out is None else gate.out)
-    if as_json or gate.mode == "preview":
-        # A pipe on a terminal's output says so, and names the command that asks first (the text's).
-        preview = prompt.previewed(report, ask, piped=not as_json and prompt.piped(gate.input, gate.output),
-                                   exit_code=PREVIEWED_EXIT, data={"previewed": True})
-        if as_json:
-            gate.output.write(json.dumps(render_json(preview), indent=2, default=str) + "\n")
-        else:
-            gate.output.write(render_text(preview, more=False, width=gate.width, color=gate.color) + "\n")
-        activity.note("previewed (no terminal)")
-        return PREVIEWED_EXIT
-    outcome = prompt.through(gate, report, ask)
-    if outcome == "go":
         return None
-    activity.note("declined at the prompt")
-    return int(ExitCode.OK)
+    return f"about {_about(found[1])}: {LONG_VERIFY_NOTE}"
 
 
-def _isatty(stream: object) -> bool:
-    isatty = getattr(stream, "isatty", None)
-    try:
-        return bool(isatty and isatty())
-    except ValueError:
-        return False
+def _shown_total(seconds: float) -> tuple[str, float]:
+    """The live line's ``of about`` and the seconds it says: past ``LONG_VERIFY_SECONDS`` to the
+    nearest 5 minutes (as the ! row says it), else to the nearest minute."""
+    if seconds > LONG_VERIFY_SECONDS:
+        text = _about(seconds)
+        return text, float(max(LONG_VERIFY_SECONDS, round(seconds / 300) * 300))
+    minutes = max(1, round(seconds / 60))
+    return format_duration(minutes * 60), float(minutes * 60)
+
+
+class _Progress:
+    """The live line of a run (G08): ``comparing <table>[ (<i> of <n>)], <elapsed>[ of about
+    <total>][ · safe to Ctrl-C]``, the elapsed time and the estimate the whole run's; while a chunk
+    waits for replication, ``comparing <table> (<i> of <n>), waiting for replication, <elapsed>``.
+    Over 76 cells it drops `` · safe to Ctrl-C`` first, then ``of about``, then cuts the table's
+    name: the place and the time are never cut. The total is ``_seconds`` of the target's
+    statistics, each table's own count from DSQL once it is known; ``of about`` only for a run of
+    a minute or more, and gone once the time passes it."""
+
+    def __init__(self, err: TextIO, keys: Sequence[str], *, enabled: bool, clock: Callable[[], float], rate: float,
+                 chunk_rows: int, extra: bool, rows: Optional[dict[str, int]], color: bool) -> None:
+        self.keys = list(keys)
+        self.rate, self.chunk_rows, self.extra = rate, chunk_rows, extra
+        self.rows = dict(rows) if rows is not None else None
+        self.key: Optional[str] = None
+        self.waiting = False
+        self.line = LiveLine(err, enabled=enabled, ticks=clock, every=TICK_SECONDS, color=color, form=self.forms)
+        self.started = False
+
+    @property
+    def enabled(self) -> bool:
+        return self.line.enabled
+
+    def start(self) -> None:
+        # The first table's name from the first frame (the line paints as it starts).
+        self.key = self.keys[0] if self.keys else None
+        self.line.__enter__()
+        self.started = True
+
+    def clear(self) -> None:
+        if self.started:
+            self.line.clear()
+
+    def table(self, key: str) -> None:
+        self.key, self.waiting = key, False
+        self.line.say(key)
+
+    def chunk(self, report: verify.TableReport) -> None:
+        if self.rows is not None and self.key is not None and report.dsql_rows is not None:
+            self.rows[self.key] = report.dsql_rows
+        self.line.say(self.key or "")
+
+    def waiting_for_replication(self, waiting: bool) -> None:
+        self.waiting = waiting
+        self.line.say(self.key or "")
+
+    def total(self) -> Optional[float]:
+        if self.rows is None:
+            return None
+        return _seconds(len(self.keys), sum(self.rows.values()), rate=self.rate, chunk_rows=self.chunk_rows,
+                        extra=self.extra)
+
+    def forms(self) -> list[str]:
+        name = self.key or ""
+        place = f" ({self.keys.index(name) + 1} of {len(self.keys)})" if len(self.keys) > 1 and name in self.keys \
+            else ""
+        elapsed = self.line.elapsed
+        took = format_duration(elapsed)
+        about = ""
+        if self.waiting:
+            def base(shown_name: str) -> str:
+                return f"comparing {shown_name}{place}, waiting for replication, {took}"
+        else:
+            def base(shown_name: str) -> str:
+                return f"comparing {shown_name}{place}, {took}"
+            seconds = self.total()
+            if seconds is not None and seconds >= 60:
+                text, said = _shown_total(seconds)
+                about = f" of about {text}" if elapsed <= said else ""
+        whole = base(name)
+        forms = [whole + about + SAFE, whole + about] if about else [whole + SAFE]
+        forms.append(whole)
+        room = WIDTH - cells("  ◌ ") - cells(base(""))
+        forms.append(base(fitted(name, max(room, 1))))
+        return forms
+
+
+# --------------------------------------------------------------------------- a table's errors
 
 
 def _usable(db: TargetDb) -> bool:
@@ -361,97 +560,14 @@ def _table_json(outcome: Outcome) -> dict[str, Any]:
     if outcome.report is not None:
         return {**outcome.report.as_json(), "seconds": round(outcome.seconds, 1)}
     # Never ok and never complete: whoever reads the tables (rollback --verify) sees it was not verified.
-    return {"table": outcome.key, "ok": False, "complete": False, "error": outcome.error,
+    return {"table": outcome.key, "ok": False, "complete": False, "error": outcome.detail or outcome.error,
             "seconds": round(outcome.seconds, 1)}
 
 
-# --------------------------------------------------------------------------- the lines as tables end
+# --------------------------------------------------------------------------- the table lines (the record)
 
 # Holds a table line's duration together while it is wrapped; a space again when printed.
 _GLUE = "\x00"
-
-
-class _Screen:
-    """The header, one line per table as it ends and, in a terminal, the table being compared."""
-
-    def __init__(self, out: TextIO, keys: Sequence[str], *, enabled: bool, terminal: bool,
-                 clock: Callable[[], float]) -> None:
-        self.out = out
-        self.keys = list(keys)
-        self.enabled = enabled
-        self.terminal = enabled and terminal
-        self.clock = clock
-        self.width = min(max((len(k) for k in keys), default=0), 30)
-        self.key: Optional[str] = None
-        self.started = 0.0
-        self.shown_at: Optional[float] = None       # when the progress line was last written
-        self.pending = False                        # a progress line waits for its end
-
-    def header(self, rate: float, source: str) -> None:
-        if self.enabled:
-            n = len(self.keys)
-            text = f"verify: {n} {'table' if n == 1 else 'tables'}, at most {rate:g} DSQL queries per second ({source})"
-            self.out.write("\n".join(prose_lines(text, indent=0, hang=0, width=76)) + "\n")
-            self.out.flush()
-
-    def start(self, key: str) -> None:
-        self.key, self.started, self.shown_at = key, self.clock(), None
-
-    def chunk(self, report: verify.TableReport) -> None:
-        if not self.terminal or self.key is None:
-            return
-        now = self.clock()
-        if now - (self.shown_at if self.shown_at is not None else self.started) < PROGRESS_SECONDS:
-            return
-        self.shown_at = now
-        self.out.write("\r\x1b[K" + self.line(report, now - self.started))
-        self.out.flush()
-        self.pending = True
-
-    def line(self, report: verify.TableReport, elapsed: float) -> str:
-        """``  app.orders  [3/45]  comparing… 1.2 M of about 4.0 M rows · 3m 10s · about 9m left``:
-        the table's place among several, and this table's time left once it can tell (other6 of
-        the 2026-12-09 CLI benchmark, D22: ``eta``). A line over 76 columns with the time left
-        drops ``comparing…`` (``  app.orders  [3/45]  1.2 M of about 4.0 M rows · 3m 10s · about
-        9m left``), then the time left, then is cut at 76."""
-        # The noun agrees with the last number: "0 of about 1 row", "1 row", "2 rows" (X15).
-        about = f" of about {_figure(report.dsql_rows)}" if report.dsql_rows else ""
-        last = report.dsql_rows or report.rows_checked
-        place = f"[{self.keys.index(self.key) + 1}/{len(self.keys)}]  " if len(self.keys) > 1 and self.key in self.keys \
-            else ""
-        left = (eta.seconds_left(report.rows_checked, elapsed, report.dsql_rows - report.rows_checked)
-                if report.dsql_rows else None)
-        head = f"  {self.key:<{self.width}}  {place}"
-        rest = f"{_figure(report.rows_checked)}{about} {'row' if last == 1 else 'rows'} · {format_duration(elapsed)}"
-        tail = f" · about {format_duration(eta.rounded(left))} left" if left is not None else ""
-        for line in (f"{head}comparing… {rest}{tail}", *([f"{head}{rest}{tail}"] if tail else [])):
-            if len(line) <= 76:
-                return line
-        return f"{head}comparing… {rest}"[:76]
-
-    def done(self, outcome: Outcome) -> None:
-        if not self.enabled:
-            return
-        lead = "\r\x1b[K" if self.pending else ""
-        self.pending = False
-        text = table_line(outcome)
-        if outcome.report is not None:
-            # The duration (``5m 12s``) is one word: it moves to the next line whole.
-            head, sep, took = text.rpartition(" · ")
-            text = head + sep + took.replace(" ", _GLUE)
-        lines = prose_lines(text, indent=0, hang=self.width + 4, width=76, lead=f"  {outcome.key:<{self.width}}  ")
-        self.out.write(lead + "\n".join(line.replace(_GLUE, " ") for line in lines) + "\n")
-        self.out.flush()
-
-    def stop(self) -> None:
-        if self.pending:
-            self.out.write("\n")
-            self.pending = False
-
-
-def _figure(n: int) -> str:
-    """A row count on the live line: ``80,000``, ``1.2 M`` from a million (cutback's form)."""
-    return f"{n / 1_000_000:.1f} M" if n >= 1_000_000 else f"{n:,}"
 
 
 def _rows(r: verify.TableReport) -> int:
@@ -467,7 +583,7 @@ def _extra(r: verify.TableReport) -> str:
 
 
 def table_line(outcome: Outcome) -> str:
-    """A table's line as it ends: ``match · 1,204 rows · 2s``."""
+    """A table's line in the full rendering: ``match · 1,204 rows · 2s``."""
     r = outcome.report
     if r is None:
         return f"could not be verified: {outcome.error}"
@@ -486,39 +602,422 @@ def table_line(outcome: Outcome) -> str:
     return " · ".join(parts)
 
 
-# --------------------------------------------------------------------------- the report
+def _table_lines(outcome: Outcome, context: OriginContext, width: int) -> list[str]:
+    """A table's line, then under it what the full rendering says of a table that differs or
+    cannot be searched: where the differences are, the columns, sample keys, the rows
+    replication wrote (G08-verify-verbose)."""
+    text = table_line(outcome)
+    if outcome.report is not None:
+        # The duration (``5m 12s``) is one word: it moves to the next line whole, alone if need be
+        # (``· 3s`` under the name would read as a list).
+        head, sep, took = text.rpartition(" · ")
+        text = head + sep + took.replace(" ", _GLUE)
+    lines = [line.replace(_GLUE, " ") for line in
+             prose_lines(text, indent=0, hang=width + 4, width=WIDTH, lead=f"  {padded(outcome.key, width)}  ",
+                         orphans=False)]
+    r = outcome.report
+    if r is not None:
+        for detail in _full_details(r, context):
+            lines += prose_lines(detail, indent=4, hang=6, width=WIDTH)
+    elif outcome.detail:
+        # The driver's words, under the table's line in the user's (F2).
+        lines += prose_lines(outcome.detail, indent=4, hang=4, width=WIDTH)
+    return lines
 
 
-def _count(n: int, one: str, many: str) -> str:
-    return count(n, one, many)
+def _written(r: verify.TableReport) -> str:
+    """``rows replication wrote: 2, and 1 of them differs``: of the rows compared, those
+    replication wrote since the first init, and how many of them differ."""
+    wrote, differ = r.written_checked, r.written_differ
+    if not wrote:
+        return "rows replication wrote: none"
+    if not differ:
+        return f"rows replication wrote: {wrote:,}, and {'it matches' if wrote == 1 else 'they match'}"
+    if wrote == 1:
+        return "rows replication wrote: 1, and it differs"
+    return f"rows replication wrote: {wrote:,}, and {differ:,} of them {'differs' if differ == 1 else 'differ'}"
+
+
+def _full_details(r: verify.TableReport, context: OriginContext) -> list[str]:
+    """The lines under a differing table's line (the full rendering)."""
+    lines = []
+    if not r.differences:
+        if not r.ok and r.reverse_skipped:
+            lines.append(f"target rows DSQL lacks cannot be searched for: {r.reverse_skipped}; no match is recorded")
+        return lines
+    origin = _origin_text(r, context)
+    if origin:
+        lines.append(origin)
+    if r.columns:
+        lines.append("differing columns: " + ", ".join(f"{c} ({n:,})" for c, n in sorted(r.columns.items())))
+    if r.samples:
+        lines.append(_samples(r))
+    lines.append(_written(r))
+    if r.not_compared:
+        lines.append(f"not compared (parsed by the target or computed): {', '.join(r.not_compared)}")
+    if r.changed:
+        lines.append(f"{count(r.changed, 'row')} changed after the DSQL read: compared again by the next "
+                     "verification")
+    if r.unverifiable:
+        lines.append(f"{count(r.unverifiable, 'DSQL row')} replication would not write (dead letters): not "
+                     "compared")
+    why = r.extra_not_searched
+    if why:
+        lines.append(f"extra-row search stopped after {count(r.keys_checked, 'key')}: {why}" if r.keys_checked
+                     else f"extra rows not checked: {why}")
+    return lines
+
+
+def _origin_text(r: verify.TableReport, context: OriginContext) -> Optional[str]:
+    """Where the differences are, in the full rendering, when line 1 does not say it already
+    (``_kind`` never): in rows replication wrote, or in rows without a watermark while changes of
+    the table are pending or watermarks may be gone (``_origin``'s conditions, in G08's words)."""
+    kind = _kind(r, context)
+    if kind == "never":
+        return None
+    never = r.differences - r.written_differ
+    if r.written_differ:
+        wrote = "1 difference in a row" if r.written_differ == 1 else f"{r.written_differ:,} differences in rows"
+        if not never:
+            return f"{wrote} replication wrote since the first init"
+        rest = "1 in a row" if never == 1 else f"{never:,} in rows"
+        return f"{wrote} replication wrote since the first init, {rest} without a replication watermark"
+    on = "the difference is in a row" if r.differences == 1 else f"all {r.differences:,} differences are in rows"
+    letters, held = context.pending.get(r.target, (0, 0))
+    if letters or held:
+        return (f"{on} without a replication watermark, and the table has {count(letters, 'pending dead letter')} "
+                f"and {count(held, 'held record')}: changes the target has not got yet")
+    return (f"{on} without a replication watermark: never written by replication, or written before the "
+            "watermark horizon (watermarks are removed after the Kinesis retention plus 8 days), so this cannot "
+            f"tell why {'it differs' if r.differences == 1 else 'they differ'}")
+
+
+def _facts(result: Result, options: Options, context: OriginContext, *, found: Optional[tuple[int, float]],
+           rate: float, source: str, chunk_rows: int) -> list[tuple[str, str]]:
+    """The full rendering's facts: what is recorded, the estimate, the rate, the reads."""
+    differing = any(r.differences for r in result.reports)
+    recorded = RECORDED if options.extra else ("each table's differences; without the extra-row search no match "
+                                               "is recorded")
+    facts = [("recorded", recorded)]
+    if found is not None:
+        rows, seconds = found
+        facts.append(("estimate", f"about {_row_count(rows)} {'row' if rows == 1 else 'rows'}, "
+                                  f"{format_duration(seconds)} (the target's statistics)"))
+    facts += [("rate", f"at most {rate:g} DSQL queries per second ({source})"),
+              ("chunks", f"{count(chunk_rows, 'row')} per comparison")]
+    if options.as_of_replicated:
+        reads = "a chunk with differences waits for replication to pass its read (--wait-for-replication)"
+        if any(r.lag_unknown for r in result.reports):
+            reads += "; it did not pass every read time within the wait (no recent canary)"
+    elif differing:
+        reads = ("compared without waiting for replication: a row changed in DSQL within the replication lag "
+                 "shows as a difference")
+    else:
+        reads = "compared without waiting for replication"
+    facts.append(("reads", reads))
+    facts.append(("watermarks", "complete: a key without one was never written by replication"
+                  if context.watermarks_complete else "some may be removed already (older than the Kinesis "
+                  "retention plus 8 days)"))
+    return facts
+
+
+# --------------------------------------------------------------------------- the screen (G08)
+
+# The kinds of a table that differs, in the order line 1 and next: take them (G08): changes of it
+# still pending, a difference in a row replication wrote, one replication may have written
+# (watermarks may be gone), only rows replication never wrote.
+KINDS = ("pending", "written", "may", "never")
+
+
+def _kind(r: verify.TableReport, context: OriginContext) -> str:
+    if r.written_differ:
+        return "written"
+    if context.pending.get(r.target, (0, 0)) != (0, 0):
+        return "pending"
+    if not context.watermarks_complete:
+        return "may"
+    return "never"
+
+
+def _subject(n: int, m: int) -> str:
+    """``1 table``, ``5 of 7 tables``: ``n`` of the ``m`` tables compared."""
+    return count(n, "table") if m <= n else f"{n:,} of {count(m, 'table')}"
+
+
+def _verb(n: int, one: str, many: str) -> str:
+    return one if n == 1 else many
+
+
+@dataclass
+class _Ending:
+    """A run's end as the screen says it: line 1's forms, its lead and paint, the rows, the next:."""
+
+    lead: str
+    forms: list[str]
+    rows: list[tuple[str, str]] = field(default_factory=list)       # (mark, text) or ("row", line) as is
+    label: Optional[str] = None
+    command: Optional[Command] = None
+    details: bool = False
+    bold: bool = False              # done: painted bold, not green: a difference (exit 1)
+    done_rows: list[str] = field(default_factory=list)              # a stop's done and to do rows
+
+
+def _named_rows(items: list[tuple[str, str]], *, more: int = 0, width: Optional[int] = None
+                ) -> list[tuple[str, str]]:
+    """``✗ <table>  <text>`` rows, the names in one column (``width``, else the longest shown, at
+    most ``NAME_COLUMN``; a longer name stands alone, its text under it at the text column), at
+    most ``MAX_ROWS`` of them, then ``✗ and <n> more tables``."""
+    shown_items = items[:MAX_ROWS]
+    more += len(items) - len(shown_items)
+    if width is None:
+        width = min(max((cells(name) for name, _ in shown_items), default=0), NAME_COLUMN)
+    rows: list[tuple[str, str]] = []
+    for name, text in shown_items:
+        head = f"  ✗ {padded(name, width)}  "
+        if cells(name) > width:
+            rows.append(("row", f"  ✗ {name}\n{' ' * (4 + width + 2)}{text}"))
+        elif cells(head + text) <= WIDTH:
+            rows.append(("row", head + text))
+        else:
+            rows.append(("row", "\n".join(prose_lines(text, indent=4 + width + 2, hang=4 + width + 2, width=WIDTH,
+                                                      lead=head))))
+    if more:
+        rows.append(("✗", f"and {more:,} more {'table' if more == 1 else 'tables'}"))
+    return rows
+
+
+def _differs_text(r: verify.TableReport, room: int) -> str:
+    """``572 of 573 rows differ in shipping_address``, then ``3 rows missing on the target``,
+    ``1 row DSQL lacks``, ``extra rows not checked``, joined by ``, ``; over ``room`` cells without
+    ``of <m>``, then with ``<k> columns``."""
+    def text(of: bool, named: bool) -> str:
+        parts = []
+        if r.different:
+            total_rows = _rows(r)
+            columns = sorted(r.columns)
+            where = (f" in {', '.join(columns)}" if named or len(columns) == 1 else f" in {len(columns)} columns") \
+                if columns else ""
+            if of and total_rows:
+                parts.append(f"{r.different:,} of {count(total_rows, 'row')} "
+                             f"{_verb(r.different, 'differs', 'differ')}{where}")
+            else:
+                parts.append(f"{count(r.different, 'row')} {_verb(r.different, 'differs', 'differ')}{where}")
+        if r.missing:
+            parts.append(f"{count(r.missing, 'row')} missing on the target")
+        if r.extra:
+            parts.append(f"{count(r.extra, 'row')} DSQL lacks")
+        if not r.extra_searched:
+            parts.append("extra rows not checked")
+        return ", ".join(parts)
+
+    for form in (text(True, True), text(False, True), text(False, False)):
+        if cells(form) <= room:
+            return form
+    return text(False, False)
+
+
+def _ending(result: Result, options: Options, context: OriginContext, *, took: float,
+            stop: Optional[KeyboardInterrupt]) -> _Ending:
+    """What the screen says at the end of a run (G08): line 1, the rows, the one next:."""
+    m = len(result.keys)
+    reports = result.reports
+    failed = [o for o in result.outcomes if o.report is None]
+    differing = [r for r in reports if r.differences]
+    unsearched = [r for r in reports if not r.differences and not r.ok]
+    end = total(took)
+    if stop is not None:
+        what = getattr(stop, "what", None)
+        at = result.current or (result.rest[0] if result.rest else "")
+        lead = f"stopped at {at}" if what else f"stopped (Ctrl-C) at {at}"
+        matched = sum(1 for r in reports if r.whole_table_match)
+        parts = [f"{matched:,} {_verb(matched, 'matches', 'match')} DSQL" if matched else "",
+                 f"{len(differing):,} {_verb(len(differing), 'differs', 'differ')}" if differing else "",
+                 f"{len(failed):,} could not be compared" if failed else ""]
+        others = len(reports) - matched - len(differing)
+        if others:
+            parts.append(f"{others:,} without a recorded match")
+        done = f"{len(result.outcomes):,} of {count(m, 'table')} compared"
+        said = [p for p in parts if p]
+        rest = result.rest
+        left = None if not rest else rest[0] if len(rest) == 1 else (
+            f"{rest[0]} and {len(rest) - 1:,} more {'table' if len(rest) == 2 else 'tables'}")
+        label = "compare the table left" if len(rest) == 1 else f"compare the {count(len(rest), 'table')} left"
+        return _Ending(lead, [what] if what else [""], label=label if rest else None,
+                       command=options.command(rest) if rest else None, details=True,
+                       done_rows=stop_rows(done + (": " + ", ".join(said) if said else ""), left))
+    # One name column for every table the screen names (the failed ones, then the ones that
+    # differ, then the ones that cannot be searched), and one row a table (conventions §2): the
+    # text is cut to the room it has; the full sentence is the record's (``_table_lines``).
+    names = [o.key for o in failed] + [r.table for r in differing] + [r.table for r in unsearched]
+    width = min(max((cells(name) for name in names), default=0), NAME_COLUMN)
+    room = WIDTH - 4 - width - 2
+    kinds = {r.table: _kind(r, context) for r in differing}
+    ordered = sorted(differing, key=lambda r: KINDS.index(kinds[r.table]))
+    difference_rows = [(r.table, _differs_text(r, room)) for r in ordered]
+    # Alone (cannot tell: line 1 says they cannot be searched for target rows DSQL lacks), a row
+    # says why; next to other rows it says what it is.
+    alone = not failed and not differing and not result.rest
+    unsearched_rows = [(r.table, fitted((r.reverse_skipped or "") if alone else
+                                        f"extra rows not checked: {r.reverse_skipped}", room)) for r in unsearched]
+    if failed or (result.rest and result.stopped_after is not None):
+        # Line 1 says what could not be compared, whatever else was found; next: compares it again.
+        lost = [o.key for o in failed] + result.rest
+        items = [(o.key, fitted(o.error or "", room)) for o in failed]
+        rows = _named_rows(items, width=width)
+        if result.rest:
+            rows.append(("✗", f"{len(result.rest):,} more {_verb(len(result.rest), 'was', 'were')} not compared: the "
+                              "connection stopped answering"))
+        rows += _named_rows(difference_rows + unsearched_rows, width=width)
+        reason = f"{_subject(len(lost), m)} could not be compared"
+        return _Ending("cannot tell", [reason + end, reason], rows,
+                       label=f"compare {'it' if len(lost) == 1 else 'them'} again", command=options.command(lost),
+                       details=True)
+    if differing:
+        first = kinds[ordered[0].table]
+        n = len(differing)
+        lag_unknown = options.as_of_replicated and any(r.lag_unknown for r in reports)
+        still = options.as_of_replicated and not lag_unknown and first in ("written", "may")
+        if first == "pending":
+            pending = sum(sum(context.pending.get(r.target, (0, 0))) for r in differing if kinds[r.table] == "pending")
+            qualifier = (f"and {pending:,} of {'its' if n == 1 else 'their'} changes "
+                         f"{_verb(pending, 'is', 'are')} not applied yet")
+        elif first == "written":
+            wrote = sum(r.written_differ for r in differing)
+            qualifier = f"including {count(wrote, 'row')} replication wrote"
+        elif first == "may":
+            qualifier = "in rows replication may have written"
+        else:
+            qualifier = NEVER_WROTE
+        verb = _verb(n, "differs", "differ")
+        verb = f"still {verb}" if still else verb
+        subject = _subject(n, m)
+        forms = [f"{subject} {verb} from DSQL, {qualifier}{end}", f"{subject} {verb}, {qualifier}{end}",
+                 f"{subject} {verb}, {qualifier}"]
+        rows = _named_rows(difference_rows + unsearched_rows, width=width)
+        again = [r.table for r in ordered if kinds[r.table] != "pending"]
+        if first == "pending":
+            letters = sum(context.pending.get(r.target, (0, 0))[0] for r in differing)
+            label, command, details = "see the changes not applied yet", (dlq_list_command() if letters else
+                                                                          dfr("status")), False
+        elif lag_unknown:
+            rows.append(("!", "it could not wait for replication (no recent canary)"))
+            label = f"once replication is current, compare {'it' if len(again) == 1 else 'them'} again"
+            command, details = options.command(again, wait=True), True
+        elif first == "never":
+            label, command, details = DECIDE, DECIDE_HELP, False
+        elif options.as_of_replicated:
+            label, command, details = "read what to do", DECIDE_HELP, True
+        else:
+            written = [r.table for r in ordered if kinds[r.table] in ("written", "may")]
+            label = f"once DSQL has had no writes for 5 minutes, compare {'it' if len(written) == 1 else 'them'} again"
+            command, details = options.command(written, wait=True), True
+        return _Ending("done", forms, rows, label=label, command=command, details=details, bold=True)
+    if unsearched:
+        reason = f"{_subject(len(unsearched), m)} cannot be searched for target rows DSQL lacks"
+        return _Ending("cannot tell", [reason + end, reason], _named_rows(unsearched_rows, width=width),
+                       label="read what to do",
+                       command=dfr("help", "verify_incomplete"), details=True)
+    if all(r.whole_table_match for r in reports):
+        reason = f"{count(m, 'table')} {_verb(m, 'matches', 'match')} DSQL"
+        return _Ending("done", [reason + end, reason])
+    reason = (f"{count(m, 'table')} {_verb(m, 'has', 'have')} no missing or different rows; no match is "
+              "recorded")
+    return _Ending("done", [reason + end, reason])
+
+
+def _first_line(ending: _Ending, *, color: bool, record: bool) -> str:
+    line = state_line(ending.lead, ending.forms, color=color and not ending.bold, record=record)
+    if ending.bold and color:
+        # A difference is an answer (exit 1), not all good: bold, not green (G08's paint).
+        cut = len(ending.lead) + 1
+        return paint(line[:cut], "bold", enabled=True) + line[cut:]
+    return line
+
+
+def _row_lines(ending: _Ending, *, color: bool) -> list[str]:
+    lines = list(ending.done_rows)
+    for kind, text in ending.rows:
+        if kind == "row":
+            parts = text.split("\n")
+            lines += [marked(parts[0], color=color), *parts[1:]]
+        elif kind == "✗":
+            lines += blocker_row(text, color=color).split("\n")
+        else:
+            lines += look_row(text, color=color).split("\n")
+    return lines
+
+
+def _next_lines(ending: _Ending, *, color: bool) -> list[str]:
+    if ending.command is None or ending.label is None:
+        return []
+    return next_lines(ending.label, ending.command, color=color)
+
+
+def _show(out: TextIO, result: Result, options: Options, context: OriginContext, *, facts: list[tuple[str, str]],
+          took: float, verbose: bool, color: bool, screen: bool, stop: Optional[KeyboardInterrupt],
+          apart: bool) -> None:
+    """The end of a run: the short screen on ``out`` and the full rendering in the record (with
+    ``verbose``, the full rendering on both). After a failure, a stop or cannot tell, a dim
+    ``details:`` line on the terminal only."""
+    ending = _ending(result, options, context, took=took, stop=stop)
+    first = _first_line(ending, color=False, record=screen)
+    rows = _row_lines(ending, color=False)
+    following = _next_lines(ending, color=False)
+    width = min(max((cells(k) for k in result.keys), default=0), NAME_COLUMN)
+    tables = [line for o in result.outcomes for line in _table_lines(o, context, width)]
+    if not result.rest:
+        rest: list[str] = []
+    elif stop is not None:
+        # G08-verify-interrupted's record: when it stopped, and what it had not compared yet.
+        rest = ["", *prose_lines(f"{ending.lead} after {format_duration(took)}; not compared: "
+                                 f"{', '.join(result.rest)}", indent=0, hang=2, width=WIDTH, orphans=False)]
+    else:
+        rest = prose_lines(f"not compared: {', '.join(result.rest)}", indent=2, hang=4, width=WIDTH)
+    full_parts = [[first, *rows], tables + rest, labelled_rows(facts), following]
+    full = "\n\n".join("\n".join(part) for part in full_parts if part)
+    lead = "\n" if apart else ""
+    if not screen:
+        activity.show(out, "", full=lead + full + "\n")
+        return
+    if verbose:
+        painted = [[_first_line(ending, color=color, record=False), *_row_lines(ending, color=color)], tables + rest,
+                   labelled_rows(facts), _next_lines(ending, color=color)]
+        activity.show(out, lead + "\n\n".join("\n".join(part) for part in painted if part) + "\n")
+        return
+    short = [[_first_line(ending, color=color, record=False), *_row_lines(ending, color=color)],
+             _next_lines(ending, color=color)]
+    activity.show(out, lead + "\n\n".join("\n".join(part) for part in short if part) + "\n", full=lead + full + "\n")
+    if ending.details:
+        say_details(out, RECORD, color=color, anchored=False)
+
+
+# --------------------------------------------------------------------------- the report (--json)
 
 
 def _verdict(result: Result) -> str:
     if result.interrupted:
-        return f"interrupted: {len(result.outcomes)} of {_count(len(result.keys), 'table', 'tables')} done"
+        return f"interrupted: {len(result.outcomes)} of {count(len(result.keys), 'table')} done"
     reports = result.reports
     differ = sum(1 for r in reports if r.differences)
     failed = sum(1 for o in result.outcomes if o.report is None) + len(result.rest)
     unsearched = sum(1 for r in reports if not r.differences and not r.ok)
-    parts = [f"{_count(differ, 'table that differs', 'tables that differ')} from DSQL"] if differ else []
+    parts = [f"{count(differ, 'table that differs', 'tables that differ')} from DSQL"] if differ else []
     for n, what in ((failed, "could not be verified"), (unsearched, "cannot be searched for extra rows")):
         if n:
-            parts.append(f"{n} {what}" if parts else f"{_count(n, 'table', 'tables')} {what}")
+            parts.append(f"{n} {what}" if parts else f"{count(n, 'table')} {what}")
     if differ:
-        # Exit 1: an answer, not a failure; its ✗ items say where (re-test Q-68). Not "verify: …",
-        # which read as the progress header above it (its review, UX-1); unpainted.
         return "verify found " + ", ".join(parts)
     if parts:
         return cannot_tell("verify", ", ".join(parts))      # exit 3 (STYLE rule 5)
     if all(r.whole_table_match for r in reports):
-        return f"verify passed: {_count(len(reports), 'table matches', 'tables match')} DSQL"
-    return (f"verify passed: no missing or different rows in {_count(len(reports), 'table', 'tables')}; extra "
+        return f"verify passed: {count(len(reports), 'table matches', 'tables match')} DSQL"
+    return (f"verify passed: no missing or different rows in {count(len(reports), 'table')}; extra "
             "rows not checked, so no match is recorded")
 
 
 def _difference_text(r: verify.TableReport) -> str:
-    """An item's first line: the counts that are not 0 (re-test P-13); an extra-row search that did
-    not end says so, 0 included. The table's line keeps every count (``table_line``)."""
+    """An item's first line in the JSON: the counts that are not 0 (re-test P-13); an extra-row
+    search that did not end says so, 0 included."""
     columns = f" (columns: {', '.join(sorted(r.columns))})" if r.columns else ""
     counts = [f"{r.missing:,} missing" if r.missing else "", f"{r.different:,} different{columns}" if r.different
               else "", "" if r.extra_searched and not r.extra else _extra(r)]
@@ -546,13 +1045,13 @@ def _samples(r: verify.TableReport) -> str:
 def _never_wrote(r: verify.TableReport, context: OriginContext) -> bool:
     """The differences are all on rows the replicator never wrote, and that can be known: nothing
     of the table pending (a dead letter or a hold leaves no watermark) and no watermark removed
-    yet (``_origin``'s conditions). The item's first line then says so (re-test P-13)."""
+    yet (``_origin``'s conditions)."""
     return (not r.written_differ and context.watermarks_complete
             and context.pending.get(r.target, (0, 0)) == (0, 0))
 
 
 def _details(r: verify.TableReport, context: OriginContext) -> list[str]:
-    """The further lines of a table's item (--verbose)."""
+    """The further lines of a table's item (the JSON's detail)."""
     lines = []
     if r.differences and not _never_wrote(r, context):
         lines.append(_origin(r, context))
@@ -576,9 +1075,11 @@ def _details(r: verify.TableReport, context: OriginContext) -> list[str]:
 
 
 def _item(outcome: Outcome, context: OriginContext, options: Options) -> Check:
+    """A table's item in the JSON document (``verify_report``); the screen has its own rows."""
     r = outcome.report
     if r is None:
-        return Check("fail", outcome.key, f"could not be verified: {outcome.error}", "run it again for this table",
+        return Check("fail", outcome.key, f"could not be verified: {outcome.detail or outcome.error}",
+                     "run it again for this table",
                      (options.command([outcome.key]),))
     if r.differences:
         never = "; none on a row the replicator wrote" if _never_wrote(r, context) else ""
@@ -608,8 +1109,8 @@ def _item(outcome: Outcome, context: OriginContext, options: Options) -> Check:
 
 def verify_report(result: Result, options: Options, context: Optional[OriginContext] = None, *, rate: float,
                   source: str, chunk_rows: int, config: str = "", named: bool = False) -> Report:
-    """The report after the tables' lines: the verdict, the tables that need a look with their
-    commands, and with --verbose the tables that match and the facts."""
+    """The ``--json`` document's report: the verdict, an item per table with its commands, and the
+    facts. The text screen is ``_ending``'s and the full rendering ``_show``'s."""
     context = context or OriginContext()
     reports = result.reports
     checks = [_item(o, context, options) for o in result.outcomes]
@@ -623,7 +1124,7 @@ def verify_report(result: Result, options: Options, context: Optional[OriginCont
         checks.append(Check("warn", "replication", "it did not pass every read time within the wait (no recent "
                             "canary): recent changes can show as differences"))
     if result.stopped_after is not None and result.rest:
-        checks.append(Check("fail", "not verified", f"{_count(len(result.rest), 'table', 'tables')} not compared: a "
+        checks.append(Check("fail", "not verified", f"{count(len(result.rest), 'table')} not compared: a "
                             f"connection stopped answering after the error on {result.stopped_after}",
                             "verify them once DSQL and the target answer", (options.command(result.rest),)))
     facts = [Fact("rate", f"at most {rate:g} DSQL queries per second ({source})"),
@@ -686,7 +1187,7 @@ def _origin(r: verify.TableReport, context: OriginContext) -> str:
     """Whether the differences are on rows the replicator wrote, when the item's first line does not
     say that it never wrote them (``_never_wrote``): that is claimed only when it can be known, no
     change of the table still pending (a dead letter or a hold leaves no watermark) and watermark
-    GC unable to have removed any yet."""
+    GC unable to have removed any yet. The JSON's words; the full rendering's are ``_origin_text``."""
     never = r.differences - r.written_differ
     if r.written_differ:
         wrote = "1 difference on a row" if r.written_differ == 1 else f"{r.written_differ:,} differences on rows"
@@ -703,15 +1204,89 @@ def _origin(r: verify.TableReport, context: OriginContext) -> str:
             f"tell why {'it differs' if r.differences == 1 else 'they differ'}")
 
 
+# --------------------------------------------------------------------------- one row (--pk)
+
+
+def _when(ts_ns: int, now: Optional[datetime] = None) -> str:
+    """A watermark's time: ``03:08:12 UTC`` today, ``2026-12-17 03:08:12 UTC`` before."""
+    moment = datetime.fromtimestamp(ts_ns / 1e9, timezone.utc)
+    today = (now or datetime.now(timezone.utc)).date()
+    return moment.strftime("%H:%M:%S UTC" if moment.date() == today else "%Y-%m-%d %H:%M:%S UTC")
+
+
+def _row_ending(table: str, report: verify.RowReport, *, now: Optional[datetime] = None
+                ) -> tuple[list[str], list[tuple[str, str]], Optional[tuple[str, Command]]]:
+    """One row's line 1 forms, its rows and its next: (G08-verify-pk)."""
+    name = table if report.table == table else f"{table} → {report.table}"
+    key = f"key {display_pk(report.key)}"
+    ok = report.in_dsql == report.in_target and not report.differing
+    if ok and report.in_dsql:
+        return [f"{name} {key} matches DSQL", f"{key} matches DSQL"], [], None
+    if ok:
+        return [f"{name} {key} is in neither DSQL nor the target", f"{key} is in neither DSQL nor the target"], [], None
+    if report.watermark is None:
+        clause = "replication never wrote this row"
+    else:
+        ts, deleted = report.watermark
+        clause = f"replication {'deleted' if deleted else 'wrote'} it at {_when(ts, now)}"
+    forms = [f"{name} {key} differs; {clause}", f"{key} differs; {clause}"]
+    rows: list[tuple[str, str]] = []
+    if report.in_dsql and not report.in_target:
+        rows.append(("✗", "the target lacks this row"))
+    elif report.in_target and not report.in_dsql:
+        rows.append(("✗", "DSQL lacks this row"))
+    elif len(report.differing) == 1:
+        rows.append(("✗", f"column {report.differing[0]} differs"))
+    else:
+        rows.append(("✗", f"columns {', '.join(report.differing)} differ"))
+    if report.held:
+        rows.append(("!", "a later change of this row is held, not applied yet"))
+    if report.dead_letters:
+        rows.append(("!", f"{count(report.dead_letters, 'later change')} of this row "
+                          f"{_verb(report.dead_letters, 'waits as a dead letter', 'wait as dead letters')}"))
+    if report.dead_letters:
+        step = ("see the changes not applied yet", dlq_list_command())
+    elif report.held:
+        step = ("see the changes not applied yet", dfr("status"))
+    elif report.watermark is None:
+        step = (DECIDE, DECIDE_HELP)
+    else:
+        step = ("read what to do", DECIDE_HELP)
+    return forms, rows, step
+
+
+def _row_table(table: str, report: verify.RowReport) -> list[str]:
+    """The one row's table (the full rendering; ``--verbose``)."""
+    ok = report.in_dsql == report.in_target and not report.differing
+    lines = [f"  {table} → {report.table}  key {display_pk(report.key)}",
+             f"  DSQL        {'present' if report.in_dsql else 'absent'}",
+             f"  target      {'present' if report.in_target else 'absent'}"]
+    if report.watermark:
+        ts, deleted = report.watermark
+        lines.append(f"  watermark   ts_ns {ts}{' (tombstone: deleted)' if deleted else ''}")
+    else:
+        lines.append("  watermark   none (never replicated)")
+    lines.append(f"  hold        {'yes' if report.held else 'no'} · dead letters pending: {report.dead_letters}")
+    if report.in_dsql and report.in_target:
+        lines.append("  columns     " + ("all equal" if not report.differing
+                                         else "differ: " + ", ".join(report.differing)))
+    lines.append("  result      " + ("match" if ok else "differs"))
+    return lines
+
+
 def run_verify_row(cfg: ReplicatorConfig, services: Services, *, table: str, pk: list[str], show_values: bool,
-                   out: TextIO, as_json: bool = False) -> int:
+                   out: TextIO, as_json: bool = False, verbose: bool = False, color: bool = False) -> int:
+    """One row, read only (G08-verify-pk): line 1 is the answer (``done: app.orders key 1
+    differs; replication never wrote this row``), a ``✗`` row says what differs, ``!`` rows what
+    of the row is still pending, then the one next: (none for a match). ``verbose``: the row's
+    table under the rows, which the record keeps too; ``show_values``: the table with each
+    column's values, on the screen only (never in the log)."""
     session = open_session(cfg, services)
     try:
         mapping = session.mappings.tables.get(table)
         info = session.dsql_catalog.tables.get(table)
         if mapping is None or info is None or not mapping.replicable:
-            raise ReplicatorError(f"{table} is not a replicated DSQL table",
-                                  action="these are the tables and how each maps to the target",
+            raise ReplicatorError(f"{table} is not a replicated DSQL table", action=TABLES_LABEL,
                                   commands=(tables_command(every=True),))
         report = verify.check_row(dsql=session.dsql, target=session.db, info=info, mapping=mapping,
                                   mappings=session.mappings, engine=cfg.target.engine, policy=session.policy,
@@ -730,22 +1305,36 @@ def run_verify_row(cfg: ReplicatorConfig, services: Services, *, table: str, pk:
                 document["values"] = [{"column": c, "expected": e, "target": t} for c, e, t in values]
             out.write(json.dumps(document, indent=2) + "\n")
             return ExitCode.OK if ok else ExitCode.RUNTIME_ERROR
-        lines = [f"{table} → {report.table}  key {display_pk(report.key)}",
-                 f"  DSQL        {'present' if report.in_dsql else 'absent'}",
-                 f"  target      {'present' if report.in_target else 'absent'}"]
-        if report.watermark:
-            ts, deleted = report.watermark
-            lines.append(f"  watermark   ts_ns {ts}{' (tombstone: deleted)' if deleted else ''}")
-        else:
-            lines.append("  watermark   none (never replicated)")
-        lines.append(f"  hold        {'yes' if report.held else 'no'} · dead letters pending: {report.dead_letters}")
-        if report.in_dsql and report.in_target:
-            lines.append("  columns     " + ("all equal" if not report.differing
-                                             else "differ: " + ", ".join(report.differing)))
+        forms, rows, step = _row_ending(table, report)
+
+        def screen(*, paint_it: bool, record: bool, table_lines: Sequence[str]) -> str:
+            first = state_line("done", forms, color=paint_it and ok, record=record)
+            if paint_it and not ok:
+                first = paint("done:", "bold", enabled=True) + first[len("done:"):]
+            marks = [line for mark, text in rows
+                     for line in (blocker_row if mark == "✗" else look_row)(text, color=paint_it).split("\n")]
+            parts = [[first, *marks], list(table_lines)]
+            if step is not None:
+                parts.append(next_block(step[0], step[1], color=paint_it))
+            return "\n\n".join("\n".join(part) for part in parts if part)
+
+        table_lines = _row_table(table, report)
+        full = screen(paint_it=False, record=True, table_lines=table_lines)
         if show_values:
-            lines += [f"    {c:<24} DSQL→target {e}  target {t}" for c, e, t in values]
-        lines.append("  result      " + ("match" if ok else "differs"))
-        out.write("\n".join(lines) + "\n")
+            # The values on the screen only: the record keeps the table without them.
+            shown_lines = [*table_lines[:-1], *(f"    {c:<24} DSQL→target {e}  target {t}" for c, e, t in values),
+                           table_lines[-1]]
+            activity.show(out, screen(paint_it=color, record=False, table_lines=shown_lines) + "\n",
+                          full=full + "\n")
+        elif verbose:
+            activity.show(out, screen(paint_it=color, record=False, table_lines=table_lines) + "\n")
+        else:
+            activity.show(out, screen(paint_it=color, record=False, table_lines=()) + "\n", full=full + "\n")
         return ExitCode.OK if ok else ExitCode.RUNTIME_ERROR
     finally:
         session.close()
+
+
+__all__ = ["DECIDE", "DECIDE_HELP", "LONG_VERIFY_SECONDS", "NOT_VERIFIED", "OriginContext", "Options", "Outcome",
+           "Result", "WOULD_RECORD", "command_block", "error_text", "estimate", "estimate_text", "long_verify_line",
+           "next_lines", "run_verify", "run_verify_row", "table_line", "verify_report"]

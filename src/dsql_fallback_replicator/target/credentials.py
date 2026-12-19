@@ -58,6 +58,21 @@ ORIGIN_SUBJECT = {SECRETS_MANAGER: "Secrets Manager does not answer",
                   HOST_CREDENTIALS: "the host's AWS credentials cannot be read"}
 
 
+# A variable the wrapper's file does not set: next:'s label names the file when the label fits one
+# line with "next: [host] " (the 2026-12-18 skeleton), and WRAPPER_READS, the why's last line, says
+# how the file is written and read (--verbose and the record).
+WRAPPER_READS = ("dfr config set-password asks for it twice and does not show it; commands through the dfr "
+                 "wrapper read the file each time, the service when it starts")
+_NEXT_HOST = "next: [host] "
+
+
+def put_it_in(path: str, width: int = 76) -> str:
+    """``put it in /etc/dsql-fallback-replicator/env``: next:'s label for the file the wrapper
+    names, or ``put it in the file DFR_ENV_FILE names`` when the path would wrap it."""
+    label = f"put it in {path}"
+    return label if len(f"{_NEXT_HOST}{label}:") <= width else f"put it in the file {ENV_FILE_ENV} names"
+
+
 def _origin(exc: BaseException) -> str:
     """``HOST_CREDENTIALS`` when botocore found no credentials for the call (``Unable to locate
     credentials``: the instance metadata service did not give them), else ``SECRETS_MANAGER``."""
@@ -131,8 +146,10 @@ class CredentialResolver:
         if context == "wrapper":
             if not empty:
                 why += f"; {path} ({ENV_FILE_ENV}) " + ("does not set it" if exists else "does not exist")
-            note = (f"put it in {path} (asked twice, not shown): commands through the dfr wrapper read the file "
-                    "each time, the service when it starts")
+            # next:'s label on one line with "next: [host] " (the 2026-12-18 skeleton); how the file
+            # is written and read is the why's last line (--verbose and the record).
+            why += f"\n{WRAPPER_READS}"
+            note = put_it_in(path)
         elif context == "service":
             if not empty and not exists:
                 why += f"; {path} does not exist"
@@ -294,9 +311,9 @@ def secret_place(creds: Optional[CredentialsConfig]) -> SecretPlace:
 # (the access script grants it in existing mode, host_state.access_step), a KMS key's, a secret
 # not there, or another answer.
 DENIED_OURS, KMS_REFUSED, NOT_FOUND, OTHER = "denied_ours", "kms", "not_found", "other"
-# The access script's line (NC-31): it writes the host's target policy.
-ACCESS_GRANTS = ("the access script gives the host's role this permission: run it again (getting started, Grant "
-                 "access to an existing database)")
+# The access script's line (NC-31): it writes the host's target policy. One line under next:, no
+# guide citation (the 2026-12-18 skeleton).
+ACCESS_GRANTS = "run the access script again: it grants this permission"
 
 
 def _kind(error: ReplicatorError, kind: str) -> ReplicatorError:
@@ -367,8 +384,7 @@ def secret_error(exc: BaseException, arn: str, place: SecretPlace = SecretPlace(
                                          commands=run_commands("access", place.script)), DENIED_OURS)
         if place.clone and (found is None or found.ours):
             return _kind(ReplicatorError(what, why=why, code=SECRET_CODE, detail=whole,
-                                         action="the clone's script gives the host's role this permission: run it "
-                                                "again (getting started, Create the clone)",
+                                         action="run the clone's script again: it grants this permission",
                                          commands=run_commands("clone", place.script)), DENIED_OURS)
         action = found.action if found is not None else "secretsmanager:GetSecretValue"
         if found is None or found.ours:

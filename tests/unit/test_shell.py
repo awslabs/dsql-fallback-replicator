@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import io
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any, Optional
 
@@ -24,6 +24,13 @@ from dsql_fallback_replicator.errors import ReplicatorError
 from dsql_fallback_replicator.target.credentials import ResolvedCredentials
 
 from .runnable_checks import problems
+
+# The corrected commands of the refusals hold the operator's SQL as a placeholder (G12-16), which a
+# read-only check cannot judge; the --yes form is the fix of an option typed after the SQL's
+# (--yes kept where it was typed: it changes nothing since G12, in a terminal or without one).
+YOUR_SQL = "<your SQL>"
+FIXES = (("shell-write", YOUR_SQL), ("shell-write", "<SQL 1>"), ("with-yes", f"--write --yes -c '{YOUR_SQL}'"))
+CLONE_HOST = "dfr-handson-fallback.cluster-example0hash.ap-northeast-2.rds.amazonaws.com"
 
 KINESIS = "arn:aws:kinesis:ap-northeast-2:111122223333:stream/dfr-cdc"
 SECRET = "arn:aws:secretsmanager:ap-northeast-2:111122223333:secret:rds!cluster-x-AbC123"
@@ -55,10 +62,11 @@ def test_the_target_shell_is_psql_with_the_secret_and_verify_full() -> None:
         f"sslmode=verify-full sslrootcert={certs.path(certs.RDS_BUNDLE)}",
         "-c", "SELECT 1"]
     assert shell.env["PGPASSWORD"] == "s3cret-from-the-secret"
-    assert "s3cret" not in " ".join(shell.argv) + shell.banner        # on no command line, in no output
+    assert "s3cret" not in " ".join(shell.argv) + shell.line          # on no command line, in no output
     assert resolver.asked[0][1:] == ("app-fallback.cluster-abc.ap-northeast-2.rds.amazonaws.com", 5432,
                                      "ap-northeast-2")
-    assert shell.banner.startswith("dfr shell target: read-only, as pgadmin on app-fallback")
+    # Read-only, dfr says nothing before the client (G12-03: the read-only banners went).
+    assert shell.line == ""
 
 
 def test_the_target_shell_on_mysql_verifies_the_server_certificate() -> None:
@@ -89,7 +97,8 @@ def test_the_dsql_shell_uses_an_admin_token() -> None:
     host = "exampleclusterid0123456789.dsql.ap-northeast-2.on.aws"
     # An hour, Aurora DSQL's longest connection: psql's reconnect within it gets in (the default is 15 minutes).
     assert asked == [{"Hostname": host, "Region": "ap-northeast-2", "ExpiresIn": 3600}]
-    assert "if psql cannot reconnect, leave and run dfr shell dsql again." in shell.banner
+    # The reconnect note is the runbook's (SQL shells): the one line says only that it can write.
+    assert shell.line == shell_cmd.DSQL_TERMINAL and "reconnect" not in shell.line
     assert shell.argv == ["psql", "-X", f"host={host} port=5432 dbname=postgres user=admin sslmode=verify-full "
                                   f"sslrootcert={certs.path(certs.AMAZON_TRUST_ROOTS)}"]
     assert shell.env["PGPASSWORD"] == "token-for-admin"
@@ -109,8 +118,12 @@ def test_a_missing_client_says_what_to_install(monkeypatch: Any, engine: str, cl
     with pytest.raises(ReplicatorError, match=f"{client} is not installed on this host") as refused:
         shell_cmd.run_shell(_cfg(engine), "target", [])
     assert [c.text for c in refused.value.commands] == [command] and refused.value.action == "install it"
-    assert "install.sh" in (refused.value.why or "")
-    assert format_error(refused.value).endswith(f"  next: install it:\n    {command}")
+    assert "install.sh" in (refused.value.why or "")                  # for --verbose (G12-17)
+    assert int(refused.value.exit_code) == 1
+    # A refusal: nothing ran (G12-17); the why is not on the screen, and no details: line.
+    assert format_error(refused.value) == (f"refused: {client} is not installed on this host\n\n"
+                                           f"next: [host] install it:\n    {command}")
+    assert max(len(line) for line in format_error(refused.value).splitlines()) <= 76
 
 
 def test_shell_arguments() -> None:
@@ -144,22 +157,22 @@ def test_the_client_gets_a_small_environment_without_the_env_files_passwords() -
 def test_the_postgresql_target_is_read_only_unless_write() -> None:
     shell = shell_cmd.target_shell(_cfg("aurora-postgresql"), [], resolver=_Resolver(), environ={})
     assert shell.env["PGOPTIONS"] == "-c TimeZone=UTC -c default_transaction_read_only=on"
-    assert "To write (it asks first):\n    dfr shell target --write\n" in shell.banner
+    assert shell.line == ""                    # no read-only banner, and no write command after it (G12-03)
     written = shell_cmd.target_shell(_cfg("aurora-postgresql"), [], resolver=_Resolver(), environ={}, write=True)
     assert written.env["PGOPTIONS"] == "-c TimeZone=UTC" and written.argv[:2] == ["psql", "-X"]
-    assert "dfr shell target: read-write, as pgadmin" in written.banner and "read-only" not in written.banner
+    assert written.line == "read-write on the target: replication writes here too"
 
 
 def test_the_mysql_target_is_read_only_unless_write() -> None:
     shell = shell_cmd.target_shell(_cfg("aurora-mysql"), [], resolver=_Resolver(), environ={})
-    assert "--init-command=SET SESSION TRANSACTION READ ONLY" in shell.argv and "read-only" in shell.banner
+    assert "--init-command=SET SESSION TRANSACTION READ ONLY" in shell.argv and shell.line == ""
     written = shell_cmd.target_shell(_cfg("aurora-mysql"), [], resolver=_Resolver(), environ={}, write=True)
     assert not any(word.startswith("--init-command") for word in written.argv)
 
 
 def test_the_dsql_shell_in_a_terminal_says_nothing_guards_it() -> None:
     """Aurora DSQL refuses default_transaction_read_only (not among its session parameters): a
-    terminal session has no read-only setting, and its banner says so first."""
+    terminal session has no read-only setting, and its one line says so first (G12-11)."""
     class Client:
         def generate_db_connect_admin_auth_token(self, **kw: Any) -> str:
             return "token"
@@ -176,8 +189,8 @@ def test_the_dsql_shell_in_a_terminal_says_nothing_guards_it() -> None:
     assert "PGOPTIONS" not in shell.env and "DFR_TARGET_PASSWORD" not in shell.env
     assert shell.env["PSQL_HISTORY"] == "/dev/null"
     assert shell.argv[3:] == []                                         # not wrapped: nothing to wrap
-    assert ("Aurora DSQL has no read-only session setting: in a terminal nothing here stops a write."
-            in shell.banner)
+    assert shell.line == "read-write on DSQL: a terminal session is not read-only (-c and -f are)"
+    assert len(shell.line) == 71
 
 
 @pytest.mark.parametrize(("tls", "mariadb", "oracle"), [
@@ -225,7 +238,9 @@ def test_more_than_one_sql_text_or_none_is_refused_on_mysql(words: list[str]) ->
     with pytest.raises(ReplicatorError) as refused:
         shell_cmd.mysql_arguments(words)
     assert int(refused.value.exit_code) == 2 and refused.value.commands[0].text.startswith("dfr shell target -c ")
-    assert problems(refused.value.commands) == []
+    assert problems(refused.value.commands, known_placeholders=[YOUR_SQL], tolerate=FIXES) == []
+    assert refused.value.commands[0].text in ("dfr shell target -c '<your SQL>'",
+                                              "dfr shell target -c '<SQL 1>; <SQL 2>'")
 
 
 @pytest.mark.parametrize("word", ["--init-command=SET NAMES utf8mb4", "--init_command=SET NAMES utf8mb4",
@@ -262,15 +277,18 @@ def test_values_with_a_space_are_quoted_in_the_connection_string() -> None:
         "user": "pgadmin", "sslmode": "verify-full", "sslrootcert": ca}
 
 
-def test_an_iam_token_on_the_target_says_it_lasts_15_minutes() -> None:
+def test_an_iam_token_on_the_target_adds_no_line() -> None:
+    """The IAM token's 15 minutes are the runbook's (SQL shells, G12-10): the client's own
+    reconnect error says it when it happens. The token goes to the client as its password."""
     class Iam(_Resolver):
         def resolve(self, creds: Any, *, host: str, port: int, region: str) -> ResolvedCredentials:
             return ResolvedCredentials("dfr_iam", "token", iam=True)
 
     shell = shell_cmd.target_shell(_cfg("aurora-postgresql"), [], resolver=Iam(), environ={})
-    assert "The IAM token lasts 15 minutes" in shell.banner and "run dfr shell target again." in shell.banner
-    assert "IAM token" not in shell_cmd.target_shell(_cfg("aurora-postgresql"), [], resolver=_Resolver(),
-                                                     environ={}).banner
+    assert shell.line == "" and shell.env["PGPASSWORD"] == "token"
+    written = shell_cmd.target_shell(_cfg("aurora-postgresql"), [], resolver=Iam(), environ={}, write=True)
+    assert written.line == shell_cmd.target_shell(_cfg("aurora-postgresql"), [], resolver=_Resolver(), environ={},
+                                                  write=True).line
 
 
 def test_the_mysql_client_and_its_flavour_are_found(tmp_path: Any) -> None:
@@ -321,7 +339,11 @@ def test_write_after_the_clients_words_is_refused(rest: list[str]) -> None:
     with pytest.raises(ReplicatorError, match="--write goes right after target") as refused:
         shell_cmd.client_arguments(rest)
     assert int(refused.value.exit_code) == 2
-    assert [c.text for c in refused.value.commands] == ["dfr shell target --write -c 'SELECT 1'"]
+    # The placeholder, never the operator's SQL echoed back (G12-16): it runs nothing as pasted.
+    assert [c.text for c in refused.value.commands] == ["dfr shell target --write -c '<your SQL>'"]
+    assert format_error(refused.value) == ("error: --write goes right after target\n\n"
+                                           "next: [host] put --write right after target:\n"
+                                           "    dfr shell target --write -c '<your SQL>'")
     assert shell_cmd.client_arguments(["--write", "-c", "SELECT 1"]) == (True, False, ["-c", "SELECT 1"])
     assert shell_cmd.client_arguments(["-c", "x", "--", "--write"]) == (False, False, ["-c", "x", "--", "--write"])
 
@@ -331,8 +353,24 @@ def test_write_after_the_clients_words_on_dsql_goes_right_after_dsql() -> None:
     with pytest.raises(ReplicatorError, match="--write goes right after dsql") as refused:
         shell_cmd.client_arguments(["-c", "SELECT 1", "--write"], "dsql")
     assert int(refused.value.exit_code) == 2 and [c.text for c in refused.value.commands] == [
-        "dfr shell dsql --write -c 'SELECT 1'"]
-    assert problems(refused.value.commands) == []
+        "dfr shell dsql --write -c '<your SQL>'"]
+    assert problems(refused.value.commands, known_placeholders=[YOUR_SQL]) == []
+    # G12-16, the main path's: line 1, then next: at column 0 and tagged; the why is the log's.
+    assert format_error(refused.value) == ("error: --write goes right after dsql\n\n"
+                                           "next: [host] put --write right after dsql:\n"
+                                           "    dfr shell dsql --write -c '<your SQL>'")
+    assert "unknown option" in format_error(refused.value, verbose=True)
+    # --yes given late too, or given right after dsql: the fix keeps it after --write.
+    for rest in (["-c", "x", "--yes"], ["--write", "-c", "x", "--yes"], ["--yes", "-c", "x", "--write"]):
+        with pytest.raises(ReplicatorError) as refused:
+            shell_cmd.client_arguments(rest, "dsql")
+        assert [c.text for c in refused.value.commands] == ["dfr shell dsql --write --yes -c '<your SQL>'"], rest
+    assert format_error(refused.value).startswith("error: --write goes right after dsql\n")
+    with pytest.raises(ReplicatorError) as refused:
+        shell_cmd.client_arguments(["--write", "-c", "x", "--yes"], "dsql")
+    assert format_error(refused.value) == ("error: --yes goes right after dsql\n\n"
+                                           "next: [host] put --yes right after dsql:\n"
+                                           "    dfr shell dsql --write --yes -c '<your SQL>'")
 
 
 def test_ctrl_c_reaches_the_client_not_us(monkeypatch: Any) -> None:
@@ -418,7 +456,7 @@ def test_write_parses_before_or_after_which() -> None:
     assert not parse_args(["c.yaml", "shell", "target"]).write
 
 
-# --------------------------------------------------------------------------- the banners after a freeze (H32)
+# --------------------------------------------------------------------------- the write lines after a freeze (H32)
 
 def _dsql_session(region_name: str) -> Any:
     class Client:
@@ -430,54 +468,96 @@ def _dsql_session(region_name: str) -> Any:
 
 ROLLBACK_AT = datetime(2026, 12, 2, 5, 19, 48, tzinfo=timezone.utc)
 FROZEN = shell_cmd.Freeze(True, ROLLBACK_AT)
-REPLICATED = ("The target is the replicator's: a write to a replicated table is overwritten by the next change "
-              "from DSQL, or holds replication up.")
-APPLICATIONS = "This is the application's database now: a write here replicates to the target like the application's."
+# The clauses (G12-02, G12-08, G12-12): what a write does there, on line 1.
+REPLICATED = ": replication writes here too"
+APPLICATIONS = ", the application's database: writes replicate"
 
 
-def test_the_target_banner_on_a_frozen_target_says_nothing_overwrites_a_write() -> None:
-    """After the freeze the banner still said a write is overwritten by the next change from DSQL."""
+def test_the_target_line_on_a_frozen_target_says_it_is_the_applications_database() -> None:
+    """After the freeze the line still said a write is overwritten by the next change from DSQL.
+    The rollback's time is dfr status's, not the line's (G12-12)."""
     shell = shell_cmd.target_shell(_cfg("aurora-postgresql"), [], resolver=_Resolver(), environ={}, write=True,
                                    freeze=FROZEN)
-    line = shell_cmd.target_write_line(FROZEN, now=ROLLBACK_AT + timedelta(hours=1))
-    assert line == ("Replication is frozen (rollback at 05:19 UTC): this is the application's database, and "
-                    "nothing overwrites a write.\n")
-    assert REPLICATED not in shell.banner and "Replication is frozen (rollback at " in shell.banner
-    # Another day: the date too.
-    assert "(rollback at 2026-12-02 05:19 UTC)" in shell_cmd.target_write_line(
-        FROZEN, now=ROLLBACK_AT + timedelta(days=2))
+    assert shell_cmd.target_write_line(FROZEN) == ": the application's database"
+    assert shell.line == "read-write on the target: the application's database"
+    assert REPLICATED not in shell.line and "05:19" not in shell.line
+    clone = _cfg("aurora-mysql", host=CLONE_HOST, clone_of="source-seoul-auroramysql")
+    lines = [shell_cmd.target_shell(clone, [], resolver=_Resolver(), environ={}, write=True, freeze=freeze).line
+             for freeze in (shell_cmd.NOT_FROZEN, FROZEN, None)]
+    assert lines == ["read-write on the clone dfr-handson-fallback: replication writes here too",
+                     "read-write on the clone dfr-handson-fallback: the application's database",
+                     "read-write on the clone dfr-handson-fallback"]
+    assert len(lines[0]) == 73
 
 
-def test_the_dsql_banner_after_a_freeze_says_a_write_stays_in_dsql() -> None:
-    """After the freeze the DSQL banner still said a write replicates to the target."""
-    for kw in ({"write": True}, {"terminal": True}):            # the sessions a write can reach
-        shell = shell_cmd.dsql_shell(_cfg("aurora-postgresql"), [], session_factory=_dsql_session, environ={},
-                                     freeze=FROZEN, **kw)
-        assert "Replication is frozen: a write here stays in DSQL and no longer reaches the target." in shell.banner
-        assert APPLICATIONS not in shell.banner
+def test_the_dsql_line_after_a_freeze_says_a_write_stays_in_dsql() -> None:
+    """After the freeze the DSQL line still said a write replicates to the target. The terminal
+    session without --write reads no freeze and claims nothing about it (G12-11)."""
+    shell = shell_cmd.dsql_shell(_cfg("aurora-postgresql"), [], session_factory=_dsql_session, environ={},
+                                 freeze=FROZEN, write=True)
+    assert shell.line == "read-write on DSQL: a write here stays in DSQL (replication is frozen)"
+    assert len(shell.line) == 70 and APPLICATIONS not in shell.line
+    for freeze in (FROZEN, shell_cmd.NOT_FROZEN, None):
+        terminal = shell_cmd.dsql_shell(_cfg("aurora-postgresql"), [], session_factory=_dsql_session, environ={},
+                                        freeze=freeze, terminal=True)
+        assert terminal.line == shell_cmd.DSQL_TERMINAL
 
 
-def test_not_frozen_the_banners_are_todays_and_unknown_says_neither() -> None:
-    for freeze, target, dsql in ((shell_cmd.NOT_FROZEN, True, True), (None, False, False)):
-        banner = shell_cmd.target_shell(_cfg("aurora-mysql"), [], resolver=_Resolver(), environ={}, write=True,
-                                        freeze=freeze).banner
-        assert (REPLICATED in banner) is target and "frozen" not in banner
-        banner = shell_cmd.dsql_shell(_cfg("aurora-postgresql"), [], session_factory=_dsql_session, environ={},
-                                      freeze=freeze, terminal=True).banner
-        assert (APPLICATIONS in banner) is dsql and "frozen" not in banner
-        assert "Aurora DSQL has no read-only session setting" in banner
+def test_not_frozen_the_lines_say_writes_replicate_and_unknown_says_neither() -> None:
+    """G12-02, G12-12: a clause only when the freeze read says it is true."""
+    lines = {}
+    for freeze in (shell_cmd.NOT_FROZEN, None):
+        lines[freeze, "target"] = shell_cmd.target_shell(_cfg("aurora-mysql"), [], resolver=_Resolver(), environ={},
+                                                         write=True, freeze=freeze).line
+        lines[freeze, "dsql"] = shell_cmd.dsql_shell(_cfg("aurora-postgresql"), [], session_factory=_dsql_session,
+                                                     environ={}, freeze=freeze, write=True).line
+    assert lines == {
+        (shell_cmd.NOT_FROZEN, "target"): "read-write on the target: replication writes here too",
+        (shell_cmd.NOT_FROZEN, "dsql"): "read-write on DSQL, the application's database: writes replicate",
+        (None, "target"): "read-write on the target", (None, "dsql"): "read-write on DSQL"}
+    assert len(lines[shell_cmd.NOT_FROZEN, "dsql"]) == 64
 
 
-def test_a_guarded_session_says_nothing_of_what_a_write_does() -> None:
-    """The read-only target and DSQL's wrapped input refuse a write: the banner names the guard,
-    not what a write would do (and run_shell does not read the freeze for it)."""
-    for freeze in (shell_cmd.NOT_FROZEN, FROZEN):
-        banner = shell_cmd.target_shell(_cfg("aurora-postgresql"), [], resolver=_Resolver(), environ={},
-                                        freeze=freeze).banner
-        assert REPLICATED not in banner and "frozen" not in banner
-        banner = shell_cmd.dsql_shell(_cfg("aurora-postgresql"), ["-c", "SELECT 1"], session_factory=_dsql_session,
-                                      environ={}, freeze=freeze).banner
-        assert APPLICATIONS not in banner and "frozen" not in banner
+def test_a_guarded_session_says_nothing() -> None:
+    """The read-only target and DSQL's wrapped input refuse a write: dfr prints no line before the
+    client (the walkthrough's C-4 and F-1: the read-only banners went), whatever the freeze."""
+    for freeze in (shell_cmd.NOT_FROZEN, FROZEN, None):
+        for engine in ("aurora-postgresql", "aurora-mysql"):
+            assert shell_cmd.target_shell(_cfg(engine), ["-c", "SELECT 1"], resolver=_Resolver(), environ={},
+                                          freeze=freeze).line == ""
+            assert shell_cmd.target_shell(_cfg(engine), [], resolver=_Resolver(), environ={}, freeze=freeze).line == ""
+        for words, terminal in ((["-c", "SELECT 1"], True), (["-f", "q.sql"], False), ([], False)):
+            assert shell_cmd.dsql_shell(_cfg("aurora-postgresql"), words, session_factory=_dsql_session, environ={},
+                                        freeze=freeze, terminal=terminal).line == ""
+
+
+def test_the_target_is_named_as_start_and_status_name_it() -> None:
+    """G12-03: the clone by its id (a rehearsal's reads apart from the real one), the database of
+    target.existing by its, else the target; never the endpoint, the account or TLS."""
+    clone = _cfg("aurora-mysql", host=CLONE_HOST, clone_of="source-seoul-auroramysql").target
+    assert shell_cmd.target_where(clone) == "the clone dfr-handson-fallback"
+    assert shell_cmd.target_where(_cfg("aurora-mysql").target) == "the target"
+    existing = SimpleNamespace(clone_of=None, existing="orders-db", host="orders-db.c.rds.amazonaws.com",
+                               noun=lambda: "orders-db")
+    assert shell_cmd.target_where(existing) == "the database orders-db"       # type: ignore[arg-type]
+    alias = _cfg("aurora-mysql", host="db.example.internal", clone_of="source-seoul-auroramysql").target
+    assert shell_cmd.target_where(alias) == "the clone"                        # no RDS endpoint: no id to name
+
+
+def test_a_write_line_too_long_names_the_target_shorter_and_keeps_its_clause() -> None:
+    """G12-08: one line within 76 cells, the clause never dropped; a Hangul id is 2 cells a
+    character."""
+    from dsql_fallback_replicator.cli.output import cells
+
+    long_id = "dfr-handson-fallback-with-a-long-name"
+    clone = _cfg("aurora-mysql", host=f"{long_id}.cluster-example0hash.ap-northeast-2.rds.amazonaws.com",
+                 clone_of="source-seoul-auroramysql").target
+    assert shell_cmd.target_line(clone, shell_cmd.NOT_FROZEN) == "read-write on the clone: replication writes here too"
+    assert shell_cmd.target_line(clone, None) == f"read-write on the clone {long_id}"
+    name = "주문데이터베이스주문데이터베이스주문"                      # 2 cells a character
+    hangul = SimpleNamespace(clone_of=None, existing=name, host="x", noun=lambda: name)
+    line = shell_cmd.target_line(hangul, FROZEN)                              # type: ignore[arg-type]
+    assert line == "read-write on the target: the application's database" and cells(line) <= 76
 
 
 class _MetaDb:
@@ -525,33 +605,56 @@ def test_a_freeze_that_cannot_be_read_in_time_is_unknown(monkeypatch: Any) -> No
     assert shell_cmd.FREEZE_TIMEOUT_SECONDS == 5
 
 
-def test_the_shell_reads_the_freeze_for_its_banner(monkeypatch: Any, capsys: Any) -> None:
-    monkeypatch.setattr(shell_cmd, "read_freeze", lambda cfg: FROZEN)
+def test_the_shell_reads_the_freeze_only_for_write(monkeypatch: Any, capsys: Any) -> None:
+    """--write on either side reads it, for its clause (H32); DSQL's terminal without --write and
+    every read do not (G12-11, G12-12)."""
+    read: list[str] = []
+    monkeypatch.setattr(shell_cmd, "read_freeze", lambda cfg: read.append("read") or FROZEN)
     monkeypatch.setattr(shell_cmd, "run_client", lambda shell: 0)
     monkeypatch.setattr("shutil.which", lambda name, path=None: f"/usr/bin/{name}")    # psql is installed
-    monkeypatch.setattr(shell_cmd, "dsql_shell", lambda cfg, extra, **kw: shell_cmd.Shell(
-        ["psql"], {"PATH": "/usr/bin"}, shell_cmd.dsql_write_line(kw["freeze"])))
-    assert shell_cmd.run_shell(_cfg("aurora-postgresql"), "dsql", [], terminal=True) == 0
-    # Printed wrapped at 76 columns, as other prose (S27).
-    assert capsys.readouterr().err == ("Replication is frozen: a write here stays in DSQL and no longer reaches the\n"
-                                       "target.\n")
-    # Input inside BEGIN READ ONLY: no write reaches DSQL, and the freeze is not read for the banner.
+    dsql_shell, target_shell = shell_cmd.dsql_shell, shell_cmd.target_shell
+    monkeypatch.setattr(shell_cmd, "dsql_shell", lambda cfg, extra, **kw: dsql_shell(
+        cfg, extra, session_factory=_dsql_session, environ={"PATH": "/usr/bin"}, **kw))
+    monkeypatch.setattr(shell_cmd, "target_shell", lambda cfg, extra, **kw: target_shell(
+        cfg, extra, resolver=_Resolver(), environ={"PATH": "/usr/bin"}, **kw))
+    assert shell_cmd.run_shell(_cfg("aurora-postgresql"), "dsql", [], write=True, terminal=True) == 0
+    assert capsys.readouterr().err == "read-write on DSQL: a write here stays in DSQL (replication is frozen)\n"
+    assert shell_cmd.run_shell(_cfg("aurora-postgresql"), "target", ["--write"], terminal=True) == 0
+    assert capsys.readouterr().err == "read-write on the target: the application's database\n"
+    assert read == ["read", "read"]
+    # Input inside BEGIN READ ONLY, a read-only target, DSQL's terminal: no freeze read.
     monkeypatch.setattr(shell_cmd, "read_freeze", lambda cfg: pytest.fail("the freeze was read"))
     assert shell_cmd.run_shell(_cfg("aurora-postgresql"), "dsql", ["-c", "SELECT 1"], terminal=True) == 0
     assert shell_cmd.run_shell(_cfg("aurora-postgresql"), "dsql", [], terminal=False) == 0
+    assert shell_cmd.run_shell(_cfg("aurora-postgresql"), "target", ["-c", "SELECT 1"]) == 0
+    assert capsys.readouterr().err == ""
+    assert shell_cmd.run_shell(_cfg("aurora-postgresql"), "dsql", [], terminal=True) == 0
+    assert capsys.readouterr().err == shell_cmd.DSQL_TERMINAL + "\n"
 
 
-def test_the_banner_is_printed_wrapped_at_76_columns_with_its_command_whole(monkeypatch: Any) -> None:
-    """Its sentences were single lines of up to 160 columns; the --write command stays one line."""
+def test_the_line_is_one_line_within_76_cells_and_read_write_is_bold(capsys: Any) -> None:
+    """Its sentences were wrapped over up to 6 lines (V2-16); now one line, never wrapped, with no
+    endpoint: a 74-character host is not on it."""
+    from dsql_fallback_replicator.cli.output import cells
+
+    host = "dfr-example-fallback.cluster-cabcdefghijk.ap-northeast-2.rds.amazonaws.com"
+    assert len(host) == 74
+    lines = []
     for freeze in (FROZEN, shell_cmd.NOT_FROZEN, None):
-        for write in (False, True):
-            banner = shell_cmd.target_shell(_cfg("aurora-postgresql"), [], resolver=_Resolver(), environ={},
-                                            freeze=freeze, write=write).banner
-            printed = shell_cmd.wrapped(banner)
-            assert max(len(line) for line in printed.splitlines()) <= 76, printed
-            assert ("\n    dfr shell target --write\n" in printed) is not write
-            assert " ".join(printed.split()) == " ".join(banner.split())
-    assert shell_cmd.wrapped("") == ""
+        for engine in ("aurora-postgresql", "aurora-mysql"):
+            for cfg in (_cfg(engine), _cfg(engine, host=host), _cfg(engine, host=host, clone_of="source")):
+                lines.append(shell_cmd.target_shell(cfg, [], resolver=_Resolver(), environ={}, freeze=freeze,
+                                                    write=True).line)
+        for kw in ({"write": True}, {"terminal": True}):
+            lines.append(shell_cmd.dsql_shell(_cfg("aurora-postgresql", host=host), [], session_factory=_dsql_session,
+                                              environ={}, freeze=freeze, **kw).line)
+    for line in lines:
+        assert "\n" not in line and cells(line) <= 76 and line.startswith("read-write on "), line
+        assert host not in line and "TLS" not in line and "pgadmin" not in line and "--write" not in line, line
+    assert "read-write on the clone dfr-example-fallback: replication writes here too" in lines
+    shell_cmd.say_line(lines[0], color=True)
+    shell_cmd.say_line("")
+    assert capsys.readouterr().err == "\x1b[1mread-write\x1b[0m" + lines[0][len("read-write"):] + "\n"
 
 
 # --------------------------------------------------------------------------- read-only settings and --write (S22, S23)
@@ -647,14 +750,14 @@ def test_dsqls_input_runs_inside_begin_read_only(words: list[str], terminal: boo
 
 
 def test_a_dsql_terminal_is_not_wrapped_and_says_so(offline: _Run, capsys: Any) -> None:
+    """G12-11: said first, in one line, with no command and no --write; its line claims nothing a
+    freeze read would have to back, so none is made."""
     assert shell_cmd.run_shell(_cfg("aurora-postgresql"), "dsql", [], terminal=True) == 0
-    assert offline.clients[-1].argv[3:] == [] and offline.freezes == 1       # a write can reach it: H32's line
-    said = " ".join(capsys.readouterr().err.split())
-    assert "in a terminal nothing here stops a write" in said and "not a security boundary" in said
+    assert offline.clients[-1].argv[3:] == [] and offline.freezes == 0
+    assert capsys.readouterr() == ("", "read-write on DSQL: a terminal session is not read-only (-c and -f are)\n")
     assert shell_cmd.run_shell(_cfg("aurora-postgresql"), "dsql", [], terminal=False) == 0
-    assert offline.clients[-1].argv[3:] == [*BEGIN, "-f", "-", *END] and offline.freezes == 1
-    said = " ".join(capsys.readouterr().err.split())
-    assert "The SQL runs inside BEGIN READ ONLY around standard input" in said
+    assert offline.clients[-1].argv[3:] == [*BEGIN, "-f", "-", *END] and offline.freezes == 0
+    assert capsys.readouterr() == ("", "")                     # guarded: dfr says nothing before the client
 
 
 @pytest.mark.parametrize("words", [["-1", "-f", "q.sql"], ["--single-transaction", "-c", "SELECT 1"],
@@ -663,7 +766,10 @@ def test_dash_1_is_refused_on_read_only_dsql(offline: _Run, words: list[str]) ->
     """psql's -1 opens a read-write transaction of its own around the input, and commits it."""
     with pytest.raises(ReplicatorError, match="-1 does not go with the read-only dsql shell") as refused:
         shell_cmd.run_shell(_cfg("aurora-postgresql"), "dsql", words, terminal=False)
-    assert int(refused.value.exit_code) == 2 and problems(refused.value.commands) == []
+    assert int(refused.value.exit_code) == 2
+    assert problems(refused.value.commands, known_placeholders=[YOUR_SQL], tolerate=FIXES) == []
+    assert format_error(refused.value) == ("error: -1 does not go with the read-only dsql shell\n\n"
+                                           "next: [host] leave -1 out:\n    dfr shell dsql -c '<your SQL>'")
     assert offline.clients == [] and offline.freezes == 0                    # before the freeze and the token
     # Read-write, it is psql's own.
     assert shell_cmd.run_shell(_cfg("aurora-postgresql"), "dsql", ["--write", "--yes", *words]) == 0
@@ -680,77 +786,91 @@ def test_dash_1_is_refused_before_a_token_is_made() -> None:
                                  terminal=terminal)
 
 
-def _read_only_banners() -> list[str]:
+def test_a_token_dsql_cannot_make_says_why_on_the_screen_in_one_short_line_1() -> None:
+    """shells F3: line 1 held the DSQL endpoint and wrapped, and the cause (botocore's message)
+    was only in the why, which neither the screen nor a view's record keeps. Now line 1 is short
+    and the cause is a ✗ row under it."""
+    from botocore.exceptions import NoCredentialsError
+
+    from dsql_fallback_replicator.cli.output import cells
+    from dsql_fallback_replicator.runnable import config_show
+
+    class Client:
+        def generate_db_connect_admin_auth_token(self, **kw: Any) -> str:
+            raise NoCredentialsError()
+
+    class Session:
+        def __init__(self, region_name: str) -> None:
+            self.region = region_name
+
+        def client(self, name: str) -> Client:
+            assert name == "dsql"
+            return Client()
+
+    with pytest.raises(ReplicatorError) as failed:
+        shell_cmd.dsql_shell(_cfg("aurora-postgresql"), ["-c", "SELECT 1"], session_factory=Session,
+                             environ={"PATH": "/usr/bin"})
+    lines = format_error(failed.value).splitlines()
+    assert lines[:2] == ["error: cannot create an IAM token for DSQL", "  ✗ Unable to locate credentials"], lines
+    assert all(cells(line) <= 76 for line in lines), lines
+    assert "dsql.ap-northeast-2.on.aws" not in "\n".join(lines)
+    assert [c.text for c in failed.value.commands] == [config_show("source.region").text]
+
+
+def test_no_read_only_shell_prints_a_line_and_help_says_it_is_not_a_security_boundary() -> None:
+    """U2: the settings guard against mistakes; a deliberate SET can lift them. dfr shell --help
+    and the runbook say so (G12-01); a read-only shell prints nothing before the client's output,
+    and no line of its own ends on a write command (the 2026-12-18 approval: the read-only banners
+    went from the screen)."""
+    from dsql_fallback_replicator.cli.main import build_parser
+
     class Iam(_Resolver):
         def resolve(self, creds: Any, *, host: str, port: int, region: str) -> ResolvedCredentials:
             return ResolvedCredentials("dfr_iam", "token", iam=True)
 
-    banners = [shell_cmd.target_shell(_cfg(engine), [], resolver=resolver, environ={}, mysql=client).banner
-               for engine in ("aurora-postgresql", "aurora-mysql") for resolver in (_Resolver(), Iam())
-               for client in (shell_cmd.MysqlClient("mariadb", "mariadb"), shell_cmd.MysqlClient("mysql", "mysql"))]
-    banners.append(shell_cmd.target_shell(_cfg("aurora-postgresql", port=6543), [], resolver=_Resolver(),
-                                          environ={}).banner)
-    for words, terminal in (([], True), (["-c", "SELECT 1"], True), (["-f", "q.sql"], False), ([], False),
+    lines = [shell_cmd.target_shell(_cfg(engine, **port), words, resolver=resolver, environ={}, mysql=client).line
+             for engine in ("aurora-postgresql", "aurora-mysql") for resolver in (_Resolver(), Iam())
+             for client in (shell_cmd.MysqlClient("mariadb", "mariadb"), shell_cmd.MysqlClient("mysql", "mysql"))
+             for port in ({}, {"port": 6543}) for words in ([], ["-c", "SELECT 1"])]
+    for words, terminal in ((["-c", "SELECT 1"], True), (["-f", "q.sql"], False), ([], False),
                             (["-c", "SELECT 1", "-f", "q.sql"], False)):
         for freeze in (shell_cmd.NOT_FROZEN, FROZEN, None):
-            banners.append(shell_cmd.dsql_shell(_cfg("aurora-postgresql"), words, session_factory=_dsql_session,
-                                                environ={}, freeze=freeze, terminal=terminal).banner)
-    return banners
+            lines.append(shell_cmd.dsql_shell(_cfg("aurora-postgresql"), words, session_factory=_dsql_session,
+                                              environ={}, freeze=freeze, terminal=terminal).line)
+    assert lines and set(lines) == {""}
+    parser = build_parser()
+    choices = parser._subparsers._group_actions[0].choices      # type: ignore[union-attr]
+    shell = next(action for action in choices.values() if action.prog.endswith(" shell"))
+    said = " ".join(shell.format_help().split())
+    assert "BEGIN READ ONLY on DSQL (a guard against mistakes, not a security boundary)" in said, said
 
 
-def test_every_read_only_banner_fits_76_columns_and_says_it_is_not_a_security_boundary() -> None:
-    """U2: the settings guard against mistakes; a deliberate SET can lift them. The banner says so."""
-    banners = _read_only_banners()
-    for banner in banners:
-        printed = shell_cmd.wrapped(banner)
-        assert max(len(line) for line in printed.splitlines()) <= 76, printed
-        assert "not a security boundary" in " ".join(printed.split()), printed
-        # The way out of the guard; a terminal DSQL session has none to leave, and shows the way into it.
-        assert any(f"\n    {way}\n" in printed for way in (
-            "dfr shell target --write", "dfr shell dsql --write", "dfr shell dsql -c 'SELECT 1'")), printed
-    assert " ".join(shell_cmd.wrapped(banners[0]).split()) == (
-        "dfr shell target: read-only, as pgadmin on app-fallback.cluster-abc.ap-northeast-2.rds.amazonaws.com "
-        "(TLS verify-full). The session sets default_transaction_read_only=on: it guards against mistakes; it is "
-        "not a security boundary: a deliberate SET ... can still write. To write (it asks first): "
-        "dfr shell target --write")
-    assert banners[4].startswith("dfr shell target: read-only, as ")
-    assert "The session runs SET SESSION TRANSACTION READ ONLY: it guards" in " ".join(banners[4].split())
-    assert " on app-fallback.cluster-abc.ap-northeast-2.rds.amazonaws.com:6543 (TLS" in banners[8]
+LINE_SHAPE = re.compile(r"read-write on (DSQL|the clone( \S+)?|the database \S+|the target)"
+                        r"(, the application's database: writes replicate|: .+)?")
 
 
-READ_ONLY_SHAPE = re.compile(r"dfr shell (target|dsql): read-only, as \S+ on \S+ \(TLS [^)]+\)\. .+: it guards against "
-                             r"mistakes; it is not a security boundary: .+ can still write\. To write \(it asks first\):")
-
-
-def test_the_read_only_banners_have_one_shape() -> None:
-    """Re-test Q-67: the target's and DSQL's read-only banners were three shapes ("read-only
-    transaction (…)" first on DSQL, "To change data or schema" on the target, "To write on
-    purpose" on its own line). Now one: where, how it is held, what can still write, then the
-    command to write, which asks first. A DSQL terminal (not guarded) and the write banners keep
-    their own. With a 74-character host no line is ``on`` alone, and every line fits 76."""
-    guarded = [banner for banner in _read_only_banners() if "nothing here stops a write" not in banner]
-    assert len(guarded) == 9 + 3 * 4
-    for banner in guarded:
-        prose, _, command = shell_cmd.wrapped(banner).partition("\n    dfr shell ")
-        side = READ_ONLY_SHAPE.fullmatch(" ".join(prose.split()))
-        assert side is not None, banner
-        assert command.startswith(f"{side.group(1)} --write\n"), banner
-    host = "dfr-example-fallback.cluster-cabcdefghijk.ap-northeast-2.rds.amazonaws.com"
-    assert len(host) == 74
-    printed = [shell_cmd.wrapped(shell_cmd.target_shell(_cfg(engine, host=host), [], resolver=_Resolver(),
-                                                        environ={}).banner)
-               for engine in ("aurora-postgresql", "aurora-mysql")]
-    printed += [shell_cmd.wrapped(shell_cmd._read_only("dsql", f"as admin on {host} (TLS verify-full).",
-                                                       f"The SQL runs inside BEGIN READ ONLY around {what}",
-                                                       "a COMMIT in the SQL"))
-                for what in ("-c", "-f", "-c and -f", "standard input")]
-    for text in printed:
-        lines = text.splitlines()
-        assert all(len(line) <= 76 and line.strip() != "on" for line in lines), text
-        assert len(lines) == 6, text
-    # "To write (it asks first):" whole on its line: it left "asks first):" alone (the review, UX-11).
-    for text in [*printed, *(shell_cmd.wrapped(banner) for banner in guarded)]:
-        assert any(shell_cmd.TO_WRITE in line for line in text.splitlines()) and "\x1f" not in text, text
+def test_the_lines_have_one_shape() -> None:
+    """Re-test Q-67 gave the read-only banners one shape; now only a session a write can reach has
+    a line, in one shape: read-write, where, and what a write there does, when that is known. No
+    account, endpoint, TLS mode or command (G12-02, G12-08, G12-11, G12-12)."""
+    lines = [shell_cmd.target_shell(_cfg(engine, **target), [], resolver=_Resolver(), environ={}, write=True,
+                                    freeze=freeze).line
+             for engine in ("aurora-postgresql", "aurora-mysql") for freeze in (shell_cmd.NOT_FROZEN, FROZEN, None)
+             for target in ({}, {"host": CLONE_HOST, "clone_of": "source-seoul-auroramysql"})]
+    lines += [shell_cmd.dsql_shell(_cfg("aurora-postgresql"), [], session_factory=_dsql_session, environ={},
+                                   freeze=freeze, **kw).line
+              for freeze in (shell_cmd.NOT_FROZEN, FROZEN, None) for kw in ({"write": True}, {"terminal": True})]
+    assert len(lines) == 18
+    for line in lines:
+        assert LINE_SHAPE.fullmatch(line), line
+        assert "dfr shell" not in line and ".rds.amazonaws.com" not in line and ".on.aws" not in line, line
+    assert sorted(set(lines)) == sorted({
+        "read-write on DSQL", "read-write on DSQL, the application's database: writes replicate",
+        "read-write on DSQL: a write here stays in DSQL (replication is frozen)", shell_cmd.DSQL_TERMINAL,
+        "read-write on the target", "read-write on the target: replication writes here too",
+        "read-write on the target: the application's database", "read-write on the clone dfr-handson-fallback",
+        "read-write on the clone dfr-handson-fallback: replication writes here too",
+        "read-write on the clone dfr-handson-fallback: the application's database"})
 
 
 def test_write_drops_the_read_only_settings(offline: _Run) -> None:
@@ -760,75 +880,80 @@ def test_write_drops_the_read_only_settings(offline: _Run) -> None:
         assert "default_transaction_read_only" not in shell.env.get("PGOPTIONS", "")
         assert not any(word.startswith("--init-command") for word in shell.argv)
         assert "BEGIN READ ONLY" not in shell.argv and "ROLLBACK" not in shell.argv
-        assert "read-only" not in shell.banner and "--write" not in shell.banner
+        assert shell.line.startswith("read-write on ") and "read-only" not in shell.line and "--write" not in shell.line
     assert offline.modes == [None, None, None]
 
 
-@pytest.mark.parametrize(("engine", "which", "words", "run"), [
-    ("aurora-postgresql", "target", ["-c", "UPDATE app.t SET a = 1"], "would run: UPDATE app.t SET a = 1"),
-    ("aurora-mysql", "target", ["-c", "UPDATE app.t SET a = 1"], "would run: UPDATE app.t SET a = 1"),
-    ("aurora-mysql", "target", ["--execute=UPDATE app.t SET a = 1"], "would run: UPDATE app.t SET a = 1"),
-    ("aurora-postgresql", "dsql", ["-c", "CREATE INDEX ASYNC i ON app.o (id)"],
-     "would run: CREATE INDEX ASYNC i ON app.o (id)"),
-    ("aurora-postgresql", "dsql", ["-f", "fix.sql"], "would run the file fix.sql"),
+@pytest.mark.parametrize(("engine", "which", "words", "line"), [
+    ("aurora-postgresql", "target", ["-c", "UPDATE app.t SET a = 1"], "read-write on the target" + REPLICATED),
+    ("aurora-mysql", "target", ["-c", "UPDATE app.t SET a = 1"], "read-write on the target" + REPLICATED),
+    ("aurora-mysql", "target", ["--execute=UPDATE app.t SET a = 1"], "read-write on the target" + REPLICATED),
+    ("aurora-postgresql", "dsql", ["-c", "CREATE INDEX ASYNC i ON app.o (id)"], "read-write on DSQL" + APPLICATIONS),
+    ("aurora-postgresql", "dsql", ["-c", "INSERT INTO a.t VALUES (1);\nINSERT INTO a.t VALUES (2)"],
+     "read-write on DSQL" + APPLICATIONS),                                              # several lines: G12-07
+    ("aurora-postgresql", "dsql", ["-f", "fix.sql"], "read-write on DSQL" + APPLICATIONS),
 ])
-def test_write_asks_in_a_terminal_with_the_sql_shown(offline: _Run, engine: str, which: str, words: list[str],
-                                                     run: str) -> None:
-    """S23: the one command that writes whatever the operator types asks first."""
+def test_write_in_a_terminal_runs_at_once_after_one_line(offline: _Run, capsys: Any, engine: str, which: str,
+                                                         words: list[str], line: str) -> None:
+    """G12-06, G12-07: --write is the choice, and its SQL the operator's own: no question, no
+    echo of the SQL; the one line says where the write goes and what it does there. A stray Enter
+    after a paste (R-05) answers nothing: the input stays the client's."""
     from dsql_fallback_replicator.cli.prompt import gate_for
 
-    out = _Tty()
-    gate = gate_for(yes=False, stdin=_Tty("yes\n"), out=out, environ={})
+    out, stdin = _Tty(), _Tty("\n")
+    gate = gate_for(yes=False, stdin=stdin, out=out, environ={})
     assert gate.mode == "ask"
     assert shell_cmd.run_shell(_cfg(engine), which, words, write=True, gate=gate, terminal=True) == 0
     assert len(offline.clients) == 1 and offline.freezes == 1
-    shown = out.getvalue()
-    assert f"dfr shell {which}: read-write, as " in shown
-    assert f"\n{run}\n\nType yes to run it: " in shown        # one blank line before the question (V2-04)
-    assert max(len(line) for line in shown.splitlines()) <= 76
+    assert out.getvalue() == "" and stdin.read() == "\n"
+    assert capsys.readouterr() == ("", line + "\n")
+    assert offline.clients[0].argv[-len(words):] == (shell_cmd.mysql_arguments(words) if engine == "aurora-mysql"
+                                                     else words)
 
 
-def test_write_without_sql_asks_to_open_it_and_enter_changes_nothing(offline: _Run) -> None:
+def test_write_without_sql_opens_the_session_at_once_after_one_line(offline: _Run, capsys: Any) -> None:
+    """G12-08: a read-write session on the target opens at once; an Enter typed before it is the
+    client's, not an answer."""
     from dsql_fallback_replicator.cli.prompt import Gate
 
     out = io.StringIO()
     gate = Gate("ask", stdin=io.StringIO("\n"), out=out)
     assert shell_cmd.run_shell(_cfg("aurora-postgresql"), "target", [], write=True, gate=gate, terminal=True) == 0
-    assert offline.clients == []
-    assert out.getvalue().endswith("Type yes to open it read-write: nothing changed: yes was not typed\n")
-    gate = Gate("ask", stdin=io.StringIO("y\n"), out=io.StringIO())       # only the word itself
+    assert len(offline.clients) == 1 and out.getvalue() == ""
+    assert capsys.readouterr().err == "read-write on the target: replication writes here too\n"
+    gate = Gate("ask", stdin=io.StringIO("y\n"), out=io.StringIO())
     assert shell_cmd.run_shell(_cfg("aurora-postgresql"), "dsql", [], write=True, gate=gate, terminal=True) == 0
-    assert offline.clients == []
+    assert len(offline.clients) == 2 and offline.clients[-1].argv[3:] == []
+    assert capsys.readouterr().err == "read-write on DSQL, the application's database: writes replicate\n"
 
 
-def test_write_without_a_terminal_and_without_yes_previews_and_exits_2(offline: _Run, monkeypatch: Any) -> None:
-    import dataclasses
+# The write line of each side, with the freeze read as not frozen (the offline fixture).
+WRITE_LINES = {"target": "read-write on the target: replication writes here too",
+               "dsql": "read-write on DSQL, the application's database: writes replicate"}
 
-    from dsql_fallback_replicator.cli.prompt import Gate, gate_for
 
-    asked: list[Any] = []
-    real = shell_cmd.through
-    monkeypatch.setattr(shell_cmd, "through", lambda gate, report, ask, **kw: asked.append(ask) or real(
-        gate, report, ask, **kw))
+@pytest.mark.parametrize(("which", "words"), [
+    ("target", ["-c", "UPDATE app.t SET a = 1"]), ("target", []), ("dsql", ["-c", "SELECT 1;\nSELECT 2"]),
+    ("dsql", ["-f", "fix.sql"])])
+def test_write_without_a_terminal_runs_at_once_after_one_line(offline: _Run, monkeypatch: Any, capsys: Any,
+                                                              which: str, words: list[str]) -> None:
+    """G12-09 as the brief's applied default has it: without a terminal (a script, Session
+    Manager) a command that no longer asks just runs, as verify does. --write runs at once after
+    its one line, with the freeze read for it, and nothing asked or refused; --yes changes
+    nothing. --write given among the shell's words: the same."""
+    from dsql_fallback_replicator.cli.prompt import gate_for
+
     out = io.StringIO()
     gate = gate_for(yes=False, stdin=io.StringIO(""), out=out, environ={})
-    words = ["-c", "UPDATE app.t SET a = 1"]
-    assert shell_cmd.run_shell(_cfg("aurora-postgresql"), "target", words, write=True, gate=gate) == 2
-    assert offline.clients == []
-    shown = out.getvalue()
-    assert " ".join(shown.split()).startswith("dry run: nothing changed; dfr shell target: read-write, as pgadmin on ")
-    assert "\nwould run: UPDATE app.t SET a = 1\n\nnext: run it, confirmed:\n" in shown      # a blank: R-D
-    flagged = asked[-1].with_flag
-    assert [c.text for c in flagged] == ['dfr shell target --write --yes -c "UPDATE app.t SET a = 1"']
-    assert flagged[0].text in " ".join(shown.replace(" \\\n", " ").split())
-    assert problems([dataclasses.replace(c, confirmed=True) for c in flagged]) == []
-    # SQL no command line holds: no command, and how to run it confirmed.
-    out = io.StringIO()
-    gate = Gate("preview", stdin=io.StringIO(""), out=out)
-    assert shell_cmd.run_shell(_cfg("aurora-postgresql"), "dsql", ["-c", "SELECT 1;\nSELECT 2"], write=True,
-                               gate=gate) == 2
-    assert asked[-1].with_flag == () and "--yes right after --write runs it without asking." in out.getvalue()
-    assert offline.clients == []
+    assert gate.mode == "preview"
+    assert shell_cmd.run_shell(_cfg("aurora-postgresql"), which, words, write=True, gate=gate) == 0
+    assert len(offline.clients) == 1 and offline.freezes == 1 and out.getvalue() == ""
+    assert capsys.readouterr() == ("", WRITE_LINES[which] + "\n")
+    if words:
+        assert offline.clients[0].argv[-len(words):] == words              # the operator's words, as given
+    assert shell_cmd.run_shell(_cfg("aurora-postgresql"), which, ["--write", *words], gate=gate) == 0
+    assert len(offline.clients) == 2 and offline.freezes == 2 and out.getvalue() == ""
+    assert capsys.readouterr() == ("", WRITE_LINES[which] + "\n")
 
 
 def test_yes_opens_it_read_write_without_a_question(offline: _Run, capsys: Any) -> None:
@@ -842,7 +967,8 @@ def test_yes_opens_it_read_write_without_a_question(offline: _Run, capsys: Any) 
                                gate=Gate("preview", stdin=io.StringIO(""), out=out)) == 0
     assert len(offline.clients) == 2 and out.getvalue() == ""
     assert all(shell.argv[-2:] == words for shell in offline.clients)
-    assert "dfr shell target: read-write, as pgadmin" in capsys.readouterr().err      # the banner, on stderr
+    # G12-02: the line on stderr before the client, nothing on stdout.
+    assert capsys.readouterr() == ("", "read-write on the target: replication writes here too\n" * 2)
 
 
 def test_dsql_write_parses() -> None:
@@ -890,7 +1016,10 @@ def test_a_dsql_input_option_without_its_value_is_refused(words: list[str]) -> N
     """Wrapped, psql would take DSQL_END's -c for the value and ROLLBACK for a positional name."""
     with pytest.raises(ReplicatorError, match="needs") as refused:
         shell_cmd.dsql_read_only(words, terminal=False)
-    assert int(refused.value.exit_code) == 2 and problems(refused.value.commands) == []
+    assert int(refused.value.exit_code) == 2
+    assert problems(refused.value.commands, known_placeholders=[YOUR_SQL], tolerate=FIXES) == []
+    assert [c.text for c in refused.value.commands] in (["dfr shell dsql -c '<your SQL>'"],
+                                                        ["dfr shell dsql -f query.sql"])
 
 
 @pytest.mark.parametrize(("words", "expected"), [
@@ -907,10 +1036,12 @@ def test_psqls_options_are_read_as_its_getopt_reads_them(words: list[str], expec
     assert [(o.name, o.value) for o in shell_cmd.psql_options(words)] == expected
 
 
-def test_the_cli_previews_a_write_without_a_terminal_and_guards_a_read(tmp_path: Any, monkeypatch: Any,
-                                                                     capsys: Any, offline: _Run) -> None:
-    """Through main: --write without a terminal exits 2 and starts nothing (S5); --yes opens it
-    read-write outside the read-only mode; a read-only shell runs in it (S2)."""
+def test_the_cli_runs_a_write_without_a_terminal_and_guards_a_read(tmp_path: Any, monkeypatch: Any,
+                                                                   capsys: Any, offline: _Run) -> None:
+    """Through main: --write without a terminal runs at once after its one line (G12-09, the
+    brief's applied default), outside the read-only mode, with --yes or without it; a read-only
+    shell runs in the read-only mode (S2) and says nothing of its own. Each is one line in the
+    activity log (a view)."""
     import copy
     import sys
 
@@ -927,15 +1058,23 @@ def test_the_cli_previews_a_write_without_a_terminal_and_guards_a_read(tmp_path:
     config.write_text(yaml.safe_dump(data))
     monkeypatch.setattr(sys, "stdin", io.StringIO(""))
     try:
-        assert main([str(config), "shell", "target", "--write", "-c", "UPDATE app.t SET a = 1"]) == 2
-        assert offline.clients == [] and "dry run: nothing changed" in capsys.readouterr().out
+        assert main([str(config), "shell", "target", "--write", "-c", "UPDATE app.t SET a = 1"]) == 0
+        assert len(offline.clients) == 1
+        assert capsys.readouterr() == ("", "read-write on the target: replication writes here too\n")
         assert main([str(config), "shell", "target", "--write", "--yes", "-c", "UPDATE app.t SET a = 1"]) == 0
+        assert capsys.readouterr() == ("", "read-write on the target: replication writes here too\n")
         assert main([str(config), "shell", "target", "-c", "SELECT 1"]) == 0
+        assert capsys.readouterr() == ("", "")
     finally:
         activity.configure(activity.DEFAULT_PATH, False)
         activity._notes.clear()
-    written, read = offline.clients
+    written, written_yes, read = offline.clients
     assert "default_transaction_read_only" not in written.env["PGOPTIONS"]
+    assert "default_transaction_read_only" not in written_yes.env["PGOPTIONS"]
     assert "default_transaction_read_only=on" in read.env["PGOPTIONS"]
-    assert offline.modes == [None, "shell target"]
-    assert "previewed" in (tmp_path / "activity.log").read_text().splitlines()[0]
+    assert offline.modes == [None, None, "shell target"]
+    records = (tmp_path / "activity.log").read_text().splitlines()
+    assert len(records) == 3, records                           # one line each: the shell keeps no rendering
+    assert " exit 0 " in records[0] and "error" not in records[0]
+    assert "UPDATE app.t SET a = 1" in records[0] and "previewed" not in records[0]
+    assert " exit 0 " in records[1] and " exit 0 " in records[2] and "error" not in records[1] + records[2]

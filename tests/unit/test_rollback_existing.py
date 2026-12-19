@@ -9,6 +9,7 @@ texts name the database, never the clone. Clone mode is test_cutback_output.py's
 
 from __future__ import annotations
 
+import json
 from typing import Any, Optional
 
 import pytest
@@ -93,7 +94,11 @@ def test_a_trigger_that_waited_out_the_lock_is_a_step_to_run_again(monkeypatch: 
 
 
 def test_the_dry_run_says_the_definers_are_kept(monkeypatch: pytest.MonkeyPatch, existing: None) -> None:
-    _, text = _cutback(monkeypatch, late())
+    """The definers are kept: no ! row (no trigger would run as the rollback account); the look
+    and the plan say so in the full rendering (the log, --verbose)."""
+    _, screen = _cutback(monkeypatch, late())
+    assert "definer" not in screen and "dfr_admin" not in screen
+    _, text = _cutback(monkeypatch, late(), verbose=True)
     said = flat(text)
     assert ("1 trigger will be created again only as its definer (`app`@`%`); if dfr_admin@% may not, its "
             "statement is printed for reporting-db's owner") in said
@@ -107,14 +112,17 @@ def test_the_dry_run_says_the_definers_are_kept(monkeypatch: pytest.MonkeyPatch,
 def test_another_database_is_named_as_the_configured_one(monkeypatch: pytest.MonkeyPatch, existing: None) -> None:
     code, text = _cutback(monkeypatch, Scenario(target="other"))
     assert code == 2
-    said = flat(text)
-    assert "the replicator writes only to reporting-db (target.existing); see what target.host says" in said
-    assert ("next: point target.host at reporting-db's writer endpoint, then rehearse again: dfr rollback --dry-run"
-            in said)
+    # next: names it, on one line (its writer endpoint would make the label wrap).
+    assert text.endswith("next: [host] point target.host at reporting-db, then check again:\n"
+                         "    dfr rollback --dry-run\n")
+    _, raw = _cutback(monkeypatch, Scenario(target="other"), as_json=True)
+    [target] = [c for c in json.loads(raw)["checks"] if c["label"] == "target"]
+    assert target["action"] == "the replicator writes only to reporting-db (target.existing); see what target.host says"
     code, text = _cutback(monkeypatch, Scenario(target="other"), "apply", reason="DSQL incident INC-1")
-    assert code == 2 and "point target.host at reporting-db's writer endpoint, then roll back again" in flat(text)
-    _, text = _cutback(monkeypatch, Scenario(target="unknown"))
-    assert "; if it is reporting-db, accept it with --force" in flat(text)
+    assert code == 2 and "next: [host] point target.host at reporting-db, then roll back again:\n" in text
+    _, raw = _cutback(monkeypatch, Scenario(target="unknown"), as_json=True)
+    [target] = [c for c in json.loads(raw)["checks"] if c["label"] == "target"]
+    assert target["action"].endswith("; if it is reporting-db, accept it with --force")
 
 
 def test_in_clone_mode_the_restore_and_its_texts_are_as_before(monkeypatch: pytest.MonkeyPatch) -> None:

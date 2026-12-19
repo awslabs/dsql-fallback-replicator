@@ -3,10 +3,12 @@
 
 """The build hook: records which commit a wheel or an sdist was built from, in ``_build.py``.
 
-``dfr --version`` and install.sh's ``upgraded:`` line name that commit, so that two builds of
-the same version can be told apart. install.sh builds as root in the operator's clone, where a
-plain ``git rev-parse`` refuses (the tree belongs to another user), so git always runs with
-``-c safe.directory=<root>``. The file is written into a temporary directory and force-included:
+``dfr --version`` and install.sh's first line name that commit (its first 7 digits), and
+install.sh compares the whole of it, so that two builds of the same version can be told apart.
+``BUILT``, the day of the build, is ``dfr --version --verbose``'s ``built`` row and a crash file's
+``version:`` line. install.sh builds as root in the operator's clone, where a plain ``git
+rev-parse`` refuses (the tree belongs to another user), so git always runs with ``-c
+safe.directory=<root>``. The file is written into a temporary directory and force-included:
 nothing is written into the tree, and a ``_build.py`` already in the tree (a stale one, owned by
 root, from another commit) is never trusted, except in an sdist (``PKG-INFO`` at the root), whose
 own ``_build.py`` is the record of the commit the sdist was made from. Editable installs get

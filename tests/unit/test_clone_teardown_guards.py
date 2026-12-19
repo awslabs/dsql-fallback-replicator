@@ -26,7 +26,7 @@ from dsql_fallback_replicator.cli import setup_cmd, setup_forms
 from dsql_fallback_replicator.config.model import ReplicatorConfig
 
 from .runnable_checks import printed_problems
-from .setup_harness import CLONE_SECRET, CREATED, HOST, INSTANCE, Ran, clone_config, leaked_aws_lines, not_found, \
+from .setup_harness import CLONE_SECRET, CREATED, HOST, Ran, clone_config, leaked_aws_lines, not_found, \
     refused, run_script
 from .test_setup_forms import ACCOUNT, RDS_HOST, cli_problems, deletes, index, teardown_script
 from .test_setup_forms import run as run_teardown
@@ -55,16 +55,20 @@ TARGETS = [pytest.param(clone_config(), "cluster", "DBClusters", id="aurora"),
 
 
 def tag_query(plural: str) -> str:
-    """The query of the teardown's read of the clone: its tag and its creation time (rank 1 B)."""
-    created = "InstanceCreateTime" if plural == "DBInstances" else "ClusterCreateTime"
-    return f"{plural}[0].[{created},TagList[?Key=='{setup_cmd.FALLBACK_TAG}'].Value | [0]]"
+    """The query of the teardown's read of the clone: its creation time (rank 1 B), its status
+    (one AWS is deleting is only waited for: G11-07), its deletion protection (turned off only
+    when it is on: G11-06) and its tag."""
+    created, status = (("InstanceCreateTime", "DBInstanceStatus") if plural == "DBInstances" else
+                       ("ClusterCreateTime", "Status"))
+    return f"{plural}[0].[{created},{status},DeletionProtection,TagList[?Key=='{setup_cmd.FALLBACK_TAG}'].Value | [0]]"
 
 
 def tagged(value: Optional[str], plural: str) -> str:
     """The clone's tag dfr:fallback-of as the describe call's text output gives it (None: no such
-    tag), with its creation time before the record's host part."""
+    tag), with its creation time before the record's host part, available, protected."""
     text = "None" if value is None else value
-    return f"*\"--query {tag_query(plural)} --output text\"*) printf '%s\\t%s\\n' '{CREATED}' '{text}';;"
+    return (f"*\"--query {tag_query(plural)} --output text\"*) printf '%s\\t%s\\t%s\\t%s\\n' '{CREATED}' available True "
+            f"'{text}';;")
 
 
 def noun(cfg: ReplicatorConfig) -> str:
@@ -82,12 +86,13 @@ def then(answer: str) -> str:
     """The tag read: the plan gets the clone script's tag (app) and a creation time before the
     record's host part, the check right before the first change on the clone gets ``answer`` (a
     stub arm's shell)."""
-    return f"*TagList*) if [ -e tag-read ]; then {answer}; else touch tag-read; printf '{CREATED}\\tapp\\n'; fi;;"
+    return (f"*TagList*) if [ -e tag-read ]; then {answer}; else touch tag-read; "
+            f"printf '{CREATED}\\tavailable\\tTrue\\tapp\\n'; fi;;")
 
 
 def tag_at(tag: str, at: str = CREATED) -> str:
     """``then``'s answer: the creation time and the tag."""
-    return f"printf '{at}\\t{tag}\\n'"
+    return f"printf '{at}\\tavailable\\tTrue\\t{tag}\\n'"
 
 
 @pytest.mark.parametrize(("cfg", "kind", "plural"), TARGETS)
@@ -102,8 +107,11 @@ def test_a_clone_tagged_as_the_original_s_fallback_goes_as_before(tmp_path: Path
     gone = index(ran, f"rds delete-db-{kind} --db-{kind}-identifier app-fallback --final-db-snapshot-identifier")
     assert read < off < gone
     assert f"deletion protection off on {noun(cfg)} app-fallback" in ran.out and "is kept" not in ran.out
-    assert f"{noun(cfg)} app-fallback is deleted, its final snapshot is" in flat(ran.out)
-    assert "kept (above)" not in ran.out
+    assert f"✓ {noun(cfg)} app-fallback deleted, final snapshot app-fallback-dfr-final-" in flat(ran.out)
+    # The preview's rows deleted of those planned, the calls they took, what was never there (G11-10).
+    assert re.search(r"\nthis run: (\d+) of \1 deleted \(\d+ calls\); never there: the\n"
+                     r"  CloudFormation stack dfr-setup-c3611d53\n", ran.out), ran.out
+    assert re.search(r"\n  left  final snapshot app-fallback-dfr-final-\d{8} \(billed\)\n$", ran.out), ran.out
     pastes(ran)
     assert cli_problems(ran.calls) == []
 
@@ -120,13 +128,13 @@ def test_a_clone_without_the_original_s_tag_is_kept(tmp_path: Path, cfg: Replica
     assert clone_calls(ran) == [], ran.calls
     assert "deletion protection off" not in ran.out
     assert f"· {noun(cfg)} app-fallback is kept: it is not tagged dfr:fallback-of=app " in flat(ran.out)
-    last = flat(ran.out).split("teardown done:")[1]
-    # Not this deployment's: nothing about its protection, no command that turns it off (the
-    # review of K5).
-    assert re.fullmatch(rf" \d+ deleted, \d+ not there, 1 kept \(above\); stays \(not touched\): {noun(cfg)} "
-                        r"app-fallback, the original app, the DSQL cluster, the host "
-                        r"i-0123456789abcdef0, "
-                        r"~/dfr-setup \(getting started, Taking the fallback down\)", last), last
+    # Not this deployment's: left to you as it is, nothing about its protection, no command that
+    # turns it off (the review of K5; G11-09).
+    assert re.search(r"\nthis run: (\d+) of \1 deleted \(\d+ calls\), 1 kept; never there: the\n"
+                     r"  CloudFormation stack dfr-setup-c3611d53\n\ndone: the fallback is taken down\n"
+                     rf"  left  {noun(cfg)} app-fallback \(running\)\n$", ran.out), ran.out
+    # What stays one row each (conventions §2): the clone kept, then the original and DSQL.
+    assert f" stays {noun(cfg)} app-fallback (not tagged dfr:fallback-of) stays the original app," in flat(ran.out)
     assert "no-deletion-protection" not in ran.out + ran.err
     # The rest of the teardown goes on as before.
     assert deletes(ran) and any(c.startswith("dsql delete-stream") for c in ran.calls)
@@ -154,20 +162,19 @@ def test_a_record_without_the_original_keeps_the_clone(tmp_path: Path, cfg: Repl
         f"rds describe-db-{kind}s --db-{kind}-identifier app-fallback --region ap-northeast-2 --query "
         f"{tag_query(plural)} --output text"], ran.calls
     # No original: no tag can say it is ours, so no command that unprotects it (the review of K5).
-    assert flat(ran.out).endswith(f"stays (not touched): {noun(cfg)} app-fallback, {DSQL}the "
-                                  f"host {INSTANCE}, ~/dfr-setup (getting started, Taking the fallback down)")
+    assert f"  stays            {noun(cfg)} app-fallback\n  stays            {DSQL[:-2]}\n" in ran.out
+    assert ran.out.endswith(f"done: the fallback is taken down\n  left  {noun(cfg)} app-fallback (running)\n")
     assert "no-deletion-protection" not in ran.out
     script = script.replace("\nDELETE_CLONE=no\n", "\nDELETE_CLONE=yes\n")
     for name, value in (("none", None), ("empty", "")):
         ran = run_teardown(script, tmp_path / name, [tagged(value, plural), *ACCOUNT], env={"TEARDOWN": "yes"})
         assert ran.code == 0, ran.out + ran.err
         assert clone_calls(ran) == [], ran.calls
-        assert "app-fallback, with a final snapshot" not in flat(ran.out)
-        assert f"stays (not touched): {noun(cfg)} app-fallback (the record names no original), {DSQL}the host" in \
-            flat(ran.out)
-        assert f"· {noun(cfg)} app-fallback is kept: the record names no original " in flat(ran.out)
-        assert flat(ran.out).endswith(f"1 kept (above); stays (not touched): {noun(cfg)} app-fallback, {DSQL}the host "
-                                      f"{INSTANCE}, ~/dfr-setup (getting started, Taking the fallback down)")
+        assert "final snapshot" not in ran.out
+        assert f"stays {noun(cfg)} app-fallback (the record names no original) stays {DSQL[:-2]} " in flat(ran.out)
+        assert f"· {noun(cfg)} app-fallback is kept: the record names no original\n" in ran.out
+        assert ran.out.endswith(f", 1 kept; never there: the\n  CloudFormation stack dfr-setup-c3611d53\n\ndone: the fallback is taken down\n"
+                                f"  left  {noun(cfg)} app-fallback (running)\n"), ran.out
         pastes(ran)
 
 
@@ -178,10 +185,12 @@ def test_a_clone_gone_since_the_plan_is_not_there(tmp_path: Path, cfg: Replicato
     ran = run_teardown(teardown_script(cfg, delete_clone=True), tmp_path, [then(not_found(code)), *ACCOUNT],
                        env={"TEARDOWN": "yes"})
     assert ran.code == 0, ran.out + ran.err
-    assert clone_calls(ran) == [] and f"· {noun(cfg)} app-fallback: not there " in flat(ran.out)
-    assert "kept (above)" not in ran.out
-    assert flat(ran.out).endswith(f"not there; stays (not touched): the original app, {DSQL}the host {INSTANCE}"
-                                  ", ~/dfr-setup (getting started, Taking the fallback down)")
+    assert clone_calls(ran) == [] and f"  · {noun(cfg)} app-fallback: not there\n" in ran.out
+    # Gone by then (another shell's run, by hand): the snapshot AWS may have made is the one this
+    # run cannot name (decision 4).
+    assert re.search(r" deleted \(\d+ calls\); never there: the\n  CloudFormation stack dfr-setup-c3611d53\n\n"
+                     r"done: the fallback is taken down\n"
+                     r"  left  the final snapshot of app-fallback, if AWS made one \(billed\)\n$", ran.out), ran.out
     pastes(ran)
 
 
@@ -194,14 +203,17 @@ def test_a_clone_tagged_since_the_plan_with_another_original_is_kept(tmp_path: P
                        env={"TEARDOWN": "yes"})
     assert ran.code == 0, ran.out + ran.err
     label = "clone" if cfg.target.platform == "aurora" else "instance"
-    assert f"{label} app-fallback, with a final snapshot (deletion protection off first)" in flat(ran.out)
+    assert f"  {label:<15}  app-fallback (deletion protection off first)\n" in ran.out
     assert clone_calls(ran) == [], ran.calls
     assert f"· {noun(cfg)} app-fallback is kept: it is not tagged dfr:fallback-of=app " in flat(ran.out)
-    # The plan's read and the one before the first change; a clone kept there gets no read of its
-    # protection, and no command that unprotects it (the review of K5).
-    assert len([c for c in ran.calls if "TagList" in c and "DeletionProtection" not in c]) == 2
-    assert not [c for c in ran.calls if "DeletionProtection" in c]
+    # The plan's read and the one before the first change, each its protection with its tag; a
+    # clone kept there gets no command that unprotects it (the review of K5), and is left to you
+    # as it is.
+    assert [c for c in ran.calls if "TagList" in c] == [
+        f"rds describe-db-{kind}s --db-{kind}-identifier app-fallback --region ap-northeast-2 --query "
+        f"{tag_query(plural)} --output text"] * 2
     assert "no-deletion-protection" not in ran.out + ran.err
+    assert ran.out.endswith(f"  left  {noun(cfg)} app-fallback (running)\n")
     pastes(ran)
 
 
@@ -213,7 +225,9 @@ def test_a_tag_that_cannot_be_read_changes_nothing_on_the_clone(tmp_path: Path) 
                        [f"*TagList*) {refused()};;", *ACCOUNT], env={"TEARDOWN": "yes"})
     assert ran.code == 1 and "AccessDenied" in ran.err and deletes(ran) == []
     assert "✗ could not ask AWS about app-fallback (this step changed nothing):" in flat(ran.err)
-    assert flat(ran.err).endswith("teardown not done: stopped before any delete")
+    # The stop's line, then next: last (the 2026-12-18 end).
+    assert flat(ran.err).endswith(" stopped before any delete: AWS refused a call (AccessDenied) next: [admin shell]"
+                                  " fix the error above, then run it again: cd ~/dfr-setup && ./dfr-run teardown")
     ran = run_teardown(teardown_script(delete_clone=True), tmp_path / "run", [then(refused()), *ACCOUNT],
                        env={"TEARDOWN": "yes"})
     assert ran.code == 1 and "AccessDenied" in ran.err
@@ -221,7 +235,8 @@ def test_a_tag_that_cannot_be_read_changes_nothing_on_the_clone(tmp_path: Path) 
     # By then the streams, the role and the policies are deleted: the stop says what is true, and
     # where (the clone, not the policy deleted before it).
     assert "nothing was deleted" not in ran.err
-    assert flat(ran.err).endswith("teardown not done: stopped at the clone app-fallback")
+    assert ("\n\nstopped at the clone: AWS refused a call (AccessDenied)\n  done   5 of 8 deleted\n"
+            "  to do  clone app-fallback\n  to do  security group dfr-fallback-db-app-fallback\n") in ran.err
 
 
 ORIGINAL_NONE = [pytest.param(clone_config(clone_of="None"), "cluster", "DBClusters", id="aurora"),
@@ -253,15 +268,13 @@ def test_the_tag_is_the_one_the_clone_script_puts_on_the_clone() -> None:
 def test_a_teardown_that_keeps_the_clone_reads_it_once_in_the_plan(tmp_path: Path) -> None:
     """Without delete_clone nothing of the clone is changed. The plan's one describe says whether
     it is there and when it was made (the benchmark review of 2026-12-09, rank 1 B: it was an
-    exists call that read nothing); its tag rides along. The one that reads its protection reads
-    its tag too, for the command that unprotects only a clone of ours (the review of K5)."""
+    exists call that read nothing); its status, protection and tag ride along, for the end's row
+    and the command that unprotects only a clone of ours (the review of K5): no second read."""
     ran = run_teardown(teardown_script(), tmp_path, ACCOUNT, env={"TEARDOWN": "yes"})
     assert ran.code == 0, ran.err
     assert [c for c in ran.calls if "describe-db-clusters --db-cluster-identifier app-fallback " in c] == [
         "rds describe-db-clusters --db-cluster-identifier app-fallback --region ap-northeast-2 --query "
-        f"{tag_query('DBClusters')} --output text",
-        "rds describe-db-clusters --db-cluster-identifier app-fallback --region ap-northeast-2 --output text --query "
-        f"DBClusters[0].[DeletionProtection,TagList[?Key=='{setup_cmd.FALLBACK_TAG}'].Value | [0]]"]
+        f"{tag_query('DBClusters')} --output text"]
     assert clone_calls(ran) == []
 
 
@@ -286,7 +299,9 @@ def refused_before_the_host(ran: Ran, directory: Path) -> None:
     assert not [c for c in ran.calls if c.startswith("ssm send-command")], ran.calls
     assert not [c for c in ran.calls if c.startswith(("ec2 authorize-", "ec2 create-security-group"))]
     assert not list(directory.rglob("pwned"))
-    assert re.search(r"clone not ready: stopped at [^;]*$", flat(ran.err)), ran.err
+    # The stop's line, then next: last (the 2026-12-18 end).
+    assert re.search(r"(?:^| )stopped at [^:]+: .* next: \[admin shell\] [^:]+: cd ~/dfr-setup && \./dfr-run clone$",
+                     flat(ran.err)), ran.err
     assert printed_problems(ran.out + ran.err) == [], ran.out + ran.err
 
 
@@ -298,10 +313,13 @@ def test_an_endpoint_that_is_no_host_name_is_refused_before_the_host(tmp_path: P
     refused_before_the_host(ran, directory)
     said = flat(ran.err)
     assert "the endpoint of app-fallback, " in said
-    # What is done by then is in the ✓ steps above: the verdict says where it stopped (STYLE rule 9; V2-12).
-    assert said.endswith("is not a host name: nothing was sent to the host next: fix the error above, then run it"
-                         " again (it continues from there): cd ~/dfr-setup && ./dfr-run clone clone not ready: stopped"
-                         " at the host's reach of the clone")
+    # The stop says where it stopped and why (STYLE rule 9; V2-12), what is in place and what is left
+    # (G05), then next: (the 2026-12-18 end).
+    assert said.endswith("is not a host name: nothing was sent to the host stopped at the host's reach of the clone:"
+                         " the endpoint of app-fallback is not a host name: nothing was sent to the host"
+                         " done clone and instance available, the host's target policy written"
+                         " to do the host's reach and configuration"
+                         " next: [admin shell] fix the error above, then run it again: cd ~/dfr-setup && ./dfr-run clone")
     assert "this run changed nothing" not in said.lower()
     # What was done by then is what it says: the clone, its tags, the host's target policy.
     assert any(c.startswith("rds restore-db-cluster-to-point-in-time") for c in ran.calls)
@@ -363,9 +381,12 @@ def test_a_secret_that_is_no_secrets_manager_arn_is_refused_before_the_policy(tm
     assert any("--manage-master-user-password" in c for c in ran.calls)       # done by then, and said so
     said = flat(ran.err)
     assert "the admin user secret of app-fallback, " in said
-    assert said.endswith("is not a Secrets Manager ARN: nothing was sent to the host next: fix the error above, then"
-                         " run it again (it continues from there): cd ~/dfr-setup && ./dfr-run clone clone not ready:"
-                         " stopped at the host's target policy")
+    done = "restored instance available" if rds else "clone and instance available"
+    assert said.endswith("is not a Secrets Manager ARN: nothing was sent to the host stopped at the host's target"
+                         " policy: the admin user secret of app-fallback is not a Secrets Manager ARN: nothing was sent"
+                         f" to the host done {done} to do the host's target policy, reach and configuration"
+                         " next: [admin shell] fix the error above, then run it again:"
+                         " cd ~/dfr-setup && ./dfr-run clone")
     assert "this run changed nothing" not in said.lower()
     assert not [c for c in ran.calls if c.startswith("iam put-role-policy")]
     assert not (directory / "dfr-target-policy.json").exists()
@@ -381,9 +402,11 @@ def test_a_host_name_goes_to_the_host_as_before(tmp_path: Path, endpoint: str) -
     assert "is not a host name" not in ran.err
     assert f"</dev/tcp/{endpoint}/3306" in ran.file("dfr-reach.json")
     assert printed_problems(ran.out + ran.err) == [], ran.out + ran.err
-    # The verdict names the clone, one line whatever the endpoint: the endpoint is the reach step's
+    # The end line names the clone, one line whatever the endpoint: the endpoint is the reach step's
     # (re-test Q-39), so no line of the endpoint alone is left to tell from an answer let through.
-    assert ran.out.endswith("clone ready: app-fallback\n"), ran.out
+    # Its next: and command follow it (G05).
+    assert re.search(r"\n\ndone: clone app-fallback is ready\n\nnext: \[host\] start replication before "
+                     r"\d{4}-\d\d-\d\d \d\d:\d\d UTC:\n    dfr start\n$", ran.out), ran.out
     assert leaked_aws_lines(ran) == []
 
 

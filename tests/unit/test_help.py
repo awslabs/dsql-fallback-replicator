@@ -267,20 +267,22 @@ def test_the_hidden_options_still_work(words: list[str], dest: str, value: objec
 
 
 # The whole screen of each (the benchmark review of 2026-12-09, item 13): one offer, a read-only
-# command first; the other close words in why:, and a note when the offer changes something.
-_ALSO_CLOSE = "  why: also close: start (changes something), admin state\n       (changes something)\n"
+# command first, and a note when the offer changes something. Since the 2026-12-18 redesign the
+# other close words are left out (the screen shows the one offer) and next: is the skeleton's,
+# at column 0 with where to run it; verify no longer asks before it compares.
 _CHANGES = "did you mean (it changes something; it asks first)"
 
 
 @pytest.mark.parametrize(("typed", "screen"), [
-    ("stastus", "error: unknown command stastus\n\n  next: did you mean:\n    dfr status\n"),
-    ("stats", f"error: unknown command stats\n{_ALSO_CLOSE}\n  next: did you mean:\n    dfr status\n"),
-    ("rolback", f"error: unknown command rolback\n\n  next: {_CHANGES}:\n    dfr rollback\n"),
-    ("strat", f"error: unknown command strat\n{_ALSO_CLOSE}\n  next: did you mean:\n    dfr status\n"),
-    ("logss", "error: unknown command logss\n\n  next: did you mean:\n    dfr logs\n"),
-    ("verfy", f"error: unknown command verfy\n\n  next: {_CHANGES}:\n    dfr verify\n"),
-    ("xyz", "error: unknown command xyz\n\n  next: see the commands:\n    dfr --help\n"),
-    ("snapshot", "error: unknown command snapshot\n\n  next: see the commands:\n    dfr --help\n")])
+    ("stastus", "error: unknown command stastus\n\nnext: [host] did you mean:\n    dfr status\n"),
+    ("stats", "error: unknown command stats\n\nnext: [host] did you mean:\n    dfr status\n"),
+    ("rolback", f"error: unknown command rolback\n\nnext: [host] {_CHANGES}:\n    dfr rollback\n"),
+    ("strat", "error: unknown command strat\n\nnext: [host] did you mean:\n    dfr status\n"),
+    ("logss", "error: unknown command logss\n\nnext: [host] did you mean:\n    dfr logs\n"),
+    ("verfy", "error: unknown command verfy\n\nnext: [host] did you mean (it changes something):\n"
+              "    dfr verify\n"),
+    ("xyz", "error: unknown command xyz\n\nnext: [host] see the commands:\n    dfr --help\n"),
+    ("snapshot", "error: unknown command snapshot\n\nnext: [host] see the commands:\n    dfr --help\n")])
 def test_an_unknown_command_gets_the_closest_one(typed: str, screen: str, wrapper: None,
                                                  capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as caught:
@@ -299,7 +301,7 @@ def test_an_unknown_command_is_named_with_or_without_the_wrapper(monkeypatch: py
         with pytest.raises(SystemExit) as caught:
             main(argv)
         assert caught.value.code == ExitCode.CONFIG_ERROR
-        assert capsys.readouterr().err.startswith("error: unknown command stastus\n\n  next: did you mean:\n")
+        assert capsys.readouterr().err.startswith("error: unknown command stastus\n\nnext: [host] did you mean:\n")
 
 
 def test_other_usage_errors_stay_argparses(wrapper: None, capsys: pytest.CaptureFixture[str]) -> None:
@@ -348,14 +350,17 @@ def test_without_the_wrapper_the_help_says_where_the_file_goes(monkeypatch: pyte
 def test_logs_given_to_the_program_says_where_the_journal_is_read(monkeypatch: pytest.MonkeyPatch,
                                                                  capsys: pytest.CaptureFixture[str]) -> None:
     """The journal is the wrapper's (journalctl as root); the program reads only the activity log.
-    start, stop and logs are the program's commands now: no "a command of the wrapper" error."""
+    start, stop and logs are the program's commands now: no "a command of the wrapper" error. G09
+    of the 2026-12-18 redesign: the error skeleton, the command to run and where."""
     monkeypatch.delenv("DFR_WRAPPER", raising=False)
     monkeypatch.setenv("DFR_ACTIVITY", "off")
     assert main(["prod.yaml", "logs", "-f"]) == ExitCode.CONFIG_ERROR
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert captured.err == ("dfr logs: the service's journal is read by the dfr wrapper, as root\n"
-                            "  on the replicator host: dfr logs (who ran what: dfr logs --activity)\n")
+    assert captured.err == ("error: the service's log is read by the installed dfr on the replicator host\n"
+                            "\n"
+                            "next: [host] run the installed dfr:\n"
+                            "    dfr logs\n")
     for verb in ("start", "stop"):
         assert parse_args(["prod.yaml", verb]).command == verb
 
@@ -387,21 +392,30 @@ def test_a_bare_nouns_help_says_how_it_lists(noun: list[str], says: str, options
 def test_rollback_help_says_what_each_form_does_in_and_out_of_a_terminal(wrapper: None,
                                                                          capsys: pytest.CaptureFixture[str]) -> None:
     """qw16 of the 2026-12-09 CLI benchmark: the help ends with what rollback alone, --apply in a
-    terminal and --apply without one do (rank 9: --apply asks the word rollback in a terminal,
-    --yes asks nothing), within 76 columns, after the common options, with --json listed and
-    the exit codes last (other4, other9, other27)."""
+    terminal and --apply without one do (rank 9: --apply asks the word in a terminal, --yes asks
+    nothing), within 76 columns, after the common options, with --json listed and the exit codes
+    last (other4, other9, other27). Decision 3 of 2026-12-18 (G10-05, G10-06): the reason, then
+    one confirm word, rollback or force; no verify question and no wait question (--verify
+    compares without asking, --wait is a flag)."""
     with pytest.raises(SystemExit):
         main([CONFIG, "rollback", "--help"])
     out = capsys.readouterr().out
     epilog = " ".join(out.split("\ncommon options:\n", 1)[1].split("\n\n", 1)[1].split())
-    assert epilog.startswith("Alone, in a terminal: the checks, the trust report and the plan, then the questions")
+    assert epilog.startswith("Alone, in a terminal: the checks and what would change, then the reason and one "
+                             "word: rollback when the checks are clean, force when a check fails (the preview "
+                             "lists what force accepts).")
     for form in ("Without a terminal: the dry run (exit 0 when it would roll back, 1 when a check fails)",
-                 "--apply in a terminal: the same screen, then the word rollback (--force answers force, --reason "
-                 "gives the reason, --yes asks nothing)", "--apply without a terminal rolls back at once: for scripts."):
+                 "--apply in a terminal: the same screen, then only the word (--reason gives the reason, --force "
+                 "lets the word be force, --yes asks nothing)", "--apply without a terminal rolls back at once: for "
+                 "scripts.", "--verify compares every table with the checks, without asking",
+                 "--wait, alone in a terminal: when every check that fails passes by waiting"):
         assert form in epilog, form
-    assert "In a terminal it shows the checks and asks for the word rollback; --yes asks nothing." in " ".join(
-        out.split())
-    assert "With --apply or --verify: ask nothing (for scripts)." in " ".join(out.split())
+    said = " ".join(out.split())
+    assert "Type verify" not in said and "verify stale tables now" not in said and "it asks first" not in said
+    assert "In a terminal it shows the checks and asks one word: rollback, or force when a check fails and " \
+           "--force is given; --yes asks nothing." in said
+    assert "It asks nothing, with or without a terminal." in said
+    assert "With --apply: ask nothing (for scripts)." in said and "with --yes" not in said
     assert max(len(line) for line in out.splitlines()) <= 76 and "--json" in out
     assert epilog.endswith(" ".join(EXITS["rollback"].split()))
 
@@ -472,8 +486,8 @@ def test_logs_times_are_utc_in_its_help(wrapper: None, capsys: pytest.CaptureFix
         main([CONFIG, "logs", "--help"])
     out = " ".join(capsys.readouterr().out.split())
     # Its examples in the forms journalctl reads (other12 of the benchmark review; STYLE rule 38):
-    # dfr's own, a relative time and an ago, which a read filter may take.
-    assert "From TIME in UTC: '2026-12-03 04:59 UTC', -1h or '30m ago'." in out
+    # dfr's own, a relative time, an ago and the two days, which a read filter may take.
+    assert "From TIME in UTC: '2026-12-03 04:59 UTC', -1h, '30m ago', today or yesterday." in out
     assert "Up to TIME, in the forms --since takes." in out
 
 
@@ -482,7 +496,7 @@ def test_logs_times_are_utc_in_its_help(wrapper: None, capsys: pytest.CaptureFix
      "arrived, within the retention: '2026-12-03 04:59 UTC', or ISO 8601 with Z or an offset."),
     (["admin", "checkpoint", "replay"], "--since", "Table replay: read every shard from TIME: '2026-12-03 04:59 "
      "UTC', or ISO 8601 with Z or an offset."),
-    (["logs"], "--since", "From TIME in UTC: '2026-12-03 04:59 UTC', -1h or '30m ago'."),
+    (["logs"], "--since", "From TIME in UTC: '2026-12-03 04:59 UTC', -1h, '30m ago', today or yesterday."),
 ])
 def test_the_time_options_give_the_one_example(wrapper: None, capsys: pytest.CaptureFixture[str], words: list[str],
                                                option: str, says: str) -> None:
@@ -593,7 +607,8 @@ def _runbook_exit_codes() -> str:
 
 
 # The numbers of each command's exit line: each has a row in the runbook's Exit codes table.
-_EXIT_NUMBERS = {"status": {0, 1, 2, 3, 4}, "check": {0, 1, 2, 3, 4}, "verify": {0, 1, 2, 3},
+# verify has no 2 of its own since it asks nothing (G08): a usage error's 2 is every command's.
+_EXIT_NUMBERS = {"status": {0, 1, 2, 3, 4}, "check": {0, 1, 2, 3, 4}, "verify": {0, 1, 3},
                  "rollback": {0, 1, 2, 3}, "start": {0, 1, 2, 3, 4}}
 
 
@@ -655,7 +670,7 @@ def test_config_after_the_command_says_it_goes_first(wrapper: None, capsys: pyte
     assert caught.value.code == code
     err = capsys.readouterr().err
     assert err.startswith("error: --config NAME goes first, before any other word\n"), err
-    assert err.rstrip("\n").endswith(f"next: put it first:\n    {offered}"), err
+    assert err.rstrip("\n").endswith(f"next: [host] put it first:\n    {offered}"), err
     assert rendered_problems(err) == [], err
 
 
@@ -665,8 +680,10 @@ def test_off_the_wrapper_a_misplaced_config_names_the_file_first(monkeypatch: py
     with pytest.raises(SystemExit):
         main(["check", "--config", "rehearsal"])
     err = capsys.readouterr().err
-    assert " ".join(err.split()).startswith("error: --config NAME is the dfr wrapper's first word: the program "
-                                            "takes the file first next: name the file first:"), err
+    # Line 1 fits 76 cells with its lead (it wrapped at 86); the why is --verbose's.
+    assert err.startswith("error: --config NAME is the wrapper's word; the program takes the file first\n\n"
+                          "next: [host] name the file first:\n"), err
+    assert "why:" not in err
     assert "dsql-fallback-replicator /etc/dsql-fallback-replicator/rehearsal.yaml \\\n      check\n" in err, err
     assert max(len(line) for line in err.splitlines()) <= 76
     assert "--config NAME" not in _help(["--help"], capsys)

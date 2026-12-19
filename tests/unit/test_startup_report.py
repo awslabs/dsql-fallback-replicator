@@ -67,12 +67,9 @@ def test_run_would_start(monkeypatch: pytest.MonkeyPatch) -> None:
     assert default == """\
 run would start
 
-next: start replication before 2026-12-09 07:54 UTC (in 6d 22h):
-    dfr start
-
-More: dfr run --check --verbose (9 checks passed)"""
+next: [host] start replication before 2026-12-09 07:54 UTC (in 6d 22h):
+    dfr start"""
     assert verbose == """\
-dfr 0.1.0 run --check: /etc/dsql-fallback-replicator/config.yaml
 run would start
   ✓ _dfr_meta       schema version 3
   ✓ replication     not frozen by rollback
@@ -92,7 +89,7 @@ run would start
   start before  2026-12-09 07:54 UTC (in 6d 22h; Kinesis retention 168h)
   tables        1 replicated · 0 excluded
 
-next: start replication before 2026-12-09 07:54 UTC (in 6d 22h):
+next: [host] start replication before 2026-12-09 07:54 UTC (in 6d 22h):
     dfr start"""
     assert report.exit_code == 0 and report.ok
     check_screens(report)
@@ -106,11 +103,10 @@ def test_a_block_before_the_first_start(monkeypatch: pytest.MonkeyPatch) -> None
     assert default == """\
 run would not start: 1 item blocks it
   ✗ configuration  changed since init passed at
-                   2026-12-02 07:00 UTC (baseline) [config_not_checked]
+                   2026-12-02 07:00 UTC (baseline)
                    → check it again:
-    dfr init
-
-More: dfr run --check --verbose (8 checks passed)"""
+    dfr init"""
+    assert "[config_not_checked]" in verbose               # the [code] is --verbose's
     assert "init checks a configuration before the first start" in verbose and "next:" not in verbose
     assert report.exit_code == 1
     check_screens(report)
@@ -124,16 +120,12 @@ def test_after_the_start_the_same_change_needs_a_look(monkeypatch: pytest.Monkey
     assert default == """\
 run would start: 1 item needs a look
   ! configuration  changed since init passed at
-                   2026-12-02 07:00 UTC (mapping) [config_not_checked]
-                   → apply it: this checks the change, then starts
-                     replication with it (it shows what it changes,
-                     then asks):
+                   2026-12-02 07:00 UTC (mapping)
+                   → start replication to apply it:
     dfr start
 
-next: start run:
-    dfr start
-
-More: dfr run --check --verbose (8 checks passed)"""
+next: [host] start run:
+    dfr start"""
     assert report.exit_code == 0
     check_screens(report)
 
@@ -143,7 +135,7 @@ def test_while_run_runs_next_is_its_status(monkeypatch: pytest.MonkeyPatch) -> N
     held = lease.LeaseState("dfr@i-0aaaaaaaaaaaaaaaa:4242:1800000000", None, None, None, 3.0, 60, 0, None, None, None)
     report = plan_report(plan(monkeypatch, cfg, started(cfg, lease=held)), config_label=SERVICE, now=NOW)
     default, verbose = screens(report)
-    assert default.splitlines()[:4] == ["run would start", "", "next: run is running; to see how it is doing:",
+    assert default.splitlines()[:4] == ["run would start", "", "next: [host] see how it is doing:",
                                         "    dfr status"]
     assert "  running     dfr on i-0aaaaaaaaaaaaaaaa (pid 4242)" in verbose
     assert report.data["running"] == "dfr on i-0aaaaaaaaaaaaaaaa (pid 4242)"
@@ -227,13 +219,12 @@ def test_unreachable(monkeypatch: pytest.MonkeyPatch) -> None:
     assert render_text(report) == """\
 run cannot tell: the target does not answer
   ✗ target  cannot connect to the target as dfr_run (timed out):
-            app-fallback.cluster-x:5432/postgres [target_unreachable]
+            app-fallback.cluster-x:5432/postgres
             → check that this host reaches the target's port (security
               groups, DNS, the writer endpoint; the clone's script checks
               this), then check again:
-    dfr check
-
-More: dfr run --check --verbose"""
+    dfr check"""
+    assert "[target_unreachable]" in render_text(report, verbose=True)
     assert report.exit_code == 3
     check_screens(report)
     document = render_json(report)

@@ -318,16 +318,17 @@ def test_a_new_admin_shell_is_said_where_the_tool_cites_it(path: Path) -> None:
     """Benchmark rank 7 (d), batch C (STYLE rule 36): the guides' "Where each command runs", which
     dfr setup tools cites, says how a new admin shell gets the tools (dfr setup tools, and the
     blocks of clone, stream and teardown that write them first), CloudShell's Region and its 120
-    days, no VPC environment, and the More: line; the Admin shell row of the guides the same Region
-    and, on the host, Session Manager's idle timeout (up to 60 minutes) or tmux (README's row has
-    only what the admin shell needs and its policy command since re-test batch 11, STYLE rule 36)."""
+    days, and no VPC environment (the More: line is gone since the screen redesign of 2026-12-18);
+    the Admin shell row of the guides the same Region and, on the host, Session Manager's idle
+    timeout (up to 60 minutes) or tmux (README's row has only what the admin shell needs and its
+    policy command since re-test batch 11, STYLE rule 36)."""
     text = read(path)
     row = next(line for line in text.splitlines() if line.startswith(("| Admin shell |", "| 관리용 셸 |")))
     assert ("same Region" in row or "같은 리전" in row) and "tmux" in row and "60" in row, row
     heading = "### Where each command runs" if path == GUIDE else "### 명령을 실행하는 곳 (Where each command runs)"
     said = flat(section(text, heading))
     for words in ("`dfr setup tools`", "`dfr setup clone`", "`dfr setup stream`", "`dfr setup teardown`",
-                  "`More: on this host, dfr setup tools`", "120", "VPC", "`./dfr-run clone`"):
+                  "120", "VPC", "`./dfr-run clone`"):
         assert words in said, words
 
 
@@ -359,84 +360,69 @@ def _source_text() -> str:
 # The fragments of each quoted output block, keyed by the block's first line: each is in the block
 # and in the code that prints it. A new quoted block needs an entry.
 QUOTED: dict[str, tuple[str, ...]] = {
-    "installing the replicator and its dependencies (pip)": (
-        "installing the replicator and its dependencies (pip)", "installed: ",
-        "next: write the configuration (getting started, Write the configuration):", "dfr configure"),
+    "done: installed 0.1.0, commit 7f3e2a1": (
+        "done: installed ", "next: [host] write the configuration:", "dfr configure"),
+    # The walkthrough's questions (G03), then line 1 and the bootstrap block under next:.
     "$ dfr configure": (
-        "Answers in [brackets] are the defaults: press Enter to take them.",
-        "Target engine (aurora-mysql or aurora-postgresql)", "(none: nobody is told)",
-        "Type yes to write ", "(nothing changes in AWS)", ", or no to stop", "✓ configuration written: ",
-        "next: [admin shell] ", "create the AWS resources, with admin AWS credentials, on your PC or in CloudShell "
-        "(getting started, Create the AWS resources)",
-        "mkdir -p ~/dfr-setup && cd ~/dfr-setup"),
-    "dfr-fetch and dfr-run written in ~/dfr-setup": (
-        "and dfr-run written in ~/dfr-setup", "the copy fetched at ", "the AWS preparation for",
-        "the values it runs with (NAME=value in front of ./dfr-run changes one):",
-        "it creates or updates: the Kinesis stream, the CDC role and stream, the host's base policy and, for a "
-        "MySQL clone, its parameter group", "Type yes to run ", "dfr-run: running ", "(logged to ~/dfr-setup/"),
-    "dfr-prepare.sh: AWS preparation of DSQL cluster exampleclusterid0123456789": (
-        "AWS preparation of DSQL cluster", "the Kinesis stream", "records up to 10 MiB, kept",
-        # No apostrophe in a fragment: the source writes migration\'s.
-        "next: on the cut over day, once the migration", "replication has stopped, create the clone here",
-        "(getting started, Create the clone):",
-        "preparation done"),
-    # A failed step and the verdict (the 2026-12-07 output review, ADM-17 and the verdict rule).
-    "✗ could not ask AWS about dfr-cdc (this step changed nothing):": (
-        "could not ask AWS about ", "(this step changed nothing):",
-        "renew this shell's AWS credentials, then run it again", "it continues from there",
-        "preparation not done"),
-    "dfr-run: got dfr-clone.sh from i-0abc1234def567890 (us-east-1)": (
-        "dfr-run: got ", ": the fallback target for", "once the migration finished",
-        "the values it runs with (NAME=value in front of ./dfr-run changes one):",
-        "it creates: the clone and its instance (they cost from now on), its own admin user secret if a "
-        "configured one is RDS-managed, the host's target policy for a secret or IAM, a security group if "
-        "the host cannot reach the clone; it pins cutover_at and writes the host's config.d/50-clone.yaml",
-        "Type yes to run ", "dfr-run: running "),
-    "✓ written to the host's config.d/50-clone.yaml: target.host,": (
-        # The note is the service's (setup_cmd._after_clone_note: a rehearsal's names its own next
-        # step, the review of batch D, D-SAFE-4), so the source holds it apart from next: [host].
-        "config.d/50-clone.yaml: ", "next: [host] ", "start replication (getting started, Start replication)",
-        "dfr start", "clone ready: "),
-    # The stages ("checking as run would…") are the live line on a terminal: gone once done (V2-14).
+        "a new configuration: Enter takes the answer in [brackets]",
+        "Target engine (aurora-mysql or aurora-postgresql)", "Where does the replicator write?",
+        "a clone of the original Aurora cluster, made on the cut over day",
+        "a database that exists now, used as it is (no clone)",
+        "Writer endpoint of the original Aurora cluster", "Name for the clone",
+        "Where should the replicator read the target's password?",
+        "the admin user's Secrets Manager secret: its ARN comes next",
+        "ARN of the original cluster's admin user secret", "DSQL schemas to replicate, comma-separated",
+        " (empty: all)", "SNS topic ARN for alerts (empty: no alerts)",
+        "the configuration is written", ", for a clone made on the cut over day",
+        "create the AWS resources", "mkdir -p ~/dfr-setup && cd ~/dfr-setup"),
+    # The preparation (G04): the preview, its question, line 1, then the clone in the admin shell.
+    "would create in us-east-1, account 111122223333 (billed from now on):": (
+        "(billed from now on)", "Kinesis stream", "CDC role", "from DSQL cluster ", "host policy",
+        "parameter group", "Type yes to ", "(Enter cancels)", "done: the AWS resources are ",
+        "once the migration's replication has stopped", "./dfr-run clone"),
+    # A stop (G04): where and why on line 1, the done and to do rows, the line that runs it again.
+    "stopped at the Kinesis stream: this shell's AWS credentials expired": (
+        "this shell's AWS credentials expired", "nothing yet",
+        "renew this shell's AWS credentials, then run it again", "./dfr-run prepare", "prepare.log"),
+    # The clone (G05): the preview with its two ! rows, the question, the pinned cutover_at, the
+    # deadline of the first start.
+    "$ cd ~/dfr-setup && ./dfr-run clone": (
+        "admin secret", "managed by RDS", "security group", "(if needed)",
+        "the application must have stopped writing to ",
+        "yes pins cutover_at: move the application to DSQL after it, not before",
+        "Type yes once the migration's replication has stopped (Enter cancels)",
+        "the application may write to DSQL from now on", "is ready", "start replication before ", "dfr start"),
+    # The first start (G06): init's changes as preview rows, the question, line 1, the wait.
     "$ dfr start": (
-        "the target is not prepared yet",
-        "init prepares it first", "init would change:", "and its canary table",
-        "record the stream identity", "save and drop ", "(a rollback creates",
-        "once init passes: ", "the check, a 30s sample of the conversion, then", "run starts (also at boot) and reads from ",
-        "Has the migration from Aurora to DSQL finished? The target is",
-        "the application no longer writes to the original Aurora cluster",
-        "Type yes to confirm the migration has finished, make the changes above", "and start replication",
-        "or press Enter to stop",
-        "✓ init passed", "✓ the check passed", "converted, none failed",
-        "started: ", "wait until replication is current (READY)"),
+        "for replication (one way)", "new schema", " in DSQL, with the table ", "new database",
+        "_dfr_meta on the clone", "dropped trigger", "' definitions (", "a rollback restores",
+        "prepare it and replicate ", "replication is on", "wait until every table is verified",
+        "dfr status --wait"),
+    # G07: one state on line 1, the tables on a ✗ row, next: to the help on deciding.
     "$ dfr status": (
-        "replication is current", "safe to roll back", "replication running; check ", "before a rollback",
-        "on a UNIQUE conflict", "wait a few minutes; for one that stays, see the holds", "dead-letter record",
-        "see the dead letters",
-        "no SNS topic: nobody is told when the verdict changes"),
+        "replication is current; every table matches DSQL", "only in rows replication never wrote",
+        "decide which side is right; read how", "verify_mismatch"),
+    # G10-06: the preview, the reason, one word, line 1, the ! row, the writer endpoint.
     "$ dfr rollback": (
-        "rollback would proceed", "trust report: ",
-        "first, freeze replication: run stops (exit code 4) and", "belongs to the application",
-        "nothing to change in the target's sequences or triggers", "Why do you roll back? (recorded with the rollback)",
-        "Type rollback to freeze replication and hand", "to the application, or press Enter to stop",
-        "rollback complete", ": the target is the application's database now",
-        "deletion protection is on (dfr setup clone); before it takes the load: backup retention",
-        # The done screen's next in the target item's order (finding F18).
-        "keep the replicator off at boot, make the target production-ready (the target item above), then "
-        "point the application at it", "dfr stop --disable"),
-    # The AWS part is the host part's next, not a then (findings NS15, X13).
-    "host part done: run is off, _dfr_meta and the DSQL canary are dropped;": (
-        "host part done: ", "run is off, _dfr_meta and the DSQL canary are dropped",
-        "take the AWS part down; it shows what it deletes, then asks",
-        # The More: line for a new admin shell (batch C, benchmark rank 7 (c), STYLE rule 36).
-        "More: on this host, dfr setup tools (",
-        "the block that writes ~/dfr-setup on a new admin shell: another PC or person, or CloudShell in another Region"),
-    # dfr alone once both parts are done, before the host is configured again (V5 of 2026-12-08:
-    # a new configuration gives the preparation); one closing line, no note-only next: (V2-10 a),
-    # then the service's More line of a new fallback (re-test P-3).
-    "taken down: both parts are done; nothing is left to do": (
-        "taken down: both parts are done", "nothing is left to do",
-        "More: a new fallback: move config.yaml and config.d away, then dfr configure"),
+        "becomes the application's", "frozen; what DSQL commits after that stays in DSQL", "created again",
+        "Why do you roll back? (recorded with the rollback)", "hand the database over", "(Enter cancels)",
+        "is the application's database now", "before it takes the load, set backup retention, readers, monitoring",
+        "once it is ready, point the application at this writer endpoint"),
+    # The host part (G11-01..03): the clone's choice first, the preview, the word, the AWS part next.
+    "$ dfr teardown": (
+        ": keep it, or delete it with the fallback?", "delete it too", "(Enter keeps it)",
+        "replication, and keep it off at boot", "saved trigger definition", "the DSQL canary",
+        ", in the AWS part", "take the fallback down", "take the host part down", "the host part is taken down",
+        "delete the AWS resources", "./dfr-run teardown"),
+    # The AWS part (G11-06, G11-10): every delete by its kind, the final snapshot kept, the left rows.
+    "$ cd ~/dfr-setup && ./dfr-run teardown": (
+        "DSQL CDC stream", "(deletion protection off first)", "-dfr-final-", "(kept, billed)", "would delete in ",
+        "(cannot be undone)", "Type teardown to delete ", "done: the fallback is taken down", "(billed)",
+        "(running)"),
+    # dfr alone once both parts are done (G02): the move-away block of a new fallback.
+    "$ dfr": (
+        "the fallback is taken down", "for a new fallback, move its files away and configure again",
+        "D=$E/taken-down-$(date -u +%Y%m%d-%H%M)", 'sudo mkdir "$D"'),
     # Batch F's review (F-UX-12): the access script's ending (getting started, Grant access to an
     # existing database).
     "✓ ingress rule sgr-0123456789abcdef0 on sg-0aaa1111bbbb2222c: tcp 3306": (
@@ -459,6 +445,46 @@ def test_the_quoted_output_is_the_tool_s() -> None:
         for fragment in QUOTED[lines[0]]:
             assert fragment in block, (lines[0], fragment)
             assert fragment in source, (lines[0], fragment)
+
+
+# F6 (G11-12's safety_kept): bare dfr says `done: the fallback is taken down` as soon as the
+# Kinesis stream is gone, so after a stopped AWS part whose host policies were deleted it can say
+# so while the clone is still deleting and the parameter group is left; the AWS part's rerun
+# fetches its script from this host. Part F gates removing dfr from the host, and moving its
+# configuration away, on the AWS part's own end, never on what bare dfr says.
+TAKEN_DOWN_GATE = {
+    GUIDE: ("## Part F. Taking the fallback down (runbook (m))", (
+        "- dfr on the host, once the AWS part in the admin shell ended with `done: the fallback is taken down` "
+        "([runbook (m), step 5](runbook.md#m-taking-the-fallback-down)), or the host itself;",
+        "**4. A new fallback on the same host** [host]. Once the AWS part ended with "
+        "`done: the fallback is taken down`, `dfr` gives the block that moves",
+        "Run `dfr configure` again only once both parts are done"),
+        ("once `dfr` says", "Once both parts are done, `dfr` says so")),
+    KOREAN: ("## 파트 F. fallback 해체 (Taking the fallback down) (runbook (m))", (
+        "- 호스트의 dfr(관리용 셸의 AWS 부분이 `done: the fallback is taken down`으로 끝난 뒤, "
+        "[runbook (m)의 5단계](runbook.md#m-taking-the-fallback-down)), 또는 호스트 자체",
+        "**4. 같은 호스트에서 새 fallback** [host]. AWS 부분이 `done: the fallback is taken down`으로 끝나면 "
+        "`dfr`이 ",
+        "`dfr configure`는 두 부분이 다 끝난 뒤에만 다시 실행한다"),
+        ("`dfr`이 `done: the fallback is taken down`을 보여 준 뒤", "두 부분이 다 끝나면 `dfr`이 그렇게 말하고")),
+    RUNBOOK: ("### (m) Taking the fallback down", (
+        "5. [host] Remove dfr from the host, or terminate the host, only once the AWS part ended with "
+        "`done: the fallback is taken down` (`dfr` alone then says the same).",),
+        ("only once `dfr` alone says",)),
+}
+
+
+@pytest.mark.parametrize("path", (GUIDE, KOREAN, RUNBOOK), ids=lambda p: p.name)
+def test_the_host_files_wait_for_the_aws_part_s_own_end(path: Path) -> None:
+    """F6: the host's dfr and its configuration's files go only once the AWS part in the admin
+    shell ended with ``done: the fallback is taken down``; the WARNING before ``dfr configure``
+    stays, and bare dfr is no gate."""
+    heading, kept, gone = TAKEN_DOWN_GATE[path]
+    text = flat(section(read(path), heading))
+    for passage in kept:
+        assert passage in text, passage
+    for passage in gone:
+        assert passage not in text, passage
 
 
 def test_a_pending_command_is_checked_as_its_replacement(monkeypatch: pytest.MonkeyPatch, capsys: Any) -> None:
@@ -703,35 +729,43 @@ def test_a_quoted_screen_has_one_blank_line_before_its_first_next(path: Path) ->
 
 @pytest.mark.parametrize("path", (GUIDE, KOREAN), ids=lambda p: p.name)
 def test_dfr_run_s_screens_are_quoted_in_their_sections(path: Path) -> None:
-    """R-B: dfr-run's screen as it prints it, one blank line between its parts: where the script
-    came from with the script's header, the values (each ``NAME=value`` indented 2), what it
-    creates, the question; and the scripts' first lines, steps, next: and verdict apart. Each
-    value as dfr-run shows it (V2 of 2026-12-08): bare when it is made only of the characters the
-    shell reads as they are, else in single quotes, so that the line pastes in front of
-    ``./dfr-run``; the clone's screen shows a host with two security groups, quoted."""
-    screens = [lines for lines in quoted_screens(path)
-               if "the values it runs with (NAME=value in front of ./dfr-run changes one):" in lines]
-    assert len(screens) == 2
-    quoted = []
+    """R-B, as the screen redesign of 2026-12-18 has it (conventions §4): an admin shell script's
+    preview is ``would <verb> in <Region>, account <id> (<note>):``, its rows under it (a label and
+    the thing, the things in one column), the ``!`` rows after one blank line if any, one blank
+    line, then the question; no values heading and no ``NAME=value`` line. After the answer and the
+    ``!`` rows it pins (the clone's cutover_at, then one blank line), line 1 is the state (``done:``
+    or ``stopped at …``), followed by its ``left`` rows or by one blank line and next:."""
+    header = re.compile(r"would (create|delete) in us-east-1, account 111122223333 \((billed from now on|cannot be "
+                        r"undone)\):")
+    screens = [lines for lines in quoted_screens(path) if any(header.fullmatch(line) for line in lines)]
+    assert len(screens) == 3, [lines[0] for lines in screens]
     for lines in screens:
-        heading = lines.index("the values it runs with (NAME=value in front of ./dfr-run changes one):")
-        assert lines[heading - 1] == "" and lines[heading - 2].startswith("# ")
-        values = lines[heading + 1:lines.index("", heading)]
-        assert values and all(re.fullmatch(r"  [A-Z_]+=(?:[A-Za-z0-9_./:@%+,=-]+|'[^']*')", value)
-                              for value in values), values
-        quoted += [value for value in values if value.endswith("'")]
-        creates = heading + 1 + len(values) + 1
-        assert lines[creates].startswith("it creates")
-        question = next(n for n, line in enumerate(lines) if line.startswith("Type yes to run "))
-        assert lines[question - 1] == "" and lines[question + 1].startswith("dfr-run: running ")
-    assert quoted == ["  HOST_GROUPS='sg-0aaa1111bbbb2222c sg-0ddd3333eeee4444f'"], quoted
-    # "preparation done" is a line of its own since the visual style v2 (V2-12).
-    verdicts = ("preparation done", "preparation not done: ", "clone ready: ", "clone not ready: ")
-    ends = [lines for lines in quoted_screens(path) if any(line.startswith(verdicts) for line in lines)]
-    assert len(ends) == 3
-    for lines in ends:
-        verdict = next(n for n, line in enumerate(lines) if line.startswith(verdicts))
-        assert lines[verdict - 1] == "" and lines[verdict - 2].startswith("    "), lines
+        assert not [line for line in lines if re.match(r"\s*[A-Z_]+=\S", line)], lines
+        assert not [line for line in lines if "the values it runs with" in line], lines
+        top = next(n for n, line in enumerate(lines) if header.fullmatch(line))
+        question = next(n for n, line in enumerate(lines) if line.startswith("Type "))
+        assert lines[question].endswith(("(Enter cancels): yes", "(Enter cancels): teardown")), lines[question]
+        body = lines[top + 1:question - 1]
+        assert lines[question - 1] == "" and body, lines
+        rows = body[:body.index("")] if "" in body else body
+        marks = body[len(rows) + 1:]
+        assert all(re.fullmatch(r"  \S.*?\S {2,}\S.*", row) for row in rows), rows
+        column = {len(row) - len(row[2:].split("  ", 1)[1].lstrip()) for row in rows}
+        assert len(column) == 1, rows
+        assert all(mark.startswith("  ! ") for mark in marks), marks
+        state = question + 1
+        while lines[state].startswith("  ! "):
+            state += 1
+        state += state > question + 1 and lines[state] == ""
+        end = lines[state]
+        assert end.startswith(("done: ", "stopped at ")), end
+        after = lines[state + 1:]
+        assert (after and after[0] == "" and after[1].startswith("next: ")) or \
+            all(line.startswith(("  left  ", "  ! ")) for line in after), after
+    # The stop of the preparation: line 1 the state, its done and to do rows, next:, details:.
+    [stop] = [lines for lines in quoted_screens(path) if lines[0].startswith("stopped at ")]
+    assert stop[1].startswith("  done   ") and stop[2].startswith("  to do  ") and stop[3] == "", stop
+    assert stop[4].startswith("next: [admin shell] ") and stop[-1].startswith("details: "), stop
 
 
 # Step 3 of each guide, to the heading of step 4 (its quoted scripts hold lines that start with #).
@@ -739,7 +773,7 @@ STEP_3 = {GUIDE: ("### Step 3. Create the AWS resources [admin shell]", "### Ste
           KOREAN: ("### 3단계. AWS 리소스 만들기 (Create the AWS resources) [admin shell]", "### 4단계. ")}
 # What the admin shell can print in place of a script since the packed transport (STYLE rule 24),
 # each in the first cell of a row of step 3's table, as the tool prints it.
-IN_PLACE_OF_A_SCRIPT = ("`nothing ran: no whole script came from the host`", "`gunzip is missing: install gzip`",
+IN_PLACE_OF_A_SCRIPT = ("`stopped: no whole script came from the host`", "`gunzip is missing: install gzip`",
                         "`error: unrecognized arguments: --packed`",
                         "`error: the <form> script is N bytes, too long to come unpacked through Session Manager`")
 
@@ -777,8 +811,8 @@ def test_the_guides_say_once_what_the_markers_and_the_colors_are() -> None:
         assert flat(text).count("`-- copy from here: <n> lines`") == 1 and "`-- to here`" in text, path.name
         for said in words:
             assert flat(text).count(said) == 1, (path.name, said)
-        # Said after the first marked block (configure's end screen: the bootstrap block, 28 lines
-        # since its host's arm and the CLI probe's), and the screens are plain.
+        # Said after the first marked block (configure's end screen: the bootstrap block, 26 lines
+        # since the W= form of 2026-12-18), and the screens are plain.
         from dsql_fallback_replicator.runnable import admin_shell_setup
 
         first = f"-- copy from here: {len(admin_shell_setup('<instance-id>', '<region>'))} lines -"

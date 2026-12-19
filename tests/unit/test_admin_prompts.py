@@ -24,7 +24,7 @@ import pytest
 
 from dsql_fallback_replicator import activity
 from dsql_fallback_replicator.cli import admin_dlq, admin_meta, ledger_cmd
-from dsql_fallback_replicator.cli.output import copy_marker
+from dsql_fallback_replicator.cli.output import NO_TERMINAL, copy_marker
 from dsql_fallback_replicator.cli.side_writer import Totals
 from dsql_fallback_replicator.exit_codes import ExitCode
 from dsql_fallback_replicator.meta.ledger import LedgerRow
@@ -61,11 +61,26 @@ def _notes(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
 
 def _checked(text: str, *, verdict: str, with_yes: str) -> None:
-    """A preview without a terminal: the verdict after dry run, next: the command with --yes."""
-    assert " ".join(text.split()).startswith(" ".join(f"dry run: nothing changed; {verdict}".split())), text
+    """A preview without a terminal: line 1 the dry run and why (the 2026-12-18 skeleton), the
+    verdict under it, next: the command with --yes."""
+    assert text.startswith(f"{NO_TERMINAL}\n"), text
+    assert " ".join(text.split("\n", 1)[1].split()).startswith(" ".join(verdict.split())), text
     assert f"\n    {with_yes}" in text or text.endswith(f"\n    {with_yes}\n"), text
     assert "Type yes" not in text
     assert rendered_problems(text) == [], text
+
+def cancelled(got: str, word: str, again: str) -> str:
+    """The end of a screen whose question did not get its word (the 2026-12-18 skeleton): what it
+    got, then the same command to run again."""
+    return (f"cancelled: nothing changed ({got}, not {word})\n\n"
+            f"next: [host] to go ahead after all, run it again:\n    {again}\n")
+
+
+def got(typed: str) -> str:
+    """What a cancel says it got for ``typed``."""
+    line = typed.rstrip("\n")
+    return "got no answer" if not typed else "got an empty line" if not line else f'got "{line}"'
+
 
 
 # --------------------------------------------------------------------------- dlq purge
@@ -155,7 +170,8 @@ def test_dlq_purge_in_a_terminal_deletes_once_purge_is_typed(monkeypatch: pytest
     assert code == ExitCode.OK and db.deleted == [3, 4, 5]
     assert text == ("dlq purge would delete 3 replayed dead letters (ids 3 to 5)\n"
                     "\n"
-                    "Type purge to delete them: deleted 3 dead letters: 3 replayed, none pending\n")
+                    "Type purge to delete them (Enter cancels): done: 3 dead letters deleted (3 replayed, none "
+                    "pending)\n")
     assert db.committed is not None and db.committed[1] == {}           # no purge record
 
 
@@ -165,7 +181,7 @@ def test_dlq_purge_in_a_terminal_changes_nothing_without_the_word(monkeypatch: p
     db = PurgeDb(REPLAYED)
     code, text = purge(monkeypatch, db, terminal(typed), replayed=True)
     assert code == ExitCode.OK and db.deleted == [] and len(db.rows) == 3
-    assert text.endswith("nothing changed: purge was not typed\n")
+    assert text.endswith(cancelled(got(typed), "purge", "dfr admin dlq purge --replayed"))
     assert _notes == ["declined at the prompt"]
 
 
@@ -173,10 +189,10 @@ def test_dlq_purge_without_a_terminal_previews_and_names_the_command_with_yes(mo
     db = PurgeDb(REPLAYED)
     code, text = purge(monkeypatch, db, pipe(), replayed=True)
     assert code == PREVIEWED and db.deleted == []
-    assert text == ("dry run: nothing changed;\n"
+    assert text == (f"{NO_TERMINAL}\n"
                     "dlq purge would delete 3 replayed dead letters (ids 3 to 5)\n"
                     "\n"
-                    "next: delete them, confirmed:\n"
+                    "next: [host] delete them:\n"                     # the offer alone: a dry run (G06)
                     "    dfr admin dlq purge --replayed --yes\n")
     _checked(text, verdict="dlq purge would delete 3", with_yes="dfr admin dlq purge --replayed --yes")
 
@@ -185,7 +201,7 @@ def test_dlq_purge_with_yes_asks_nothing(monkeypatch: pytest.MonkeyPatch) -> Non
     db = PurgeDb(REPLAYED)
     code, text = purge(monkeypatch, db, terminal(""), yes=True, replayed=True)
     assert code == ExitCode.OK and db.deleted == [3, 4, 5]
-    assert text == "deleted 3 dead letters: 3 replayed, none pending\n"
+    assert text == "done: 3 dead letters deleted (3 replayed, none pending)\n"
 
 
 def test_a_pending_dead_letter_in_a_purge_needs_a_look_with_its_replay(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -195,8 +211,8 @@ def test_a_pending_dead_letter_in_a_purge_needs_a_look_with_its_replay(monkeypat
     code, text = purge(monkeypatch, db, pipe(), purge_all=True)
     assert code == PREVIEWED and db.deleted == []
     assert text.splitlines()[:7] == [
-        "dry run: nothing changed; dlq purge would delete 2 dead letters (ids 3, 8):",
-        "1 pending, 1 replayed",
+        NO_TERMINAL,
+        "dlq purge would delete 2 dead letters (ids 3, 8): 1 pending, 1 replayed",
         "  ! pending  1 pending (id 8): changes the target never got; once older than",
         "             the Kinesis retention, the only copy; after the purge, a",
         "             rollback reads every table as not verified until it is verified",
@@ -228,7 +244,7 @@ def test_a_purge_by_id_sends_only_its_own_pending_ones_to_replay(monkeypatch: py
 
 def test_nothing_to_purge_asks_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
     code, text = purge(monkeypatch, PurgeDb([]), terminal("yes\n"), replayed=True)
-    assert (code, text) == (ExitCode.OK, "nothing to delete: no dead letter matches\n")
+    assert (code, text) == (ExitCode.OK, "nothing to do: no dead letter matches\n")
 
 
 # --------------------------------------------------------------------------- dlq replay
@@ -294,7 +310,7 @@ def test_dlq_replay_in_a_terminal_replays_once_yes_is_typed(monkeypatch: pytest.
     assert lines[:2] == ["dlq replay would apply 2 pending dead letters again (ids 12, 13);",
                          "if a row changed again since, the newer change is kept"]
     assert lines[2].startswith("  #12  app.orders  id=12  · received 4m") and lines[3].startswith("  #13  ")
-    assert "Type yes to replay them: dlq replay done: 2 applied · 0 still failing\n" in text
+    assert "Type yes to replay them (Enter cancels): done: 2 applied · 0 still failing\n" in text
 
 
 @pytest.mark.parametrize("typed", ["no\n", "\n", ""])
@@ -303,7 +319,8 @@ def test_dlq_replay_in_a_terminal_changes_nothing_without_the_word(monkeypatch: 
     state = Replay([_letter(12)])
     code, text = replay(monkeypatch, state, terminal(typed), ids=[12])
     assert code == ExitCode.OK and state.applied == []
-    assert "Type yes to replay it: " in text and text.endswith("nothing changed: yes was not typed\n")
+    assert "Type yes to replay it (Enter cancels): " in text
+    assert text.endswith(cancelled(got(typed), "yes", "dfr admin dlq replay --id 12"))
 
 
 def test_dlq_replay_without_a_terminal_previews_and_names_the_command_with_yes(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -336,9 +353,9 @@ def test_dlq_replay_with_yes_asks_nothing(monkeypatch: pytest.MonkeyPatch) -> No
     state = Replay([_letter(12)])
     code, text = replay(monkeypatch, state, terminal(""), yes=True, replay_all=True)
     assert code == ExitCode.OK and len(state.applied) == 1
-    assert text.startswith("dlq replay done: 1 applied")
+    assert text.startswith("done: 1 applied")
     code, text = replay(monkeypatch, Replay([]), terminal("yes\n"), replay_all=True)
-    assert text == "dlq replay: nothing to replay (no pending dead letters)\n"          # nothing to ask about
+    assert text == "nothing to do: no pending dead letters\n"          # nothing to ask about
 
 
 def test_the_dlq_previews_take_the_color_decision(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -395,11 +412,14 @@ def test_transactions_ack_previews_the_missing_records_and_their_replays(monkeyp
     assert code == PREVIEWED and acked == []
     since = (NOW - timedelta(hours=2, minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
     assert text.splitlines()[:3] == [
-        "dry run: nothing changed;",
+        NO_TERMINAL,
         "transactions ack would acknowledge 2 incomplete transactions",
         "  ! missing  2 records of these transactions never arrived; acknowledged,"]
-    for table in ("app.lines", "app.orders"):
-        assert f"    dfr admin checkpoint replay --table {table} --since \\\n      {since}\n" in text
+    # The first table's replay on the screen (one step: the 2026-12-18 skeleton); every table's
+    # in the full rendering.
+    # --since keeps its value on its line (runnable._VALUED): the break comes before the option.
+    assert f"    dfr admin checkpoint replay --table app.lines \\\n      --since {since}\n" in text
+    assert "--table app.orders" not in text
     assert "  tx-1  2 of 3 records · first arrived " in text
     # Each row fits 76 columns: its tables on a line of their own, as admin transactions lists them (S27).
     assert "        tables: app.lines\n" in text and "        tables: app.orders\n" in text
@@ -422,13 +442,14 @@ def test_transactions_ack_in_a_terminal_acknowledges_the_ones_shown(monkeypatch:
     rows = [_tx("tx-1"), _tx("tx-2")]
     code, text, acked = ack(monkeypatch, rows, terminal("yes\n"), tx_ids=["tx-1"])
     assert code == ExitCode.OK and acked == [["tx-1"]]
-    assert "Type yes to acknowledge it: acknowledged 1 incomplete transaction\n" in text
+    assert "Type yes to acknowledge it (Enter cancels): done: 1 incomplete transaction acknowledged\n" in text
     code, text, acked = ack(monkeypatch, rows, terminal("ok\n"), tx_ids=["tx-1"])
-    assert code == ExitCode.OK and acked == [] and text.endswith("nothing changed: yes was not typed\n")
+    assert code == ExitCode.OK and acked == []
+    assert text.endswith(cancelled('got "ok"', "yes", "dfr admin transactions ack --tx tx-1"))
     code, text, acked = ack(monkeypatch, rows, terminal(""), yes=True, ack_all=True)
-    assert code == ExitCode.OK and acked == [None] and text == "acknowledged 2 incomplete transactions\n"
+    assert code == ExitCode.OK and acked == [None] and text == "done: 2 incomplete transactions acknowledged\n"
     code, text, acked = ack(monkeypatch, rows, pipe(), tx_ids=["nope"])
-    assert acked == [] and text == "nothing to acknowledge: no such incomplete transaction; nothing changed\n"
+    assert acked == [] and text == "nothing to do: no such incomplete transaction\n"
 
 
 # --------------------------------------------------------------------------- state reset
@@ -472,8 +493,8 @@ RESET_PREVIEW = [
 def test_state_reset_without_a_terminal_previews_what_it_empties(reset: Any) -> None:
     code, text, truncated = reset(pipe())
     assert code == PREVIEWED and truncated == []
-    assert text.splitlines() == ["dry run: nothing changed;", "admin state reset would empty the replication state",
-                                 *RESET_PREVIEW, "", "next: empty it, confirmed:",
+    assert text.splitlines() == [NO_TERMINAL, "admin state reset would empty the replication state",
+                                 *RESET_PREVIEW, "", "next: [host] empty it:",
                                  "    dfr admin state reset --yes"]
     assert rendered_problems(text, strict_width=True, tolerate=()) == []
 
@@ -482,11 +503,12 @@ def test_state_reset_in_a_terminal_empties_once_yes_is_typed(reset: Any) -> None
     code, text, truncated = reset(terminal("yes\n"))
     assert code == ExitCode.OK and truncated
     assert text.splitlines()[:8] == ["admin state reset would empty the replication state", *RESET_PREVIEW]
-    assert "Type yes to empty it: reset: the replication state is empty" in text
+    assert "Type yes to empty it (Enter cancels): done: the replication state is empty\n" in text
     code, text, truncated = reset(terminal("yes please\n"))
-    assert code == ExitCode.OK and truncated == [] and text.endswith("nothing changed: yes was not typed\n")
+    assert code == ExitCode.OK and truncated == []
+    assert text.endswith(cancelled('got "yes please"', "yes", "dfr admin state reset"))
     code, text, truncated = reset(terminal(""), yes=True)
-    assert code == ExitCode.OK and truncated and text.startswith("reset: the replication state is empty")
+    assert code == ExitCode.OK and truncated and text.startswith("done: the replication state is empty\n")
 
 
 def test_state_reset_refuses_a_running_run_before_any_preview(reset: Any) -> None:
@@ -500,7 +522,7 @@ def test_state_reset_refuses_when_run_started_or_a_rollback_froze_it_while_asked
                                                                                 refusal: str) -> None:
     """The lease is read again after yes: a terminal can wait at the question for minutes."""
     refused, text, truncated = reset(terminal("yes\n"), states=[lease(), after])
-    assert refusal in refused.what and truncated == [] and "Type yes to empty it: " in text
+    assert refusal in refused.what and truncated == [] and "Type yes to empty it (Enter cancels): " in text
 
 
 # --------------------------------------------------------------------------- state drop
@@ -529,8 +551,10 @@ def test_state_drop_in_a_terminal_drops_everything_it_listed_once_yes_is_typed(d
     assert code == ExitCode.OK and statements == ["DROP DATABASE `_dfr_meta`"] and "dfr" not in dsql.schemas
     assert text.startswith(admin_meta.DROP_FROZEN_WARNING + "\nadmin state drop would drop _dfr_meta and the DSQL "
                            "canary\n")
-    assert "Type yes to drop all of it: " in text
-    assert text.endswith("_dfr_meta dropped (with 1 unrestored trigger definition and the freeze record)\n")
+    assert "Type yes to drop all of it (Enter cancels): " in text
+    # Line 1 what went (the 2026-12-18 skeleton); what went with _dfr_meta, in its longer form when
+    # it fits, else the record's.
+    assert text.endswith("Type yes to drop all of it (Enter cancels): done: _dfr_meta and the DSQL canary dropped\n")
 
 
 @pytest.mark.parametrize("typed", ["no\n", "\n", ""])
@@ -538,7 +562,8 @@ def test_state_drop_in_a_terminal_changes_nothing_without_the_word(drop: Any, ty
     meta, dsql = Meta(), Dsql()
     code, text, statements = drop(meta, dsql, terminal(typed), yes=False)
     assert code == ExitCode.OK and statements == [] and dsql.sql == [] and meta.exists
-    assert "Type yes to drop them: " in text and text.endswith("nothing changed: yes was not typed\n")
+    assert "Type yes to drop them (Enter cancels): " in text
+    assert text.endswith(cancelled(got(typed), "yes", "dfr admin state drop"))
 
 
 def test_state_drop_refuses_when_run_started_while_asked(drop: Any) -> None:
@@ -547,7 +572,7 @@ def test_state_drop_refuses_when_run_started_while_asked(drop: Any) -> None:
     refused, text, statements = drop(meta, dsql, terminal("yes\n"), yes=False,
                                      states=[lease(), lease(running=True)])
     assert "run is replicating" in refused.what and statements == [] and dsql.sql == [] and meta.exists
-    assert "Type yes to drop them: " in text
+    assert "Type yes to drop them (Enter cancels): " in text
 
 
 def test_state_drop_without_a_terminal_previews_and_names_the_command_with_every_flag(drop: Any) -> None:
@@ -589,22 +614,27 @@ def test_state_unfreeze_in_a_terminal_asks_yes_then_the_reason(monkeypatch: pyte
     # The target named (qw11 of the 2026-12-09 CLI benchmark): its id, Region and account.
     assert text.startswith(admin_meta.UNFREEZE_WARNING + "\nadmin state unfreeze would lift the freeze on db\n"
                            "(ap-northeast-2, account 111122223333): replication could start again\n  frozen at ")
-    assert "\nType yes to lift the freeze on db (ap-northeast-2, account 111122223333): " in text
+    # The question one line (conventions §4): the target is named on the preview's line above it.
+    assert "\nType yes to lift the freeze (Enter cancels): " in text
     # Who froze it as a person reads it, not the lease's owner id; "reason:" says what the
     # parenthesis left to guess (the 2026-12-07 output review, finding F24).
     assert "  frozen at 2026-12-03 10:00 UTC by dba on i-0abc; reason: DSQL incident\n    INC-1\n" in text
     assert "i-0abc:1:2" not in text
     # An empty reason is asked again (ask_line), then the recipe back to DSQL.
     assert text.count(f"{admin_meta.REASON_QUESTION}: ") == 2
-    assert "unfrozen: replication may resume only after a resync from DSQL" in text
+    # The result's screen is unfreeze_report's (the way back to DSQL; test_unfreeze pins it).
+    assert f"{admin_meta.REASON_QUESTION}: done: unfrozen; replication may resume only after a resync from " \
+           "DSQL\n" in text
 
 
 def test_state_unfreeze_in_a_terminal_changes_nothing_without_the_word_or_a_reason(
         monkeypatch: pytest.MonkeyPatch, _notes: list[str]) -> None:
     code, text, db = unfreeze(monkeypatch, terminal("no\n"))
-    assert code == ExitCode.OK and db.rows == [] and text.endswith("nothing changed: yes was not typed\n")
+    assert code == ExitCode.OK and db.rows == [] and text.endswith(cancelled('got "no"', "yes",
+                                                                             "dfr admin state unfreeze"))
     code, text, db = unfreeze(monkeypatch, terminal("yes\n\n\n\n"))
-    assert code == ExitCode.OK and db.rows == [] and text.endswith("nothing changed: no reason was given\n")
+    assert code == ExitCode.OK and db.rows == []
+    assert text.endswith(cancelled("got an empty line", "a reason", "dfr admin state unfreeze"))
     assert _notes == ["declined at the prompt", "declined at the prompt"]
     # A reason given with --reason is not asked again.
     code, text, db = unfreeze(monkeypatch, terminal("yes\n"), reason="DSQL is back")
@@ -706,7 +736,8 @@ def test_mapping_refresh_without_a_terminal_shows_what_would_change_and_writes_n
     assert code == 2 and seen.saved == [] and not _asked_run(seen)
     _checked(text, verdict="mapping refresh would cache the catalogs: 1 table changed; run reads it when it "
                            "starts", with_yes="dfr admin mapping refresh --yes")
-    assert "next: cache them and ask run to adopt the mapping, confirmed:" in text
+    # The question's offer alone (G06): line 1 already says it is a dry run.
+    assert "\nnext: [host] cache them and have run adopt the mapping:\n" in text and ", confirmed" not in text
     assert rendered_problems(text, strict_width=True, tolerate=()) == []
 
 
@@ -714,19 +745,20 @@ def test_mapping_refresh_in_a_terminal_caches_them_once_yes_is_typed(monkeypatch
                                                                      _notes: list[str]) -> None:
     code, text, seen = refresh(monkeypatch, terminal("no\n"))
     assert code == ExitCode.OK and seen.saved == [] and not _asked_run(seen)
-    assert "Type yes to cache them and ask run to adopt the mapping: " in text
-    assert text.endswith("nothing changed: yes was not typed\n") and _notes == ["declined at the prompt"]
+    assert "Type yes to cache them and have run adopt the mapping (Enter cancels): " in text
+    assert text.endswith(cancelled('got "no"', "yes", "dfr admin mapping refresh"))
+    assert _notes == ["declined at the prompt"]
     code, text, seen = refresh(monkeypatch, terminal("yes\n"))
     assert code == ExitCode.OK and seen.saved == ["dsql", "target"] and _asked_run(seen)
     assert text.startswith("mapping refresh would cache the catalogs: 1 table changed")
     # The keyboard does not echo here: the result follows the question on its line.
-    assert ("adopt the mapping: mapping refresh: 1 table changed; run reads it when it starts\n") in text, text
+    assert ("adopt the mapping (Enter cancels): done: 1 table changed; run reads it when it starts\n") in text, text
 
 
 def test_mapping_refresh_with_yes_asks_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
     code, text, seen = refresh(monkeypatch, terminal(""), yes=True)
     assert code == ExitCode.OK and seen.saved == ["dsql", "target"] and _asked_run(seen)
-    assert "Type yes" not in text and text.startswith("mapping refresh: 1 table changed")
+    assert "Type yes" not in text and text.startswith("done: 1 table changed")
 
 
 def test_mapping_refresh_json_without_yes_is_the_preview(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -742,7 +774,7 @@ def test_mapping_refresh_json_without_yes_is_the_preview(monkeypatch: pytest.Mon
 def test_mapping_refresh_on_a_frozen_target_asks_only_to_cache_them(monkeypatch: pytest.MonkeyPatch) -> None:
     code, text, seen = refresh(monkeypatch, terminal("yes\n"), states=[lease(frozen=True)])
     assert code == ExitCode.OK and seen.saved == ["dsql", "target"] and not _asked_run(seen)
-    assert "Type yes to cache them: " in text and "adopt" not in text
+    assert "Type yes to cache them (Enter cancels): " in text and "adopt" not in text
 
 
 def test_mapping_refresh_does_not_ask_run_once_a_rollback_froze_it_while_asked(
@@ -763,9 +795,11 @@ class Replayed:
 
 def checkpoint_replay(monkeypatch: pytest.MonkeyPatch, ends: tuple[Any, Any], *, yes: bool = False,
                       as_json: bool = False, records: int = 3,
-                      in_dlq: tuple[str, ...] = ()) -> tuple[int, str, Replayed]:
+                      in_dlq: tuple[str, ...] = (), held: int = 0,
+                      dead: int = 0) -> tuple[int, str, Replayed]:
     """``admin checkpoint replay --shard s1 --from 1 --to N`` over ``records`` fake records (and one
-    past the range); ``in_dlq``: the sequence numbers already dead-lettered."""
+    past the range); ``in_dlq``: the sequence numbers already dead-lettered; ``held``, ``dead``: of
+    each batch applied, how many the writer holds and dead-letters."""
     from dsql_fallback_replicator.cli import admin_checkpoint, prompt
 
     seen = Replayed()
@@ -779,7 +813,9 @@ def checkpoint_replay(monkeypatch: pytest.MonkeyPatch, ends: tuple[Any, Any], *,
 
         def apply(self, batch: list[Any], totals: Totals) -> None:
             seen.applied.append([e.sequence_number for e in batch])
-            totals.applied += len(batch)
+            totals.applied += len(batch) - held - dead
+            totals.held += held
+            totals.dead_letters += dead
 
     @contextmanager
     def writer(cfg: Any, services: Any) -> Iterator[Writer]:
@@ -807,7 +843,15 @@ def test_checkpoint_replay_without_a_terminal_counts_what_it_would_apply_and_app
     assert code == 2 and seen.applied == [] and seen.reads == 1
     _checked(text, verdict="checkpoint replay would apply 2 records again (shard s1 1 … 3); checkpoints stay",
              with_yes="dfr admin checkpoint replay --shard s1 --from 1 --to 3 --yes")
-    assert "1 already dead-lettered: not replayed here" in " ".join(text.split())
+    # What is left out is a note: the full rendering's (the 2026-12-18 skeleton).
+    assert "already dead-lettered" not in text
+    from dsql_fallback_replicator.cli import admin_checkpoint
+    from dsql_fallback_replicator.cli.report import render_text
+
+    preview = admin_checkpoint.replay_preview({"read": 3, "matched": 3, "already_dead_lettered": 1,
+                                               "chunked_skipped": 0, "would_apply": 2},
+                                              scope="shard s1 1 … 3", by_key=False, keyed=False)
+    assert "1 already dead-lettered: not replayed here" in " ".join(render_text(preview, verbose=True).split())
     assert rendered_problems(text, strict_width=True, tolerate=()) == []
 
 
@@ -815,14 +859,15 @@ def test_checkpoint_replay_in_a_terminal_applies_them_once_yes_is_typed(monkeypa
                                                                          _notes: list[str]) -> None:
     code, text, seen = checkpoint_replay(monkeypatch, terminal("\n"))
     assert code == ExitCode.OK and seen.applied == [] and _notes == ["declined at the prompt"]
-    assert "Type yes to apply them again: " in text and text.endswith("nothing changed: yes was not typed\n")
+    assert "Type yes to apply them again (Enter cancels): " in text
+    assert text.endswith(cancelled("got an empty line", "yes", "dfr admin checkpoint replay --shard s1 --from 1 --to 3"))
     code, text, seen = checkpoint_replay(monkeypatch, terminal("yes\n"))
     assert code == ExitCode.OK and seen.applied == [["1", "2", "3"]] and seen.reads == 2     # read again to apply
     assert text.startswith("checkpoint replay would apply 3 records again (shard s1 1 … 3);\n"   # … is 2 cells
                            "checkpoints stay\n\n")
-    assert "replayed shard s1 1 … 3; checkpoints unchanged" in text
+    assert text.endswith("cancels): done: 3 records applied again of 3 read; checkpoints unchanged\n")
     # The stand-in terminal does not echo the answer's newline: the question's line runs on.
-    assert rendered_problems(text.replace("again: ", "again:\n"), strict_width=True, tolerate=()) == []
+    assert rendered_problems(text.replace("cancels): ", "cancels):\n"), strict_width=True, tolerate=()) == []
 
 
 def test_checkpoint_replay_with_yes_asks_nothing_and_reads_once(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -830,12 +875,37 @@ def test_checkpoint_replay_with_yes_asks_nothing_and_reads_once(monkeypatch: pyt
     assert code == ExitCode.OK and seen.applied == [["1", "2", "3"]] and seen.reads == 1 and "Type yes" not in text
 
 
+def test_checkpoint_replay_s_end_screen_is_its_line_and_what_needs_a_look(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The 2026-12-18 skeleton: line 1 the result, a ! row for what was held or dead-lettered, one
+    next:; the scope and every count stay in the record (the full rendering)."""
+    from dsql_fallback_replicator import activity
+
+    code, text, seen = checkpoint_replay(monkeypatch, terminal(""), yes=True)
+    assert code == ExitCode.OK and text == "done: 3 records applied again of 3 read; checkpoints unchanged\n"
+    code, text, seen = checkpoint_replay(monkeypatch, terminal(""), yes=True, held=1, dead=1)
+    assert code == ExitCode.OK
+    assert text == ("done: 1 record applied again of 3 read; checkpoints unchanged\n"
+                    "  ! 1 record held (a UNIQUE value is still taken; run retries them)\n"
+                    "  ! 1 record in the dead-letter queue\n"
+                    "\n"
+                    "next: [host] see them:\n"
+                    "    dfr status --verbose\n")
+    kept = activity.kept_text()
+    assert "  shard s1 1 … 3\n" in kept and "held / dead letter" in kept and "1 / 1" in kept
+    assert kept.endswith("next: [host] see them:\n    dfr status --verbose\n")
+    assert rendered_problems(text, strict_width=True, tolerate=()) == []
+    code, text, seen = checkpoint_replay(monkeypatch, terminal(""), yes=True, dead=1)
+    assert text.endswith("  ! 1 record in the dead-letter queue\n\nnext: [host] see the dead letters:\n"
+                         "    dfr admin dlq\n")
+
+
 def test_checkpoint_replay_with_nothing_to_apply_asks_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
     code, text, seen = checkpoint_replay(monkeypatch, terminal("yes\n"), in_dlq=("1", "2", "3"))
     assert code == ExitCode.OK and seen.applied == [] and "Type yes" not in text
     # The records left out are said, with where they are replayed from.
-    assert text == ("checkpoint replay: no record to apply again (shard s1 1 … 3; 3 records\n"
-                    "  read); nothing changed\n"
+    # Line 1 one line, a lead (the 2026-12-18 skeleton); the scope, which can be long, under it.
+    assert text == ("nothing to do: no record to apply again (3 records read)\n"
+                    "  shard s1 1 … 3\n"
                     "  3 already dead-lettered: they are replayed from the DLQ (dfr admin dlq\n"
                     "    shows them)\n")
     assert rendered_problems(text, strict_width=True, tolerate=()) == []
@@ -885,15 +955,14 @@ def test_a_table_replay_takes_the_time_as_dfr_shows_it_and_refuses_one_with_no_t
     err = capsys.readouterr().err
     assert caught.value.code == 2 and "usage:" not in err and rendered_problems(err, strict_width=True) == []
     assert err.startswith("error: --since 2026-12-03T04:59 has no timezone\n\n"
-                          "  next: if it is a time from the screens (they are in UTC), the same\n"
-                          "        command; for another zone, its offset in place of UTC:\n")
+                          "next: [host] if it is UTC as on dfr's screens (else give its offset):\n")
     assert ('dfr admin checkpoint replay --table app.orders --pk 5 --since "2026-12-03 04:59 UTC" --'
             in " ".join(err.replace("\\\n", "").split()))      # the command, without --yes, wrapped
     with pytest.raises(SystemExit) as caught:
         main(["c.yaml", "admin", "checkpoint", "replay", "--table", "app.orders", "--since", "yesterday"])
     assert caught.value.code == 2 and capsys.readouterr().err == (
         "error: --since yesterday is not a time dfr reads\n\n"
-        "  next: give a date and a time, e.g. 2026-12-03 04:59 UTC\n")
+        "next: give a date and a time, e.g. 2026-12-03 04:59 UTC\n")
 
 
 def test_an_in_process_table_replay_refuses_a_time_with_no_timezone_before_any_aws_call() -> None:

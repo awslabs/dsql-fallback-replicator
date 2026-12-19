@@ -45,7 +45,7 @@ from .setup_harness import CLUSTER, HOST, INSTANCE, KINESIS, ORIGINAL_SECRET, SE
 from .test_host_files import DFR_GID, DFR_UID, _Ids
 from .test_setup_forms import ACCOUNT, RDS_HOST, STREAM, flat, record, streams_listed, tag_and_time
 from .test_setup_forms import run as run_script
-from .test_teardown import FROZEN, NOW, Host, no_rollback, teardown
+from .test_teardown import FROZEN, NOW, Host, _a_fresh_record, kept, no_rollback, teardown  # noqa: F401
 
 REHEARSAL = "/etc/dsql-fallback-replicator/rehearsal.yaml"
 NOT_WRITTEN = "is not one this version wrote"
@@ -289,8 +289,8 @@ def test_a_record_of_another_configuration_is_refused(cfg: ReplicatorConfig, cha
 def test_a_record_after_a_rollback_never_deletes_the_clone(tmp_path: Path) -> None:
     """Made without from_json, delete_clone and a rollback: the clone is the application's
     database, kept with nothing changed on it. The plan reads it once, whether it is there and
-    when it was made (the benchmark review of 2026-12-09, rank 1 B), and nothing reads its
-    protection."""
+    when it was made (the benchmark review of 2026-12-09, rank 1 B), its state for the end's row
+    with it, and nothing reads it again."""
     script = setup_forms.render_teardown(clone_config(), SERVICE_CONFIG,
                                          record=record(rolled_back=True, delete_clone=True))
     assert "\nDELETE_CLONE=no\n" in script
@@ -298,11 +298,13 @@ def test_a_record_after_a_rollback_never_deletes_the_clone(tmp_path: Path) -> No
     assert ran.code == 0, ran.out + ran.err
     assert clone_calls(ran.calls) == []
     assert [c.split("--query ")[1] for c in ran.calls if "TagList" in c] == [
-        "DBClusters[0].[ClusterCreateTime,TagList[?Key=='dfr:fallback-of'].Value | [0]] --output text"]
-    # Nothing about its protection either, nor the command that turns it off (the review of K5).
-    assert flat(ran.out).endswith("stays (not touched): the clone app-fallback, the "
-                                  f"original app, {DSQL}the host {INSTANCE}"
-                                  ", ~/dfr-setup (getting started, Taking the fallback down)")
+        "DBClusters[0].[ClusterCreateTime,Status,DeletionProtection,TagList[?Key=='dfr:fallback-of'].Value | [0]] "
+        "--output text"]
+    # Nothing about its protection either, nor the command that turns it off (the review of K5):
+    # left to you as it is, running (G11-09).
+    assert f"  stays            the clone app-fallback\n  stays            the original app, {DSQL[:-2]}\n" in ran.out
+    assert ran.out.endswith("done: the fallback is taken down\n  left  the clone app-fallback (running)\n")
+    assert "deletion protection" not in ran.out + ran.err
     assert "deletion protection" not in ran.out
 
 
@@ -419,15 +421,19 @@ def test_without_clone_of_the_host_part_does_not_ask_and_the_aws_part_keeps_the_
     cfg = clone_config(clone_of=None)
     code, out, _ = teardown(tmp_path / "state", no_rollback(), typed="teardown\n", cfg=cfg, monkeypatch=monkeypatch)
     assert code == 0, out
-    assert "Type delete" not in out and "goes too" not in out and "deletes the clone" not in out
-    assert f"! clone app-fallback stays: {NO_ORIGINAL}" in flat(out)
-    assert "stays: the clone app-fallback, the DSQL cluster, this host" in flat(out)
+    assert "Type delete" not in out and "goes too" not in out and "delete  " not in out
+    # The clone under stays on the screen (G11-02b's rows); why it stays is the record's.
+    assert "  stays   the clone app-fallback\n  stays   the DSQL cluster\n" in out, out
+    record_text = flat(kept())
+    assert f"! clone app-fallback stays: {NO_ORIGINAL}" in record_text
+    assert "stays: the clone app-fallback, the DSQL cluster, this host" in record_text
+    assert "goes too" not in record_text and "deletes the clone" not in record_text
     got = teardown_cmd.read_record(tmp_path / "state")
     assert got is not None and not got.delete_clone and got.original is None
     script = setup_forms.render_teardown(cfg, SERVICE_CONFIG, record=got)
     ran = run_script(script, tmp_path / "aws", ACCOUNT)
     assert ran.code == 2 and not re.search(r"^  clone ", ran.out, re.M)
-    assert f"stays (not touched): the clone app-fallback, {DSQL}the host" in flat(ran.out)
+    assert f"\n  stays            the clone app-fallback\n  stays            {DSQL[:-2]}\n" in ran.out, ran.out
 
 
 def test_without_clone_of_delete_clone_is_refused_and_not_offered(tmp_path: Path,
@@ -440,7 +446,8 @@ def test_without_clone_of_delete_clone_is_refused_and_not_offered(tmp_path: Path
     assert err.what == "--delete-clone refused: the clone stays" and err.why == NO_ORIGINAL
     assert err.exit_code == 2 and len(host.calls) == 1
     code, out, _ = teardown(tmp_path, no_rollback(), cfg=cfg, monkeypatch=monkeypatch)    # no terminal: the preview
-    assert code == 2 and "--delete-clone" not in out and f"app-fallback stays: {NO_ORIGINAL}" in flat(out)
+    assert code == 2 and "--delete-clone" not in out and "  stays   the clone app-fallback\n" in out
+    assert f"app-fallback stays: {NO_ORIGINAL}" in flat(kept())
     assert rendered_problems(out, strict_width=True, tolerate=()) == []
 
 
@@ -448,13 +455,17 @@ def test_the_host_part_says_the_clone_goes_only_if_it_is_tagged(tmp_path: Path,
                                                                 monkeypatch: pytest.MonkeyPatch) -> None:
     code, out, _ = teardown(tmp_path, no_rollback(), yes=True, delete_clone=True, monkeypatch=monkeypatch)
     assert code == 0
+    # The tag sentence is the record's (G11-03's verbose_text); the AWS part's own preview names
+    # the clone where its word is typed (G11-06).
     assert ("host part done: run is off, _dfr_meta and the DSQL canary are dropped; the final reports are in "
             f"{tmp_path.name}; the AWS part deletes the clone app-fallback too, if it is tagged dfr:fallback-of=app "
-            "(a final snapshot is kept)") in flat(out)
+            "(a final snapshot is kept)") in flat(kept())
+    assert out.startswith("done: the host part is taken down\n") and "fallback-of" not in out
     assert rendered_problems(out, strict_width=True, tolerate=()) == []
     code, out, _ = teardown(tmp_path, Host(active=False), monkeypatch=monkeypatch)        # the second run
     assert code == 0 and ("dropped; the AWS part deletes the clone app-fallback with a final snapshot if it is "
-                          "tagged dfr:fallback-of=app") in flat(out)
+                          "tagged dfr:fallback-of=app") in flat(kept())
+    assert out.startswith("nothing to do: the host part is already taken down\n")
     assert rendered_problems(out, strict_width=True, tolerate=()) == []
 
 
@@ -466,19 +477,20 @@ def test_the_aws_plan_lists_a_clone_without_the_original_s_tag_under_what_stays(
     cases = [tag_and_time(tag), *ACCOUNT]
     plan = run_script(script, tmp_path / "plan", cases)
     assert plan.code == 2, plan.err
-    would = plan.out.split("would delete:\n")[1].split("stays (not touched):")[0]
-    assert not re.search(r"^  clone ", would, re.M) and "with a final snapshot" not in would
-    assert ("stays (not touched): the clone app-fallback (it is not tagged dfr:fallback-of=app), the original "
-            f"app, {DSQL}the host {INSTANCE}") in flat(plan.out)
+    would = plan.out.split("dry run: nothing changed (no terminal to ask in)\n")[1].split("  stays ")[0]
+    assert not re.search(r"^  clone ", would, re.M) and "final snapshot" not in would
+    assert ("  stays            the clone app-fallback (not tagged dfr:fallback-of)\n"
+            f"  stays            the original app, {DSQL[:-2]}\n") in plan.out
+    assert "  · the clone app-fallback is kept: it is not tagged dfr:fallback-of=app\n" in plan.out
     assert printed_problems(plan.out + plan.err) == []
     ran = run_script(script, tmp_path / "run", cases, env={"TEARDOWN": "yes"})
     assert ran.code == 0, ran.out + ran.err
     assert clone_calls(ran.calls) == [] and len([c for c in ran.calls if "TagList" in c]) == 1
     assert "  · the clone app-fallback is kept: it is not tagged dfr:fallback-of=app\n" in ran.out
-    # A clone not tagged as ours gets no command that turns its protection off (the review of K5).
-    assert flat(ran.out).endswith("1 kept (above); stays (not touched): the clone app-fallback, the original "
-                                  f"app, {DSQL}the host {INSTANCE}, ~/dfr-setup (getting started, Taking the fallback "
-                                  "down)")
+    # A clone not tagged as ours gets no command that turns its protection off (the review of K5),
+    # and is left to you as it is (G11-09).
+    assert re.search(r"\nthis run: (\d+) of \1 deleted \(\d+ calls\), 1 kept; never there: ", ran.out), ran.out
+    assert ran.out.endswith("\n\ndone: the fallback is taken down\n  left  the clone app-fallback (running)\n")
     assert "no-deletion-protection" not in ran.out
 
 
@@ -495,11 +507,10 @@ def test_a_clone_kept_by_the_plan_with_nothing_else_left_says_why(tmp_path: Path
     ran = run_script(script, tmp_path, empty)
     assert ran.code == 0, ran.err
     assert "  · the clone app-fallback is kept: it is not tagged dfr:fallback-of=app\n" in ran.out
-    assert "teardown done: nothing of this deployment is left to delete" in flat(ran.out)
     assert clone_calls(ran.calls) == []
-    assert flat(ran.out).endswith("stays (not touched): the clone app-fallback (it is not tagged "
-                                  f"dfr:fallback-of=app), the original app, {DSQL}the host {INSTANCE}"
-                                  ", ~/dfr-setup (getting started, Taking the fallback down)")
+    # The kept clone is what is left: line 1 says nothing is left to delete (G11-09).
+    assert ran.out.endswith("\n\nnothing to do: nothing of this fallback is left to delete\n"
+                            "  left  the clone app-fallback (running)\n")
 
 
 # --------------------------------------------------------------------------- the record's Region

@@ -176,8 +176,8 @@ def test_as_of_replicated_waits_past_the_read_not_only_past_t(target: DbTarget,
 
 
 def test_verify_prints_a_line_per_table_then_what_to_do(target: DbTarget) -> None:
-    """D34: the tables' lines as they end, the verdict, and only the table that differs, with its
-    command on a line of its own; the one that matches only with --verbose."""
+    """G08: line 1 says what differs, a ✗ row the table, one next:; each table's line is the
+    full rendering's (--verbose, and the record)."""
     schema, cfg = prepare(target)
     try:
         seed_orders(schema, range(1, 6))
@@ -188,11 +188,15 @@ def test_verify_prints_a_line_per_table_then_what_to_do(target: DbTarget) -> Non
                           as_of_replicated=False, extra=True, out=out)
         lines = out.getvalue().splitlines()
         assert code == ExitCode.RUNTIME_ERROR, lines
-        assert lines[0] == "verify: 1 table, at most 1000 DSQL queries per second (--max-dsql-qps)"
-        assert lines[1].startswith(f"  {schema}.orders  1 missing · 0 different · 0 extra · 5 rows · "), lines
-        assert lines[2] == "verify found 1 table that differs from DSQL"
-        assert f"    dfr admin resync --tables {schema}.orders" in lines
-        assert "  ✓" not in out.getvalue() and lines[-1].startswith("More: dfr verify --tables ")
+        assert lines[0].startswith("done: 1 table differs from DSQL, "), lines
+        assert lines[1] == f"  ✗ {schema}.orders  1 row missing on the target", lines
+        assert lines[2] == "" and lines[3].startswith("next: [host] ") and "More:" not in out.getvalue()
+        assert "dfr admin resync" not in out.getvalue()                  # canonical 4: decide first
+        out = io.StringIO()
+        run_verify(cfg, services(target, schema), tables=f"{schema}.orders", chunk_rows=4, rps=1000.0,
+                   as_of_replicated=False, extra=True, out=out, verbose=True)
+        assert any(line.startswith(f"  {schema}.orders  1 missing · 0 different · 0 extra · 5 rows · ")
+                   for line in out.getvalue().splitlines()), out.getvalue()
     finally:
         drop(target, schema)
 
@@ -213,7 +217,8 @@ def test_one_row_comparison(target: DbTarget) -> None:
         out = io.StringIO()
         code = run_verify_row(cfg, services(target, schema), table=f"{schema}.orders", pk=["1"], show_values=False,
                               out=out)
-        assert code == ExitCode.OK and "all equal" in out.getvalue() and "DSQL→target" not in out.getvalue()
+        assert code == ExitCode.OK and "DSQL→target" not in out.getvalue()
+        assert out.getvalue() == f"done: {schema}.orders key 1 matches DSQL\n"
         out = io.StringIO()
         code = run_verify_row(cfg, services(target, schema), table=f"{schema}.orders", pk=["404"], show_values=False,
                               out=out, as_json=True)
@@ -283,7 +288,7 @@ def test_verify_compares_a_dsql_real_in_a_mysql_float_at_the_stored_value(target
         out = io.StringIO()
         code = run_verify_row(cfg, services(target, schema), table=f"{schema}.orders", pk=["1"], show_values=False,
                               out=out)
-        assert code == ExitCode.RUNTIME_ERROR and "columns     differ: ratio" in out.getvalue(), out.getvalue()
+        assert code == ExitCode.RUNTIME_ERROR and "  ✗ column ratio differs" in out.getvalue(), out.getvalue()
     finally:
         drop(target, schema)
 

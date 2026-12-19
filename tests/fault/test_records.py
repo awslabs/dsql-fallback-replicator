@@ -80,7 +80,7 @@ def test_a13_a_poison_record_is_isolated_and_replayed_later(scenario: Any) -> No
 
     drop_check(s)
     text = replay_all(s)
-    assert text.startswith("dlq replay done: 3 applied · 0 still failing"), text
+    assert text.startswith("done: 3 applied · 0 still failing"), text
     assert text.count(f"{s.schema}.orders  applied") == 3, text
     assert s.orders() == {pk: (-1 if pk in poison else pk) for pk in payloads}
 
