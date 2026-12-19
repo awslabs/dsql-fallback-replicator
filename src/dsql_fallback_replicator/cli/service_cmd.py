@@ -330,11 +330,13 @@ def watch_next(out: TextIO, *, snapshot: bool, into: Optional[str] = None, color
     """Every start ends here (G06-start-first-end): wait until every table has a verification
     result (``status --wait``, decision 2 of 2026-12-18). The first start in snapshot mode loads
     the tables first (``admin resync --all``, which asks on its own; its screen gives the wait)."""
+    from .status_cmd import WAIT_LABEL      # the wait's own words (lazy: status_cmd is large)
+
     del into
     if snapshot:
         say_next(out, "load every table from DSQL", (dfr("admin", "resync", "--all"),), color=color)
     else:
-        say_next(out, "wait until every table is verified", (dfr("status", "--wait"),), color=color)
+        say_next(out, WAIT_LABEL, (dfr("status", "--wait"),), color=color)
 
 
 def act(verb: str, *, out: TextIO, runner: Callable[..., Any], read_unit: Callable[[], Optional[UnitState]],

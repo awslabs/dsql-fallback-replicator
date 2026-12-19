@@ -1064,6 +1064,62 @@ def test_a_live_line_shows_each_child_on_a_terminal_and_nothing_without_one(tmp_
     assert ("  ✓ final status and trust report saved in state (final-status.json,\n"
             "    final-trust-report.json) (1m 45s)\n"
             "  ✓ run disabled: stopped, and not started at boot\n") in kept()
+    assert f"\r\033[K  ◌ {teardown_cmd.TRUST_REPORT_LIVE}, 3s\r" in live
+
+
+@pytest.mark.parametrize("elapsed", [3.0, 42.0, 83.0, 29 * 60 + 59.0, 3 * 3600 + 3599.0])
+def test_the_trust_report_s_live_line_is_never_cut(elapsed: float) -> None:
+    """Retest P64: the step the operator watches longest (up to 30 minutes) lost its last word to
+    the 76 cells from 3s on (``…checks: minu…, 3s``); its label is short enough for any time."""
+    from dsql_fallback_replicator.cli.live_line import LiveLine
+    from dsql_fallback_replicator.cli.output import cells
+
+    clock = [0.0]
+    live = LiveLine(io.StringIO(), teardown_cmd.TRUST_REPORT_LIVE, enabled=True, ticks=lambda: clock[0])
+    clock[0] = elapsed
+    text = live.text()
+    assert text.startswith(f"  ◌ {teardown_cmd.TRUST_REPORT_LIVE}, ") and "…" not in text, text
+    assert cells(text) <= 76
+
+
+def test_the_live_line_shows_from_the_start_while_the_lock_s_holder_starts(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Retest P65: the holder child may take seconds to answer (up to HOLD_SECONDS["start"]), and
+    the screen stayed blank until the facts' live line. It shows before the holder is started, one
+    line whose clock runs across the lock and the facts, and is erased before the screen."""
+    class Terminal(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    monkeypatch.setattr(teardown_cmd, "_load", lambda path, environ: clone_config())
+    monkeypatch.setattr(host_state, "no_clone", lambda cfg, config_path=None, **what: None)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "state").mkdir()
+    err, seconds, seen = Terminal(), [0.0], []
+    host = Host()
+
+    class SlowHolding(Holding):
+        def __call__(self, config_path: str, environ: Mapping[str, str], by: str) -> Holding:
+            seen.append(err.getvalue())                 # what the terminal shows while it starts
+            seconds[0] += 5.0
+            return super().__call__(config_path, environ, by)
+
+    def runner(argv: list[str], **kwargs: Any) -> SimpleNamespace:
+        seconds[0] += 3.0
+        return host(argv, **kwargs)
+
+    holding = SlowHolding()
+    code = teardown_cmd.run_teardown(
+        config_path=CONFIG, yes=True, delete_clone=False, out=io.StringIO(), err=err, stdin=io.StringIO(),
+        runner=runner, read_unit=host.unit, euid=lambda: 0, environ={"DFR_STATE_DIR": "state", "SUDO_USER": "ssm-user"},
+        clock=lambda: NOW, instance_id=lambda: INSTANCE, role=lambda: None, interactive=False,
+        ticks=lambda: seconds[0], hold=holding)
+    assert code == 0 and holding.ended == 1
+    assert seen == [f"\r\033[K  ◌ {teardown_cmd.READING_LIVE}, 0s"]
+    live = err.getvalue()
+    # One line for both: it is painted once at its start, never again from 0s after the lock.
+    assert live.count(f"\r\033[K  ◌ {teardown_cmd.READING_LIVE}, 0s") == 1, live
+    assert live.endswith("\r\033[K")
 
 
 def test_a_record_of_an_earlier_fallback_is_replaced_once_run_is_enabled_again(tmp_path: Path,

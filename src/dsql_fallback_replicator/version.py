@@ -15,10 +15,11 @@ Anything else is a build nobody recorded: ``(commit not recorded)``.
 
 The line names the commit by its first 7 digits, as git log and GitHub show it (decision 1 of the
 2026-12-18 screen redesign); the day it was built is the ``built`` row of the detail, since it is
-the build's day, not the commit's. The 12 digits stay in ``build_id()``: the init records, every
-JSON document's ``replicator_build``, the crash files (``report_text``), and install.sh's
-comparisons, which read ``build_id()`` itself: a build before this form has 12 digits in its text
-and this one 7, and the same commit still compares equal.
+the build's day, not the commit's. Every text a person reads names it so, the crash file's
+``version:`` line too (``report_text``). The 12 digits stay in ``build_id()``: the init records,
+every JSON document's ``replicator_build``, and install.sh's comparisons, which read
+``build_id()`` itself: a build before this form has 12 digits in its text and this one 7, and the
+same commit still compares equal.
 
 The module imports nothing heavy: install.sh reads ``text()`` and ``build_id()`` through the
 venv's python before and after an upgrade.
@@ -44,7 +45,7 @@ install.sh writes (two ``sha256  path`` lines, as sha256sum prints them): ``as i
 ``changed since the install``, ``missing``, or ``not recorded (installed before this version)``;
 the unit adds its drop-ins (``; drop-ins: override.conf``). The tools are the admin shell's: the version this host
 prints (``cli.surface.TOOLS_VERSION``) and the one the activity log's newest preparation or tools
-line wrote.
+line wrote, or none since a teardown's script fetched after it.
 """
 
 from __future__ import annotations
@@ -186,12 +187,11 @@ def text(info: Optional[BuildInfo] = None) -> str:
 
 
 def report_text(info: Optional[BuildInfo] = None) -> str:
-    """A crash file's ``version:`` line: the whole id and the day the build was built,
-    ``dsql-fallback-replicator 0.1.0 (build 7f3e2a1c9b04, built 2026-12-02)``; ``(build
-    7f3e2a1c9b04+dirty)`` from a checkout; ``(build not recorded)``."""
+    """A crash file's ``version:`` line: ``text()``'s commit, as ``dfr --version`` names it, and the
+    day the build was built, ``dsql-fallback-replicator 0.1.0 (commit 7f3e2a1, built 2026-12-02)``;
+    ``(commit 7f3e2a1+dirty)`` from a checkout; ``(commit not recorded)``."""
     chosen = info or build()
-    ident = build_id(chosen) or "not recorded"
-    return f"{NAME} {chosen.version} (build {ident}{', built ' + chosen.built if chosen.built else ''})"
+    return f"{NAME} {chosen.version} ({commit_text(chosen)}{', built ' + chosen.built if chosen.built else ''})"
 
 
 # --------------------------------------------------------------------------- dfr --version --verbose
@@ -298,8 +298,10 @@ def tools_line(now: Optional[datetime] = None) -> str:
     the newest line of the activity log that wrote the admin shell's tools (a preparation's, or the
     tools-only block's) printed for it, with when; ``older`` for a line before the number was
     recorded. Only what the log says: the host cannot see the admin shell unpack them, so never
-    "the admin shell's" (re-test Q-16's review, UX-10). Versions only, no advice (re-test Q-16):
-    ``dfr`` and the setup screens say when to write them again."""
+    "the admin shell's" (re-test Q-16's review, UX-10). A teardown's script fetched after that line
+    ends it: ``none for the admin shell since the teardown`` (the admin shell may have removed
+    ~/dfr-setup since, and a new fallback's preparation writes them again). Versions only, no
+    advice (re-test Q-16): ``dfr`` and the setup screens say when to write them again."""
     from . import activity
     from .cli.output import when
     from .cli.surface import TOOLS_VERSION
@@ -307,12 +309,14 @@ def tools_line(now: Optional[datetime] = None) -> str:
     host = f"this host's {TOOLS_VERSION}"
     try:
         lines = [line for line in activity.setup_lines()
-                 if line.form in ("prepare", activity.TOOLS_FORM) and line.exit_code == 0]
+                 if line.form in ("prepare", activity.TOOLS_FORM, "teardown") and line.exit_code == 0]
     except Exception:  # noqa: BLE001 - a line of a bug report, never what decides it
         return f"{host}; the activity log cannot be read"
     if not lines:
         return f"{host}; none for the admin shell yet"
     newest = lines[-1]
+    if newest.form == "teardown":
+        return f"{host}; none for the admin shell since the teardown"
     written = when(newest.at, now or datetime.now(timezone.utc), ago=False)
     return f"{host}; {newest.tools if newest.tools is not None else 'older'} for the admin shell ({written})"
 

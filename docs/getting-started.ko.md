@@ -148,7 +148,7 @@ SNS topic ARN for alerts (empty: no alerts):
 done: the configuration is written, for a clone made on the cut over day
 
 next: [admin shell] create the AWS resources:
-  -- copy from here: 26 lines ----------------------------------------------
+  -- copy from here: 31 lines ----------------------------------------------
     mkdir -p ~/dfr-setup && cd ~/dfr-setup && rm -f dfr-prepare.sh
     …
   -- to here ---------------------------------------------------------------
@@ -181,9 +181,11 @@ elif ! aws dsql create-stream \
 elif C=$(aws ssm send-command --region $R --instance-ids $I \
   --document-name AWS-RunShellScript \
   --parameters 'commands=["/usr/local/bin/dfr setup --packed"]' \
-  --query Command.CommandId --output text); then
+  --query Command.CommandId --output text 2>| dfr-fetch.err); then
+  L='  ◌ getting the prepare script from the host, up to 1m 40s'
+  [ -t 2 ] && printf '%s\r' "$L" >&2
   aws ssm wait command-executed --region $R --command-id $C \
-    --instance-id $I 2> /dev/null
+    --instance-id $I 2> /dev/null; [ -t 2 ] && printf '\033[K' >&2
   O=$(aws ssm get-command-invocation --region $R --command-id $C \
     --instance-id $I --query StandardOutputContent \
     --output text) &&
@@ -192,6 +194,9 @@ elif C=$(aws ssm send-command --region $R --instance-ids $I \
     --output text --no-cli-pager
   S=$(printf '%s\n' "$O" | base64 --decode 2> /dev/null |
     gunzip -c 2> /dev/null) && printf '%s\n' "$S" > dfr-prepare.sh
+elif grep -qE 'xpiredToken|has expired' dfr-fetch.err; then
+  W="refused: this shell's AWS credentials expired; renew them"
+else fold -s -w 76 dfr-fetch.err
 fi
 if grep -qs 'dfr-end$' dfr-prepare.sh; then
   DFR_TOOLS_ONLY=yes bash dfr-prepare.sh && ./dfr-run prepare --local
@@ -364,11 +369,11 @@ would prepare the clone app-fallback for replication (one way):
 Type yes to prepare it and replicate 12 tables (Enter cancels): yes
 done: replication is on
 
-next: [host] wait until every table is verified:
+next: [host] wait until every table is compared:
     dfr status --wait
 ```
 
-점검하고, 준비하고, 변환을 샘플링하는 동안 한 줄이 그 단계를 보여 준다. 단계와 시간은 그 기록(`dfr logs --activity -n 1 --output`)에 있다.
+점검하고, 준비하고, 변환을 샘플링하는 동안 한 줄이 그 단계를 보여 준다. 단계와 시간은 그 기록(`dfr logs --activity --grep '^start\b' -n 1 --output`)에 있다.
 
 **실패하면:** 첫 줄이 `refused:`나 `stopped at …`과 그 이유를 말하고, 막는 것마다 `✗` 줄이 있으며, `next:`가 그것을 푸는 명령을 준다. 그대로 한 뒤 `dfr start`를 다시 실행한다. 애플리케이션이 DSQL에 쓰기 시작한 뒤라면(6단계) M개 중 N개 테이블이 저마다 DSQL 쪽에 몇 행 더 있어 다르다는 `✗` 줄이 나온다. `next:` 아래의 명령 `dfr start --accept-row-count-mismatch`를 실행한다. 30초 샘플에서 변환되지 않는 레코드가 나오면 멈추고, 어느 테이블의 레코드가 몇 개인지 알려 준다. `dfr help conversion_failed`를 읽는다. `dfr start --force`는 그 레코드가 적용하지 못한 레코드(dead letter)로 남는 것을 받아들일 때만 실행한다.
 자세히: [runbook, Why run does not start](runbook.md#why-run-does-not-start).
@@ -379,7 +384,7 @@ next: [host] wait until every table is verified:
 dfr status --wait
 ```
 
-모든 테이블에 검증 결과가 나올 때까지 기다린다. 첫 검증은 모든 테이블을 행 단위로 비교한다(큰 데이터베이스는 몇 시간 걸린다). 그동안 한 줄이 얼마나 왔는지 보여 준다(예: `◌ verifying tables (3 of 12 done), 2m 10s · safe to Ctrl-C`). Ctrl-C는 기다림만 끝낸다.
+모든 테이블에 검증 결과가 나올 때까지 기다린다. 첫 검증은 모든 테이블을 행 단위로 비교한다(큰 데이터베이스는 몇 시간 걸린다). 그동안 한 줄이 얼마나 왔는지 보여 준다(예: `◌ comparing tables (3 of 12 done), 2m 10s · safe to Ctrl-C`). Ctrl-C는 기다림만 끝낸다. DSQL과 다른 테이블은 약 5분 뒤 한 번에 하나씩 다시 비교하므로(`re-checking a difference`), 그런 테이블이 있으면 하나에 몇 분씩 더 걸린다.
 
 **이렇게 보이면 된다:** `READY  replication is current; every table matches DSQL`(종료 코드 0). 이제부터 롤백할 수 있다.
 
@@ -424,7 +429,7 @@ next: [host] decide which side is right; read how:
 | 사유 | 판정 | 첫 조치 |
 |---|---|---|
 | `process_down` | BROKEN | `dfr start`, 그다음 `dfr logs`. `dfr check`가 무엇이 막는지 알려 준다 |
-| `starting` | DEGRADED | `replication is starting`: `run`이 막 시작했다. `dfr status --wait`는 모든 테이블이 검증될 때까지 기다린다 |
+| `starting` | DEGRADED | `replication is starting`: `run`이 막 시작했다. `dfr status --wait`는 모든 테이블이 비교될 때까지 기다린다 |
 | `verify_mismatch` | DEGRADED | 아래 "검증이 차이를 보고할 때"를 본다 |
 | `dry_run_overdue` | 참고(READY) | 30일 동안 롤백 시험 실행이 없었다. `dfr rollback --dry-run` |
 
@@ -469,7 +474,7 @@ dfr rollback --dry-run
 
 **1. 애플리케이션의 DSQL 쓰기를 멈춘다**(DSQL이 아직 쓰기를 받는다면). 동결 뒤 DSQL에 커밋된 변경은 모두 DSQL에만 남는다.
 
-**2. 지연이 줄어들기를 기다린다** [host]: `dfr status --wait --verbose`는 모든 테이블이 검증되면 끝나고, 그 `Lag` 줄이 복제가 얼마나 뒤처졌는지 보여 준다. DSQL이 죽어 있으면 `Lag`는 `not measured`로 나오고 `READY`는 오지 않는다. 이때는 `run`이 도는 상태에서, 열린 shard가 모두 `behind 0.0s`를 보일 때까지 `dfr status --watch --verbose`로 지켜본다. 이 경우 롤백에는 `force`가 필요하다.
+**2. 지연이 줄어들기를 기다린다** [host]: `dfr status --wait --verbose`는 모든 테이블이 비교되면 끝나고, 그 `Lag` 줄이 복제가 얼마나 뒤처졌는지 보여 준다. DSQL이 죽어 있으면 `Lag`는 `not measured`로 나오고 `READY`는 오지 않는다. 이때는 `run`이 도는 상태에서, 열린 shard가 모두 `behind 0.0s`를 보일 때까지 `dfr status --watch --verbose`로 지켜본다. 이 경우 롤백에는 `force`가 필요하다.
 
 **3. 롤백한다** [host].
 
@@ -575,7 +580,7 @@ AWS에서 지울 것(되돌릴 수 없다)을 보여 주고 `teardown`을 묻는
 
 ```
 $ cd ~/dfr-setup && ./dfr-run teardown
-would delete in us-east-1, account 111122223333 (cannot be undone):
+would delete 7 in us-east-1, account 111122223333 (cannot be undone):
   DSQL CDC stream  wxyz2345abcd6789efgh0ijklm
   Kinesis stream   dfr-cdc
   CDC role         dfr-dsql-cdc-fcfbe198
@@ -618,9 +623,9 @@ done: the fallback is taken down
 next: [host] for a new fallback, move its files away and configure again:
   -- copy from here: 5 lines -----------------------------------------------
     E=/etc/dsql-fallback-replicator
-    D=$E/taken-down-$(date -u +%Y%m%d-%H%M)
-    sudo mkdir "$D"
-    sudo mv $E/config.yaml $E/config.d "$D"/
+    D=$E/taken-down-20270104-0322 &&
+    sudo mkdir "$D" &&
+    sudo mv $E/config.yaml $E/config.d "$D"/ &&
     dfr configure
   -- to here ---------------------------------------------------------------
 ```
@@ -651,7 +656,7 @@ next: [host] for a new fallback, move its files away and configure again:
 | 언제 | 명령 |
 |---|---|
 | 다음에 할 일 | `dfr` |
-| 상태 | `dfr status`(`--watch`, 모든 테이블이 검증될 때까지 기다리는 `--wait`, `--verbose`) |
+| 상태 | `dfr status`(`--watch`, 모든 테이블이 비교될 때까지 기다리는 `--wait`, `--verbose`) |
 | 복제가 시작할지, 아니면 왜 아닌지 | `dfr check` |
 | 로그 | `dfr logs`(`-f`로 따라가기, `--errors`) |
 | 이 호스트에서 언제 무엇을 실행했는가 | `dfr logs --activity`(`--output`: 마지막 명령 전체) |

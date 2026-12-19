@@ -1079,8 +1079,8 @@ def _status_arguments(cmd: argparse.ArgumentParser, name: str) -> None:
                      help="Refresh every SECONDS (default 5) until Ctrl-C.")
     # D13 of batch B: ends by itself, at READY (or FROZEN), or at --timeout.
     cmd.add_argument("--wait", action="store_true",
-                     help="Wait until every table is verified (READY), a table differs (DEGRADED) or FROZEN, "
-                     "then show it once; it does not judge the application's writes (dfr rollback does).")
+                     help="Wait until every table is compared (READY: they match; DEGRADED: one differs) or "
+                     "FROZEN, then show it once; it does not judge the application's writes (dfr rollback does).")
     cmd.add_argument("--timeout", type=_between(10, 24 * 3600, "10s to 24h"), default=None, metavar="TIME",
                      help="With --wait: how long at most (30s, 10m, 2h; default and most 24h); then the "
                      "verdict's exit code.")

@@ -396,7 +396,7 @@ QUOTED: dict[str, tuple[str, ...]] = {
     "$ dfr start": (
         "for replication (one way)", "new schema", " in DSQL, with the table ", "new database",
         "_dfr_meta on the clone", "dropped trigger", "' definitions (", "a rollback restores",
-        "prepare it and replicate ", "replication is on", "wait until every table is verified",
+        "prepare it and replicate ", "replication is on", "wait until every table is compared",
         "dfr status --wait"),
     # G07: one state on line 1, the tables on a ✗ row, next: to the help on deciding.
     "$ dfr status": (
@@ -416,13 +416,13 @@ QUOTED: dict[str, tuple[str, ...]] = {
         "delete the AWS resources", "./dfr-run teardown"),
     # The AWS part (G11-06, G11-10): every delete by its kind, the final snapshot kept, the left rows.
     "$ cd ~/dfr-setup && ./dfr-run teardown": (
-        "DSQL CDC stream", "(deletion protection off first)", "-dfr-final-", "(kept, billed)", "would delete in ",
+        "DSQL CDC stream", "(deletion protection off first)", "-dfr-final-", "(kept, billed)", "would delete ",
         "(cannot be undone)", "Type teardown to delete ", "done: the fallback is taken down", "(billed)",
         "(running)"),
     # dfr alone once both parts are done (G02): the move-away block of a new fallback.
     "$ dfr": (
         "the fallback is taken down", "for a new fallback, move its files away and configure again",
-        "D=$E/taken-down-$(date -u +%Y%m%d-%H%M)", 'sudo mkdir "$D"'),
+        "D=$E/taken-down-", 'sudo mkdir "$D" &&'),
     # Batch F's review (F-UX-12): the access script's ending (getting started, Grant access to an
     # existing database).
     "✓ ingress rule sgr-0123456789abcdef0 on sg-0aaa1111bbbb2222c: tcp 3306": (
@@ -730,13 +730,14 @@ def test_a_quoted_screen_has_one_blank_line_before_its_first_next(path: Path) ->
 @pytest.mark.parametrize("path", (GUIDE, KOREAN), ids=lambda p: p.name)
 def test_dfr_run_s_screens_are_quoted_in_their_sections(path: Path) -> None:
     """R-B, as the screen redesign of 2026-12-18 has it (conventions §4): an admin shell script's
-    preview is ``would <verb> in <Region>, account <id> (<note>):``, its rows under it (a label and
+    preview is ``would <verb>[ <n>] in <Region>, account <id> (<note>):`` (a delete counts its
+    deletes: the 2026-12-19 retest, problem 73), its rows under it (a label and
     the thing, the things in one column), the ``!`` rows after one blank line if any, one blank
     line, then the question; no values heading and no ``NAME=value`` line. After the answer and the
     ``!`` rows it pins (the clone's cutover_at, then one blank line), line 1 is the state (``done:``
     or ``stopped at …``), followed by its ``left`` rows or by one blank line and next:."""
-    header = re.compile(r"would (create|delete) in us-east-1, account 111122223333 \((billed from now on|cannot be "
-                        r"undone)\):")
+    header = re.compile(r"would (create|delete \d+) in us-east-1, account 111122223333 \((billed from now on|cannot "
+                        r"be undone)\):")
     screens = [lines for lines in quoted_screens(path) if any(header.fullmatch(line) for line in lines)]
     assert len(screens) == 3, [lines[0] for lines in screens]
     for lines in screens:
@@ -811,8 +812,8 @@ def test_the_guides_say_once_what_the_markers_and_the_colors_are() -> None:
         assert flat(text).count("`-- copy from here: <n> lines`") == 1 and "`-- to here`" in text, path.name
         for said in words:
             assert flat(text).count(said) == 1, (path.name, said)
-        # Said after the first marked block (configure's end screen: the bootstrap block, 26 lines
-        # since the W= form of 2026-12-18), and the screens are plain.
+        # Said after the first marked block (configure's end screen: the bootstrap block, 31 lines
+        # since its live line and its own refusals of 2026-12-19), and the screens are plain.
         from dsql_fallback_replicator.runnable import admin_shell_setup
 
         first = f"-- copy from here: {len(admin_shell_setup('<instance-id>', '<region>'))} lines -"
@@ -864,10 +865,10 @@ def test_error_code_takes_the_runbooks_codes_only() -> None:
 
 
 def test_a_code_table_row_is_one_short_line_for_one_code() -> None:
-    """The runbook rewrite (STYLE rule 40): ``dfr help <code>`` prints a code's row as one line,
-    as wide as it is written, so a row of a code table, and of Exit codes, has at most 280
-    characters. A code table's row names one code, so that ``dfr help`` prints the row it was
-    asked for and no other code's."""
+    """The runbook rewrite (STYLE rule 40): a row of a code table, and of Exit codes, has at most
+    280 characters (``dfr help <code>`` wraps it at 76 columns since the 2026-12-19 retest, 35:
+    a few lines, not a page). A code table's row names one code, so that ``dfr help`` prints the
+    row it was asked for and no other code's."""
     from dsql_fallback_replicator.cli import topics
 
     found = topics.tables(topics.read(str(RUNBOOK.parent))[topics.RUNBOOK])

@@ -84,16 +84,17 @@ def test_an_installed_build_reads_its_build_file() -> None:
     assert info == version.BuildInfo(version=__version__, commit=COMMIT, dirty=False, built="2026-12-02")
     assert version.build_id(info) == COMMIT
     # The 7 digits git log and GitHub show; the day is the detail's built row (decision 1 of the
-    # 2026-12-18 redesign), the 12 digits the id the records and install.sh compare.
+    # 2026-12-18 redesign), the 12 digits the id the records and install.sh compare. The crash
+    # file names it as --version does, with the day (one form wherever a person reads it).
     assert version.text(info) == f"dsql-fallback-replicator {__version__} (commit {SHORT})"
-    assert version.report_text(info) == f"dsql-fallback-replicator {__version__} (build {COMMIT}, built 2026-12-02)"
+    assert version.report_text(info) == f"dsql-fallback-replicator {__version__} (commit {SHORT}, built 2026-12-02)"
 
 
 def test_a_dirty_build_says_so() -> None:
     info = version.read_build(root=None, recorded=_recorded(dirty=True))
     assert version.build_id(info) == f"{COMMIT}+dirty"
     assert version.text(info) == f"dsql-fallback-replicator {__version__} (commit {SHORT}+dirty)"
-    assert version.report_text(info) == (f"dsql-fallback-replicator {__version__} (build {COMMIT}+dirty, built "
+    assert version.report_text(info) == (f"dsql-fallback-replicator {__version__} (commit {SHORT}+dirty, built "
                                          "2026-12-02)")
 
 
@@ -102,7 +103,7 @@ def test_without_a_build_file_or_a_checkout_the_build_is_unknown() -> None:
     info = version.read_build(root=None, recorded=None)
     assert info.commit is None and version.build_id(info) is None
     assert version.text(info) == f"dsql-fallback-replicator {__version__} (commit not recorded)"
-    assert version.report_text(info) == f"dsql-fallback-replicator {__version__} (build not recorded)"
+    assert version.report_text(info) == f"dsql-fallback-replicator {__version__} (commit not recorded)"
     nothing = version.read_build(root=None, recorded=_recorded(commit=None, dirty=True))
     assert version.build_id(nothing) is None and not nothing.dirty         # a build git did not answer
 
@@ -113,7 +114,7 @@ def test_a_checkout_asks_git_when_called(tmp_path: Path) -> None:
     info = version.read_build(root=tmp_path, recorded=None, git=git)
     assert info == version.BuildInfo(version=__version__, commit=COMMIT, dirty=False, built=None)
     assert version.text(info) == f"dsql-fallback-replicator {__version__} (commit {SHORT})"
-    assert version.report_text(info) == f"dsql-fallback-replicator {__version__} (build {COMMIT})"
+    assert version.report_text(info) == f"dsql-fallback-replicator {__version__} (commit {SHORT})"
     assert git.calls == [["git", "-c", f"safe.directory={tmp_path}", "rev-parse", "--short=12", "HEAD"],
                          ["git", "-c", f"safe.directory={tmp_path}", "status", "--porcelain", "--untracked-files=no"]]
     dirty = version.read_build(root=tmp_path, recorded=None, git=FakeGit(status=" M src/x.py\n"))
@@ -500,17 +501,18 @@ def test_a_build_without_its_day_has_no_built_row(tmp_path: Path, local: list[tu
     assert list(_rows(text))[:2] == ["python", "platform"] and "built" not in _rows(text)
 
 
-def test_a_crash_file_names_the_whole_id_and_the_day(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The crash file's version: line keeps the 12 digits a bug report needs, and the build's day
-    (G01-version-verbose-after: the 7 digits are the screen's)."""
+def test_a_crash_file_names_the_commit_as_version_does_and_the_day(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The crash file's version: line names the commit as dfr --version does (7 digits, the one
+    form a person reads; the 12 are build_id's, for the records, JSON and install.sh), and the
+    build's day."""
     from dsql_fallback_replicator import crash
 
     monkeypatch.setattr(version, "build", lambda: version.BuildInfo("0.1.0", COMMIT, False, "2026-12-02"))
     text = crash.report_text(ValueError("x"), now=NOW, config=None, command="dfr status")
-    assert text.splitlines()[2] == f"version: dsql-fallback-replicator 0.1.0 (build {COMMIT}, built 2026-12-02)"
+    assert text.splitlines()[2] == f"version: dsql-fallback-replicator 0.1.0 (commit {SHORT}, built 2026-12-02)"
     monkeypatch.setattr(version, "build", lambda: version.BuildInfo("0.1.0", None, False, None))
     text = crash.report_text(ValueError("x"), now=NOW, config=None, command="dfr status")
-    assert text.splitlines()[2] == "version: dsql-fallback-replicator 0.1.0 (build not recorded)"
+    assert text.splitlines()[2] == "version: dsql-fallback-replicator 0.1.0 (commit not recorded)"
 
 
 def test_detail_says_which_tools_the_admin_shell_wrote(monkeypatch: pytest.MonkeyPatch,
@@ -537,12 +539,43 @@ def test_detail_says_which_tools_the_admin_shell_wrote(monkeypatch: pytest.Monke
         f"{host}; {TOOLS_VERSION - 1} for the admin shell (05:01 UTC)")
     assert tools(line("prepare", None, 60 * 24 + 29)) == f"{host}; older for the admin shell (2026-12-02 05:01 UTC)"
     assert tools(line("prepare", TOOLS_VERSION, 29, code=1)) == f"{host}; none for the admin shell yet"
+    # A teardown's script fetched after them: none since (the admin shell may have removed
+    # ~/dfr-setup), until a preparation writes them again; a fetch that failed fetched nothing.
+    since = f"{host}; none for the admin shell since the teardown"
+    assert tools(line("prepare", TOOLS_VERSION, 90), line("teardown", None, 29)) == since
+    assert tools(line("prepare", TOOLS_VERSION, 90), line("teardown", None, 60),
+                 line("prepare", TOOLS_VERSION, 29)) == f"{host}; {TOOLS_VERSION} for the admin shell (05:01 UTC)"
+    assert tools(line("prepare", TOOLS_VERSION, 29), line("teardown", None, 5, code=2)) == (
+        f"{host}; {TOOLS_VERSION} for the admin shell (05:01 UTC)")
 
     def unreadable(settings: Any = None) -> list[activity.SetupLine]:
         raise OSError("permission denied")
 
     monkeypatch.setattr(activity, "setup_lines", unreadable)
     assert version.tools_line(NOW) == f"{host}; the activity log cannot be read"
+
+
+def test_the_tools_row_after_a_teardown_reads_the_log_as_written(tmp_path: Path,
+                                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    """The 2026-12-18 run's lines, read from the file: the preparation at 02:45 wrote tools 5,
+    then the teardown's script was fetched (03:22, 05:09) and the admin shell removed ~/dfr-setup.
+    The row named the 5 of 02:45; it now says none since the teardown."""
+    from dsql_fallback_replicator import activity
+    from dsql_fallback_replicator.cli.surface import TOOLS_VERSION
+
+    rows = ["2026-12-18T02:45:12Z  root  setup --packed  → exit 0 · 0.3s · tools 5",
+            "2026-12-18T02:53:40Z  root  setup clone --packed  → exit 0 · 0.3s · tools 5",
+            "2026-12-18T03:20:37Z  ssm-user  teardown  → exit 0 · 1m 7s · host part done",
+            "2026-12-18T03:22:03Z  root  setup teardown --packed  → exit 0 · 0.3s",
+            "2026-12-18T05:09:10Z  root  setup teardown --packed  → exit 0 · 0.3s"]
+    log = tmp_path / "activity.log"
+    monkeypatch.setattr(activity.current, "path", str(log))
+    now = datetime(2026, 12, 18, 6, 0, tzinfo=timezone.utc)
+    host = f"this host's {TOOLS_VERSION}"
+    log.write_text("".join(f"{row}\n" for row in rows[:3]))      # between the teardown's two parts
+    assert version.tools_line(now) == f"{host}; 5 for the admin shell (02:45 UTC)"
+    log.write_text("".join(f"{row}\n" for row in rows))
+    assert version.tools_line(now) == f"{host}; none for the admin shell since the teardown"
 
 
 def test_every_tools_row_is_one_line_of_76_columns(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -556,6 +589,7 @@ def test_every_tools_row_is_one_line_of_76_columns(monkeypatch: pytest.MonkeyPat
         [activity.SetupLine(NOW - timedelta(days=1), "ssm-user", "prepare", notes, 0)]
         for notes in (("tools 11",), ("tools 12",), ())]
     forms.append([])
+    forms.append([activity.SetupLine(NOW, "root", "teardown", (), 0)])
     for lines in forms:
         monkeypatch.setattr(activity, "setup_lines", lambda settings=None, lines=lines: list(lines))
         row = version._row("tools", version.tools_line(NOW))

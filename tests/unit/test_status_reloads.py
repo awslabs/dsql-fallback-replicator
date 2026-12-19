@@ -79,7 +79,7 @@ def test_right_after_the_start_it_is_starting_never_ready() -> None:
     assert result.assessment.codes == ("starting",) and result.exit_code == StatusExitCode.DEGRADED
     text = render(result)
     assert text.splitlines() == ["DEGRADED  replication is starting", "",
-                                 "next: [host] wait until every table is verified:",
+                                 "next: [host] wait until every table is compared:",
                                  "    dfr status --wait"]
     assert rendered_problems(text) == []
     # A watch is the wait: line 1 alone (G07-status-watch-starting).
@@ -133,7 +133,7 @@ def test_a_running_resync_is_degraded_and_says_where_it_is() -> None:
     assert render(result).splitlines() == [
         "DEGRADED  a resync is reloading tables (3 of 19 done)",
         "",
-        "next: [host] wait until every table is verified:",
+        "next: [host] wait until every table is compared:",
         "    dfr status --wait"]
     verbose = render(result, verbose=True).splitlines()
     at = verbose.index("  Resync              3 of 19 tables done · app.orders 1,204,331 of about")
@@ -199,16 +199,16 @@ def test_ready_says_safe_to_roll_back_only_when_every_table_is_verified_since_it
     since_reload = report(reloads={"trust": trust(unverified=19), "resync": resync(finished=True)})
     assert since_reload.assessment.verdict is Verdict.READY
     assert render(since_reload).splitlines() == [
-        "READY  replication is current; verifying tables (0 of 19 done)",
+        "READY  replication is current; comparing tables (0 of 19 done)",
         "",
-        "next: [host] wait until every table is verified:",
+        "next: [host] wait until every table is compared:",
         "    dfr status --wait"]
     mixed = copy.deepcopy(trust(unverified=3, state="never"))
     assert render(report(reloads={"trust": mixed, "resync": resync(finished=True)})).splitlines()[0] == (
-        "READY  replication is current; verifying tables (16 of 19 done)")
+        "READY  replication is current; comparing tables (16 of 19 done)")
     one = copy.deepcopy(trust(unverified=1))
     assert render(report(reloads={"trust": one, "resync": resync(finished=True)})).splitlines()[0] == (
-        "READY  replication is current; verifying tables (18 of 19 done)")
+        "READY  replication is current; comparing tables (18 of 19 done)")
     verified = report(reloads={"trust": trust(), "resync": resync(finished=True)})
     assert render(verified).splitlines() == ["READY  replication is current; every table matches DSQL"]
     # Without an SNS topic too: no notices line (conventions §2).

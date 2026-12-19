@@ -1194,10 +1194,13 @@ def test_print_setup_leaves_the_clone_to_the_cut_over_day(engine: str, platform:
             assert re.search(r"<[\w.-]+>", re.sub(r'"[^"]*"', '""', line)) is None, line
             # The guard's own advice names a value to set, in its text only; so does the refusal of a
             # target that is not dfr's, whose printed run line (KEEP) names one, then exits (the
-            # review of batch D, D-SAFE-3): never an AWS call's argument.
+            # review of batch D, D-SAFE-3): never an AWS call's argument. So do dfr-fetch's failures,
+            # whose run line (fail's, PRE or FORM) names the instance id or the form to put in (the
+            # review of 2026-12-19).
             refusal = re.fullmatch(r'\s*NEXT="[^"]*" KEEP=\("\w+=\'<[\w-]+>\'"\); exit 1', line)
+            screen = re.search(r'\|\| (PRE|FORM)="[^"]*" fail ', line)
             if re.search(r"<(?!Db)[\w.-]+>", line) and not line.startswith("if [[ ") and not refusal and \
-                    'NEXT="set $n=<value> before ./dfr-run' not in line:
+                    not screen and 'NEXT="set $n=<value> before ./dfr-run' not in line:
                 assert line.split("=", 1)[0] in guarded + ["HOST_INSTANCE", "HOST_GROUPS", "I"], line
 
 

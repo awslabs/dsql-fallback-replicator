@@ -99,7 +99,7 @@ def test_before_the_preparation_check_and_init_name_it_not_the_clone(tmp_path: P
     assert lines[0] == f"not yet: {host_state.AWS_NOT_DONE}", text
     assert "  ✗ prepared  not yet: the host has no access to the Kinesis stream dfr-cdc" in lines, text
     at = lines.index(f"next: [admin shell] {host_state.AWS_BLOCK_NOTE}:")
-    assert lines[at - 1] == "" and lines[at + 1] == "  -- copy from here: 26 lines " + "-" * 46, text
+    assert lines[at - 1] == "" and lines[at + 1] == "  -- copy from here: 31 lines " + "-" * 46, text
     assert lines[at + 2] == "    mkdir -p ~/dfr-setup && cd ~/dfr-setup && rm -f dfr-prepare.sh", text
     assert lines[at + 3].startswith("    I=i-0abc1234def567890 R=ap-northeast-2"), text
     assert lines[-1] == "  -- to here " + "-" * 63 and "dfr-run clone" not in text   # no More: line

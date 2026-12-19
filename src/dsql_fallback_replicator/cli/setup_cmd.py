@@ -598,8 +598,11 @@ def _helper_lines(*, ask: bool = True, not_found: Sequence[str] = NOT_FOUND, rds
         '        GOES_ON=\'\' WAITING=\'\' CAUSE="it will not become ready (${state%%,*})"',
         '        say "" "" "$what is $state: it will not become ready" >&2; exit 1;;',
         "    esac",
+        # A wait that runs out keeps GOES_ON: AWS goes on by itself, so the kind counts as done, as
+        # after a stop (the 2026-12-19 retest, problem 19: it sat under to do, and the run again
+        # previewed it as if it would make another).
         "    ((tries < minutes * 6)) || { say \"\" \"\" \"$what is still $state after $text: nothing failed\" >&2",
-        '      LEAD="waiting: $what is still $state ($text)"; GOES_ON=\'\' WAITING=\'\' NEXT="run it again to go on waiting"',
+        '      LEAD="waiting: $what is still $state ($text)"; WAITING=\'\' NEXT="run it again to go on waiting"',
         '      [[ -z $KIND ]] || LEAD="waiting: AWS is still ${GOING:-creating} the $KIND ($text)"; exit 1; }',
         # From two minutes on, every two minutes; the advice on the first only (ADM-01), and none
         # where the live line says it (LIVE_TEXT).
@@ -653,6 +656,9 @@ def _helper_lines(*, ask: bool = True, not_found: Sequence[str] = NOT_FOUND, rds
         '  [[ -z $OTHER_WAY ]] || show echo "$OTHER_WAY"',
         '  [[ -z ${DFR_LOG-} || $line == refused:* ]] ||'
         ' { show echo; show echo "${ESC:+${ESC}2m}details: ~/dfr-setup/$DFR_LOG${ESC:+${ESC}m}"; }',
+        # A stop exits 1, a Ctrl-C's 130: never the AWS CLI's 254 or 255 that set -e passed on (the
+        # 2026-12-19 retest, problems 20 and 78; G04-prepare-failed: exit 1).
+        '  [[ $1 == 130 ]] || exit 1',
         # To fd 3, the script's own stderr (its first line): a Ctrl-C during a call of the aws
         # function runs the traps with that call's 2>dfr-aws.err still in place (command is a
         # builtin, its redirection the shell's), and end's lines went into the file, on neither the
@@ -1297,11 +1303,11 @@ def fetch_script(instance_id: Optional[str], region: str, config: Optional[str] 
     not one of ``NOT_FETCHED`` (dfr setup's words that are no admin-shell script) is a form a newer
     host may have (the no-clone spec's Q2, b): asked as a known one is, and saved the same way when
     it comes whole. The host's own argparse refuses a form it does not have (``invalid choice:
-    'FORM'``): dfr-fetch then says ``the host has no form FORM: nothing saved`` after the host's
-    error; a text that unpacked whole without the last line, ``the host's form FORM is not a
-    script for the admin shell: nothing saved``; each with the forms it knows under ``next:``, exit
-    2 (with ``DFR_RUN`` exit 4, no next:, which dfr-run tells from dfr-fetch's own usage). Anything
-    else gets the usage, which names the forms only (exit 2). The host and its
+    'FORM'``): dfr-fetch then says ``error: the host has no form FORM`` (the host's error not
+    shown); a text that unpacked whole without the last line, ``error: FORM is no admin shell
+    script``; each a usage mistake with the forms it knows under ``next:`` and ``<form>`` in its
+    line, exit 2 (4 under ``DFR_RUN``). Anything else gets the usage, which names the forms only
+    (exit 2). The host and its
     Region are baked in, and ``I=…`` or ``R=…`` on the line override them. Only a dfr-fetch that
     does not know the host (printed off it) checks that ``I`` was given: on the host the check
     could never stop it (the preparation's bytes; the review of K5).
@@ -1317,13 +1323,19 @@ def fetch_script(instance_id: Optional[str], region: str, config: Optional[str] 
     While it waits for the host, a terminal's stderr (not a dumb one) shows one live line, taken away
     once the host answered: whom it asks and for how long at most (``SSM_WAITER``), under
     ``DFR_RUN`` too; the wait was 1m 40s of silence (the benchmark review of 2026-12-09, rank 12
-    (1)). Without a terminal nothing new is printed (STYLE rule 7). A copy that did not come whole is said by the host's command's state
-    (``Status``, read once then, and only then): ``Pending`` or ``Delayed``, ``no answer from I``
-    (its SSM agent is not online, or the host is stopped); ``InProgress``, ``did not finish``; each
-    with ``next:`` and its own line again (none under ``DFR_RUN``: dfr-run gives its own). Any other
-    state is ``came incomplete``, and ``the host's error is above`` only when the host wrote one.
-    Exit 1 in all three. A send-command refused for the shell's clock (``CLOCK``) says to set it
-    right, with the time it reads."""
+    (1)). Without a terminal nothing new is printed (STYLE rule 7). Every failure is one screen (``fail``, the 2026-12-19 retest, problems 17, 29 and 71):
+    line 1 with its lead, one ``next: [admin shell]`` with the line that runs it again (dfr-run's
+    under ``DFR_RUN``, which then says nothing more), and ``details:`` when there is a file to read.
+    A call Session Manager refused is exit 3: ``refused: this shell's AWS credentials expired`` (or
+    unknown, or missing: ``RENEW``), ``refused: this shell's clock is off (it reads HH:MM UTC)``
+    (``CLOCK``), else ``error: Session Manager refused the call (<code>)`` (``error: the call to
+    Session Manager failed`` when AWS gave no code: no network, a proxy) with AWS's answer in
+    dfr-fetch.err under ``details:``. No instance id (a dfr-fetch printed off the host): ``error:``,
+    with ``I=<instance-id>`` in its line. A copy that did not come whole is said by the host's command's
+    state (``Status``, read once then, and only then): ``Pending``, ``Delayed`` or ``Undeliverable``,
+    the host does not answer (stopped, or its SSM agent is offline); ``InProgress``, it did not
+    finish; else the host's own error, as it printed it (its own line 1 and next:), or ``came
+    incomplete``. Exit 1 in all of them."""
     own = config is not None and config != SERVICE_CONFIG
     stem = "-" + PurePosixPath(config).stem if own and config else ""
     remote = f"sudo -u dfr {BINARY} {_plain_path(config or '')}" if own else "/usr/local/bin/dfr"
@@ -1350,18 +1362,9 @@ def fetch_script(instance_id: Optional[str], region: str, config: Optional[str] 
         # Every message of its own starts with a blank line, as its screen does (R-B 1; the review
         # of 2026-12-08, F6).
         f'[[ $FORM ]] || {{ say $\'\\n\'"usage: ./dfr-fetch$STEM FORM, where FORM is one of: {forms}" >&2; exit 2; }}',
-        *([] if instance_id else [
-            '[[ $I != "<"* ]] || {',
-            "  say $'\\n'\"dfr-fetch does not know the replicator host: give its instance id (I=i-...) on the line\" >&2",
-            "  exit 2; }"]),
         'cd "$(dirname "$0")"',
         f'WORDS="setup $FORM"; case $FORM in {_with_aliases("prepare")}) WORDS=setup;; esac',
         'NAME=dfr-$FORM$STEM.sh',
-        # A call Session Manager refused (expired credentials, AccessDenied) ended the script through
-        # set -e, with AWS's status 254 and no line of its own; it is exit 3 now, which dfr-run tells
-        # from a script that came incomplete (1), and says to renew the credentials when that is why
-        # (the 2026-12-07 output review, ADM-17 and ADM-18). AWS's error is shown once.
-        # The advice is the error's: renew the credentials only when they are why (the review of K5).
         # live [TEXT]: while it waits for the host, one line on stderr when that is a terminal (not
         # a dumb one: no cursor), "  ◌ TEXT" cut to 76 columns, its mark dim but with NO_COLOR, as the
         # scripts' live and the host's (STYLE rule 7); live alone takes it away. Nothing new without a
@@ -1370,30 +1373,47 @@ def fetch_script(instance_id: Optional[str], region: str, config: Optional[str] 
         "live() { [[ -t 2 && ${TERM-} != dumb ]] || return 0; local glyph=◌; [[ ${NO_COLOR-} ]] ||"
         " glyph=$'\\e[2m◌\\e[m'",
         "  LIVE=${1:+1}; printf '\\r\\e[K%s' \"${1:+  $glyph ${1:0:72}}\" >&2; }",
-        # refused: next, what to do first; headline, what refused.
+        # fail CODE LINE NEXT [DETAILS]: a fetch that failed, said as every admin-shell screen (the
+        # 2026-12-19 retest, problems 17, 29 and 71; conventions §1, §3, §7): LINE, line 1 with its
+        # lead (refused or error, bold red: conventions §1), first after the live line; one
+        # next: [admin shell] NEXT: with the line that runs it again, dfr-run's under DFR_RUN (whose
+        # fetch this is: it says nothing more), else this one's; a dim details: DETAILS last. Painted
+        # by hand: LINE and the label fit 76 columns, and say's fold would count the escapes. Exit CODE.
+        # PRE: a word the run line needs in front of the command (I=<instance-id>).
+        "fail() { live; local red='' cyan='' blue='' dim='' off=''; ! paint >&2 ||"
+        " red=$'\\e[1;31m' cyan=$'\\e[1;36m' blue=$'\\e[1;34m' dim=$'\\e[2m' off=$'\\e[m'",
+        "  { printf '%s\\n\\n%s\\n' \"$red${2%%:*}:$off${2#*:}\" \"${cyan}next:$off ${blue}[admin shell]$off $3:\"",
+        '    if [[ ${DFR_RUN-} ]]; then cmd cd \\~/dfr-setup "&&" ${PRE:+"$PRE"} ./dfr-run "$FORM$STEM"',
+        '    else cmd cd \\~/dfr-setup "&&" ${PRE:+"$PRE"} "./dfr-fetch$STEM" "$FORM"; fi',
+        "    [[ -z ${4-} ]] || printf '\\n%s\\n' \"${dim}details: $4$off\"; } >&2; exit \"$1\"; }",
+        # A call Session Manager refused ended the script through set -e, with AWS's status 254 and
+        # no line of its own; it is exit 3 (the 2026-12-07 output review, ADM-17, ADM-18). Its cause
+        # on line 1, in the words of the scripts' own account check (creds): expired, unknown or
+        # missing credentials (RENEW), or the shell's clock (CLOCK, with the time it reads: rank 12
+        # (3)), each with its next:, nothing more (a refusal: no details); else AWS's error code,
+        # its answer kept in dfr-fetch.err, which details: names. AWS's raw error is no longer shown.
         "refused() {",
-        "  live",
-        "  local next=\"fix the error above\" headline=\"could not reach the host through Session Manager\"",
-        f"  ! grep -qE '{RENEW}' dfr-fetch.err || next=\"renew this shell's AWS credentials\"",
-        # A clock more than 5 minutes off (CLOCK): said with the time it reads (rank 12 (3)), and
-        # so is what refused: AWS, not Session Manager's reach (UX-7, A-C3 of batch A's review).
-        f"  ! grep -qE '{CLOCK}' dfr-fetch.err ||"
-        " next=\"set this shell's clock right (it reads $(date -u +%H:%M) UTC)\""
-        " headline=\"AWS refused the call (this shell's clock is off)\"",
-        # Its sections apart (R-B): a blank line first, and before next:. The AWS CLI starts its error
-        # with a newline of its own (awscli.errorformat.write_error): its blank lines are taken off,
-        # one is printed before it (the review of 2026-12-08, PASTE-2).
-        '  { echo; say "$(grep . dfr-fetch.err)"; say "$headline: nothing was fetched"',
-        "    say $'\\n'\"next: $next, then run it again:\"",
-        '    [[ ${DFR_RUN-} ]] || cmd cd \\~/dfr-setup "&&" "./dfr-fetch$STEM" "$FORM"; } >&2',
-        "  exit 3",
+        "  local why=\"this shell's AWS credentials expired\" next=\"renew this shell's AWS credentials\"",
+        f"  if grep -qE '{RENEW}' dfr-fetch.err; then case $(<dfr-fetch.err) in",
+        "    *ClientTokenId*|*nrecognizedClient*) why=\"AWS does not know this shell's credentials\";;",
+        "    *locate\\ cred*) why=\"this shell has no AWS credentials\";; esac",
+        f"  elif grep -qE '{CLOCK}' dfr-fetch.err; then",
+        "    why=\"this shell's clock is off (it reads $(date -u +%H:%M) UTC)\" next=\"set this shell's clock right\"",
+        # Refused only when AWS answered with an error code; else (no network, a proxy) it failed.
+        "  else why=$(sed -n 's/.*An error occurred (\\([A-Za-z0-9.]*\\)).*/\\1/p' dfr-fetch.err | head -n 1)",
+        "    why=${why:+Session Manager refused the call ($why)}",
+        "    fail 3 \"error: ${why:-the call to Session Manager failed}\" \\",
+        '    "fix what the log shows, then run it again" \\~/dfr-setup/dfr-fetch.err; fi',
+        '  fail 3 "refused: $why" "$next, then run it again"',
         "}",
         # The decoders first, before any aws call (a Mac's and GNU's take --decode; BusyBox's -d only).
         "if ! printf '' | base64 --decode >/dev/null 2>&1 || ! command -v gunzip >/dev/null; then",
-        # Exit 1; under DFR_RUN 5: running it again does not help (dfr-run gives no line again).
-        '  say $\'\\n\'"dfr-fetch needs base64 --decode and gunzip, which this shell lacks: nothing was fetched"'
-        ' >&2; [[ -z ${DFR_RUN-} ]] || exit 5; exit 1',
+        "  fail 1 \"refused: this shell has no gunzip or base64 --decode\" \"install them, then run it again\"",
         "fi",
+        # A dfr-fetch printed off the host knows no instance id (exit 2, which dfr-run ends with 1).
+        *([] if instance_id else [
+            '[[ $I != "<"* ]] || PRE="I=<instance-id>" fail 2 "error: the replicator host\'s instance id is not known" \\',
+            '  "put the host\'s instance id in, then run it again"']),
         # ask WORDS: dfr WORDS on the host through Session Manager (its command COMMAND_ID): OUT, what
         # it printed; ERR, its stderr. $(...) drops the newline the text output adds after the script's own.
         "ask() {",
@@ -1423,45 +1443,32 @@ def fetch_script(instance_id: Optional[str], region: str, config: Optional[str] 
         "elif ! OUT=$(printf '%s\\n' \"$OUT\" | { base64 --decode 2>/dev/null || :; } | gunzip -c 2>/dev/null); then"
         " OUT=; fi",
         "live",
-        # Each with a blank line before it (R-B): the host's error, what came, the values, next:.
-        '[[ -z $ERR || $ERR == None ]] || printf \'\\n%s\\n\' "$ERR" >&2',
         "[[ $OUT == *'# dfr-end' ]] || {",
         # A form this dfr-fetch does not know that the host's argparse refused (a host older than
         # the form, or a typo), or whose text came whole (packed: OUT is empty unless gunzip took all
         # of it; a host older than --packed has no form these tools do not know) but is no script
-        # (a later host's form for its own operator): said so, with the forms this one knows
-        # (the host's error above has a next: of the host's own); exit 2, a usage error. Under
-        # DFR_RUN exit 4 and no next: (dfr-run says nothing ran, then its own), which dfr-run tells
-        # from this one's other exit 2s: its usage, and no host id (F3 of the review). MESSAGE: what
-        # it says, here and below.
+        # (a later host's form for its own operator): a usage mistake (error:, conventions), the
+        # host's error not shown, with the forms this one knows; exit 2 (under DFR_RUN 4, which
+        # dfr-run tells from this one's other exit 2s: its usage, no host id; F3 of the review).
+        # MESSAGE: what it says.
         "  MESSAGE=; [[ -z $NEW_FORM || $ERR != *\"invalid choice: '$FORM'\"* ]] ||"
         " MESSAGE=\"the host has no form $FORM\"",
-        "  [[ -z $NEW_FORM || $MESSAGE || -z $OUT ]] ||"
-        " MESSAGE=\"the host's form $FORM is not a script for the admin shell\"",
-        "  [[ -z $MESSAGE ]] || { say $'\\n'\"$MESSAGE: nothing saved\"; [[ -z ${DFR_RUN-} ]] || exit 4",
-        f"    say $'\\n'\"next: fetch one of its forms, {_LISTED}:\"",
-        '    cmd cd \\~/dfr-setup "&&" "./dfr-fetch$STEM" clone; exit 2; } >&2',
+        "  [[ -z $NEW_FORM || $MESSAGE || -z $OUT ]] || MESSAGE=\"$FORM is no admin shell script\"",
+        "  [[ -z $MESSAGE ]] || FORM=\"<form>\" fail $((${DFR_RUN:-0} ? 4 : 2)) \"error: $MESSAGE\" \\",
+        f"    \"run it as {_LISTED}\"",
         # Not whole: said by the state of the host's command, read now (rank 12 (1)): no answer
         # (Pending, Delayed, Undeliverable: the host's SSM agent is not online, or the host is
-        # stopped) or not done (InProgress) in the waiter's time, each with next: and its line again,
-        # on lines that fit 76 columns with a whole instance ID and the longest state;
-        # else came incomplete, and the host's error is above only when it wrote one. Exit 1. Under
-        # DFR_RUN no next: and the state in the exit status, which dfr-run's own next: follows (A-S2,
-        # UX-1, UX-8 of batch A's review): 1 cut (run it again), 6 no answer, 7 not done, 5 the host's
-        # error (its own next: stands: running it again fails the same way). SSM_STATUS: Session
-        # Manager's state of the command (the clone's word for it); EXIT_CODE: dfr-fetch's; ONCE:
-        # when to run it again.
-        "  SSM_STATUS=$(got Status); MESSAGE=\"$NAME came incomplete: nothing saved\" EXIT_CODE=1 ONCE=; case $SSM_STATUS in",
-        f"    Pending|Delayed|Undeliverable) MESSAGE=\"no answer from $I in {SSM_WAITER}: its SSM agent is not"
-        " online,\"$'\\n'\"or the host is stopped (Session Manager: $SSM_STATUS): nothing saved\" EXIT_CODE=6"
-        " ONCE=\" once the host answers\";;",
-        f"    InProgress) MESSAGE=\"$I did not finish $NAME in {SSM_WAITER}\"$'\\n'\"(Session Manager: InProgress):"
-        " nothing saved\" EXIT_CODE=7 ONCE=\" once it finishes\";;",
-        "    *) [[ -z $ERR || $ERR == None ]] || MESSAGE+=\"; the host's error is above\" EXIT_CODE=5;;",
-        "  esac; say $'\\n'\"$MESSAGE\" >&2; [[ -z ${DFR_RUN-} ]] || exit $EXIT_CODE",
-        "  [[ -z $ONCE ]] || { say $'\\n'\"next: run it again$ONCE:\"",
-        '    cmd cd \\~/dfr-setup "&&" "./dfr-fetch$STEM" "$FORM"; } >&2',
-        "  exit 1; }",
+        # stopped) or not done (InProgress) in the waiter's time; the host's own error (it has its
+        # own line 1 and next:, which stand: running it again fails the same way); else cut. Exit 1.
+        "  SSM_STATUS=$(got Status); case $SSM_STATUS in",
+        "    Pending|Delayed|Undeliverable) fail 1 \"error: the host does not answer (stopped, or its SSM agent is"
+        " offline)\" \"once the host answers, run it again\";;",
+        f"    InProgress) fail 1 \"error: the host did not finish the script in {SSM_WAITER}\" \"run it again\";;",
+        "  esac",
+        "  [[ -z $ERR || $ERR == None ]] || { printf '%s\\n' \"$ERR\" >&2; exit 1; }",
+        '  fail 1 "error: the script came incomplete from the host" "run it again"; }',
+        # The host's stderr beside a whole script (a note of its own), before what follows.
+        "[[ -z $ERR || $ERR == None ]] || printf '%s\\n' \"$ERR\" >&2",
         "printf '%s\\n' \"$OUT\" >\"$NAME\"",
         # Under dfr-run, for its log (dfr-run 6 keeps dfr-fetch's stdout there, after its stamp).
         '[[ -z ${DFR_RUN-} ]] || { echo "dfr-run: got $NAME from $I ($R)"; exit 0; }',
@@ -1525,14 +1532,12 @@ def run_script() -> str:
     Without a terminal and without ``--yes``: ``dry run: nothing ran`` and the confirmed command,
     exit 2; it runs what was shown: the values set by you on its line, ``--local`` kept. Anything
     but ``yes`` at the question: nothing ran, exit 0. A NAME of no form is the usage (exit 2). A fetch that fails runs
-    nothing (exit 1) and names a whole copy fetched before, or, with none here, after dfr-fetch's
-    exit 1 (no answer, not finished, cut), ``next:`` with its line again; a NAME whose dfr-fetch is not here
-    (a rehearsal's stem mistyped, or not prepared yet) too. A form it does not know, taken as
+    nothing (exit 1): dfr-fetch's screen under ``DFR_RUN`` says why, with this command under
+    ``next:`` (the 2026-12-19 retest, problems 17 and 29); a NAME whose dfr-fetch is not here (a
+    rehearsal's stem mistyped, or not prepared yet) too. A form it does not know, taken as
     dfr-fetch takes one (a form a newer host adds), runs as a known one other than the teardown
     does, with ``NEW_FORM_SUMMARY`` for what it creates; when the host has no such form, or what
-    came is no script (dfr-fetch's exit 4 under ``DFR_RUN``), nothing ran and, unless a whole copy
-    is here to offer as for any failed fetch, the forms it knows under next:, exit 2. One file for
-    every configuration:
+    came is no script (dfr-fetch's exit 4), nothing ran, exit 2. One file for every configuration:
     NAME carries a rehearsal's stem (``clone-rehearsal``). Its body is one function its last line
     calls, so bash has read all of it before it runs anything (the preparation script it runs
     writes dfr-run again). The script gets dfr-run's stderr, the terminal, on fd 4 (the live wait
@@ -1564,10 +1569,10 @@ def run_script() -> str:
         *_CMD,
         "run() {",
         # One name for each use (STYLE rule 45): arg, the arguments' loop, count of the NAMEs given;
-        # once, state, line (the values' loop, with key, value, color and by_you) and answer below;
-        # code, the exit status dfr-fetch gives (its EXIT_CODE), then the script's (the scripts' aws
-        # and waited say code too: a status is a state, Session Manager's or a stream's).
-        "  local name='' yes='' here='' arg count=0 once state line key value color by_you answer summary=''"
+        # state, line (the values' loop, with key, value, color and by_you) and answer below; code,
+        # the script's exit status (the scripts' aws and waited say code too: a status is a state,
+        # Session Manager's or a stream's).
+        "  local name='' yes='' here='' arg count=0 state line key value color by_you answer summary=''"
         " own=() code=0 cut='' esc off='' got='' tint='' asks=",
         '  for arg; do',
         '    case $arg in --yes) yes=1;; --local) here=1;; *) name=$arg; ((++count));; esac',
@@ -1656,33 +1661,21 @@ def run_script() -> str:
         "    say \"next: ${tint:+$'\\e[1;34m'}[admin shell]${tint:+$'\\e[m'} to go ahead after all, run it again:\"; again"
         "; exit 130; }",
         "  trap cancel INT",
-        # dfr-fetch saves only a whole script: a copy fetched before is still there. Its exit 3:
-        # Session Manager refused the call, and dfr-fetch said why and what to do first (renew the
-        # credentials when that is why): a copy here would fail the same way. Else the host's error
-        # is above (ADM-17). Its exit 4: the host has no such form, or what came is no script
-        # (dfr-fetch said which): exit 2, a usage error, as dfr-fetch's; a whole copy here is offered
-        # as for any fetch that failed, else the forms it knows (the stem kept).
-        # Each part of its screen apart (R-B): dfr-fetch's blank line first, then a blank line before
-        # each of what follows; its values indented by 2. A dfr-fetch that is not here (a stem
-        # mistyped, or a rehearsal not prepared yet) is said so, not bash's error (F6 of the review).
+        # dfr-fetch saves only a whole script: a copy fetched before is still there. A fetch that
+        # failed is dfr-fetch's whole screen under DFR_RUN (line 1, next: with this command, details:
+        # when it has some: the 2026-12-19 retest, problems 17 and 29), and nothing ran: exit 1, or
+        # 2 when the host has no such form (dfr-fetch's 4: a usage error, as dfr-fetch's 2). A dfr-fetch that is not
+        # here (a stem mistyped, or a rehearsal not prepared yet) is said so, not bash's error (F6
+        # of the review).
         '  [[ $here || -e $fetcher ]] || { say $\'\\n\'"nothing ran: $fetcher is not here (the preparation of its configuration'
         ' writes it)" >&2; exit 1; }',
         # Its line (got: which script, from where) is kept until the script says how it is shown.
-        '  [[ $here ]] || got=$(DFR_RUN=1 "$fetcher" "$form") || code=$?',
-        '  if [[ $code == 3 ]]; then again >&2; exit 1',
-        '  elif [[ $code != 0 ]]; then',
-        "    { echo $'\\nnothing ran'; if whole; then say \"to run the copy fetched at $(fetched) instead:\"; again --local",
-        f"      elif [[ $code == 4 ]]; then say $'\\n'\"next: run one of its forms, {_LISTED}:\"",
-        '        cmd cd \\~/dfr-setup "&&" ./dfr-run "clone${name#"$form"}"',
-        # No whole copy here, and dfr-fetch said why: 1, what came was cut; 6, the host gave no
-        # answer; 7, it did not finish (rank 12 (1) of the benchmark review): the line that runs it
-        # again, said for that state. 5 (the host's own error, whose next: stands; a shell without
-        # the decoders): none, since it would fail the same way (A-S2, UX-1, A-C2 of batch A's review).
-        "      elif [[ $code == [167] ]]; then once=; [[ $code != 6 ]] || once=' once the host answers'",
-        "        [[ $code != 7 ]] || once=' once it finishes'; say $'\\n'\"next: run it again$once:\"; again; fi;"
-        " } >&2",
-        '    [[ $code != 4 ]] || exit 2; exit 1',
-        "  fi",
+        # An older dfr-fetch (no fail(): a rehearsal's, which only its own preparation rewrites) says
+        # no line to run it again: said here, as before (3: under its next:; 1, 6, 7: with one).
+        '  [[ $here ]] || got=$(DFR_RUN=1 "$fetcher" "$form") || { code=$?',
+        "    grep -q '^fail()' \"$fetcher\" || case $code in 3) again >&2;;",
+        "      [167]) { say $'\\n'\"next: [admin shell] run it again:\"; again; } >&2;; esac",
+        '    [[ $code != 4 ]] || exit 2; exit 1; }',
         "  if ! whole; then",
         '    state="is not here"; [[ ! -e $script ]] || state="is incomplete"',
         '    say $\'\\n\'"$script $state: nothing ran; to get it and run it:" >&2; again >&2; exit 1',

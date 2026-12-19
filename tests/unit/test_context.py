@@ -267,7 +267,8 @@ def test_the_setup_host_screens_name_the_context(rehearsal: Path, monkeypatch: p
     """dfr setup tools and dfr setup FORM typed in a terminal on the host: the command is the
     rehearsal's own; the admin shell's block is as it is (its scripts carry no context: D12).
     dfr setup tools names no command since the 2026-12-18 redesign (G12-14: its line 1 is the
-    service's and a rehearsal's alike): its block fetches the rehearsal's own file."""
+    service's and a rehearsal's alike), nor dfr setup FORM since the 2026-12-19 retest (31, 80):
+    each block fetches the rehearsal's own file."""
     from dsql_fallback_replicator import host
 
     monkeypatch.setattr(host, "ec2_instance_id", lambda: "i-0123456789abcdef0")
@@ -275,8 +276,10 @@ def test_the_setup_host_screens_name_the_context(rehearsal: Path, monkeypatch: p
     assert text.splitlines()[0] == commands.TOOLS_FOR and f"{HEAD} setup tools" not in " ".join(text.split()), text
     assert f"F={rehearsal}" in [line.strip() for line in text.splitlines()] and "$F setup tools --packed" in text, text
     assert outside(printed(text)) == [], text
-    text = "\n".join(commands._instead_of_the_script(status.CFG, "clone", str(rehearsal), "#!/bin/bash\n"))
-    assert f"{HEAD} setup clone" in " ".join(text.split()) and outside(printed(text)) == [], text
+    # dfr setup clone: the same shape (problems 31 and 80), its block the rehearsal's file.
+    text = "\n".join(commands._instead_of_the_script(status.CFG, "clone", str(rehearsal)))
+    assert text.splitlines()[0] == "the clone script for the admin shell: it needs admin AWS credentials", text
+    assert f"F={rehearsal}" in [line.strip() for line in text.splitlines()] and outside(printed(text)) == [], text
 
 
 

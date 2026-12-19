@@ -572,9 +572,10 @@ def test_batch_f_s_scripts_read_no_name_of_theirs_from_the_environment(tmp_path:
 
 
 # The tools' globals and their functions' own variables since batch E (STYLE rule 45; the map is
-# test_fetch_scripts.TOOLS_RENAMED): dfr-fetch's NEW_FORM to ONCE, and BLOCK, the commands' lines.
-TOOLS_GLOBALS = ("NEW_FORM", "COMMAND_ID", "MESSAGE", "SSM_STATUS", "EXIT_CODE", "ONCE", "BLOCK")
-TOOLS_LOCALS = ("text", "lead", "word", "line", "count", "glyph", "next", "headline", "arg", "once", "state", "key",
+# test_fetch_scripts.TOOLS_RENAMED): dfr-fetch's NEW_FORM to SSM_STATUS, and BLOCK, the commands'
+# lines (EXIT_CODE, ONCE, headline and once went with the fetch's one screen: the 2026-12-19 retest).
+TOOLS_GLOBALS = ("NEW_FORM", "COMMAND_ID", "MESSAGE", "SSM_STATUS", "BLOCK")
+TOOLS_LOCALS = ("text", "lead", "word", "line", "count", "glyph", "next", "arg", "state", "key",
                 "value", "color", "by_you", "answer", "summary", "cut", "esc", "off", "script", "fetcher", "pattern",
                 "stamp", "code")
 # What dfr-run sets in upper case: the commands' lines, and the prefixes and the export it hands

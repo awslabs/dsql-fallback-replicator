@@ -59,7 +59,7 @@ def test_a_purge_since_the_match_fails_the_verified_check_with_the_purge_named(
     assert text == ("dry run: a rollback now would be refused (1 of 4 tables not proven equal)\n"
                     "  ✗ 1 table is not verified yet (verification is running)\n"
                     "\n"
-                    "next: [host] wait until every table is verified:\n"
+                    "next: [host] wait until every table is compared:\n"
                     "    dfr status --wait\n")
     assert screen_problems(text) == []
     _, verbose = cutback(monkeypatch, purged(ALICES), verbose=True)

@@ -401,6 +401,49 @@ def test_before_the_clone_status_says_so_and_opens_nothing(tmp_path: Path, monke
     assert rendered_problems(out.getvalue()) == []
 
 
+def test_while_the_clone_s_script_may_still_run_status_says_what_dfr_says(
+        tmp_path: Path, service: tuple[ReplicatorConfig, str]) -> None:
+    """The 2026-12-19 retest, 26 (G05's decision B): the clone's script fetched within the hour may
+    still run. Bare dfr says so (next_cmd.clone_fetched_at, the activity log's ``setup clone``
+    line); status said "not yet: no clone until the cut over day" and gave the clone's script as
+    the next step on that very day. It says dfr's state and next: now, exit 3 as before; a watch
+    reads the age at each frame, and an hour after the fetch it is the plan again."""
+    from dsql_fallback_replicator import activity
+    from dsql_fallback_replicator.cli import next_cmd
+
+    cfg, label = service
+    log = tmp_path / "activity.log"
+    log.write_text(activity.line(["setup", "--packed"], result=f"exit 0 · 0.4s · tools {TOOLS_VERSION}",
+                                 now=NOW - timedelta(minutes=30), user="root") + "\n"
+                   + activity.line(["setup", "clone", "--packed"], result="exit 0 · 0.4s",
+                                   now=NOW - timedelta(minutes=12), user="root") + "\n")
+    activity.current = activity.Settings(path=str(log))
+    clock = [NOW]
+
+    def look(**kwargs: Any) -> tuple[int, str]:
+        out = io.StringIO()
+        code = run_status(cfg, Untouched(state_dir=tmp_path / "state"), config_label=label, out=out,
+                          now=lambda: clock[0], **kwargs)
+        return code, out.getvalue()
+
+    code, text = look()
+    assert code == StatusExitCode.UNAVAILABLE and text.splitlines() == [
+        f"UNAVAILABLE  waiting: {next_cmd.CLONE_WAITING} (fetched 12m ago)",
+        "",
+        f"next: [admin shell] {next_cmd.CLONE_AGAIN}:",
+        "    cd ~/dfr-setup && ./dfr-run clone"], text
+    assert rendered_problems(text, strict_width=True, tolerate=()) == []
+
+    def later(seconds: float) -> None:
+        clock[0] += timedelta(seconds=seconds)
+
+    code, text = look(watch=60.0, sleep=later, iterations=2)
+    assert code == 3 and "(fetched 12m ago)" in text and "(fetched 13m ago)" in text, text
+    clock[0] = NOW + timedelta(minutes=48)
+    code, text = look()
+    assert code == 3 and text.startswith(f"UNAVAILABLE  {host_state.NO_CLONE_STATE}\n"), text
+
+
 def test_before_the_aws_preparation_status_names_it_not_the_clone(tmp_path: Path,
                                                                   service: tuple[ReplicatorConfig, str]) -> None:
     """NS1 (the 2026-12-07 output review): configure writes target.clone_of, so before the

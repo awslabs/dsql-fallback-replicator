@@ -373,11 +373,12 @@ def test_the_account_is_checked_before_the_preview(tmp_path: Path, answer: str, 
 
 def test_a_failed_step_after_the_yes_names_where_why_and_what_is_left(tmp_path: Path) -> None:
     """G05's stop by a failure: line 1 names the step and the cause in the person's words, the
-    rows what is in place and left, then the details line; AWS's answer is in the log only."""
+    rows what is in place and left, then the details line; AWS's answer is in the log only. It
+    exits 1, not the AWS CLI's 254 (the 2026-12-19 retest, problem 78)."""
     home = _home(tmp_path, ['"rds create-db-instance"*) echo "An error occurred (InsufficientDBInstanceCapacity)'
                             ' when calling the CreateDBInstance operation: no capacity" >&2; exit 254;;'])
     screen, status, raw = _typed(tmp_path, home, LOCAL, [(QUESTION, b"yes\n")])
-    assert status == 254, raw
+    assert status == 1, raw
     assert _ends(screen, ["", "stopped at the clone: AWS refused a call (InsufficientDBInstanceCapacity)",
                           "  done   clone asked for; AWS goes on creating it (billed)",
                           "  to do  its instance, then set up the host", "",

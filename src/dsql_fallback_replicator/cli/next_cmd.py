@@ -319,7 +319,9 @@ def _left(actions: Any) -> tuple[str, ...]:
 
 
 def read_target(cfg: ReplicatorConfig) -> TargetFacts:
-    """``_dfr_meta`` as the run account reads it, every read ended with a rollback."""
+    """``_dfr_meta`` as the run account reads it, every read ended with a rollback. The commands
+    in progress are read at any schema version: a teardown holds its lock past the drop of
+    ``_dfr_meta`` (``operation.read`` reads the lock without the table)."""
     from ..meta import checkpoint, cutback_log, init_record, lease, markers, operation, schema, stream_identity
     from ..services import default_services
 
@@ -329,7 +331,7 @@ def read_target(cfg: ReplicatorConfig) -> TargetFacts:
         db.rollback()
         latest = schema.latest_version()
         if version != latest:
-            return TargetFacts(version, latest)
+            return TargetFacts(version, latest, in_progress=tuple(operation.read(db)))
         state = lease.read_state(db)
         db.rollback()
         unfinished = None
@@ -461,6 +463,9 @@ class Next:
     runs: tuple[Command, ...] = ()
     # The command in progress the step waits for (let_it_finish): its row is a ✗.
     holder: Any = None
+    # The command in progress line 1 names (a teardown that runs, let_it_finish): no row of its own.
+    # Out of the repr, which the clone-mode golden renders pin.
+    named: Any = field(default=None, repr=False)
 
     @property
     def main(self) -> Optional[str]:
@@ -497,14 +502,28 @@ def _minutes(text: str) -> str:
     return _AGE_SECONDS.sub(r"\1 ago)", _SECONDS.sub(r"\1 UTC", text))
 
 
+def _untimed(unit: systemd.UnitState) -> bool:
+    """A unit stopped of which systemd keeps no time: it forgets them at boot (and when it unloads
+    a disabled unit), so ``systemd.describe``'s "never started" may be of a unit that ran."""
+    return unit.load != "not-found" and unit.active == "inactive" and unit.since is None and unit.exited_at is None
+
+
+def _unit_text(unit: systemd.UnitState, now: datetime) -> str:
+    """The unit's --verbose row: systemd's words at the minute (``_minutes``), and only ``inactive
+    (dead)`` for a unit of which systemd keeps no time (``_untimed``)."""
+    if _untimed(unit):
+        return f"inactive ({unit.sub or 'dead'})"
+    return _minutes(systemd.describe(unit, now))
+
+
 def _stopped_line(unit: Optional[systemd.UnitState], now: datetime) -> tuple[str, tuple[str, ...]]:
     """Line 1 of a stopped unit (row 20) and its shorter form: ``stopped: replication is off (since
     05:00 UTC)``, ``stopped: replication failed (exit 1 at 05:00 UTC)``. systemd's ``inactive
     (dead)``, the seconds and an exit code's meaning stay in the --verbose unit row
     (``systemd.describe``): exit 1's "a crash: systemd restarts it", said of a unit systemd left
-    failed, contradicted "stopped now"."""
+    failed, contradicted "stopped now". A unit of which systemd keeps no time: the state alone."""
     off = "stopped: replication is off"
-    if unit is None:
+    if unit is None or _untimed(unit):
         return off, ()
     text = _minutes(systemd.describe(unit, now))
     if unit.active == "failed":
@@ -668,6 +687,13 @@ def _activity_text(ctx: _Context) -> str:
     newest = _newest_setup(ctx)
     if newest is None:
         return "no setup line" + (" since the teardown" if ctx.since is not None else "")
+    # A teardown's script fetched after it ends it, as version.tools_line says: the admin shell may
+    # have removed ~/dfr-setup since.
+    last = next((line for line in reversed(activity.setup_lines(ctx.settings)) if line.exit_code == 0
+                 and line.form in ("prepare", activity.TOOLS_FORM, "teardown")
+                 and (ctx.since is None or line.at > ctx.since)), None)
+    if last is not None and last.form == "teardown":
+        return "no setup line since the teardown"
     text = f"setup at {_clock(newest.at, ctx.now)}, tools {newest.tools or '?'}"
     tools = _newest_tools(ctx)
     if tools is not None and tools.form == activity.TOOLS_FORM and tools.at > newest.at:
@@ -730,7 +756,7 @@ def _reads_unit(ctx: _Context) -> None:
         ctx.reads["unit"] = "not read: the unit runs only the service's configuration"
         return
     ctx.unit = ctx.probes.unit()
-    ctx.reads["unit"] = _minutes(systemd.describe(ctx.unit, ctx.now)) if ctx.unit is not None else "no systemd here"
+    ctx.reads["unit"] = _unit_text(ctx.unit, ctx.now) if ctx.unit is not None else "no systemd here"
 
 
 def _decide(ctx: _Context) -> Next:
@@ -787,6 +813,8 @@ def _decide(ctx: _Context) -> Next:
         or f"{directory}: no record")
     answer = _teardown_rows(ctx, cfg, directory, facts, record)
     if answer is not None:
+        if facts and answer.exit_code == 0 and host_state.no_clone(cfg, path) is None:
+            _read_in_progress(ctx, cfg)
         return answer
     known = ctx.known
 
@@ -957,7 +985,7 @@ def _teardown_rows(ctx: _Context, cfg: ReplicatorConfig, directory: Path, facts:
     if again is None and shared:
         return _shared_aws_next(ctx, cfg, record)
     if again is None:
-        return _taken_down(ctx, canary_left)
+        return _taken_down(ctx, canary_left, record.host_done_at)
     # V5: both parts are done and the host was configured again since: a new fallback's
     # preparation, as on a host never prepared (the setup lines before it are the earlier
     # fallback's). The record stays for the AWS part, which reads it.
@@ -970,18 +998,20 @@ def _teardown_rows(ctx: _Context, cfg: ReplicatorConfig, directory: Path, facts:
     return None
 
 
-def _taken_down(ctx: _Context, canary_left: bool) -> Next:
+def _taken_down(ctx: _Context, canary_left: bool, host_done_at: datetime) -> Next:
     """Row 6 (canonical 1): ``done: the fallback is taken down``. The service's next: moves its
     files away and configures again (``host_state.move_away_commands``: dfr configure edits the
-    earlier configuration until they are moved); a canary left needs a person first (the runbook's
-    (m): unless another replicator on the cluster still writes it, R2-1-SHARED-CANARY-DROP), and no
-    block then. A rehearsal is made again under a new name: nothing for the tool to run."""
+    earlier configuration until they are moved), into a directory named after the host part's
+    time, so that the block is safe to paste twice; a canary left needs a person first (the
+    runbook's (m): unless another replicator on the cluster still writes it,
+    R2-1-SHARED-CANARY-DROP), and no block then. A rehearsal is made again under a new name:
+    nothing for the tool to run."""
     if canary_left:
         return Next("taken_down", TAKEN_DOWN, look=CANARY_LEFT, note=CANARY_NOTE, commands=(CANARY_HELP,))
     if not ctx.service:
         return Next("taken_down", TAKEN_DOWN, note="nothing is left for the tool to do", closed=True)
     return Next("taken_down", TAKEN_DOWN, note=host_state.NEW_FALLBACK_NOTE,
-                commands=host_state.move_away_commands(ctx.config_path))
+                commands=host_state.move_away_commands(ctx.config_path, host_done_at))
 
 
 def _aws_answer(ctx: _Context, cfg: ReplicatorConfig, kinesis_read: Optional[KinesisRead],
@@ -1047,6 +1077,26 @@ def _frozen(target_read: Optional[_Read], timeout: float) -> bool:
         return False
     lease = getattr(facts, "lease", None)
     return lease is not None and lease.frozen_at is not None
+
+
+def _read_in_progress(ctx: _Context, cfg: ReplicatorConfig) -> None:
+    """The commands in progress on the target, beside a host part's kept facts (row 4): a teardown
+    that runs now writes them once past its question, so the facts alone cannot tell a stop from a
+    run (``let_it_finish`` then says it runs). Only those that hold their lock: the stopped host
+    part's own row left over adds nothing to its stop. A read that fails or does not answer in
+    time finds none: the row stands, and a second dfr teardown is refused by the lock anyway."""
+    try:
+        target = _Read(ctx.probes.target, cfg).result(ctx.probes.timeout)
+    except _TimedOut:
+        ctx.reads["target"] = f"timed out after {ctx.probes.timeout:g}s"
+        return
+    except KeyboardInterrupt:
+        raise                           # Ctrl-C is the command's, as at every other read
+    except BaseException as exc:  # noqa: BLE001 - not read: the row stands
+        ctx.reads["target"] = _full_text(exc)
+        return
+    ctx.reads["target"] = _target_text(target, ctx.now)
+    ctx.in_progress = tuple(entry for entry in getattr(target, "in_progress", ()) or () if not entry.stale)
 
 
 def _timed(ctx: _Context, label: str, function: Callable[..., KinesisRead], *args: Any) -> Optional[KinesisRead]:
@@ -1566,13 +1616,26 @@ def let_it_finish(ctx: _Context, answer: Next) -> Next:
     B-UX-1): its row is a ✗ (``holder``), and ``next:`` is ``dfr status`` under the way out (one
     that waits at its question: who can answer or end it; a later phase: let it finish). The step
     itself is dfr's again once it has ended: no ``then:`` (conventions §3). Line 1 and the exit
-    code stay; --json's next.note is ``operation.way_out``'s whole sentence."""
+    code stay; --json's next.note is ``operation.way_out``'s whole sentence.
+
+    A teardown in progress holds back every step but a look at the status (G02-running-in-progress
+    keeps ``dfr status`` under a teardown at its question), and past its question it is the state
+    itself (``_teardown_running``): nothing else holds while it takes the fallback down."""
     from ..meta import operation
 
-    if answer.closed or answer.block or not ctx.in_progress:
+    if not ctx.in_progress:
+        return answer
+    running = teardown_running(ctx.in_progress)
+    if running is not None:
+        return _teardown_running(ctx, running)
+    teardown = next((entry for entry in ctx.in_progress if entry.kind == "teardown" and not entry.stale), None)
+    if answer.closed or answer.block:
         return answer
     found = next((entry for entry in (operation.blocking(command, ctx.in_progress) for command in answer.commands)
                   if entry is not None), None)
+    looks = {ctx.command("status").text, ctx.command("status", "--watch").text}
+    if found is None and teardown is not None and not all(command.text in looks for command in answer.commands):
+        found = teardown
     if found is None:
         return answer
     if not found.written:
@@ -1580,9 +1643,43 @@ def let_it_finish(ctx: _Context, answer: Next) -> Next:
     elif found.phase in operation.ASKING:
         label = f"once {found.by or 'whoever started it'} answers or ends it, see where it stands"
     else:
-        label = "let it finish; see when it ends"
+        label = LET_IT_FINISH
     return replace(answer, note=operation.way_out(found), label=label, commands=(ctx.command("status"),),
                    then_note=None, then=(), holder=found)
+
+
+def _teardown_running(ctx: _Context, entry: Any) -> Next:
+    """A teardown past its question, or one whose row is not written (its first moment, or past
+    the drop of ``_dfr_meta``): it is taking the fallback down now, whatever the host says
+    meanwhile (replication on or off, ``_dfr_meta`` there or not, its host part's kept facts), so
+    line 1 says it runs and the one next step is to let it finish. A second session was told to
+    start replication again in the middle of one (problem 63 of the 2026-12-19 guide run).
+    --json: row 4's state (``teardown_unfinished``), exit 0, ``data.in_progress`` as ever."""
+    from ..meta import operation
+
+    said, *short = teardown_running_forms(entry, ctx.now)
+    return Next("teardown_unfinished", f"waiting: {said}", short=tuple(f"waiting: {text}" for text in short),
+                note=operation.FINISH_NOTE, label=LET_IT_FINISH, commands=(ctx.command("status"),), named=entry)
+
+
+# The one step while a teardown takes the fallback down (bare dfr's and status's).
+LET_IT_FINISH = "let it finish; see when it ends"
+
+
+def teardown_running(entries: Sequence[Any]) -> Optional[Any]:
+    """The teardown that takes the fallback down now (``_teardown_running``): in progress, not left
+    over, and past its question or its row not written yet."""
+    from ..meta import operation
+
+    return next((entry for entry in entries
+                 if entry.kind == "teardown" and not entry.stale and entry.phase not in operation.ASKING), None)
+
+
+def teardown_running_forms(entry: Any, now: datetime) -> list[str]:
+    """A running teardown as line 1 says it, longest first: ``dfr teardown by ssm-user is running
+    (since 14:31 UTC)``, then without the time, then without who (status puts its word first)."""
+    said = in_progress_text(entry, now) if entry.written else f"{entry.name} is running"
+    return [said, f"{entry.who()} is running", f"{entry.name} is running"]
 
 
 def _first_line(answer: Next, *, color: bool) -> str:
@@ -1620,7 +1717,8 @@ def render(answer: Next, *, config_path: str, service: bool, verbose: bool, read
     lines += labelled_rows(answer.pairs, width=WIDTH)
     if answer.look is not None:
         lines.append(look_row(answer.look, color=color))
-    lines += in_progress_lines(in_progress, now or datetime.now(timezone.utc), color=color, holder=answer.holder)
+    lines += in_progress_lines([entry for entry in in_progress if entry is not answer.named],
+                               now or datetime.now(timezone.utc), color=color, holder=answer.holder)
     if verbose and reads:
         label_width = max(cells(label) for label in reads)
         lines.append("")

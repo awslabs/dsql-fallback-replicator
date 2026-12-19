@@ -527,27 +527,33 @@ def start_label(deadline: Optional[datetime]) -> str:
     return f"{START_ACTION} before {deadline.astimezone(timezone.utc):%Y-%m-%d %H:%M} UTC"
 
 
-def move_away_commands(config_path: Union[Path, str]) -> tuple[Command, ...]:
+def move_away_commands(config_path: Union[Path, str], at: Optional[datetime] = None) -> tuple[Command, ...]:
     """The block of a new fallback on a taken-down host (canonical 1), under ``NEW_FALLBACK_NOTE``:
-    the configuration's files moved into a dated directory beside them (never deleted), then dfr
-    configure. Its lines are separate (no ``&&``), so dfr configure still runs on a retry; the
-    drop-in directory is in the mv only when it is there, so the mv cannot fail before it. Each
-    line within 76 cells with its indent and paste-safe (no here-doc, no continuation)."""
+    the configuration's files moved into a directory beside them (never deleted), then dfr
+    configure. After ``E=`` (an assignment, which cannot fail, one word however long its path),
+    one chain (``&&`` ends each line but the last) that stops at its first failure, so that a
+    second paste is safe: its mkdir fails on the directory there, and nothing is moved. The
+    directory is named after ``at``, the host part's time (``taken-down-20261218-0321``), so even a
+    paste days later never moves the configuration written since; without ``at``, after the
+    paste's minute. The drop-in directory is in the mv only when it is there. Each line within 76
+    cells with its indent and paste-safe (no here-doc, no backslash continuation)."""
     import shlex
 
     path = Path(os.path.abspath(str(config_path)))
     folder = drop_in_dir(path)
     moved = [f"$E/{shlex.quote(path.name)}", *([f"$E/{shlex.quote(folder.name)}"] if folder.is_dir() else [])]
+    named = (f"D=$E/taken-down-{at.astimezone(timezone.utc):%Y%m%d-%H%M}" if at is not None
+             else "D=$E/taken-down-$(date -u +%Y%m%d-%H%M)")
     return (Command(f"E={shlex.quote(str(path.parent))}"),
-            Command("D=$E/taken-down-$(date -u +%Y%m%d-%H%M)"),
-            Command('sudo mkdir "$D"'),
-            Command(f"sudo mv {' '.join(moved)} \"$D\"/"),
+            Command(f"{named} &&"),
+            Command('sudo mkdir "$D" &&'),
+            Command(f"sudo mv {' '.join(moved)} \"$D\"/ &&"),
             dfr("configure"))
 
 
-def move_away_block(config_path: Union[Path, str]) -> list[str]:
+def move_away_block(config_path: Union[Path, str], at: Optional[datetime] = None) -> list[str]:
     """``move_away_commands``' lines as they are printed (configure's refusal, G03)."""
-    return [command.text for command in move_away_commands(config_path)]
+    return [command.text for command in move_away_commands(config_path, at)]
 
 
 def cannot_run_yet(subject: str, reason: str) -> str:

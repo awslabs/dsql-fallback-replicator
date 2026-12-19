@@ -109,7 +109,7 @@ def test_a_clone_tagged_as_the_original_s_fallback_goes_as_before(tmp_path: Path
     assert f"deletion protection off on {noun(cfg)} app-fallback" in ran.out and "is kept" not in ran.out
     assert f"✓ {noun(cfg)} app-fallback deleted, final snapshot app-fallback-dfr-final-" in flat(ran.out)
     # The preview's rows deleted of those planned, the calls they took, what was never there (G11-10).
-    assert re.search(r"\nthis run: (\d+) of \1 deleted \(\d+ calls\); never there: the\n"
+    assert re.search(r"\nthis run: (\d+) of \1 deleted; never there: the\n"
                      r"  CloudFormation stack dfr-setup-c3611d53\n", ran.out), ran.out
     assert re.search(r"\n  left  final snapshot app-fallback-dfr-final-\d{8} \(billed\)\n$", ran.out), ran.out
     pastes(ran)
@@ -130,11 +130,11 @@ def test_a_clone_without_the_original_s_tag_is_kept(tmp_path: Path, cfg: Replica
     assert f"· {noun(cfg)} app-fallback is kept: it is not tagged dfr:fallback-of=app " in flat(ran.out)
     # Not this deployment's: left to you as it is, nothing about its protection, no command that
     # turns it off (the review of K5; G11-09).
-    assert re.search(r"\nthis run: (\d+) of \1 deleted \(\d+ calls\), 1 kept; never there: the\n"
-                     r"  CloudFormation stack dfr-setup-c3611d53\n\ndone: the fallback is taken down\n"
+    assert re.search(r"\nthis run: (\d+) of \1 deleted, 1 kept; never there: the\n"
+                     rf"  CloudFormation stack dfr-setup-c3611d53\n\ndone: the fallback is taken down, except {noun(cfg)}\n"
                      rf"  left  {noun(cfg)} app-fallback \(running\)\n$", ran.out), ran.out
     # What stays one row each (conventions §2): the clone kept, then the original and DSQL.
-    assert f" stays {noun(cfg)} app-fallback (not tagged dfr:fallback-of) stays the original app," in flat(ran.out)
+    assert f" stays {noun(cfg)} app-fallback (not tagged) stays the original app," in flat(ran.out)
     assert "no-deletion-protection" not in ran.out + ran.err
     # The rest of the teardown goes on as before.
     assert deletes(ran) and any(c.startswith("dsql delete-stream") for c in ran.calls)
@@ -163,7 +163,8 @@ def test_a_record_without_the_original_keeps_the_clone(tmp_path: Path, cfg: Repl
         f"{tag_query(plural)} --output text"], ran.calls
     # No original: no tag can say it is ours, so no command that unprotects it (the review of K5).
     assert f"  stays            {noun(cfg)} app-fallback\n  stays            {DSQL[:-2]}\n" in ran.out
-    assert ran.out.endswith(f"done: the fallback is taken down\n  left  {noun(cfg)} app-fallback (running)\n")
+    assert ran.out.endswith(f"done: the fallback is taken down, except {noun(cfg)}\n"
+                            f"  left  {noun(cfg)} app-fallback (running)\n")
     assert "no-deletion-protection" not in ran.out
     script = script.replace("\nDELETE_CLONE=no\n", "\nDELETE_CLONE=yes\n")
     for name, value in (("none", None), ("empty", "")):
@@ -173,7 +174,8 @@ def test_a_record_without_the_original_keeps_the_clone(tmp_path: Path, cfg: Repl
         assert "final snapshot" not in ran.out
         assert f"stays {noun(cfg)} app-fallback (the record names no original) stays {DSQL[:-2]} " in flat(ran.out)
         assert f"· {noun(cfg)} app-fallback is kept: the record names no original\n" in ran.out
-        assert ran.out.endswith(f", 1 kept; never there: the\n  CloudFormation stack dfr-setup-c3611d53\n\ndone: the fallback is taken down\n"
+        assert ran.out.endswith(f", 1 kept; never there: the\n  CloudFormation stack dfr-setup-c3611d53\n\n"
+                                f"done: the fallback is taken down, except {noun(cfg)}\n"
                                 f"  left  {noun(cfg)} app-fallback (running)\n"), ran.out
         pastes(ran)
 
@@ -188,7 +190,7 @@ def test_a_clone_gone_since_the_plan_is_not_there(tmp_path: Path, cfg: Replicato
     assert clone_calls(ran) == [] and f"  · {noun(cfg)} app-fallback: not there\n" in ran.out
     # Gone by then (another shell's run, by hand): the snapshot AWS may have made is the one this
     # run cannot name (decision 4).
-    assert re.search(r" deleted \(\d+ calls\); never there: the\n  CloudFormation stack dfr-setup-c3611d53\n\n"
+    assert re.search(r" deleted; never there: the\n  CloudFormation stack dfr-setup-c3611d53\n\n"
                      r"done: the fallback is taken down\n"
                      r"  left  the final snapshot of app-fallback, if AWS made one \(billed\)\n$", ran.out), ran.out
     pastes(ran)

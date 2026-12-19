@@ -733,6 +733,11 @@ def verb(command: str) -> tuple[Optional[str], tuple[str, ...]]:
     return ("dfr" if not words else None), words
 
 
+# The words that read as a clean end: a command that said one and exited other than 0 is listed
+# by its exit (``outcome``), never like one that went well.
+CLEAN_WORDS = frozenset({"done", "nothing to do", "dry run"})
+
+
 def outcome(entry: Entry) -> str:
     """How a command ended, as the views say it in one word (G09 of the 2026-12-18 redesign): the
     lead of its line 1 (``said_outcome``: done, not yet, cancelled, stopped, refused, error, cannot
@@ -743,7 +748,15 @@ def outcome(entry: Entry) -> str:
     or ``set … in …`` done) and its error (refused, a Ctrl-C's stopped, else error). install.sh's
     line by its result: with an exit, ``installed …`` done, ``stopped …`` (a Ctrl-C's too) stopped
     and ``refused…`` refused; its older line with no exit done unless it says refused or stopped.
-    Otherwise ``exit N``."""
+    Otherwise ``exit N``. A word that reads as a clean end (``CLEAN_WORDS``) with an exit other
+    than 0 is ``exit N`` too: a verify that found a difference, a dry run that would be refused
+    (G09's ``rollback --dry-run  exit 1``); --output shows the line 1 it said."""
+    word = _outcome(entry)
+    return f"exit {entry.exit_code}" if entry.exit_code and word in CLEAN_WORDS else word
+
+
+def _outcome(entry: Entry) -> str:
+    """``outcome``'s word before the exit is weighed."""
     said = entry.said
     if said:
         found = said_outcome(said)

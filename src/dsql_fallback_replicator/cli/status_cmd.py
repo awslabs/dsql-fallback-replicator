@@ -174,9 +174,9 @@ STEPS: dict[str, str] = {
     "lww_anomaly": "see what ran on this host",
     "inactive_slots": "once the forward CDC is gone, drop the slot",
     "status_stale": "see what run logs",
-    "starting": "wait until every table is verified",
+    "starting": "wait until every table is compared",
     "baseline_not_loaded": "load every table from DSQL",
-    "resync_running": "wait until every table is verified",
+    "resync_running": "wait until every table is compared",
     "resync_unfinished": "run the resync again",
     "resync_required": "rebuild the target from DSQL",
     "config_not_applied": "restart replication to apply the changed configuration",
@@ -185,8 +185,11 @@ STEPS: dict[str, str] = {
 }
 # The reasons whose next step is to wait: dfr status --wait, which a watch already is (no next:).
 _WAITS = frozenset({"starting", "resync_running", "canary_lag", "shard_behind", "canary_unmeasured"})
-# The goal of every wait (decision 2 of 2026-12-18): each table has a verification result.
-WAIT_LABEL = "wait until every table is verified"
+# The goal of every wait (decision 2 of 2026-12-18): each table has a verification result, a match
+# or a difference. "Compared", not "verified": a table that differs is not verified (--verbose's
+# "2 of 7 tables verified", the rollback's refusal), and the wait ends on it too (the 2026-12-19
+# retest, 37). The live line and line 1 say the round as "comparing tables (4 of 7 done, …)".
+WAIT_LABEL = "wait until every table is compared"
 WAIT = dfr("status", "--wait")
 # Line 1 of a reason whose message passes 76 cells with the verdict word: the short form, and the
 # message as a ✗ row under it.
@@ -810,19 +813,19 @@ def _reason_forms(reason: Reason) -> list[str]:
 
 def _ready_forms(report: StatusReport) -> list[str]:
     """READY's line 1: every table matches DSQL once each has matched since its last reload (D44,
-    H20); before, the first round's progress (``verifying tables (1 of 7 done)``, the time left in it
+    H20); before, the first round's progress (``comparing tables (1 of 7 done)``, the time left in it
     when the line has room), or with verification off how many are not verified."""
     verify = _verify(report)
     total = verify.get("tables")
     if not isinstance(total, int):
-        return ["replication is current; " + ("verifying tables" if _verification_on(report) else
+        return ["replication is current; " + ("comparing tables" if _verification_on(report) else
                                               "no table verified yet")]
     unverified = _number(verify.get("unverified"))
     if not unverified:
         return ["replication is current; every table matches DSQL"]
     if not _verification_on(report):
         return [f"replication is current; {unverified} of {count(total, 'table')} not verified yet"]
-    base = f"replication is current; verifying tables ({total - _left(verify)} of {total} done"
+    base = f"replication is current; comparing tables ({total - _left(verify)} of {total} done"
     left = round_left(report.doc, report.now)
     timed = [f"{base}, about {format_duration(eta.rounded(left))} left)"] if left is not None else []
     return [*timed, f"{base})"]
@@ -830,7 +833,7 @@ def _ready_forms(report: StatusReport) -> list[str]:
 
 def _mismatch_forms(report: StatusReport) -> tuple[list[str], list[str]]:
     """verify_mismatch's line 1 and rows: the round's progress while tables are left to compare
-    (``verifying tables (4 of 7 done, 3 differ from DSQL)``); once none is, canonical 4's fact
+    (``comparing tables (4 of 7 done, 3 differ)``, the live line's words); once none is, canonical 4's fact
     (``5 tables differ from DSQL, only in rows replication never wrote``, or ``5 of 7 tables differ
     from DSQL`` when that cannot be claimed) with the tables on a ✗ row."""
     verify = _verify(report)
@@ -838,10 +841,10 @@ def _mismatch_forms(report: StatusReport) -> tuple[list[str], list[str]]:
     total = verify.get("tables")
     left = _left(verify)
     if left and _verification_on(report) and isinstance(total, int):
-        base = f"verifying tables ({total - left} of {total} done, {k} {_differ_word(k)} from DSQL"
+        base = f"comparing tables ({total - left} of {total} done, {k} {_differ_word(k)}"
         eta_left = round_left(report.doc, report.now)
         timed = [f"{base}, about {format_duration(eta.rounded(eta_left))} left)"] if eta_left is not None else []
-        return [*timed, f"{base})", f"verifying tables ({total - left} of {total} done)"], []
+        return [*timed, f"{base})", f"comparing tables ({total - left} of {total} done)"], []
     from .verify_cmd import NEVER_WROTE      # verify's own words (canonical 4); lazy: no import cycle
 
     forms = [f"{count(k, 'table')} {_differ_word(k)} from DSQL, {NEVER_WROTE}"] if _never_wrote(report) else []
@@ -887,6 +890,13 @@ def screen_state(report: StatusReport, *, verbose: bool = True) -> tuple[str, li
     verdict = report.assessment.verdict
     word = verdict.value
     problems = _problems(report)
+    running = _taking_down(report)
+    if running is not None:
+        # A teardown takes the fallback down: that is the state (bare dfr's, problem 63), whatever
+        # replication's reasons say meanwhile; --verbose keeps them as rows.
+        from .next_cmd import teardown_running_forms     # lazy: next_cmd imports this module
+
+        return _pick(word, teardown_running_forms(running, report.now)), [r.message for r in problems] if verbose else []
     if verdict is Verdict.FROZEN:
         return _pick(word, [headline(report)]), [r.message for r in problems if r.code == "cutback_unfinished"]
     if verdict is Verdict.READY or not problems:
@@ -967,6 +977,22 @@ def _running(doc: Mapping[str, Any], now: datetime) -> list[operation.InProgress
             if entry.shown(now) and not (entry.kind == "resync" and not entry.stale and resync_running)]
 
 
+def _taking_down(report: StatusReport) -> Optional[operation.InProgress]:
+    """A teardown that takes the fallback down now (past its question, or its row not written yet):
+    line 1 says it and its one step is to let it finish, as bare dfr's (``next_cmd.teardown_running``;
+    the second review of the 2026-12-19 fixes: status said ``dfr start`` in the middle of one)."""
+    from .next_cmd import teardown_running     # lazy: next_cmd imports this module
+
+    return teardown_running(operation.entries(report.doc.get("in_progress")))
+
+
+def _asking(report: StatusReport) -> Optional[operation.InProgress]:
+    """A teardown in progress at its question: until its operator answers or ends it, a step that
+    acts waits (bare dfr's ``let_it_finish``)."""
+    return next((entry for entry in operation.entries(report.doc.get("in_progress"))
+                 if entry.kind == "teardown" and not entry.stale and entry.phase in operation.ASKING), None)
+
+
 def in_progress_items(doc: Mapping[str, Any], now: datetime) -> list[tuple[str, str, str]]:
     """The commands in progress, each with its mark and label: ``·`` ``in progress`` while its lock
     proves it (with what it refuses until it ends: B-UX-1), ``!`` ``left over`` for a row whose
@@ -980,6 +1006,31 @@ def _step(report: StatusReport, *, watch: bool = False, waited_out: bool = False
     """The one next: (conventions §3): its label and its command, for the first problem (decision
     4); a wait is ``dfr status --wait`` (none in a watch, which is one: G07); READY's only when
     tables wait for a verification, or a note asks for an action and nothing else does (G07)."""
+    from .next_cmd import LET_IT_FINISH     # lazy: next_cmd imports this module
+
+    if _taking_down(report) is not None:
+        return None if watch else (LET_IT_FINISH, dfr("status"))
+    held = _held(report, watch=watch, waited_out=waited_out)
+    if held is not None:
+        return None if watch else (f"once {held.by or 'whoever started it'} answers or ends it, see where it stands",
+                                   dfr("status"))
+    return _own_step(report, watch=watch, waited_out=waited_out)
+
+
+def _held(report: StatusReport, *, watch: bool = False, waited_out: bool = False) -> Optional[operation.InProgress]:
+    """The teardown at its question (``_asking``) when it holds back status's own step, one that
+    acts (any but a ``dfr status``), as bare dfr's ``let_it_finish``; None otherwise."""
+    asking = _asking(report)
+    if asking is None:
+        return None
+    step = _own_step(report, watch=watch, waited_out=waited_out)
+    if step is None or shown(step[1].text).split()[:2] == ["dfr", "status"]:
+        return None
+    return asking
+
+
+def _own_step(report: StatusReport, *, watch: bool = False, waited_out: bool = False) -> Optional[tuple[str, Command]]:
+    """``_step`` without the commands in progress: status's own reasons."""
     doc, verdict = report.doc, report.assessment.verdict
 
     def waiting(label: str = WAIT_LABEL) -> Optional[tuple[str, Command]]:
@@ -1080,7 +1131,7 @@ def render(report: StatusReport, *, verbose: bool = False, color: bool = False, 
     ``verbose``: every ✗ row, the figure rows (``Reasons`` first) and the lists, next: last.
     ``watch`` (``--watch``): no next: for a wait (the frame is one); ``room``: the terminal's (rows,
     columns), which a frame fits by losing ✗ rows from its end. ``waited_out``: ``--wait`` reached
-    its limit first (``wait again until every table is verified``)."""
+    its limit first (``wait again until every table is compared``)."""
     title = _title(report.config_label, color=color) if report.config_label != HOST_CONFIG else []
     said, facts = screen_state(report, verbose=verbose)
     first = _line_one(report, color=color, said=said)
@@ -1089,11 +1140,16 @@ def render(report: StatusReport, *, verbose: bool = False, color: bool = False, 
 
     left = _left_at_freeze(report)
     # One line each (conventions §2): a left-over row as bare dfr says it (``… ended without
-    # finishing (13:32 UTC)``), on the default screen and with --verbose (G07 code_changes).
-    looks = [look_row(text, color=color) for text in ([left] if left else []) + [
-        in_progress_text(entry, report.now) if entry.stale else entry.text(report.now)
-        for entry in _running(report.doc, report.now)]]
+    # finishing (13:32 UTC)``), on the default screen and with --verbose (G07 code_changes). A
+    # running teardown is line 1 (no row); one at its question that holds next: back is a ✗.
     nexts = _next(report, color=color, watch=watch, waited_out=waited_out)
+    named, holder = _taking_down(report), _held(report, watch=watch, waited_out=waited_out)
+    looks = [look_row(text, color=color) for text in ([left] if left else [])]
+    for entry in _running(report.doc, report.now):
+        if entry == named:
+            continue
+        text = in_progress_text(entry, report.now) if entry.stale else entry.text(report.now)
+        looks.append(blocker_row(text, color=color) if entry == holder else look_row(text, color=color))
     if verbose:
         lines = [*title, first, *marks, *looks, "", *_figures(report, color=color)]
         return "\n".join([*lines, *(["", *nexts] if nexts else [])])
@@ -1782,6 +1838,42 @@ def render_not_yet(err: host_state.NotYet, *, config_label: str, verbose: bool =
     return "\n".join([*lines, *(["", *nexts] if nexts else [])])
 
 
+def clone_running(missing: host_state.NotYet, *, config_label: str, directory: Optional[Path],
+                  now: datetime) -> host_state.NotYet:
+    """Bare dfr's state while the clone's script may still run (G05's decision B; the 2026-12-19
+    retest, 26): fetched within the hour, as dfr alone reads it (``next_cmd.clone_fetched_at``,
+    after a teardown's host part as dfr does: ``since``), it is ``waiting: the clone's script may
+    still run (fetched 12m ago)`` with dfr's next:, ``if the clone script stopped, run it again in
+    that shell``; exit 3 as before. Only for the clone's own step (the AWS side is there): a
+    preparation not done, a teardown's record or an AWS read that did not answer keeps its screen.
+    A watch reads it at each frame (the age moves); only the activity log and the state directory
+    are read."""
+    from . import next_cmd                 # lazy: next_cmd imports this module
+
+    if missing.code != host_state.NoClone.code or missing.action not in (host_state.NO_CLONE_ACTION,
+                                                                         host_state.REHEARSAL_NO_CLONE_ACTION):
+        return missing
+    path = str(missing.config_path or config_label)
+    ctx = next_cmd._Context(config_path=path, service=os.path.abspath(path) == host_state.HOST_CONFIG, now=now,
+                            probes=None, settings=activity.current)     # type: ignore[arg-type]
+    try:
+        record = host_state.current_teardown(Path(directory) if directory is not None else state_dir(),
+                                             config_path=path, settings=ctx.settings)
+    except (ReplicatorError, OSError):
+        return missing
+    ctx.since = record.host_done_at if record is not None else None
+    fetched = next_cmd.clone_fetched_at(ctx)
+    if fetched is None:
+        return missing
+    age = format_duration(max(0, int((now - fetched).total_seconds())))
+    state = f"waiting: {next_cmd.CLONE_WAITING} (fetched {age} ago)"
+    waiting = host_state.NoClone(state, why=missing.why, action=next_cmd.CLONE_AGAIN, commands=missing.commands)
+    waiting.state, waiting.config_path, waiting.rows = state, missing.config_path, missing.rows
+    if missing.block:                       # the admin shell's tools are old: dfr's one block, its label
+        waiting.block, waiting.block_note = missing.block, next_cmd.CLONE_AGAIN
+    return waiting
+
+
 def _first_start(err: host_state.NotYet) -> bool:
     """``_dfr_meta`` missing after the clone, the next step ``dfr start`` (``host_state.not_started``):
     not a recorded drop, an older store or a rehearsal's init."""
@@ -2062,7 +2154,9 @@ def run_status(cfg: ReplicatorConfig, services: Services, *, config_label: str, 
                     if first is None:
                         first = host_state.before_clone(cfg, config_label, aws=getattr(services, "aws", None),
                                                         state_dir=state_dir, what=NO_CLONE_WHAT)
-                    not_yet = first                 # rendered, never raised again: a watch reuses it
+                    # Rendered, never raised again: a watch reuses it; the clone's script's age at each frame.
+                    not_yet = first if first is None else clone_running(first, config_label=config_label,
+                                                                        directory=state_dir, now=moment)
                 if not_yet is None:
                     try:
                         report = _once(cfg, services, config_label=config_label, verbose=verbose, now=moment)
@@ -2194,20 +2288,40 @@ def live_forms(report: Optional[StatusReport], said: str, elapsed: float, now: d
     """``--wait``'s live line after its mark, longest first (conventions §5): ``<doing what>,
     <elapsed>[ of about <estimate>] · safe to Ctrl-C``. Past 76 cells it drops, in this order, the
     Ctrl-C hint, the estimate, then the count of tables that differ; it never cuts a word (G07).
-    ``said``: what it does without a report (before the first look, a target that does not answer)."""
+    ``said``: what it does without a report (before the first look, a target that does not answer).
+    While the round holds for a re-check it says so, with the time to it (``_doing``)."""
     from .live_line import SAFE
 
     took = format_duration(max(elapsed, 0.0))
     if report is None:
         return [f"{said}, {took}{SAFE}", f"{said}, {took}"]
     full, short, est = _doing(report, elapsed, now)
-    forms = [f"{full}, {took}{est}{SAFE}", f"{full}, {took}{est}", f"{full}, {took}", f"{short}, {took}"]
+    # The hint before the count of tables that differ (line 1 has that count): the wait can last
+    # half an hour, and that is when the operator needs to know Ctrl-C is safe (the retest of
+    # 2026-12-20, 16).
+    forms = [f"{full}, {took}{est}{SAFE}", f"{short}, {took}{est}{SAFE}", f"{short}, {took}{SAFE}",
+             f"{full}, {took}{est}", f"{full}, {took}", f"{short}, {took}"]
     return list(dict.fromkeys(forms))
 
 
+def _rechecking(verify: Mapping[str, Any], now: datetime) -> Optional[str]:
+    """What the round waits for while it holds for a re-check (the 2026-12-19 retest, 36 and 47):
+    continuous verification looks at a table's differences again only minutes after it found them
+    (``ContinuousVerifier.RECHECK_DELAY_SECONDS``), one table at a time, so the count stands still
+    meanwhile. ``re-checking a difference``, with no countdown: one clock on the line, the wait's
+    (a second one that ran down and started again for each table read as a restart: the retest of
+    2026-12-20, 15); None when no re-check waits."""
+    rechecking = verify.get("rechecking")
+    if not isinstance(rechecking, dict) or not rechecking.get("table"):
+        return None
+    return "re-checking a difference"
+
+
 def _doing(report: StatusReport, elapsed: float, now: datetime) -> tuple[str, str, str]:
-    """What the wait is doing, in line 1's counts: the phrase, its form without the tables that
-    differ, and `` of about <estimate>`` (the whole wait, rounded up: ``eta``) while it verifies."""
+    """What the wait is doing, in line 1's counts and words (``comparing tables (4 of 7 done, 3
+    differ)``; a re-check the round holds for in place of ``comparing tables``: ``_rechecking``):
+    the phrase, its form without the tables that differ, and `` of about <estimate>`` (the whole
+    wait, rounded up: ``eta``) while it compares."""
     verify = _verify(report)
     problems = _problems(report)
     first = problems[0].code if problems else None
@@ -2217,13 +2331,14 @@ def _doing(report: StatusReport, elapsed: float, now: datetime) -> tuple[str, st
     if verifying:
         assert isinstance(total, int)
         k = _differing(verify) if first == "verify_mismatch" else 0
-        short = f"verifying tables ({total - left} of {total} done)"
-        full = f"verifying tables ({total - left} of {total} done, {k} {_differ_word(k)})" if k else short
+        what = _rechecking(verify, now) or "comparing tables"
+        short = f"{what} ({total - left} of {total} done)"
+        full = f"{what} ({total - left} of {total} done, {k} {_differ_word(k)})" if k else short
         rest = round_left(report.doc, now)
         est = f" of about {format_duration(eta.rounded(elapsed + rest))}" if rest is not None else ""
         return full, short, est
     if first is None and not isinstance(total, int):
-        doing = "verifying tables"
+        doing = "comparing tables"
     elif first == "starting":
         doing = "waiting for replication to start"
     elif first in ("canary_lag", "shard_behind"):
@@ -2244,7 +2359,7 @@ def _wait_ready(cfg: ReplicatorConfig, services: Services, *, config_label: str,
     verification result (``wait_ended``: READY 0 when a rollback is possible, DEGRADED 1 when a
     table differs) or ``timeout``, then the screen of that moment or the JSON document once; at the
     limit its next: says to wait again. A terminal's stderr shows the live line meanwhile
-    (``live_forms``: ``verifying tables (3 of 7 done), 2m 10s · safe to Ctrl-C``), erased before
+    (``live_forms``: ``comparing tables (3 of 7 done), 2m 10s · safe to Ctrl-C``), erased before
     the screen; nothing else goes to stderr. A target that does not answer is waited for too; a
     state no wait heals (no clone, the store not made yet) ends it on its own screen, as status
     without --wait shows it, and so does a verdict whose every reason needs an action first
@@ -2319,6 +2434,6 @@ def _once(cfg: ReplicatorConfig, services: Services, *, config_label: str, verbo
         db.close()
 
 
-__all__ = ["ACTIONS", "STATUS_SCHEMA_VERSION", "STEPS", "StatusReport", "collect", "headline", "live_forms", "render",
-           "render_not_yet", "render_unavailable", "run_status", "screen_state", "start_deadline", "to_json",
-           "wait_ended"]
+__all__ = ["ACTIONS", "STATUS_SCHEMA_VERSION", "STEPS", "StatusReport", "clone_running", "collect", "headline",
+           "live_forms", "render", "render_not_yet", "render_unavailable", "run_status", "screen_state",
+           "start_deadline", "to_json", "wait_ended"]

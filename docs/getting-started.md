@@ -181,7 +181,7 @@ SNS topic ARN for alerts (empty: no alerts):
 done: the configuration is written, for a clone made on the cut over day
 
 next: [admin shell] create the AWS resources:
-  -- copy from here: 26 lines ----------------------------------------------
+  -- copy from here: 31 lines ----------------------------------------------
     mkdir -p ~/dfr-setup && cd ~/dfr-setup && rm -f dfr-prepare.sh
     …
   -- to here ---------------------------------------------------------------
@@ -226,9 +226,11 @@ elif ! aws dsql create-stream \
 elif C=$(aws ssm send-command --region $R --instance-ids $I \
   --document-name AWS-RunShellScript \
   --parameters 'commands=["/usr/local/bin/dfr setup --packed"]' \
-  --query Command.CommandId --output text); then
+  --query Command.CommandId --output text 2>| dfr-fetch.err); then
+  L='  ◌ getting the prepare script from the host, up to 1m 40s'
+  [ -t 2 ] && printf '%s\r' "$L" >&2
   aws ssm wait command-executed --region $R --command-id $C \
-    --instance-id $I 2> /dev/null
+    --instance-id $I 2> /dev/null; [ -t 2 ] && printf '\033[K' >&2
   O=$(aws ssm get-command-invocation --region $R --command-id $C \
     --instance-id $I --query StandardOutputContent \
     --output text) &&
@@ -237,6 +239,9 @@ elif C=$(aws ssm send-command --region $R --instance-ids $I \
     --output text --no-cli-pager
   S=$(printf '%s\n' "$O" | base64 --decode 2> /dev/null |
     gunzip -c 2> /dev/null) && printf '%s\n' "$S" > dfr-prepare.sh
+elif grep -qE 'xpiredToken|has expired' dfr-fetch.err; then
+  W="refused: this shell's AWS credentials expired; renew them"
+else fold -s -w 76 dfr-fetch.err
 fi
 if grep -qs 'dfr-end$' dfr-prepare.sh; then
   DFR_TOOLS_ONLY=yes bash dfr-prepare.sh && ./dfr-run prepare --local
@@ -455,12 +460,12 @@ would prepare the clone app-fallback for replication (one way):
 Type yes to prepare it and replicate 12 tables (Enter cancels): yes
 done: replication is on
 
-next: [host] wait until every table is verified:
+next: [host] wait until every table is compared:
     dfr status --wait
 ```
 
 While it checks, prepares and samples the conversion, one line shows the step; the steps and the
-times are in its record (`dfr logs --activity -n 1 --output`).
+times are in its record (`dfr logs --activity --grep '^start\b' -n 1 --output`).
 
 **If it fails:** its first line says `refused:` or `stopped at …` and why, each blocker is a `✗`
 row, and `next:` gives the command that clears it: do that, then `dfr start` again. Once the
@@ -479,7 +484,9 @@ dfr status --wait
 
 It waits until every table has a verification result: the first verification compares every
 table row by row (hours on a large database). Meanwhile one line shows how far it is, such as
-`◌ verifying tables (3 of 12 done), 2m 10s · safe to Ctrl-C`; Ctrl-C ends only the wait.
+`◌ comparing tables (3 of 12 done), 2m 10s · safe to Ctrl-C`; Ctrl-C ends only the wait. A table
+that differs is compared again about 5 minutes later, one table at a time (`re-checking a
+difference`), so a few that differ add minutes each.
 
 **You see:** `READY  replication is current; every table matches DSQL` (exit 0): a rollback is
 possible from now on.
@@ -533,7 +540,7 @@ reasons:
 | Reason | Verdict | First action |
 |---|---|---|
 | `process_down` | BROKEN | `dfr start`, then `dfr logs`; `dfr check` says what stops it |
-| `starting` | DEGRADED | `replication is starting`: `run` has just started; `dfr status --wait` waits until every table is verified |
+| `starting` | DEGRADED | `replication is starting`: `run` has just started; `dfr status --wait` waits until every table is compared |
 | `verify_mismatch` | DEGRADED | see "When verification reports differences" below |
 | `dry_run_overdue` | note (READY) | no rollback dry run for 30 days: `dfr rollback --dry-run` |
 
@@ -593,7 +600,7 @@ It cannot be undone: from then on the target belongs to the application.
 DSQL after the freeze stays there.
 
 **2. Wait for the lag to drop** [host]: `dfr status --wait --verbose` ends once every table is
-verified; its `Lag` row says how far replication is behind. If DSQL is down, `Lag` reads
+compared; its `Lag` row says how far replication is behind. If DSQL is down, `Lag` reads
 `not measured` and `READY` never comes: watch `dfr status --watch --verbose` instead until every
 open shard shows `behind 0.0s`, with `run` running. The rollback then needs `force`.
 
@@ -716,7 +723,7 @@ It shows what it deletes in AWS, which cannot be undone, and asks for `teardown`
 
 ```
 $ cd ~/dfr-setup && ./dfr-run teardown
-would delete in us-east-1, account 111122223333 (cannot be undone):
+would delete 7 in us-east-1, account 111122223333 (cannot be undone):
   DSQL CDC stream  wxyz2345abcd6789efgh0ijklm
   Kinesis stream   dfr-cdc
   CDC role         dfr-dsql-cdc-fcfbe198
@@ -780,9 +787,9 @@ done: the fallback is taken down
 next: [host] for a new fallback, move its files away and configure again:
   -- copy from here: 5 lines -----------------------------------------------
     E=/etc/dsql-fallback-replicator
-    D=$E/taken-down-$(date -u +%Y%m%d-%H%M)
-    sudo mkdir "$D"
-    sudo mv $E/config.yaml $E/config.d "$D"/
+    D=$E/taken-down-20270104-0322 &&
+    sudo mkdir "$D" &&
+    sudo mv $E/config.yaml $E/config.d "$D"/ &&
     dfr configure
   -- to here ---------------------------------------------------------------
 ```
@@ -824,7 +831,7 @@ asks first.
 | When | Command |
 |---|---|
 | what to do next | `dfr` |
-| state | `dfr status` (`--watch`, `--wait` until every table is verified, `--verbose`) |
+| state | `dfr status` (`--watch`, `--wait` until every table is compared, `--verbose`) |
 | would replication start, and why not | `dfr check` |
 | logs | `dfr logs` (`-f` follows, `--errors`) |
 | what was run on this host, and when | `dfr logs --activity` (`--output`: the last one in full) |

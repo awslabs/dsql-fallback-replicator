@@ -1422,6 +1422,36 @@ def test_tables_that_differ_only_in_rows_replication_never_wrote_are_one_named_r
     assert cutback(monkeypatch, never_wrote(differences_on_written_rows=0))[1].splitlines() == plain_rows
 
 
+def test_one_table_that_differs_is_named_in_either_form(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Retest P59: one table that differs is named whether its difference is on rows replication
+    wrote or only on rows it never wrote; the count stays for two or more, and for a name too long
+    for its row."""
+    monkeypatch.setattr(cutback_cmd, "_origin_known", lambda db, keys: set(keys))
+    s = never_wrote(differences_on_written_rows=0)
+    orders = s.entries["ecommerce.orders"]
+    s.entries["ecommerce.orders"] = Entry(orders.table_key, None, None, orders.last_mismatch_at,
+                                          {**orders.mismatch_detail, "differences_on_written_rows": 1})
+    code, text = cutback(monkeypatch, s)
+    assert code == 1
+    assert text.splitlines()[:3] == [
+        "dry run: a rollback now would be refused (5 of 7 tables not proven equal)",
+        "  ✗ ecommerce.orders differs from DSQL, including rows replication wrote",
+        "  ✗ 4 tables differ from DSQL, only in rows replication never wrote"]
+    assert rendered_problems(text, strict_width=True) == []
+    # Only in rows replication never wrote: named the same way.
+    never = never_wrote(differences_on_written_rows=0)
+    one = Scenario(tables=never.tables,
+                   entries={k: never.entries[k] if k == "ecommerce.orders" else matched(1) for k in ECOMMERCE})
+    assert cutback(monkeypatch, one)[1].splitlines()[1] == (
+        "  ✗ ecommerce.orders differs from DSQL, only in rows replication never wrote")
+    # A name too long for its row: counted.
+    long_name = "ecommerce.customer_shipping_addresses_archive"
+    wide = Scenario(tables=[mapping(long_name, Classification.OK)],
+                    entries={long_name: Entry(long_name, None, None, orders.last_mismatch_at,
+                                              {**orders.mismatch_detail, "differences_on_written_rows": 1})})
+    assert "  ✗ 1 table differs from DSQL, including rows replication wrote\n" in cutback(monkeypatch, wide)[1]
+
+
 def test_long_names_of_the_tables_that_differ_keep_the_row_to_two_lines(monkeypatch: pytest.MonkeyPatch) -> None:
     """F7 (walkthrough step 19 / G10-01b with long names): the names line names as many tables as
     fit on it, then how many more; the row is one line and the names line, never a third."""

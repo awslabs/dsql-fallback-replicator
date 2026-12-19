@@ -479,7 +479,7 @@ def test_the_aws_plan_lists_a_clone_without_the_original_s_tag_under_what_stays(
     assert plan.code == 2, plan.err
     would = plan.out.split("dry run: nothing changed (no terminal to ask in)\n")[1].split("  stays ")[0]
     assert not re.search(r"^  clone ", would, re.M) and "final snapshot" not in would
-    assert ("  stays            the clone app-fallback (not tagged dfr:fallback-of)\n"
+    assert ("  stays            the clone app-fallback (not tagged)\n"
             f"  stays            the original app, {DSQL[:-2]}\n") in plan.out
     assert "  · the clone app-fallback is kept: it is not tagged dfr:fallback-of=app\n" in plan.out
     assert printed_problems(plan.out + plan.err) == []
@@ -488,9 +488,11 @@ def test_the_aws_plan_lists_a_clone_without_the_original_s_tag_under_what_stays(
     assert clone_calls(ran.calls) == [] and len([c for c in ran.calls if "TagList" in c]) == 1
     assert "  · the clone app-fallback is kept: it is not tagged dfr:fallback-of=app\n" in ran.out
     # A clone not tagged as ours gets no command that turns its protection off (the review of K5),
-    # and is left to you as it is (G11-09).
-    assert re.search(r"\nthis run: (\d+) of \1 deleted \(\d+ calls\), 1 kept; never there: ", ran.out), ran.out
-    assert ran.out.endswith("\n\ndone: the fallback is taken down\n  left  the clone app-fallback (running)\n")
+    # and is left to you as it is (G11-09); line 1 says it is left, since the run would have deleted
+    # a clone of its own (problem 74), unlike one the record keeps (G11-10).
+    assert re.search(r"\nthis run: (\d+) of \1 deleted, 1 kept; never there: ", ran.out), ran.out
+    assert ran.out.endswith("\n\ndone: the fallback is taken down, except the clone\n"
+                            "  left  the clone app-fallback (running)\n")
     assert "no-deletion-protection" not in ran.out
 
 

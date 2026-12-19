@@ -26,7 +26,7 @@ from typing import Any, Optional
 import pytest
 
 from dsql_fallback_replicator import activity
-from dsql_fallback_replicator.cli import prompt, service_cmd, start_cmd
+from dsql_fallback_replicator.cli import output, prompt, service_cmd, start_cmd
 from dsql_fallback_replicator.cli.output import GLUE, Check, copy_marker, plain
 from dsql_fallback_replicator.cli.prompt import Gate
 from dsql_fallback_replicator.cli.report import Fact, Report, render_json
@@ -124,7 +124,7 @@ QUESTION = "Type yes to prepare it and replicate 12 tables (Enter cancels): "
 DONE = """\
 done: replication is on
 
-next: [host] wait until every table is verified:
+next: [host] wait until every table is compared:
     dfr status --wait
 """
 NOT_PREPARED = Check("fail", "prepared", "not prepared: init has not run on this target",
@@ -688,7 +688,7 @@ def test_every_start_s_next_waits_until_replication_is_current() -> None:
     """Decision 2 of 2026-12-18: status --wait waits until every table has a verification result."""
     out = io.StringIO()
     service_cmd.watch_next(out, snapshot=False)
-    assert out.getvalue() == "\nnext: [host] wait until every table is verified:\n    dfr status --wait\n"
+    assert out.getvalue() == "\nnext: [host] wait until every table is compared:\n    dfr status --wait\n"
     out = io.StringIO()
     service_cmd.watch_next(out, snapshot=True, into="app")
     assert out.getvalue() == "\nnext: [host] load every table from DSQL:\n    dfr admin resync --all\n"
@@ -763,7 +763,7 @@ def test_c_a_changed_configuration_is_the_restart_path_and_restarts_only_after_t
     assert runner.words("init") == [["init", "--yes", "--json", "--expect", DIGEST, "--again", "start"]]
     assert runner.systemctl_calls == [["systemctl", "restart", UNIT]]
     assert screen.endswith("yes\ndone: replication restarted with the changed configuration\n\n"
-                           "next: [host] wait until every table is verified:\n    dfr status --wait\n")
+                           "next: [host] wait until every table is compared:\n    dfr status --wait\n")
     assert "  ✓ restarted: run is running (pid 41300, since 05:12 UTC), enabled at boot\n" in kept()
     assert runner.words("sample") == []
 
@@ -853,7 +853,9 @@ def test_an_init_after_the_drop_ends_the_refusal(monkeypatch: pytest.MonkeyPatch
 def test_after_a_teardown_it_refuses_and_names_the_aws_part(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """G06-start-taken-down: between the parts (the stream is still there) the AWS part is left;
     both parts done, the files moved away and configure again (canonical 1's block: bare dfr's and
-    configure's, ``host_state.move_away_block``: this host's directory, config.d when it is there)."""
+    configure's, ``host_state.move_away_block``: this host's directory, config.d when it is there,
+    and the directory named after the host part's time, as bare dfr's, so that a second paste never
+    moves a configuration written since: the second review of the 2026-12-19 fixes)."""
     from dsql_fallback_replicator import host_state
 
     record = SimpleNamespace(host_done_at=datetime(2026, 12, 6, 9, 0, tzinfo=timezone.utc), by="jdoe")
@@ -884,15 +886,16 @@ def test_after_a_teardown_it_refuses_and_names_the_aws_part(monkeypatch: pytest.
         f"next: [host] {host_state.NEW_FALLBACK_NOTE}:\n"
         f"{copy_marker(5, indent=2)}\n"
         "    E=/etc/dsql-fallback-replicator\n"
-        "    D=$E/taken-down-$(date -u +%Y%m%d-%H%M)\n"
-        '    sudo mkdir "$D"\n'
-        '    sudo mv $E/config.yaml $E/config.d "$D"/\n'
+        "    D=$E/taken-down-20261206-0900 &&\n"
+        '    sudo mkdir "$D" &&\n'
+        '    sudo mv $E/config.yaml $E/config.d "$D"/ &&\n'
         "    dfr configure\n"
         f"{copy_marker(None, indent=2)}\n")
     no_problems(screen)
     assert activity.said_text() == "refused: the fallback is taken down"
     # The block is the one bare dfr and configure print, word for word (canonical 1).
-    assert [line.strip() for line in screen.splitlines()[4:9]] == host_state.move_away_block(CONFIG)
+    assert [line.strip() for line in screen.splitlines()[4:9]] == host_state.move_away_block(CONFIG,
+                                                                                            record.host_done_at)
     # The record (G06-start-taken-down): the host part's time after one blank line, and the check
     # child's rows with the Kinesis item the judgement read; init's steps are no way on here.
     held = kept()
@@ -903,7 +906,7 @@ def test_after_a_teardown_it_refuses_and_names_the_aws_part(monkeypatch: pytest.
     (tmp_path / "config.d").rmdir()
     runner = Runner(run=NOT_PREPARED_RUN, check=full_check(checks=[NOT_PREPARED, gone]))
     code, screen = start(runner, Units(NEVER))
-    assert code == ExitCode.CONFIG_ERROR and '    sudo mv $E/config.yaml "$D"/\n' in screen, screen
+    assert code == ExitCode.CONFIG_ERROR and '    sudo mv $E/config.yaml "$D"/ &&\n' in screen, screen
     assert "config.d" not in screen
     no_problems(screen)
 
@@ -1004,7 +1007,7 @@ def test_force_accepts_a_failed_sample() -> None:
     assert screen == ("done: replication is on\n"
                       "  ! 37 records of app.orders went to dead letters\n"
                       "\n"
-                      "next: [host] wait until every table is verified:\n"
+                      "next: [host] wait until every table is compared:\n"
                       "    dfr status --wait\n")
     no_problems(screen)
 
@@ -1510,7 +1513,7 @@ def test_a_teardown_before_the_clone_comes_before_no_clone_yet(tmp_path: Path, m
         ctx.reads["Kinesis stream"] = read
         if state == "taken_down":
             return next_cmd.Next("taken_down", next_cmd.TAKEN_DOWN, note=host_state.NEW_FALLBACK_NOTE,
-                                 commands=host_state.move_away_commands(ctx.config_path))
+                                 commands=host_state.move_away_commands(ctx.config_path, record.host_done_at))
         if state == "teardown_aws_next":
             return next_cmd.Next("teardown_aws_next", next_cmd.AWS_PART_STATE, note=next_cmd.AWS_PART_NOTE,
                                  commands=(run_command("teardown"),))
@@ -1528,8 +1531,11 @@ def test_a_teardown_before_the_clone_comes_before_no_clone_yet(tmp_path: Path, m
         assert screen.startswith("refused: the fallback is taken down\n"
                                  "\n"
                                  f"next: [host] {host_state.NEW_FALLBACK_NOTE}:\n"), screen
-        # The block bare dfr and configure print, word for word (canonical 1).
-        assert [line.strip() for line in screen.splitlines()[4:-1]] == host_state.move_away_block(CONFIG)
+        # The block bare dfr and configure print, word for word (canonical 1), its directory named
+        # after the host part's time.
+        assert [line.strip() for line in screen.splitlines()[4:-1]] == host_state.move_away_block(CONFIG,
+                                                                                                record.host_done_at)
+        assert "    D=$E/taken-down-20261207-0900 &&" in screen.splitlines()
     elif state == "teardown_aws_next":
         assert screen == ("refused: the fallback is being taken down\n"
                           "\n"
@@ -1597,7 +1603,7 @@ def test_a_restart_whose_init_only_records_asks_nothing(monkeypatch: pytest.Monk
     code, screen = start(runner, Units(RUNNING, RUNNING), typed="")
     assert code == 0 and "Type " not in screen
     assert screen == ("done: replication restarted with the changed configuration\n\n"
-                      "next: [host] wait until every table is verified:\n    dfr status --wait\n")
+                      "next: [host] wait until every table is compared:\n    dfr status --wait\n")
     assert runner.systemctl_calls == [["systemctl", "restart", UNIT]]
     assert "  ✓ restarted: run is running" in kept()
 
@@ -1877,6 +1883,25 @@ def test_ctrl_c_names_the_step_and_what_is_done(at: str, tail: str, note: str) -
     assert screen.endswith(tail), screen
     assert ("nothing changed" in screen) == (at in ("run", "check"))
     assert activity._notes[-1] == note
+    no_problems(screen)
+
+
+@pytest.mark.parametrize("at", ["init", "systemctl"])
+def test_a_stop_s_details_line_names_start_s_own_record(monkeypatch: pytest.MonkeyPatch, at: str) -> None:
+    """After a stop the details: line names start's own record (G06-start-ctrl-c,
+    ``output.log_pointer('start')``), as the systemd screens of ``service_cmd.act`` do: ``-n 1``
+    alone would show the newest record, run's ``started`` row once systemd restarts it, or the
+    ``dfr status`` that next: asks for (retest P42 had made it ``-n 1 --output``; the second review
+    of the 2026-12-19 fixes). It shows only while the record holds the full rendering."""
+    monkeypatch.setattr(activity, "holds_detail", lambda *a, **k: True)
+    prompt.reset()
+    runner = _CtrlC(at, run=[NOT_PREPARED_RUN, run_check(0, started=False)], check=full_check(), init=init_result(),
+                    sample=sample())
+    code, screen = start(runner, Units(NEVER, RUNNING))
+    assert code == ExitCode.INTERRUPTED
+    details = "details: dfr logs --activity --grep '^start\\b' -n 1 --output\n"
+    assert screen.endswith(f"    dfr start\n\n{details}" if at == "init" else f"    dfr status\n\n{details}"), screen
+    assert output.log_pointer("start") in screen
     no_problems(screen)
 
 

@@ -735,11 +735,12 @@ def _record_answer(question: str, word: str) -> str:
     return word if cells(last) + cells(word) <= RECORD_WIDTH else f"\n  {word}"
 
 
-def terminal_ask(stdin: TextIO, stderr: TextIO) -> Ask:
+def terminal_ask(stdin: TextIO, stderr: TextIO, again: Optional[Command] = None) -> Ask:
     """The questions on ``stderr``, each asked again until its check passes. The activity record
     keeps each accepted answer after its question as typed (``(Enter)`` for the default taken), the
     terminal having echoed it itself: config.yaml holds the values anyway (canonical 3). A refused
-    answer is not kept, only its ``expected …`` line; a password is never asked here (getpass)."""
+    answer is not kept, only its ``expected …`` line; a password is never asked here (getpass).
+    The input's end (Ctrl-D) is an error on a line of its own, its next: ``again`` (dfr configure)."""
     def ask(prompt: str, default: Optional[str], check: Callable[[str], Optional[str]]) -> str:
         while True:
             question = _question(prompt, default)
@@ -748,8 +749,10 @@ def terminal_ask(stdin: TextIO, stderr: TextIO) -> Ask:
             line = stdin.readline()
             if not line:
                 activity.typed(stderr, None)
-                raise ConfigError("the input ended before the last answer", why="nothing was written",
-                                  action="run it again in a terminal")
+                # The terminal echoes no newline at Ctrl-D: line 1 under the question, not after it.
+                stderr.write("\n")
+                raise ConfigError("the input ended before the last answer; nothing was written",
+                                  action="run it again", commands=(again or dfr("configure"),))
             typed = line.strip()
             answer = typed or (default or "")
             problem = check(answer)
@@ -912,12 +915,13 @@ def _older_form(out: TextIO, *, stdin: TextIO, err: TextIO, place: Optional[tupl
     nothing installed. ``color``: stderr's own decision (stdout is the file: the gate's is always
     off)."""
     err.write(INTRO_NEW + "\n")
-    data = interview(terminal_ask(stdin, err), place)
+    source = written_to(out, environ)
+    data = interview(terminal_ask(stdin, err, Command(f"dfr configure > {quote(source)}")), place)
     # The questions end (re-test Q-21): what follows is a section of its own.
     err.write("\n")
     out.write(render(data, user=environ.get("SUDO_USER")))
     out.flush()
-    err.write(next_steps(source=written_to(out, environ), color=color))
+    err.write(next_steps(source=source, color=color))
     return ExitCode.OK
 
 
@@ -1212,7 +1216,7 @@ def _first_install(target: ConfigTarget, out: TextIO, *, stdin: TextIO, err: Tex
         if locked is not None:
             raise locked
     err.write(INTRO_NEW + "\n")
-    data = interview(terminal_ask(stdin, err), place, say=lambda text: err.write(text + "\n"),
+    data = interview(terminal_ask(stdin, err, target.configure()), place, say=lambda text: err.write(text + "\n"),
                      target_host=target_host)
     locked = _first_lock(state, path, data["target"].get("existing"))
     if locked is not None:
@@ -1420,8 +1424,8 @@ def _installed_flow(target: ConfigTarget, out: TextIO, *, stdin: TextIO, err: Te
     # Where the changed answers go, for the record (the screen says the change at the end).
     activity.keep(f"the changed answers go into {drop_in_dir(path).name}/{LOCAL_DROP_IN}")
     current = Installed(loaded)
-    data = interview(terminal_ask(stdin, err), place, installed=current, say=lambda text: err.write(text + "\n"),
-                     target_host=target_host)
+    data = interview(terminal_ask(stdin, err, target.configure()), place, installed=current,
+                     say=lambda text: err.write(text + "\n"), target_host=target_host)
     password = _password(data, environ, getpass=getpass, err=err, asked_before=True)
     # The questions end (re-test Q-21): what follows is a section of its own.
     err.write("\n")
@@ -1528,12 +1532,19 @@ def _reads_lines(heading: str, reads: Mapping[str, str]) -> list[str]:
     return [heading, *_read_rows(reads)] if reads else []
 
 
+# Bare dfr's states whose own next step runs that script (or one before it) with the values just
+# written: the script has not run since, so "again" would disagree with bare dfr (retest P3: the
+# preparation again after a teardown, where bare dfr gives the first preparation's block).
+_NOT_RUN_SINCE = {"prepare": ("aws_missing",), "access": ("aws_missing", "no_access")}
+
+
 def _host_next(target: ConfigTarget, changes: Sequence[config_write.Change], loaded: LoadedConfig, *,
                err: TextIO, color: bool = False) -> list[str]:
-    """The edit's one ``next:``: running the preparation again (a key the host's policy was written
-    from) or granting the access again (existing mode) first; otherwise bare dfr's next step for the
-    state the write leaves (its decider, read under a live line that is erased after it), so that
-    the two screens never disagree. A file other than the service's: bare dfr for it."""
+    """The edit's one ``next:``: bare dfr's next step for the state the write leaves (its decider,
+    read under a live line that is erased after it), so that the two screens never disagree; but
+    running the preparation again (a key the host's policy was written from) or granting the
+    access again (existing mode) first, which bare dfr cannot see, unless bare dfr's own step runs
+    that script anyway (``_NOT_RUN_SINCE``). A file other than the service's: bare dfr for it."""
     from ..host_state import alone
     from . import next_cmd
     from .config_cmd import access_block, preparation_block
@@ -1541,21 +1552,24 @@ def _host_next(target: ConfigTarget, changes: Sequence[config_write.Change], loa
 
     main = str(loaded.inputs.path if loaded.inputs is not None else loaded.path)
     preparation = preparation_block(changes, main, loaded.config)
-    if preparation is not None and preparation[1]:
-        return next_block("run the preparation again", preparation[1][:1], color=color)
     access = access_block(changes, main, loaded.config)
-    if access is not None and access[1]:
-        return next_block("grant the access again", access[1][:1], color=color)
+    form, again = None, []
+    if preparation is not None and preparation[1]:
+        form, again = "prepare", next_block("run the preparation again", preparation[1][:1], color=color)
+    elif access is not None and access[1]:
+        form, again = "access", next_block("grant the access again", access[1][:1], color=color)
     fallback = next_block("see what is left to do", alone(None if target.service else str(target.path)),
                           color=color)
     if not target.service:
-        return fallback
+        return again or fallback
     try:
         with LiveLine(err, READING):
             answer, reads = host_answer(target.path, service=True)
     except Exception:  # noqa: BLE001 - the write is done; bare dfr says what is next (Ctrl-C goes through)
-        return fallback
+        return again or fallback
     activity.keep("\n".join(_reads_lines("next chosen from:", reads)))
+    if form is not None and (answer is None or answer.state not in _NOT_RUN_SINCE[form]):
+        return again
     if answer is None or answer.closed:
         return []
     if not answer.block and not answer.commands:

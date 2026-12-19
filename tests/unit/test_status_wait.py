@@ -113,6 +113,49 @@ def test_a_resync_the_resync_row_shows_running_is_not_said_twice() -> None:
                              "refused until it ends")]
 
 
+TEARDOWN = operation.InProgress("teardown", command="teardown", by="ssm-user", pid=4242, host="ip-10-0-1-5",
+                                session=7, phase="stopping run", since=NOW - timedelta(minutes=1))
+
+
+@pytest.mark.parametrize("alive", [True, False])
+def test_a_teardown_that_runs_is_the_state_and_its_one_step_is_to_let_it_finish(alive: bool) -> None:
+    """As bare dfr says it (next_cmd._teardown_running, problem 63): a teardown past its question
+    takes the fallback down, so line 1 says it runs (its verdict word stays, and its exit code),
+    with no row of its own and no step of replication's: run stopped by it read ``next: start
+    replication: dfr start`` (the second review of the 2026-12-19 fixes), which a teardown's lock
+    does not refuse. A watch's frame has no next:. One whose row is not written yet: the same."""
+    found = with_entries(TEARDOWN, alive=alive, **({} if alive else {"cache_age": 400}))
+    word = "READY" if alive else "BROKEN"
+    assert render(found).splitlines() == [
+        f"{word}  dfr teardown by ssm-user is running (since 14:31 UTC)",
+        "",
+        "next: [host] let it finish; see when it ends:",
+        "    dfr status"]
+    assert render(found, watch=True).splitlines() == [f"{word}  dfr teardown by ssm-user is running (since 14:31 UTC)"]
+    assert "dfr start" not in render(found, verbose=True)
+    pending = with_entries(operation.InProgress("teardown", session=9, written=False), alive=False, cache_age=400)
+    assert render(pending).splitlines()[:1] == ["BROKEN  dfr teardown is running"]
+    assert render(pending).splitlines()[-1] == "    dfr status"
+
+
+def test_a_teardown_at_its_question_holds_back_a_step_that_acts() -> None:
+    """At its question, a step that acts waits for its operator, as bare dfr's let_it_finish: its
+    row is a ✗ and next: sees where it stands; a look (``dfr status …``) is not held back."""
+    asking = dataclasses.replace(TEARDOWN, phase="at its question")
+    assert render(with_entries(asking, alive=False, cache_age=400)).splitlines() == [
+        "BROKEN  replication is not running",
+        "  ✗ dfr teardown by ssm-user since 14:31 UTC, at its question",
+        "",
+        "next: [host] once ssm-user answers or ends it, see where it stands:",
+        "    dfr status"]
+    assert render(with_entries(asking, holds=3)).splitlines() == [
+        "DEGRADED  3 records wait on a UNIQUE conflict",
+        "  ! dfr teardown by ssm-user since 14:31 UTC, at its question",
+        "",
+        "next: [host] see the holds:",
+        "    dfr status --verbose"]
+
+
 def test_a_reason_and_a_command_in_progress_share_the_label_column() -> None:
     """The reason is line 1, the command in progress a ``!`` row under it, then the reason's next:."""
     assert render(with_entries(ROLLBACK, holds=3)).splitlines() == [
@@ -197,9 +240,9 @@ def test_the_timeout_ends_on_the_last_verdict_with_its_code_and_says_so(monkeypa
     verifying = report(cfg=NOTIFIED, cache={**CACHE, "verify": {**VERIFIED, **FIRST_ROUND}})
     code, out, err, _ = wait(monkeypatch, [verifying], timeout=30.0)
     assert code == 0 and err == "" and out.splitlines() == [
-        "READY  replication is current; verifying tables (40 of 45 done)",
+        "READY  replication is current; comparing tables (40 of 45 done)",
         "",
-        "next: [host] wait again until every table is verified:",
+        "next: [host] wait again until every table is compared:",
         "    dfr status --wait"]
 
 
@@ -397,13 +440,65 @@ def test_the_live_line_says_what_it_waits_for_in_line_1_s_counts() -> None:
         "waiting for replication to start, 10s · safe to Ctrl-C"
     verifying = {**VERIFIED, **FIRST_ROUND, "tables": 7, "verified": 3, "unverified": 4}
     mid = report(cfg=NOTIFIED, cache={**CACHE, "verify": verifying})
-    assert render(mid).splitlines()[0] == "READY  replication is current; verifying tables (3 of 7 done)"
+    assert render(mid).splitlines()[0] == "READY  replication is current; comparing tables (3 of 7 done)"
     assert status_cmd.live_forms(mid, "reading the status", 130.0, NOW) == [
-        "verifying tables (3 of 7 done), 2m 10s · safe to Ctrl-C", "verifying tables (3 of 7 done), 2m 10s"]
+        "comparing tables (3 of 7 done), 2m 10s · safe to Ctrl-C", "comparing tables (3 of 7 done), 2m 10s"]
     timed = report(cfg=NOTIFIED, cache={**CACHE, "verify": {**verifying, "round_eta_seconds": 300}})
     forms = status_cmd.live_forms(timed, "reading the status", 130.0, NOW)
-    assert forms[0].startswith("verifying tables (3 of 7 done), 2m 10s of about ")
+    assert forms[0].startswith("comparing tables (3 of 7 done), 2m 10s of about ")
     assert forms[0].endswith(" · safe to Ctrl-C")
-    assert forms[-1] == "verifying tables (3 of 7 done), 2m 10s" and all(len(form) <= 72 for form in forms)
+    assert forms[-1] == "comparing tables (3 of 7 done), 2m 10s" and all(len(form) <= 72 for form in forms)
     assert status_cmd.live_forms(None, "waiting for the target to answer", 5.0, NOW) == [
         "waiting for the target to answer, 5s · safe to Ctrl-C", "waiting for the target to answer, 5s"]
+
+
+def test_a_re_check_says_why_the_count_stands_still() -> None:
+    """The 2026-12-19 retest, 36 and 47: continuous verification records a difference only after a
+    re-check minutes after it found it (5 minutes, one table at a time), and the round's count
+    stands still meanwhile. The live line says so in place of ``comparing tables``, with one clock
+    (the wait's), and keeps the Ctrl-C hint before the count of tables that differ."""
+    recheck = {"table": "app.inventory", "keys": 54, "recheck_at": (NOW + timedelta(seconds=178)).isoformat()}
+    verifying = {**VERIFIED, **FIRST_ROUND, "tables": 7, "verified": 1, "unverified": 6, "rechecking": recheck}
+    look = report(cfg=NOTIFIED, cache={**CACHE, "verify": verifying})
+    assert status_cmd.live_forms(look, "reading the status", 10.0, NOW)[0] == \
+        "re-checking a difference (1 of 7 done), 10s · safe to Ctrl-C"
+    from dsql_fallback_replicator.cli.live_line import LiveLine
+
+    err = Terminal()
+    with LiveLine(err, enabled=True, form=lambda: status_cmd.live_forms(look, "", 370.0, NOW)) as live:
+        drawn = live.text()
+    assert drawn == "  ◌ re-checking a difference (1 of 7 done), 6m 10s · safe to Ctrl-C", drawn
+    # With tables that differ and minutes gone, the hint stays and the count goes (line 1 has it).
+    differing = {**verifying, "verified": 1, "unverified": 6, "mismatching": 3,
+                 "mismatching_tables": ["app.a", "app.b", "app.c"],
+                 "by_state": {"verified": 1, "differs": 3, "never": 3}}
+    forms = status_cmd.live_forms(report(cfg=NOTIFIED, cache={**CACHE, "verify": differing}), "", 1510.0, NOW)
+    assert forms[0] == "re-checking a difference (4 of 7 done, 3 differ), 25m 10s · safe to Ctrl-C", forms
+    with LiveLine(err, enabled=True, form=lambda: forms) as live:
+        drawn = live.text()
+    assert drawn == "  ◌ re-checking a difference (4 of 7 done), 25m 10s · safe to Ctrl-C", drawn
+    # Line 1 keeps the round's count; the re-check is --verbose's row.
+    assert render(look).splitlines()[0] == "READY  replication is current; comparing tables (1 of 7 done)"
+
+
+def test_the_wait_s_label_live_line_and_end_say_the_round_in_one_wording(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The 2026-12-19 retest, 37 and 46: the wait ends once every table is compared, a table that
+    differs included, so its label says "compared", not "verified" (--verbose then counts the
+    tables that match: "1 of 7 tables verified"). The live line and line 1 at the limit say the
+    same words, ``comparing tables (4 of 7 done, 3 differ)``."""
+    differ = ["app.a", "app.b", "app.c"]
+    verifying = {**VERIFIED, **FIRST_ROUND, "tables": 7, "verified": 1, "unverified": 6, "mismatching": 3,
+                 "mismatching_tables": differ, "by_state": {"verified": 1, "differs": 3, "never": 3}}
+    look = report(cfg=NOTIFIED, cache={**CACHE, "verify": verifying})
+    live = status_cmd.live_forms(look, "reading the status", 30.0, NOW)[0]
+    assert live == "comparing tables (4 of 7 done, 3 differ), 30s · safe to Ctrl-C"
+    code, out, err, _ = wait(monkeypatch, [look], timeout=30.0)
+    assert code == int(StatusExitCode.DEGRADED) and err == "" and out.splitlines() == [
+        "DEGRADED  comparing tables (4 of 7 done, 3 differ)",
+        "",
+        "next: [host] wait again until every table is compared:",
+        "    dfr status --wait"]
+    assert live.startswith(out.splitlines()[0].split("  ", 1)[1])
+    assert "1 of 7 tables verified" in " ".join(render(look, verbose=True).split())
+    assert "verified" not in status_cmd.WAIT_LABEL and status_cmd.WAIT_LABEL.endswith("compared")
+    assert rendered_problems(out, strict_width=True, tolerate=()) == []

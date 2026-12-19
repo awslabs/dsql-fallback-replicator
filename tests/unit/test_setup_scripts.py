@@ -304,7 +304,7 @@ def test_a_good_restore_time_leaves_no_advice_for_a_later_stop(tmp_path: Path) -
     ran = run_script(rds_script(), tmp_path, [f"*Endpoint*) echo {RDS_HOST};;",
                                               '"rds restore-db-instance-to-point-in-time"*) echo nope >&2; exit 254;;'],
                      env={"RESTORE_TIME": soon})
-    assert ran.code == 254 and "stopped at the restored instance: AWS refused a call" in flat(ran.err)
+    assert ran.code == 1 and "stopped at the restored instance: AWS refused a call" in flat(ran.err)
     assert flat(ran.err).endswith("next: [admin shell] fix the error above, then run it again: cd ~/dfr-setup &&"
                                   " ./dfr-run clone")
     assert "fix RESTORE_TIME" not in flat(ran.err) and f"RESTORE_TIME='{soon}'" not in ran.err
@@ -717,15 +717,16 @@ def _existing_stream(role: str = "dfr-dsql-cdc", state: str = "ACTIVE", why: str
 
 
 def test_the_preparation_fails_when_the_cdc_stream_is_not_active_in_time(tmp_path: Path) -> None:
-    """It printed "Preparation done" with the CDC stream still CREATING."""
+    """It printed "Preparation done" with the CDC stream still CREATING. AWS goes on creating it:
+    it counts as done, as after a stop, not under to do (the 2026-12-19 retest, problem 19)."""
     cfg = clone_config()
     script = setup_cmd.render_cli(cfg, SERVICE_CONFIG, role="dfr-host").replace("wait_until 10 ", "wait_until 1 ")
     ran = run_script(script, tmp_path, ['*"--query status"*) echo CREATING;;', *PREPARE], name="dfr-prepare.sh")
     assert ran.code == 1
     assert re.search(r"^the CDC stream cdc-new is still CREATING after \d+s: nothing failed\n\n"
                      r"waiting: AWS is still creating the CDC stream \(\d+s\)\n"
-                     r"  done   Kinesis stream, CDC role\n"
-                     r"  to do  CDC stream, host policy, parameter group\n\n"
+                     r"  done   Kinesis stream, CDC role; AWS goes on creating the CDC stream\n"
+                     r"  to do  host policy, parameter group\n\n"
                      r"next: \[admin shell\] run it again to go on waiting:\n"
                      r"    cd ~/dfr-setup && \./dfr-run prepare\n$", ran.err), ran.err
     assert "done:" not in ran.out

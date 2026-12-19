@@ -178,6 +178,21 @@ def host_command(home: Path) -> str:
 LOG_STAMP = r"# \./dfr-run [\w-]+, \d{4}-\d\d-\d\d \d\d:\d\d UTC"
 # dfr-run's last line in NAME.log after a script that asks itself (G05-clone-ready), {} its exit status.
 LOG_ENDED = r"# ended \d{{4}}-\d\d-\d\d \d\d:\d\d UTC, exit {}"
+# dfr-fetch's failure screens (the 2026-12-19 retest, problems 17, 29 and 71): line 1 with its lead,
+# one tagged next: with the line that runs it again (dfr-run's under DFR_RUN), details: when there
+# is a file to read; nothing else (AWS's raw error stays in dfr-fetch.err).
+CUT = "error: the script came incomplete from the host"
+NO_ID = "error: the replicator host's instance id is not known"
+# Its step: the line with I= in it (the second review of the 2026-12-19 fixes: I= in front of the
+# whole line set it for cd alone).
+NO_ID_STEP = "put the host's instance id in, then run it again"
+EXPIRED_SAID = "refused: this shell's AWS credentials expired"
+RENEW_NEXT = "renew this shell's AWS credentials, then run it again"
+
+
+def _fail_screen(line: str, step: str, again: str = "./dfr-fetch clone", details: str = "") -> list[str]:
+    return [line, "", f"next: [admin shell] {step}:", f"    cd ~/dfr-setup && {again}",
+            *(["", f"details: {details}"] if details else [])]
 
 
 def logged(path: Path) -> str:
@@ -317,8 +332,9 @@ def test_dfr_fetch_takes_setup_the_preparation_s_old_name_with_its_own_file(tmp_
 @pytest.mark.parametrize("shell_name", SHELLS)
 def test_dfr_fetch_refuses_a_script_that_did_not_come_whole(tmp_path: Path, shell_name: str) -> None:
     """Session Manager keeps the first 24,000 characters; a dfr setup that failed on the host prints
-    nothing to stdout and its error to stderr. Nothing is saved: a copy fetched before stays as it
-    was (dfr-run offers to run it)."""
+    nothing to stdout and its error to stderr: that error is the screen, as the host printed it
+    (its own line 1 and next:, the 2026-12-19 retest), exit 1. Nothing is saved: a copy fetched
+    before stays as it was."""
     shell = shell_or_skip(shell_name)
     home = install(tmp_path)
     earlier = f"main() {{\n  echo earlier\n}}\n{SCRIPT_END}\n"
@@ -327,8 +343,7 @@ def test_dfr_fetch_refuses_a_script_that_did_not_come_whole(tmp_path: Path, shel
     (tmp_path / "host-err").write_text("error: target.clone_of is not set\n")
     done = shell_line(shell, tmp_path, home, fetch_command("clone").text)
     assert done.returncode == 1
-    assert done.stderr.splitlines() == ["", "error: target.clone_of is not set", "",
-                                        "dfr-clone.sh came incomplete: nothing saved; the host's error is above"]
+    assert done.stderr.splitlines() == ["error: target.clone_of is not set"]
     assert "dfr-run" not in done.stdout
     assert (home / "dfr-setup" / "dfr-clone.sh").read_text() == earlier
     (tmp_path / "host-out").write_text("")
@@ -350,15 +365,17 @@ def test_a_rehearsal_s_dfr_fetch_has_names_of_its_own(tmp_path: Path) -> None:
 
 
 def test_dfr_fetch_without_the_host_s_id_asks_for_it(tmp_path: Path) -> None:
-    """Printed away from the host, the preparation script does not know it: I= on the line gives it."""
+    """Printed away from the host, the preparation script does not know it: I= on the line gives it.
+    Without it, one screen (the 2026-12-19 retest): a usage mistake (error:), and next: with the
+    line that has I= in it, which is the one that works (I= in front of cd set it for cd alone)."""
     home = install(tmp_path, instance=None)
     (tmp_path / "host-out").write_text(f"main() {{\n  :\n}}\n{SCRIPT_END}\n")
     bash = shell_or_skip("bash")
     done = shell_line(bash, tmp_path, home, fetch_command("clone").text)
     assert done.returncode == 2 and calls(tmp_path) == []
-    assert "dfr-fetch does not know the replicator host: give its instance id (I=i-...) on the line" in \
-        re.sub(r"\s+", " ", done.stderr)
-    given = shell_line(bash, tmp_path, home, "cd ~/dfr-setup && I=i-0fedcba9876543210 ./dfr-fetch clone")
+    assert done.stderr.splitlines() == _fail_screen(NO_ID, NO_ID_STEP, "I=<instance-id> ./dfr-fetch clone")
+    given = shell_line(bash, tmp_path, home, done.stderr.splitlines()[-1].strip().replace(
+        "<instance-id>", "i-0fedcba9876543210"))
     assert given.returncode == 0, given.stderr
     assert "--instance-ids i-0fedcba9876543210 " in calls(tmp_path)[0]
 
@@ -607,24 +624,20 @@ def test_dfr_run_local_runs_the_copy_already_fetched(tmp_path: Path, shell_name:
 
 
 @pytest.mark.parametrize("shell_name", SHELLS)
-def test_a_fetch_that_fails_runs_nothing_and_names_the_copy_fetched_before(tmp_path: Path, shell_name: str) -> None:
+def test_a_fetch_that_fails_runs_nothing_and_says_why_once(tmp_path: Path, shell_name: str) -> None:
+    """A fetch that failed is dfr-fetch's one screen (the 2026-12-19 retest, problems 17, 29 and
+    71): line 1 in plain words with its lead, one tagged next: with the line that runs it again
+    (dfr-run's through dfr-run, which adds nothing: no "nothing ran", no offer of the copy fetched
+    before), details: when AWS's answer is what to read. AWS's raw error is not shown."""
     shell = shell_or_skip(shell_name)
     home = install(tmp_path)
-    # The AWS CLI writes its error between two newlines of its own (awscli.errorformat.write_error):
-    # one blank line still (PASTE-2 of the review of 2026-12-08).
+    # The AWS CLI writes its error between two newlines of its own (awscli.errorformat.write_error).
     expired = ('"ssm send-command"*) printf "\\nAn error occurred (ExpiredTokenException) when calling the '
                'SendCommand operation: expired\\n" >&2; exit 254;;')
-    # Session Manager refused the call (dfr-fetch's exit 3, ADM-17 and ADM-18): AWS's answer once,
-    # folded; that nothing was fetched; renew, since AWS said the credentials expired (RENEW, the
-    # review of K5); the line that runs it again. A copy fetched before would fail the same way, so
-    # it is not offered.
-    refused = ["",
-               "An error occurred (ExpiredTokenException) when calling the SendCommand",
-               "operation: expired",
-               "could not reach the host through Session Manager: nothing was fetched",
-               "",
-               "next: renew this shell's AWS credentials, then run it again:",
-               "    " + run_command("clone").text]
+    # Session Manager refused the call (dfr-fetch's exit 3, ADM-17 and ADM-18): renew, since AWS
+    # said the credentials expired (RENEW, the review of K5). A copy fetched before would fail the
+    # same way: never offered.
+    refused = _fail_screen(EXPIRED_SAID, RENEW_NEXT, "./dfr-run clone")
     done = shell_line(shell, tmp_path, home, run_command("clone").text, [expired])
     assert done.returncode == 1 and done.stdout == ""
     assert done.stderr.splitlines() == refused
@@ -633,28 +646,24 @@ def test_a_fetch_that_fails_runs_nothing_and_names_the_copy_fetched_before(tmp_p
     done = shell_line(shell, tmp_path, home, run_command("clone").text, [expired])
     assert done.returncode == 1 and done.stdout == "" and done.stderr.splitlines() == refused
     assert (home / "dfr-setup" / "dfr-clone.sh").read_text() == earlier
-    assert printed_problems(done.stderr) == []
+    assert printed_problems(done.stderr) == [] and rendered_problems(done.stderr, here="admin shell") == []
     # dfr-fetch alone: the same, with its own run line, and its exit 3.
     alone = shell_line(shell, tmp_path, home, fetch_command("clone").text, [expired])
-    assert alone.returncode == 3 and alone.stderr.splitlines() == [*refused[:6], "    " + fetch_command("clone").text]
-    # Another refusal (AccessDenied): not renew, which would not help, but the error above.
+    assert alone.returncode == 3 and alone.stderr.splitlines() == _fail_screen(EXPIRED_SAID, RENEW_NEXT)
+    # Another refusal (AccessDenied): not renew, which would not help, but AWS's answer to read.
     denied = ('"ssm get-command-invocation"*) printf "\\nAn error occurred (AccessDeniedException) when calling'
               ' the GetCommandInvocation operation: no\\n" >&2; exit 254;;')
     alone = shell_line(shell, tmp_path, home, fetch_command("clone").text, [denied])
-    assert alone.returncode == 3 and alone.stderr.startswith("\nAn error occurred (AccessDeniedException)")
-    assert alone.stderr.splitlines()[-4:] == [
-        "could not reach the host through Session Manager: nothing was fetched", "",
-        "next: fix the error above, then run it again:", "    " + fetch_command("clone").text]
-    # A host that printed an incomplete script (and no error: none is said to be above): nothing
-    # saved, nothing ran, and the copy fetched before is offered, with when it was fetched (today:
-    # the time alone), not the line again.
+    assert alone.returncode == 3 and alone.stderr.splitlines() == _fail_screen(
+        "error: Session Manager refused the call (AccessDeniedException)", "fix what the log shows, then run it again",
+        details="~/dfr-setup/dfr-fetch.err")
+    assert "AccessDeniedException) when calling" in (home / "dfr-setup" / "dfr-fetch.err").read_text()
+    # A host that printed an incomplete script (and no error): nothing saved, nothing ran, the
+    # line again; the copy fetched before is kept, not offered.
     (tmp_path / "host-out").write_text(earlier[:500])
     done = shell_line(shell, tmp_path, home, run_command("clone").text)
     assert done.returncode == 1 and "RAN" not in done.stdout
-    said = done.stderr.splitlines()
-    assert said[:4] == ["", "dfr-clone.sh came incomplete: nothing saved", "", "nothing ran"]
-    assert re.fullmatch(r"to run the copy fetched at \d\d:\d\d UTC instead:", said[4]), said
-    assert said[5:] == ["    " + run_command("clone", local=True).text]
+    assert done.stderr.splitlines() == _fail_screen(CUT, "run it again", "./dfr-run clone")
     assert (home / "dfr-setup" / "dfr-clone.sh").read_text() == earlier
 
 
@@ -671,23 +680,12 @@ def _parts(text: str) -> list[str]:
     """``text``'s sections, between its blank lines, each without its newlines at either end."""
     return [part.strip("\n") for part in text.split("\n\n") if part.strip("\n")]
 
-STATE_SAID = {
-    "Pending": [f"no answer from {INSTANCE} in {WAITED_FOR}: its SSM agent is not online,",
-                "or the host is stopped (Session Manager: Pending): nothing saved"],
-    "Delayed": [f"no answer from {INSTANCE} in {WAITED_FOR}: its SSM agent is not online,",
-                "or the host is stopped (Session Manager: Delayed): nothing saved"],
-    # GetCommandInvocation's state for a managed node that does not exist or does not respond: the
-    # same cause as Pending's (UX-8 of batch A's review).
-    "Undeliverable": [f"no answer from {INSTANCE} in {WAITED_FOR}: its SSM agent is not online,",
-                      "or the host is stopped (Session Manager: Undeliverable): nothing saved"],
-    # The script's name, not dfr setup clone (a rehearsal's host runs another command), and the
-    # state whole on its line (UX-8).
-    "InProgress": [f"{INSTANCE} did not finish dfr-clone.sh in {WAITED_FOR}",
-                   "(Session Manager: InProgress): nothing saved"],
-}
-# What to do then, said by dfr-fetch, and by dfr-run when no whole copy is here (UX-8): the host
-# answered when it is still at work.
-STATE_NEXT = {"InProgress": "next: run it again once it finishes:"}
+# Line 1 and next: per state (the 2026-12-19 retest, problems 17 and 29): one wording per state
+# for dfr-fetch and dfr-run alike (A-S2 of batch A's review); Undeliverable, a managed node that
+# does not exist or does not respond, is Pending's cause (UX-8).
+NO_ANSWER = ("error: the host does not answer (stopped, or its SSM agent is offline)", "once the host answers, run it again")
+STATE_SAID = {"Pending": NO_ANSWER, "Delayed": NO_ANSWER, "Undeliverable": NO_ANSWER,
+              "InProgress": (f"error: the host did not finish the script in {WAITED_FOR}", "run it again")}
 
 
 @pytest.mark.parametrize("shell_name", SHELLS)
@@ -697,9 +695,9 @@ def test_dfr_fetch_says_the_host_s_state_when_no_whole_copy_came(tmp_path: Path,
     """The benchmark review of 2026-12-09, rank 12 (1): the host's agent offline (Pending, Delayed)
     or dfr setup still at work (InProgress) when the waiter gave up read "came incomplete: nothing
     saved; the host's error is above", with no error above it. Now the state, read once (Status),
-    and the line again under next:; exit 1, nothing saved, the copy fetched before kept. Through
-    dfr-run: no next: of dfr-fetch's; dfr-run's own, its line again when no whole copy is here,
-    else the copy fetched before (unchanged)."""
+    on line 1, and the line again under next:; exit 1, nothing saved, the copy fetched before kept.
+    Through dfr-run the same screen with dfr-run's line, whether or not a copy is here (the
+    2026-12-19 retest: no "nothing ran", no offer of the copy fetched before)."""
     shell = shell_or_skip(shell_name)
     home = install(tmp_path)
     earlier = f"main() {{\n  echo earlier\n}}\n{SCRIPT_END}\n"
@@ -707,28 +705,18 @@ def test_dfr_fetch_says_the_host_s_state_when_no_whole_copy_came(tmp_path: Path,
     # What the host printed so far: nothing while Pending, part of the script while InProgress.
     (tmp_path / "host-out").write_text(clone_from_host()[:3000] if status == "InProgress" else "")
     done = shell_line(shell, tmp_path, home, fetch_command("clone").text, _state(status))
-    assert done.returncode == 1 and done.stdout == "" and done.stderr.startswith("\n")
-    parts = _parts(done.stderr)
-    following = STATE_NEXT.get(status, "next: run it again once the host answers:")
-    assert parts[0].splitlines() == STATE_SAID[status]
-    assert parts[1:] == [f"{following}\n    " + fetch_command("clone").text]
-    assert "the host's error is above" not in done.stderr and "came incomplete" not in done.stderr
+    assert done.returncode == 1 and done.stdout == ""
+    assert done.stderr.splitlines() == _fail_screen(*STATE_SAID[status])
     assert (home / "dfr-setup" / "dfr-clone.sh").read_text() == earlier
     assert len([c for c in calls(tmp_path) if "--query Status" in c]) == 1
     assert printed_problems(done.stderr) == [] and rendered_problems(done.stderr, here="admin shell") == []
-    # Through dfr-run, with the copy fetched before: that copy is offered, as for any failed fetch.
-    ran = shell_line(shell, tmp_path, home, run_command("clone").text, _state(status))
-    assert ran.returncode == 1 and ran.stdout == ""
-    said = ran.stderr.splitlines()
-    assert following not in said and said[-3] == "nothing ran"
-    assert said[-1] == "    " + run_command("clone", local=True).text
-    # With none here: nothing ran, then next: with its line again, worded for the state as
-    # dfr-fetch words it (dfr-run's, rank 12 (1); one wording per state, A-S2 of batch A's review).
-    (home / "dfr-setup" / "dfr-clone.sh").unlink()
-    ran = shell_line(shell, tmp_path, home, run_command("clone").text, _state(status))
-    assert ran.returncode == 1 and ran.stdout == ""
-    assert _parts(ran.stderr)[1:] == ["nothing ran", f"{following}\n    " + run_command("clone").text]
-    assert rendered_problems(ran.stderr, here="admin shell") == []
+    for copy in (True, False):
+        if not copy:
+            (home / "dfr-setup" / "dfr-clone.sh").unlink()
+        ran = shell_line(shell, tmp_path, home, run_command("clone").text, _state(status))
+        assert ran.returncode == 1 and ran.stdout == ""
+        assert ran.stderr.splitlines() == _fail_screen(*STATE_SAID[status], "./dfr-run clone")
+        assert rendered_problems(ran.stderr, here="admin shell") == []
     assert not (home / "dfr-setup" / "dfr-clone.sh").exists()
 
 
@@ -736,11 +724,10 @@ def test_dfr_fetch_says_the_host_s_state_when_no_whole_copy_came(tmp_path: Path,
 @pytest.mark.parametrize("error", ["", "error: target.clone_of is not set\n"])
 def test_a_copy_that_came_incomplete_names_the_host_s_error_only_when_it_wrote_one(
         tmp_path: Path, shell_name: str, error: str) -> None:
-    """Any other state (Success, Failed, TimedOut: the waiter's end) with no whole copy: "came
-    incomplete: nothing saved", and "; the host's error is above" only after the host's error; no
-    next: of dfr-fetch's, as before. dfr-run, with no whole copy here: its line again for a copy
-    cut short; after the host's own error none, since running it again fails the same way and
-    the host's next: is the one to follow (A-S2, UX-1 of batch A's review)."""
+    """Any other state (Success, Failed, TimedOut: the waiter's end) with no whole copy: the host's
+    error as it printed it, when it wrote one (its own line 1 and next:, which stand: running it
+    again fails the same way), else CUT with the line again (the 2026-12-19 retest); exit 1, and
+    dfr-run adds nothing (A-S2, UX-1 of batch A's review)."""
     shell = shell_or_skip(shell_name)
     home = install(tmp_path)
     (tmp_path / "host-out").write_text(clone_from_host()[:3000])
@@ -748,15 +735,12 @@ def test_a_copy_that_came_incomplete_names_the_host_s_error_only_when_it_wrote_o
     for status in ("Success", "Failed", "TimedOut"):
         done = shell_line(shell, tmp_path, home, fetch_command("clone").text, [f'*"--query Status"*) echo {status};;'])
         assert done.returncode == 1 and done.stdout == ""
-        line = "dfr-clone.sh came incomplete: nothing saved" + ("; the host's error is above" if error else "")
-        assert done.stderr.splitlines() == ["", *(["error: target.clone_of is not set", ""] if error else []), line]
+        assert done.stderr.splitlines() == (["error: target.clone_of is not set"] if error
+                                            else _fail_screen(CUT, "run it again"))
     ran = shell_line(shell, tmp_path, home, run_command("clone").text)
     assert ran.returncode == 1
-    if error:
-        assert _parts(ran.stderr)[-3:] == ["error: target.clone_of is not set", line, "nothing ran"]
-        assert "run it again" not in ran.stderr
-    else:
-        assert _parts(ran.stderr)[-3:] == [line, "nothing ran", "next: run it again:\n    " + run_command("clone").text]
+    assert ran.stderr.splitlines() == (["error: target.clone_of is not set"] if error
+                                       else _fail_screen(CUT, "run it again", "./dfr-run clone"))
     # A whole copy: Status is not asked (one call less on the way that works).
     (tmp_path / "host-out").write_text(clone_from_host())
     (tmp_path / "calls").unlink()
@@ -774,32 +758,28 @@ CLOCK_ERRORS = ["Signature expired: 20261211T094100Z is now earlier than 2026121
 @pytest.mark.parametrize("why", CLOCK_ERRORS)
 def test_dfr_fetch_names_a_clock_aws_refuses(tmp_path: Path, shell_name: str, why: str) -> None:
     """The benchmark review of 2026-12-09, rank 12 (3): "Signature expired" was "fix the error
-    above". Now: set this shell's clock right, with the time it reads (exit 3, as any refusal);
-    through dfr-run the same advice and dfr-run's line (exit 1). The headline names AWS's refusal
-    of the clock, not Session Manager's reach (UX-7, A-C3 of batch A's review): the host was never
-    asked."""
+    above". Now a refusal of the clock, with the time it reads, and its next: to set it right (exit
+    3, as any refusal); through dfr-run the same with dfr-run's line (exit 1). The host was never
+    asked: line 1 names the clock (UX-7, A-C3 of batch A's review), in the scripts' words."""
     shell = shell_or_skip(shell_name)
     home = install(tmp_path)
     skewed = (f'"ssm send-command"*) printf "\\nAn error occurred (InvalidSignatureException) when calling the '
               f'SendCommand operation: {why}\\n" >&2; exit 254;;')
-    advice = r"next: set this shell's clock right \(it reads \d\d:\d\d UTC\), then run it again:"
+    clock = r"refused: this shell's clock is off \(it reads \d\d:\d\d UTC\)"
+    advice = "next: [admin shell] set this shell's clock right, then run it again:"
     alone = shell_line(shell, tmp_path, home, fetch_command("clone").text, [skewed])
     assert alone.returncode == 3 and alone.stdout == ""
     said = alone.stderr.splitlines()
-    assert said[-4:-2] == ["AWS refused the call (this shell's clock is off): nothing was fetched", ""]
-    assert re.fullmatch(advice, said[-2]) and said[-1] == "    " + fetch_command("clone").text, said
-    assert "could not reach the host" not in alone.stderr
+    assert re.fullmatch(clock, said[0]) and said[1:] == ["", advice, "    " + fetch_command("clone").text], said
     ran = shell_line(shell, tmp_path, home, run_command("clone").text, [skewed])
     said = ran.stderr.splitlines()
-    assert ran.returncode == 1 and re.fullmatch(advice, said[-2]) and said[-1] == "    " + run_command("clone").text
+    assert ran.returncode == 1 and re.fullmatch(clock, said[0]) and said[1:] == ["", advice, "    " + run_command("clone").text]
     assert printed_problems(alone.stderr + ran.stderr) == []
     # Expired credentials keep their own advice.
     expired = ('"ssm send-command"*) printf "\\nAn error occurred (ExpiredTokenException) when calling the '
                'SendCommand operation: expired\\n" >&2; exit 254;;')
     renewed = shell_line(shell, tmp_path, home, fetch_command("clone").text, [expired])
-    assert "next: renew this shell's AWS credentials, then run it again:" in renewed.stderr
-    assert "clock" not in renewed.stderr
-    assert "could not reach the host through Session Manager: nothing was fetched" in renewed.stderr
+    assert renewed.stderr.splitlines() == _fail_screen(EXPIRED_SAID, RENEW_NEXT) and "clock" not in renewed.stderr
 
 
 @pytest.mark.parametrize("shell_name", SHELLS)
@@ -1226,9 +1206,11 @@ def wrap_problems(text: str) -> list[str]:
     """A wrapped command whose continuation, read as a command of its own (a backslash lost on the
     way, a terminal that broke the line), would change what runs: one that starts with a
     redirection, a pipe or an operator. zsh runs a lone ``2>&1 | tee clone.log)`` as NULLCMD
-    (cat), which waits for input (H15)."""
+    (cat), which waits for input (H15). A value the person puts in first (``<form>``, one of
+    ``runnable.OPERATOR_PLACEHOLDERS``) is no redirection: the line never runs as printed."""
     return [f"{lines[i]!r} goes on with {lines[i + 1]!r}" for lines in _wrapped_commands(text)
-            for i in range(len(lines) - 1) if _REDIRECTION.match(lines[i + 1])]
+            for i in range(len(lines) - 1) if _REDIRECTION.match(lines[i + 1])
+            and not lines[i + 1].lstrip().startswith(runnable.OPERATOR_PLACEHOLDERS)]
 
 
 # With a long rehearsal name (LONG), admin_shell_setup's grep line was 97 columns; it is wrapped now
@@ -1379,7 +1361,9 @@ def test_an_incomplete_preparation_script_in_the_bootstrap_says_one_line_and_run
     assert done.stderr == ""
     directory = home / "dfr-setup"
     expected = [*(["dfr-prepare.sh"] if cut == "cut" else []), *(["dfr-fetch", "dfr-run"] if earlier_tools else [])]
-    assert sorted(p.name for p in directory.iterdir() if p.name != "dfr-fetch.json") == sorted(expected)
+    # dfr-fetch.err: send-command's answer, as dfr-fetch keeps it (the 2026-12-19 retest, problem 18).
+    assert sorted(p.name for p in directory.iterdir() if p.name not in ("dfr-fetch.json", "dfr-fetch.err")) == \
+        sorted(expected)
     assert _called(tmp_path) == _session("prepare") and not (directory / "prepare.log").exists()
     if earlier_tools:
         assert (directory / "dfr-run").read_text() == setup_cmd.run_script()
@@ -1471,16 +1455,26 @@ def test_a_refused_send_command_is_the_one_error_and_nothing_runs(tmp_path: Path
                                                                   earlier: bool) -> None:
     """The 2026-12-07 hands-on test: an expired token printed send-command's error, three "--command-id:
     expected one argument", "dfr-setup.sh is incomplete" and "no such file or directory: ./dfr-run".
-    Now it is that error and NOTHING_CAME, status 1, for every form and the tools-only block: one
-    AWS call, the copy saved before is removed and not run, and dfr-run is not called."""
+    Then it was that error and NOTHING_CAME; since the 2026-12-19 retest (problem 18) it is one line
+    in plain words with what to do, ``runnable.EXPIRED``, in place of NOTHING_CAME (AWS's answer in
+    dfr-fetch.err), status 1, for every form and the tools-only block: one AWS call, the copy saved
+    before is removed and not run, and dfr-run is not called. Another refusal is AWS's answer,
+    folded to 76 columns, then NOTHING_CAME."""
     shell = shell_or_skip(shell_name)
     home = tmp_path / "home"
     directory = _admin_shell(tmp_path, home, form) if earlier else home / "dfr-setup"
     done = paste(shell, tmp_path, home, _block(form), [REFUSED])
-    assert done.stderr.splitlines() == [EXPIRED], done.stderr
-    assert done.stdout.splitlines() == [NOTHING_CAME, "status 1"]
+    assert done.stderr == "", done.stderr
+    assert done.stdout.splitlines() == [runnable.EXPIRED, "status 1"]
+    assert (home / "dfr-setup" / "dfr-fetch.err").read_text() == EXPIRED + "\n"
     assert _called(tmp_path) == _session(form, ["ssm send-command"])
     assert not (directory / _script(form)).exists() and _nothing_ran(tmp_path)
+    if earlier and form == "clone":
+        denied = DENIED.replace("GetCommandInvocation", "SendCommand")
+        done = paste(shell, tmp_path, home, _block(form), [f'"ssm send-command"*) echo "{denied}" >&2; exit 254;;'])
+        said = done.stdout.splitlines()
+        assert said[-2:] == [NOTHING_CAME, "status 1"] and " ".join(" ".join(said[:-2]).split()) == denied
+        assert max(len(line) for line in said) <= 76 and len(said) > 3, said
 
 
 @pytest.mark.parametrize("shell_name", SHELLS)
@@ -1581,11 +1575,16 @@ def test_the_cli_probe_asks_no_request_and_reads_as_one_command() -> None:
 
 @pytest.mark.parametrize("shell_name", SHELLS)
 @pytest.mark.parametrize("host", ["whole", "empty"])
-def test_with_noclobber_the_block_never_runs_a_copy_saved_before(tmp_path: Path, shell_name: str, host: str) -> None:
+@pytest.mark.parametrize("earlier", [None, "", EXPIRED])
+def test_with_noclobber_the_block_never_runs_a_copy_saved_before(tmp_path: Path, shell_name: str, host: str,
+                                                                 earlier: Optional[str]) -> None:
     """Found by the judges of the 2026-12-07 hands-on test: in a shell with noclobber, ``>`` refused
     to overwrite the copy saved before ("file exists"), which then passed the check, ran, and went
     to dfr-run. The block removes it first: the host's new script is saved and is the one that
-    runs; when the host sends none, nothing runs."""
+    runs; when the host sends none, nothing runs. ``earlier``: the dfr-fetch.err an earlier fetch
+    left (empty after a good one; AWS's answer after expired credentials): the block writes over
+    it (``2>|``), so send-command runs and the old answer is never said (the second review of the
+    2026-12-19 fixes: ``cannot overwrite existing file``, then the old refusal, at every paste)."""
     shell = shell_or_skip(shell_name)
     (tmp_path / "kept").write_text("kept\n")
     refused = subprocess.run([shell, "-c", f"{NOCLOBBER[shell_name]}; echo again > kept"], cwd=tmp_path,
@@ -1593,11 +1592,14 @@ def test_with_noclobber_the_block_never_runs_a_copy_saved_before(tmp_path: Path,
     assert refused.returncode != 0 and (tmp_path / "kept").read_text() == "kept\n"     # the option is on
     home = tmp_path / "home"
     directory = _admin_shell(tmp_path, home, "prepare")
+    if earlier is not None:
+        (directory / "dfr-fetch.err").write_text(earlier + "\n" if earlier else "")
     if host == "whole":
         (tmp_path / "host-out").write_text(_host_script(tmp_path))
     done = paste(shell, tmp_path, home, _block("prepare"), before=[NOCLOBBER[shell_name]])
     assert done.stderr == "" and not (tmp_path / "earlier-ran").exists()
     out = [line for line in done.stdout.splitlines() if line]
+    assert _called(tmp_path) == _session("prepare")
     if host == "whole":
         assert out == ["new tools written", "new dfr-run prepare --local", "status 3"]
         assert (directory / "dfr-prepare.sh").read_text() == _host_script(tmp_path)
@@ -1660,7 +1662,8 @@ def test_the_block_up_to_its_first_fi_gets_the_script_without_running_it(tmp_pat
     assert done.stderr == ""
     out = [line for line in done.stdout.splitlines() if line]
     assert out == ["fetched 0", "new tools written", f"new dfr-run {name} --local", "status 3"], out
-    assert (home / "after-the-fetch").read_text().split() == [script]            # nothing ran before
+    # Nothing ran before; dfr-fetch.err is send-command's answer (the 2026-12-19 retest, problem 18).
+    assert (home / "after-the-fetch").read_text().split() == sorted([script, "dfr-fetch.err"])
     assert (home / "read").read_text() == _host_script(tmp_path)
     assert _called(tmp_path) == _session("prepare")
 
@@ -1702,7 +1705,11 @@ def test_every_block_has_the_shape_that_stops_at_its_first_failure(config: Optio
         asks = probe if form in runnable.PROBE_FORMS else []
         assert lines[guard + 2:fetch] == asks, (form, lines[guard + 2:fetch])
         assert lines.count("fi") == 1 and guard + 2 + len(asks) == fetch < end
-        assert not any(line.startswith(("if C=", "else")) for line in lines[:end])
+        # A refused send-command (the 2026-12-19 retest, problem 18): expired credentials are W,
+        # any other answer is printed folded; nothing runs after either.
+        assert lines[end - 3:end] == ["elif grep -qE 'xpiredToken|has expired' dfr-fetch.err; then",
+                                      f'  W="{runnable.EXPIRED}"', "else fold -s -w 76 dfr-fetch.err"]
+        assert not any(line.startswith(("if C=", "else")) for line in lines[:end - 1])
         assert not any("bash " in line or "./dfr-run" in line for line in lines[:end])
         assert _block_commands(lines[end + 1:])[0] == f"if grep -qs 'dfr-end$' {script}; then"
         assert lines[-1] == f'else echo "${{W:-{NOTHING_CAME}}}"; false; fi'
@@ -1862,7 +1869,7 @@ def test_dfr_fetch_gets_a_script_past_the_old_cut_whole_through_bash_3_2(tmp_pat
 def _block_decoder(form: str = "clone") -> str:
     lines = _block(form)
     start = next(number for number, line in enumerate(lines) if line.lstrip().startswith("S=$("))
-    end = lines.index("fi")
+    end = lines.index("elif grep -qE 'xpiredToken|has expired' dfr-fetch.err; then")    # the refused arm next
     assert lines[start - 1].endswith("--output text --no-cli-pager")
     return "\n".join(lines[start:end])
 
@@ -1971,8 +1978,8 @@ def test_a_damaged_payload_saves_nothing_and_says_so(tmp_path: Path, shell_name:
     (home / "dfr-setup" / "dfr-clone.sh").write_text(earlier)
     fetched = shell_line(shell, tmp_path, home, fetch_command("clone").text)
     assert fetched.returncode == 1
-    # No error from the host: none is said to be above (rank 12 (1) of the benchmark review).
-    assert fetched.stderr.splitlines() == ["", "dfr-clone.sh came incomplete: nothing saved"]
+    # No error from the host: only that it came cut (rank 12 (1) of the benchmark review).
+    assert fetched.stderr.splitlines() == _fail_screen(CUT, "run it again")
     assert (home / "dfr-setup" / "dfr-clone.sh").read_text() == earlier
 
 
@@ -2018,7 +2025,7 @@ def test_dfr_end_is_checked_on_what_unpacked(tmp_path: Path, shell_name: str) ->
         (tmp_path / "host-out.packed").write_text(answer)
         (tmp_path / "host-out").write_text(script)
         done = shell_line(shell, tmp_path, home, fetch_command("clone").text)
-        assert done.returncode == 1 and "came incomplete: nothing saved" in done.stderr
+        assert done.returncode == 1 and done.stderr.splitlines() == _fail_screen(CUT, "run it again")
         assert not (home / "dfr-setup" / "dfr-clone.sh").exists()
         pasted = paste(shell, tmp_path, tmp_path / "block", _block("clone"))
         assert [line for line in pasted.stdout.splitlines() if line] == [NOTHING_CAME, "status 1"]
@@ -2049,14 +2056,13 @@ def test_dfr_fetch_asks_an_older_host_again_plain(tmp_path: Path, shell_name: st
 @pytest.mark.parametrize("shell_name", SHELLS)
 def test_dfr_fetch_does_not_ask_again_for_another_error(tmp_path: Path, shell_name: str) -> None:
     """Only argparse's --packed error falls back: the host's own error (a configuration it refuses)
-    is shown once, and nothing is asked a second time."""
+    is shown once, as the host printed it (its own screen), and nothing is asked a second time."""
     shell = shell_or_skip(shell_name)
     home = install(tmp_path)
     (tmp_path / "host-err").write_text("\n".join(HOST_ERROR) + "\n")
     done = shell_line(shell, tmp_path, home, fetch_command("clone").text)
     assert done.returncode == 1 and len(asked(tmp_path)) == 1
-    assert done.stderr.splitlines() == ["", *HOST_ERROR, "",
-                                        "dfr-clone.sh came incomplete: nothing saved; the host's error is above"]
+    assert done.stderr.splitlines() == HOST_ERROR
 
 
 @pytest.mark.parametrize("shell_name", SHELLS)
@@ -2113,23 +2119,22 @@ def test_a_block_in_a_shell_without_gunzip_says_so_and_nothing_came(tmp_path: Pa
 @pytest.mark.parametrize("missing", ["gunzip", "base64 --decode"])
 def test_dfr_fetch_without_a_decoder_says_so_and_asks_nothing(tmp_path: Path, missing: str) -> None:
     """A shell whose base64 has no --decode (BusyBox's takes -d only) or that has no gunzip: dfr-fetch
-    says what it needs before asking the host anything, exit 1."""
+    says what it needs before asking the host anything, exit 1 (one screen: the 2026-12-19 retest)."""
     shell = shell_or_skip("bash")
     home = install(tmp_path)
     busybox = ("base64", '#!/bin/sh\ncase "$1" in -d) exec /usr/bin/base64 -d;; esac\n'
                          'echo "base64: unrecognized option: $1" >&2; exit 1\n')
     path = _without(tmp_path, "gunzip") if missing == "gunzip" else _without(tmp_path, "-", [busybox])
     done = shell_line(shell, tmp_path, home, fetch_command("clone").text, env={"PATH": f"{tmp_path / 'bin'}:{path}"})
-    assert done.returncode == 1 and calls(tmp_path) == [] and done.stderr.startswith("\ndfr-fetch needs")
-    assert " ".join(done.stderr.split()) == (
-        "dfr-fetch needs base64 --decode and gunzip, which this shell lacks: nothing was fetched")
+    assert done.returncode == 1 and calls(tmp_path) == []
+    assert done.stderr.splitlines() == _fail_screen("refused: this shell has no gunzip or base64 --decode",
+                                                    "install them, then run it again")
     # Through dfr-run: nothing ran, and no line to run it again, which would fail the same way
     # (A-C2 of batch A's review); exit 1.
     ran = shell_line(shell, tmp_path, home, run_command("clone").text, env={"PATH": f"{tmp_path / 'bin'}:{path}"})
     assert ran.returncode == 1 and calls(tmp_path) == []
-    assert _parts(ran.stderr) == [" ".join(done.stderr.split()), "nothing ran"] or \
-        [" ".join(part.split()) for part in _parts(ran.stderr)] == [" ".join(done.stderr.split()), "nothing ran"]
-    assert "run it again" not in ran.stderr
+    assert ran.stderr.splitlines() == _fail_screen("refused: this shell has no gunzip or base64 --decode",
+                                                   "install them, then run it again", "./dfr-run clone")
 
 
 @pytest.mark.parametrize("shell_name", SHELLS)
@@ -2229,9 +2234,11 @@ def test_dfr_run_5_with_a_dfr_fetch_4_gets_the_service_s_block_that_writes_it_ag
 # state, and dfr-run's status code, the exit status it got (the scripts' aws and waited say code).
 TOOLS_RENAMED: dict[str, dict[str, tuple[str, ...]]] = {
     "both": {"t": ("text",), "l": ("lead", "line"), "w": ("word",), "n": ("count",), "L": ("BLOCK",)},
+    # EXIT_CODE, ONCE, headline and dfr-run's once went with the fetch's one screen (the 2026-12-19
+    # retest, problems 17, 29 and 71).
     "dfr-fetch": {"NEW": ("NEW_FORM",), "C": ("COMMAND_ID",), "W": ("MESSAGE",), "ST": ("SSM_STATUS",),
-                  "X": ("EXIT_CODE",), "A": ("ONCE",), "m": ("glyph",), "n": ("next",), "h": ("headline",)},
-    "dfr-run": {"a": ("arg", "once", "state", "line", "answer"), "n": ("key",), "t": ("summary",), "c": ("cut",),
+                  "m": ("glyph",), "n": ("next",)},
+    "dfr-run": {"a": ("arg", "state", "line", "answer"), "n": ("key",), "t": ("summary",), "c": ("cut",),
                 "e": ("esc",), "z": ("off",), "s": ("script",), "f": ("fetcher",), "re": ("pattern",),
                 "v": ("value",), "k": ("color",), "b": ("by_you",), "d": ("stamp",),
                 "status": ("code",)},
@@ -2277,59 +2284,32 @@ def _assignments(line: str) -> dict[str, str]:
     return {found.group(1): found.group(2) or "" for found in re.finditer(r"(\w+)(=\S*)?", line.split("local ", 1)[1])}
 
 
-# Tools 6 (the screen redesign of 2026-12-18, G04): dfr-fetch's live line names the form, and its
-# line under dfr-run is one dfr-run shows or logs, with no blank line of its own; dfr-run runs a
-# script that asks itself (ASKS_MARK) with its own view in the log, and keeps tools 5's for the rest.
-TOOLS6_FETCH = {
-    'live "asking $I for $NAME, up to 1m 40s"': 'live "getting the $FORM script from the host, up to 1m 40s"',
-    """[[ -z ${DFR_RUN-} ]] || { say $'\\n'"dfr-run: got $NAME from $I ($R)"; exit 0; }""":
-        '[[ -z ${DFR_RUN-} ]] || { echo "dfr-run: got $NAME from $I ($R)"; exit 0; }',
-}
-
-
-def test_the_tools_differ_from_tools_5_in_their_names_only() -> None:
-    """Batch E's rename (STYLE rule 45) changed dfr-fetch's source and nothing else but tools 6's
-    two lines (TOOLS6_FETCH): line for line the same text between the identifiers, each pair that
-    differs in TOOLS_RENAMED and each of its pairs there. dfr-run, whose flow tools 6 changed (a
-    script that asks itself), keeps its local line's names, renamed, with what each is set to
-    (``esc`` unset and ``cut=''`` before it, ShellCheck's SC1007 and COPY-2), and every name the
-    pieces pass each other (``asks`` is tools 6's: the script asks itself, so its log gets the
-    ended line; ``tint=''`` before it, SC1007); the version line is TOOLS_VERSION, 6."""
+def test_the_tools_differ_from_tools_5_in_their_names_and_screens_only() -> None:
+    """Batch E's rename (STYLE rule 45) changed the tools' names (TOOLS_RENAMED); tools 6 (the
+    screen redesign of 2026-12-18, G04, and its retest of 2026-12-19, problems 17, 29 and 71)
+    their screens: dfr-fetch's live line names the form, its line under dfr-run is one dfr-run
+    shows or logs, and every failure of the fetch is one screen of dfr-fetch's own (``fail``), so
+    dfr-fetch is no longer tools 5's line for line. What stays: dfr-run keeps its local line's
+    names, renamed, with what each is set to (``esc`` unset and ``cut=''`` before it, ShellCheck's
+    SC1007 and COPY-2), and every name the pieces pass each other (``TOOLS_PROTOCOL``) that tools
+    5 had is in both tools still (``asks`` is tools 6's: the script asks itself, so its log gets the
+    ended line; ``tint=''`` before it, SC1007); the version line is TOOLS_VERSION, 6. That they
+    behave as tools 5 did is test_tools_5_from_before_the_rename_run_this_host_s_scripts_alike's."""
     before, now = _tools("before"), _tools("now")
     assert TOOLS_VERSION == 6
     run = now["dfr-run"].split("\n")
-    assert run[1] == "# dfr-tools 6"
+    assert run[1] == "# dfr-tools 6" and now["dfr-fetch"].split("\n")[1] == "# dfr-tools 6"
     [local] = [line for line in run if line.startswith(_RUN_LOCALS)]
     assert _assignments(local) == {"name": "=''", "yes": "=''", "here": "=''", "arg": "", "count": "=0",
-                                   "once": "", "state": "", "line": "", "key": "", "value": "", "color": "",
+                                   "state": "", "line": "", "key": "", "value": "", "color": "",
                                    "by_you": "", "answer": "", "summary": "=''", "own": "=()", "code": "=0",
                                    "cut": "=''", "esc": "", "off": "=''", "got": "=''", "tint": "=''",
                                    "asks": "="}, local
-    for name in TOOLS_PROTOCOL:
-        assert (name in _IDENT.findall(before["dfr-run"])) <= (name in _IDENT.findall(now["dfr-run"])), name
-    for tool in ("dfr-fetch",):
-        old, new = before[tool].split("\n"), _without_added(now[tool]).split("\n")
-        assert (old[1], new[1]) == ("# dfr-tools 5", "# dfr-tools 6") and len(old) == len(new), tool
-        old[1] = new[1]
-        changed = [(x, y) for x, y in zip(old, new) if x in TOOLS6_FETCH]
-        assert changed == list(TOOLS6_FETCH.items()), changed
-        old = [y if x in TOOLS6_FETCH else x for x, y in zip(old, new)]
-        allowed: dict[str, set[str]] = {}
-        for kind in ("both", tool):
-            for name, renamed in TOOLS_RENAMED[kind].items():
-                allowed.setdefault(name, set()).update(renamed)
-        pairs: dict[str, set[str]] = {}
-        for x, y in zip(old, new):
-            if x == y:
-                continue
-            assert _IDENT.split(x) == _IDENT.split(y), (x, y)
-            for p, q in zip(_IDENT.findall(x), _IDENT.findall(y)):
-                if p != q:
-                    assert q in allowed.get(p, ()), (tool, p, q, x)
-                    pairs.setdefault(p, set()).add(q)
-        assert pairs == allowed, (tool, pairs)                  # the map is the rename, no more, no less
-        for name in TOOLS_PROTOCOL:
-            assert _IDENT.findall("\n".join(old)).count(name) == _IDENT.findall(now[tool]).count(name), (tool, name)
+    for tool in ("dfr-run", "dfr-fetch"):
+        gone = {name for name in TOOLS_PROTOCOL
+                if name in _IDENT.findall(before[tool]) and name not in _IDENT.findall(now[tool])}
+        # dfr-fetch's "fetched" was a word of its old line "nothing was fetched", not a name.
+        assert gone == ({"fetched"} if tool == "dfr-fetch" else set()), (tool, gone)
 
 
 @dataclass(frozen=True)
@@ -2397,25 +2377,25 @@ def _tools5_case(name: str) -> _Tools5Case:
                                                       host_out=clone),
         "a host before --packed": _Tools5Case("./dfr-fetch clone", 0, "saved as dfr-clone.sh", host_out=clone,
                                               old_host=True),
-        "expired credentials, dfr-fetch": _Tools5Case("./dfr-fetch clone", 3, "renew this shell's AWS credentials",
+        "expired credentials, dfr-fetch": _Tools5Case("./dfr-fetch clone", 3, EXPIRED_SAID,
                                                       (REFUSED,)),
         "expired credentials, dfr-run": _Tools5Case("./dfr-run clone", 1, "renew this shell's AWS credentials",
                                                     (REFUSED,)),
         "a clock AWS refuses": _Tools5Case("./dfr-run clone", 1, "this shell's clock is off", (skewed,)),
         "a form the host does not have": lambda: _Tools5Case("./dfr-run nosuch", 2, "the host has no form nosuch",
                                                              host_err=no_such_form("nosuch")),
-        "a form whose text is no script": _Tools5Case(f"./dfr-fetch {NEW_FORM}", 2, "is not a script for the admin",
+        "a form whose text is no script": _Tools5Case(f"./dfr-fetch {NEW_FORM}", 2, "is no admin shell script",
                                                       host_out=NOT_A_SCRIPT),
-        "Pending, dfr-fetch": _Tools5Case("./dfr-fetch clone", 1, "(Session Manager: Pending)",
+        "Pending, dfr-fetch": _Tools5Case("./dfr-fetch clone", 1, "the host does not answer",
                                           tuple(_state("Pending")), ""),
         "Pending, dfr-run": _Tools5Case("./dfr-run clone", 1, "once the host answers", tuple(_state("Pending")), ""),
-        "InProgress, dfr-run": _Tools5Case("./dfr-run clone", 1, "once it finishes", tuple(_state("InProgress")),
+        "InProgress, dfr-run": _Tools5Case("./dfr-run clone", 1, "did not finish the script", tuple(_state("InProgress")),
                                            clone_from_host()[:3000]),
-        "the host's error, dfr-fetch": _Tools5Case("./dfr-fetch clone", 1, "the host's error is above",
+        "the host's error, dfr-fetch": _Tools5Case("./dfr-fetch clone", 1, HOST_ERROR[0],
                                                    host_out=clone_from_host()[:3000], host_err="\n".join(HOST_ERROR)),
-        "the host's error, dfr-run": _Tools5Case("./dfr-run clone", 1, "nothing ran", host_out=clone_from_host()[:3000],
+        "the host's error, dfr-run": _Tools5Case("./dfr-run clone", 1, HOST_ERROR[0], host_out=clone_from_host()[:3000],
                                                  host_err="\n".join(HOST_ERROR)),
-        "a cut copy and the copy fetched before": _Tools5Case("./dfr-run clone", 1, "to run the copy fetched at",
+        "a cut copy and the copy fetched before": _Tools5Case("./dfr-run clone", 1, CUT,
                                                               host_out=clone_from_host()[:3000], copy=clone),
         "the dry run, values set by you": _Tools5Case(
             "./dfr-run clone", 2, "(set by you)", host_out=clone,
@@ -2444,6 +2424,13 @@ TOOLS5_CASES = ["the stream, fetched packed and run", "the teardown without a te
                 "the dry run, values set by you", "yes typed", "no typed", "the copy here, --local",
                 "no copy here, --local", "a cut copy here, --local", "a form these tools do not know",
                 "a stem with no dfr-fetch", "dfr-run's usage", "dfr-fetch's usage"]
+# The failures of the fetch, whose screens are redesigned since tools 5 (the 2026-12-19 retest,
+# problems 17, 29 and 71: one line 1, one tagged next:, no "nothing ran", no offer of the copy
+# fetched before): their exit status, calls, requests and files stay tools 5's.
+TOOLS5_REDESIGNED = {"expired credentials, dfr-fetch", "expired credentials, dfr-run", "a clock AWS refuses",
+                     "a form the host does not have", "a form whose text is no script", "Pending, dfr-fetch",
+                     "Pending, dfr-run", "InProgress, dfr-run", "the host's error, dfr-fetch",
+                     "the host's error, dfr-run", "a cut copy and the copy fetched before"}
 # What differs between two runs a minute apart: the clock (a copy's fetch time, the log's stamp,
 # the time a skewed clock reads).
 _CLOCK = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d UTC|\d\d:\d\d UTC")
@@ -2515,11 +2502,15 @@ def test_tools_5_from_before_the_rename_run_this_host_s_scripts_alike(tmp_path: 
     the same, the clock aside. A whole fetch and run, the teardown's plan, every failure of
     dfr-fetch's own (a refusal, a skewed clock, no such form, no script, no answer, not done, the
     host's error) as dfr-fetch and through dfr-run, the question, the dry run with values set by
-    you, --local, a form they do not know, the usages."""
+    you, --local, a form they do not know, the usages. The failures of the fetch
+    (``TOOLS5_REDESIGNED``) alike but for their screens, which are this host's."""
     shell = shell_or_skip(shell_name)
     case = _tools5_case(name)
     runs = [_run_tools(shell, tmp_path / which, which, case) for which in ("before", "now")]
-    assert runs[0] == runs[1]
+    if name in TOOLS5_REDESIGNED:
+        assert (runs[0][0], *runs[0][3:]) == (runs[1][0], *runs[1][3:])
+    else:
+        assert runs[0] == runs[1]
     code, out, err = runs[1][:3]
     assert code == case.code and case.said in " ".join((out + err).split()), (code, out, err)
 
@@ -2662,14 +2653,17 @@ def _remote(config: Optional[str]) -> str:
     return "/usr/local/bin/dfr" if config in (None, SERVICE_CONFIG) else f"sudo -u dfr {BINARY} {config}"
 
 
+# dfr-fetch's and dfr-run's next: when the host has no such form, or what came is no script.
+FORMS_STEP = "next: [admin shell] run it as prepare, clone, access, stream or teardown:"
+
+
 def forms_step(tool: str, stem: str = "") -> list[str]:
     """dfr-fetch's or dfr-run's own next: when the host has no such form, or what came is no
-    script: the forms they know, the clone's as the command, the stem kept (F3 of the generic
-    forms' review: an admin-shell step, not a second host one)."""
-    if tool == "dfr-fetch":
-        return [f"next: fetch one of its forms, {setup_cmd._LISTED}:",
-                f"    cd ~/dfr-setup && ./dfr-fetch{stem} clone"]
-    return [f"next: run one of its forms, {setup_cmd._LISTED}:", f"    cd ~/dfr-setup && ./dfr-run clone{stem}"]
+    script: the forms it knows, and the line with ``<form>`` in it, the stem kept (F3 of the
+    generic forms' review: an admin-shell step, not a second host one), tagged and on one line
+    (the 2026-12-19 retest); not the clone's, a billable script, as it was (its second review)."""
+    again = f"./dfr-fetch{stem} <form>" if tool == "dfr-fetch" else f"./dfr-run <form>{stem}"
+    return [FORMS_STEP, f"    cd ~/dfr-setup && {again}"]
 
 
 # What the render check finds on the whole screen of a form the host refused: nothing. The host's
@@ -2725,9 +2719,9 @@ def test_dfr_fetch_gets_a_form_it_does_not_know_from_a_host_that_has_it(tmp_path
 
 
 def _our_part(said: list[str], form: str) -> list[str]:
-    """dfr-fetch's own lines after the host's error: from the blank line before ``the host has no
-    form``."""
-    return said[said.index(f"the host has no form {form}: nothing saved") - 1:]
+    """dfr-fetch's own lines, from ``error: the host has no form FORM`` (the host's error is not
+    shown since the 2026-12-19 retest: its next: is a host command)."""
+    return said[said.index(f"error: the host has no form {form}"):]
 
 
 @pytest.mark.parametrize("shell_name", SHELLS)
@@ -2736,11 +2730,11 @@ def _our_part(said: list[str], form: str) -> list[str]:
 def test_a_form_the_host_does_not_have_saves_nothing_and_names_the_forms_it_knows(
         tmp_path: Path, shell_name: str, config: Optional[str], form: str, host: str) -> None:
     """The host's argparse refuses a form it does not have (a host older than the form, a typo, the
-    removed alarm form, D48): the host's error as it came, then ``the host has no form FORM:
-    nothing saved`` and the forms dfr-fetch knows under next: (this configuration's dfr-fetch,
-    with the clone's); exit 2 (a usage error), nothing saved, a copy fetched before as it was. A
-    host older than --packed says the same (argparse checks the form first): dfr-fetch does not
-    ask it again plain. On the whole screen only the host's own next: is a host command."""
+    removed alarm form, D48): ``error: the host has no form FORM`` and the forms it knows under
+    next: (this configuration's dfr-fetch); exit 2 (a usage error), nothing saved, a copy fetched
+    before as it was. A host older than --packed says the same (argparse checks the form first):
+    dfr-fetch does not ask it again plain. The host's error is not shown (the 2026-12-19 retest):
+    its next: is a host command."""
     shell = shell_or_skip(shell_name)
     home = install(tmp_path, config)
     stem = _stem(config)
@@ -2751,13 +2745,10 @@ def test_a_form_the_host_does_not_have_saves_nothing_and_names_the_forms_it_know
     (tmp_path / ("old-host" if host == "before --packed" else "host-err")).write_text(refusal)
     done = shell_line(shell, tmp_path, home, f"cd ~/dfr-setup && ./dfr-fetch{stem} {form}")
     assert done.returncode == 2 and done.stdout == "", done.stderr
-    said = done.stderr.splitlines()
-    ours = _our_part(said, form)
-    assert said[:len(said) - len(ours)] == ["", *refusal.rstrip("\n").splitlines()]
-    assert ours == ["", f"the host has no form {form}: nothing saved", "", *forms_step("dfr-fetch", stem)]
+    assert done.stderr.splitlines() == [f"error: the host has no form {form}", "", *forms_step("dfr-fetch", stem)]
     assert printed_problems(done.stderr) == []
     assert rendered_problems(refusal, here="admin shell") == host_help(config)
-    assert rendered_problems(done.stderr, here="admin shell") == host_help(config)
+    assert rendered_problems(done.stderr, here="admin shell") == []
     lines = refusal.splitlines()
     assert lines[lines.index(HOST_NEXT):lines.index(HOST_NEXT) + 2] == host_next(config), refusal
     assert (home / "dfr-setup" / name).read_text() == earlier
@@ -2794,11 +2785,11 @@ def test_the_longest_form_it_takes_is_one_aws_and_the_host_s_error_take_whole(tm
 ])
 def test_only_the_host_s_refusal_of_a_form_it_does_not_know_is_no_such_form(tmp_path: Path, shell_name: str,
                                                                              form: str, error: str, out: str) -> None:
-    """Every other failure keeps its line, for a known form and a form it does not know alike:
-    ``came incomplete: nothing saved``, exit 1; a known form that the host refuses (a host older
-    than it), or whose text came whole without its last line, too, byte for byte as before. A
-    cut is a packed text cut short, which does not unpack. ``the host's error is above`` only when
-    the host wrote one (rank 12 (1) of the benchmark review of 2026-12-09)."""
+    """Every other failure keeps its screen, for a known form and a form it does not know alike:
+    the host's error as it printed it when it wrote one, else CUT with the line again (the
+    2026-12-19 retest), exit 1; a known form that the host refuses (a host older than it), or
+    whose text came whole without its last line, too. A cut is a packed text cut short, which does
+    not unpack."""
     shell = shell_or_skip(shell_name)
     home = install(tmp_path)
     if out == "cut":
@@ -2809,9 +2800,9 @@ def test_only_the_host_s_refusal_of_a_form_it_does_not_know_is_no_such_form(tmp_
     (tmp_path / "host-err").write_text(f"error: argument FORM: {error}\n" if error.startswith("invalid choice") else error)
     done = shell_line(shell, tmp_path, home, f"cd ~/dfr-setup && ./dfr-fetch {form}")
     assert done.returncode == 1 and done.stdout == ""
-    above = "; the host's error is above" if error else ""
-    assert done.stderr.splitlines()[-2:] == ["", f"dfr-{form}.sh came incomplete: nothing saved{above}"]
-    assert "has no form" not in done.stderr and "not a script" not in done.stderr
+    host = (tmp_path / "host-err").read_text().splitlines()
+    assert done.stderr.splitlines() == (host if error else _fail_screen(CUT, "run it again", f"./dfr-fetch {form}"))
+    assert "has no form" not in done.stderr and "admin shell script" not in done.stderr
     assert not (home / "dfr-setup" / f"dfr-{form}.sh").exists()
 
 
@@ -2822,9 +2813,10 @@ def test_a_form_whose_whole_text_is_no_script_is_said_so(tmp_path: Path, shell_n
                                                          note: str) -> None:
     """A later host's form for its own operator (as this host's sql is): its text unpacked whole,
     without the last line, a note of the host's above it or none (F2 of the generic forms'
-    review: it came whole, nothing is above to read). dfr-fetch says it is no script for the
-    admin shell, with the forms it knows; exit 2, nothing saved, a copy fetched before as it was.
-    dfr-run: nothing ran and the forms it knows, exit 2, nothing logged."""
+    review: it came whole, nothing is above to read). dfr-fetch says it is no admin shell script,
+    with the clone's line (the host's note not shown: the 2026-12-19 retest); exit 2, nothing
+    saved, a copy fetched before as it was. dfr-run: the same with its own line, exit 2, nothing
+    logged."""
     shell = shell_or_skip(shell_name)
     home = install(tmp_path, config)
     stem = _stem(config)
@@ -2834,16 +2826,15 @@ def test_a_form_whose_whole_text_is_no_script_is_said_so(tmp_path: Path, shell_n
     (directory / name).write_text(earlier)
     (tmp_path / "host-out").write_text(NOT_A_SCRIPT)
     (tmp_path / "host-err").write_text(note)
-    above = ["", note.rstrip("\n")] if note else []
-    said = ["", f"the host's form {NEW_FORM} is not a script for the admin shell: nothing saved"]
+    said = [f"error: {NEW_FORM} is no admin shell script", ""]
     fetched = shell_line(shell, tmp_path, home, f"cd ~/dfr-setup && ./dfr-fetch{stem} {NEW_FORM}")
     assert fetched.returncode == 2 and fetched.stdout == "", fetched.stderr
-    assert fetched.stderr.splitlines() == [*above, *said, "", *forms_step("dfr-fetch", stem)]
+    assert fetched.stderr.splitlines() == [*said, *forms_step("dfr-fetch", stem)]
     assert (directory / name).read_text() == earlier
     (directory / name).unlink()
     ran = shell_line(shell, tmp_path, home, f"cd ~/dfr-setup && ./dfr-run {NEW_FORM}{stem} --yes")
     assert ran.returncode == 2 and ran.stdout == "", ran.stderr
-    assert ran.stderr.splitlines() == [*above, *said, "", "nothing ran", "", *forms_step("dfr-run", stem)]
+    assert ran.stderr.splitlines() == [*said, *forms_step("dfr-run", stem)]
     assert list(directory.glob("dfr-*.sh")) == [] and list(directory.glob("*.log")) == []
     for text in (fetched.stderr, ran.stderr):
         assert printed_problems(text) == [] and rendered_problems(text, here="admin shell") == [], text
@@ -2921,10 +2912,9 @@ def test_dfr_run_asks_for_a_form_it_does_not_know_as_for_any_other(tmp_path: Pat
 @pytest.mark.parametrize("copy", ["none", "whole", "cut"])
 def test_dfr_run_of_a_form_the_host_does_not_have_runs_nothing_and_exits_2(tmp_path: Path, shell_name: str,
                                                                           copy: str) -> None:
-    """The host refuses the form: dfr-fetch's lines (the host's error, the host has no form), then
-    nothing ran, exit 2; a whole copy here is offered as for any fetch that failed (the copy and
-    its fetch time) and stays as it was, else the forms dfr-run knows under next:; nothing logged,
-    also with --yes."""
+    """The host refuses the form: dfr-fetch's screen with dfr-run's line (the host has no form, the
+    clone's under next:), exit 2, whether or not a copy is here (none is offered since the
+    2026-12-19 retest), which stays as it was; nothing logged, also with --yes."""
     shell = shell_or_skip(shell_name)
     home = install(tmp_path)
     directory = home / "dfr-setup"
@@ -2937,45 +2927,58 @@ def test_dfr_run_of_a_form_the_host_does_not_have_runs_nothing_and_exits_2(tmp_p
     for words in ("", " --yes"):
         done = shell_line(shell, tmp_path, home, f"cd ~/dfr-setup && ./dfr-run {NEW_FORM}{words}")
         assert done.returncode == 2 and done.stdout == "", done.stderr
-        said = done.stderr.splitlines()
-        assert said[:len(refusal.splitlines()) + 1] == ["", *refusal.rstrip("\n").splitlines()]
-        ours = _our_part(said, NEW_FORM)
-        if copy == "whole":
-            assert ours[:4] == ["", f"the host has no form {NEW_FORM}: nothing saved", "", "nothing ran"]
-            assert re.fullmatch(r"to run the copy fetched at \d\d:\d\d UTC instead:", ours[4]), ours
-            assert ours[5:] == [f"    cd ~/dfr-setup && ./dfr-run {NEW_FORM} --local"]
-        else:
-            assert ours == ["", f"the host has no form {NEW_FORM}: nothing saved", "", "nothing ran", "",
-                            *forms_step("dfr-run")]
-        assert printed_problems(done.stderr) == [] and rendered_problems(done.stderr, here="admin shell") == HOST_HELP
+        assert done.stderr.splitlines() == [f"error: the host has no form {NEW_FORM}", "", *forms_step("dfr-run")]
+        assert printed_problems(done.stderr) == [] and rendered_problems(done.stderr, here="admin shell") == []
         assert (directory / name).exists() == (earlier is not None)
         if earlier is not None:
             assert (directory / name).read_text() == earlier
         assert not (directory / f"{NEW_FORM}.log").exists()
 
 
+@pytest.mark.parametrize("case", ["expired", "no answer", "incomplete"])
+def test_dfr_run_gives_its_own_line_again_after_an_older_dfr_fetch_failed(tmp_path: Path, case: str) -> None:
+    """A dfr-fetch older than its fail() screens (tools 5: a rehearsal's dfr-fetch-STEM, which only
+    its own preparation rewrites) says no line that runs it again under dfr-run, which gave it: the
+    new dfr-run gives it then, as before (the second review of the 2026-12-19 fixes: a failed fetch
+    was a dead end). Under the old one's next: for expired credentials; with a next: of its own
+    for no answer and a cut copy. Exit 1, nothing ran."""
+    bash = shell_or_skip("bash")
+    home = install(tmp_path)
+    (home / "dfr-setup" / "dfr-fetch").write_text((TOOLS5 / "dfr-fetch").read_text().replace(
+        "i-0123456789abcdef0", INSTANCE))
+    arms = {"expired": [REFUSED], "no answer": _state("Pending"), "incomplete": []}[case]
+    (tmp_path / "host-out").write_text(clone_from_host()[:500] if case == "incomplete" else "")
+    done = shell_line(bash, tmp_path, home, run_command("clone").text, arms)
+    assert done.returncode == 1 and done.stdout == "", done.stderr
+    lines = done.stderr.splitlines()
+    again = "    cd ~/dfr-setup && ./dfr-run clone"
+    if case == "expired":
+        assert lines[-2:] == ["next: renew this shell's AWS credentials, then run it again:", again], lines
+    else:
+        assert lines[-3:] == ["", "next: [admin shell] run it again:", again], lines
+    assert not (tmp_path / "home" / "dfr-setup" / "clone.log").exists()
+
+
 def test_a_failure_of_dfr_fetch_s_own_ends_dfr_run_alike_for_every_form(tmp_path: Path) -> None:
     """F3 of the generic forms' review: only dfr-fetch's exit 4 (the host has no such form, or what
     came is no script) makes dfr-run end with 2. A dfr-fetch printed off the host, which does not
-    know its id (exit 2): the same screen and exit 1 for a known form and one it does not know. A
-    rehearsal's dfr-fetch still at tools 4, whose usage refuses a form it does not know (exit 2):
-    exit 1 too. No AWS call."""
+    know its id (exit 2): its screen, with dfr-run's line, and exit 1 for a known form and one it
+    does not know alike. A rehearsal's dfr-fetch still at tools 4, whose usage refuses a form it
+    does not know (exit 2): exit 1 too, its usage alone (dfr-run adds nothing since the 2026-12-19
+    retest). No AWS call."""
     bash = shell_or_skip("bash")
     home = install(tmp_path, instance=None)
-    screens = []
     for form in ("clone", NEW_FORM):
         done = shell_line(bash, tmp_path, home, f"cd ~/dfr-setup && ./dfr-run {form}")
         assert done.returncode == 1 and done.stdout == "", done.stderr
-        screens.append(done.stderr)
-    assert screens[0] == screens[1] and screens[0].endswith("\n\nnothing ran\n"), screens
-    assert "dfr-fetch does not know the replicator host" in screens[0]
+        assert done.stderr.splitlines() == _fail_screen(NO_ID, NO_ID_STEP, f"I=<instance-id> ./dfr-run {form}")
     older = home / "dfr-setup" / "dfr-fetch-rehearsal"
     older.write_text((TOOLS4 / "dfr-fetch").read_text())
     older.chmod(0o755)
     done = shell_line(bash, tmp_path, home, f"cd ~/dfr-setup && ./dfr-run {NEW_FORM}-rehearsal")
     assert done.returncode == 1 and done.stdout == "", done.stderr
     lines = done.stderr.splitlines()
-    assert lines[0] == "" and lines[1].startswith("usage: ./dfr-fetch FORM") and lines[-2:] == ["", "nothing ran"], lines
+    assert lines[0] == "" and lines[1].startswith("usage: ./dfr-fetch FORM") and "nothing ran" not in lines, lines
     assert calls(tmp_path) == []
 
 
@@ -3002,9 +3005,8 @@ def test_dfr_run_says_so_when_the_name_s_dfr_fetch_is_not_here(tmp_path: Path, s
 def test_the_screens_of_a_form_it_does_not_know_paste(tmp_path: Path, config: Optional[str]) -> None:
     """Every line within 76 columns, a rehearsal's long names included (H15), none whose wrap
     changes what it runs: dfr-fetch's and dfr-run's screens of a form they do not know, when it
-    comes whole, when the host has no such form (the host's error apart: its own next: is the one
-    host command on the screen), when what came is no script, and when the copy or the stem's
-    dfr-fetch is not here."""
+    comes whole, when the host has no such form (the host's error not shown), when what came is no
+    script, and when the copy or the stem's dfr-fetch is not here."""
     bash = shell_or_skip("bash")
     home = install(tmp_path, config)
     stem = _stem(config)
@@ -3017,10 +3019,9 @@ def test_the_screens_of_a_form_it_does_not_know_paste(tmp_path: Path, config: Op
         (home / "dfr-setup" / f"dfr-{NEW_FORM}{stem}.sh").unlink(missing_ok=True)
         for line in (f"./dfr-fetch{stem} {NEW_FORM}", f"./dfr-run {NEW_FORM}{stem}"):
             done = shell_line(bash, tmp_path, home, f"cd ~/dfr-setup && {line}")
-            ours = done.stderr[done.stderr.index("\nthe host has no form"):] if host_err else done.stderr
-            assert rendered_problems(done.stderr, here="admin shell") == (host_help(config) if host_err else []), \
-                done.stderr
-            texts += [(done.stdout, []), (ours, [])]
+            # The host's error is not shown (the 2026-12-19 retest): its host command neither.
+            assert rendered_problems(done.stderr, here="admin shell") == [], done.stderr
+            texts += [(done.stdout, []), (done.stderr, [])]
     (tmp_path / "host-out").write_text(new_form_script())
     (tmp_path / "host-err").write_text("")
     shell_line(bash, tmp_path, home, f"cd ~/dfr-setup && ./dfr-fetch{stem} {NEW_FORM}")
@@ -3032,8 +3033,8 @@ def test_the_screens_of_a_form_it_does_not_know_paste(tmp_path: Path, config: Op
     assert elsewhere.returncode == 1 and "is not here (the preparation" in " ".join(elsewhere.stderr.split())
     texts += [(missing.stderr, []), (elsewhere.stderr, [])]
     joined = "".join(text for text, _ in texts)
-    assert [said for said in ("has no form", "does not know what it creates", "not a script", "next: fetch one of its forms",
-                              "next: run one of its forms") if said not in joined] == [], joined
+    assert [said for said in ("has no form", "does not know what it creates", "is no admin shell script",
+                              "run it as prepare, clone") if said not in joined] == [], joined
     for text, _ in texts:
         assert printed_problems(text) == [] and wrap_problems(text) == [], text
         assert rendered_problems(text, here="admin shell") == [], text

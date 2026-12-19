@@ -181,7 +181,7 @@ def test_term_dumb_ends_the_teardown_s_question_without_a_cursor_up(tmp_path: Pa
     cancel = 'cancelled: nothing changed (got "no", not teardown)'
     end = [[question + "no", cancel], ["next: [admin shell] to go ahead after all, run it again:",
                                        "    cd ~/dfr-setup && ./dfr-run teardown"]]
-    assert sections(text.split("would delete in ", 1)[1])[-2:] == end, text
+    assert sections(text.split("would delete 7 in ", 1)[1])[-2:] == end, text
     assert blank_problems(text) == [] and printed_problems(text) == []
     log = _ended((directory / "teardown.log").read_text(), 0)
     assert ESCAPE not in log and sections(log)[-2:] == end, log
@@ -403,10 +403,12 @@ def test_dfr_fetch_s_next_is_painted_only_where_its_fd_is_a_terminal(tmp_path: P
     directory, env = _admin_shell(tmp_path / "refused", clone_from_host(), refused)
     out, err_log, status = _split(directory, env, ["./dfr-fetch", "clone"])
     assert status == 3 and out == "" and ESCAPE not in err_log, err_log
-    assert "\nnext: renew this shell's AWS credentials, then run it again:\n" in err_log
+    renew = "renew this shell's AWS credentials, then run it again:"
+    assert f"\nnext: [admin shell] {renew}\n" in err_log
     out_log_screen, out_log, status = _split(directory, env, ["./dfr-fetch", "clone"], terminal="stderr")
     assert status == 3 and out_log == ""
-    assert f"\n{BOLD_CYAN}next:{OFF} renew this shell's AWS credentials, then run it again:\n" in out_log_screen
+    assert f"{BOLD_RED}refused:{OFF} this shell's AWS credentials expired\n" in out_log_screen
+    assert f"\n{BOLD_CYAN}next:{OFF} {BOLD_BLUE}[admin shell]{OFF} {renew}\n" in out_log_screen
     assert out_log_screen.startswith(CLEAR) and shown(out_log_screen) == err_log
 
 
@@ -916,25 +918,28 @@ def test_the_canary_s_preview_row_is_painted_as_a_bang_row(tmp_path: Path) -> No
 @pytest.mark.parametrize("env", [{}, {"NO_COLOR": "1"}, {"TERM": "dumb"}])
 def test_dfr_fetch_s_step_for_a_form_the_host_does_not_have_is_painted_as_its_others(
         tmp_path: Path, env: dict[str, str]) -> None:
-    """A form the host does not have (the no-clone spec's Q2, b): dfr-fetch's next: with the forms
-    it knows goes to stderr, its label bold cyan and its command bold when stderr is a terminal
-    (not with NO_COLOR or TERM=dumb), as its other next: lines, and never in ``2> err.log``: the
-    same lines plain, once the live line of the wait for the host is taken away (NO_COLOR keeps it,
+    """A form the host does not have (the no-clone spec's Q2, b): dfr-fetch's refused line 1 and
+    its next: [admin shell] to run it as one of its forms go to stderr, the lead bold red, the
+    label bold cyan, the tag bold blue (as the scripts' say paints it) and the command bold when
+    stderr is a terminal (not with NO_COLOR or TERM=dumb), and never in ``2> err.log``: the same
+    lines plain, once the live line of the wait for the host is taken away (NO_COLOR keeps it,
     uncolored; a dumb terminal gets none)."""
     directory, base = _admin_shell(tmp_path, "")
     (tmp_path / "host-err").write_text(no_such_form(NEW_FORM))
     screen, out, status = _split(directory, {**base, **env}, ["./dfr-fetch", NEW_FORM], terminal="stderr")
     assert status == 2 and out == "", out
-    step = f"next: fetch one of its forms, {setup_cmd._LISTED}:"
+    forms = "run it as prepare, clone, access, stream or teardown:"
+    step = f"next: [admin shell] {forms}"
     if env:
         assert ANSI.search(screen) is None and (ESCAPE in screen) == ("NO_COLOR" in env), screen
     else:
-        assert f"\n{_labelled(step)}\n    {BOLD}cd ~/dfr-setup && ./dfr-fetch clone{OFF}\n" in screen, screen
-        assert _labelled(step) == f"{BOLD_CYAN}next:{OFF} " + step.removeprefix("next: ")
+        assert f"{BOLD_RED}error:{OFF} the host has no form {NEW_FORM}\n" in screen, screen
+        painted = f"{BOLD_CYAN}next:{OFF} {BOLD_BLUE}[admin shell]{OFF} {forms}"
+        assert f"\n{painted}\n    {BOLD}cd ~/dfr-setup && ./dfr-fetch <form>{OFF}\n" in screen, screen
     shown_out, err_log, status = _split(directory, {**base, **env}, ["./dfr-fetch", NEW_FORM])
     assert status == 2 and shown_out == "" and ESCAPE not in err_log and shown(screen) == err_log, err_log
-    assert err_log.endswith(f"\nthe host has no form {NEW_FORM}: nothing saved\n\n{step}\n"
-                            "    cd ~/dfr-setup && ./dfr-fetch clone\n")
+    assert err_log.endswith(f"error: the host has no form {NEW_FORM}\n\n{step}\n"
+                            "    cd ~/dfr-setup && ./dfr-fetch <form>\n")
 
 
 def _named_stream_through_dfr_run(tmp_path: Path, env: Optional[dict[str, str]] = None) -> tuple[Path, str]:

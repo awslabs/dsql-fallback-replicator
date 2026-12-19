@@ -60,7 +60,7 @@ def test_the_service_row_is_the_unit_as_systemd_sees_it() -> None:
     assert service_row(report(EXIT_2)) == ("Service failed: exit 2 at 14:30:10 UTC (an operator must act: not "
                                            "restarted)")
     assert service_row(report(CRASHING)) == "Service activating (auto-restart) after exit 1 · 3 restarts"
-    assert service_row(report(NEVER)) == "Service inactive (dead): never started"
+    assert service_row(report(NEVER)) == "Service inactive (dead)"
     # Without systemd (a workstation, a test) the row keeps run's own figures, as the Process row did.
     assert service_row(report(None, alive=True)) == "Service pid 4123 · up 3d 2h"
     assert service_row(report(None)) == "Service not running (1h)"

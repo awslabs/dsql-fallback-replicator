@@ -135,6 +135,10 @@ SECONDS = {"facts": 120.0, "status": 300.0, "rollback": 1800.0, "drop": 600.0, "
 # The teardown lock's holder child (D9 of batch B): its first answer (the facts child's time: a
 # slow target that answers the facts in time answers the holder too), and each phase's "ok".
 HOLD_SECONDS = {"start": SECONDS["facts"], "phase": 10.0, "end": 10.0}
+# The live lines whose step takes long (conventions §5): never cut at 76 cells, whatever the
+# elapsed time (the trust report's longer label lost its "minutes" from 3s on: retest P64).
+READING_LIVE = "reading the state store"
+TRUST_REPORT_LIVE = "saving the final trust report (it takes minutes)"
 _PASSED_ON = ("DFR_STATE_DIR", "DFR_ENV_FILE")
 _RUNNING = ("active", "activating", "reloading", "deactivating")
 _WIDTH = 76                  # every printed line (S27)
@@ -2093,20 +2097,26 @@ def run_teardown(*, config_path: str, yes: bool, delete_clone: bool, out: TextIO
     saved = None if again else _saved_facts(directory, config_path)
     terminal = is_interactive(stdin, out, environ) if interactive is None else interactive
     holding: Any = _NoHold()
-    if cloned and (yes or terminal):
-        # D4, D5: a teardown that may change something holds its lock from here, before the facts.
-        start = hold if hold is not None else start_hold if runner is subprocess.run else None
-        holding = start(config_path, environ, _by(activity.who(environ))) if start is not None else _NoHold()
-        if holding.held and holding.refused is None and holding.failed is None:
-            # Started once its lock is held, as the rollback's and the resync's (STYLE rule 31): a
-            # refused teardown wrote "started" and then its refusal (batch B's review, B-R7).
-            activity.started()
     try:
-        return _after_hold(holding, cfg=cfg, config_path=config_path, yes=yes, delete_clone=delete_clone, out=out,
-                           err=err, stdin=stdin, runner=runner, read_unit=read_unit, environ=environ, clock=clock,
-                           instance_id=instance_id, role=role, ticks=ticks, color=color, service=service,
+        # One live line from the start, its clock across the lock and the facts: the lock's holder
+        # may take seconds to answer (HOLD_SECONDS["start"] at most), and the screen stayed blank
+        # (retest P65). No clone: nothing to read, no line.
+        with LiveLine(err, READING_LIVE, ticks=ticks, color=color, enabled=None if cloned else False):
+            if cloned and (yes or terminal):
+                # D4, D5: a teardown that may change something holds its lock from here, before the facts.
+                start = hold if hold is not None else start_hold if runner is subprocess.run else None
+                holding = start(config_path, environ, _by(activity.who(environ))) if start is not None else _NoHold()
+                if holding.held and holding.refused is None and holding.failed is None:
+                    # Started once its lock is held, as the rollback's and the resync's (STYLE rule 31): a
+                    # refused teardown wrote "started" and then its refusal (batch B's review, B-R7).
+                    activity.started()
+            facts = _held_facts(holding, cloned=cloned, config_path=config_path, runner=runner, environ=environ,
+                                saved=saved, now=now)
+        return _after_hold(holding, facts, cfg=cfg, config_path=config_path, yes=yes, delete_clone=delete_clone,
+                           out=out, err=err, stdin=stdin, runner=runner, read_unit=read_unit, environ=environ,
+                           clock=clock, instance_id=instance_id, role=role, ticks=ticks, color=color, service=service,
                            kept_shared=kept_shared, now=now, cloned=cloned, directory=directory, record=record,
-                           recheck=recheck, again=again, saved=saved, terminal=terminal, access=access,
+                           recheck=recheck, again=again, terminal=terminal, access=access,
                            installed=unit is not None and unit.load != "not-found")
     finally:
         holding.end()
@@ -2135,16 +2145,11 @@ def _refused_by(entry: operation.InProgress, *, config_path: str, now: datetime)
                              then=(own_command(config_path, "teardown"),))
 
 
-def _after_hold(holding: Any, *, cfg: Any, config_path: str, yes: bool, delete_clone: bool, out: TextIO, err: TextIO,
-                stdin: TextIO, runner: Callable[..., Any], read_unit: Callable[..., Optional[UnitState]],
-                environ: Mapping[str, str], clock: Callable[[], datetime], instance_id: Callable[[], Optional[str]],
-                role: Callable[[], Optional[str]], ticks: Callable[[], float], color: bool, service: bool,
-                kept_shared: bool, now: datetime, cloned: bool, directory: Path, record: Any, recheck: Any,
-                again: bool, saved: Optional[HostFacts], terminal: bool, access: Any = None,
-                installed: bool = True) -> int:
-    """``run_teardown`` from the lock on (``holding``), which it gives back however this ends."""
-    from ..host_state import current_teardown
-
+def _held_facts(holding: Any, *, cloned: bool, config_path: str, runner: Callable[..., Any],
+                environ: Mapping[str, str], saved: Optional[HostFacts], now: datetime) -> HostFacts:
+    """The facts, once the lock is held (``holding``): the lock's failure or the operation in
+    progress that refuses it first. No clone: no target to read the facts from, and no _dfr_meta
+    on it."""
     if holding.failed is not None:
         raise holding.failed
     if holding.refused is not None:
@@ -2153,12 +2158,22 @@ def _after_hold(holding: Any, *, cfg: Any, config_path: str, yes: bool, delete_c
         # The target did not answer the holder: nothing refuses a rollback while this one runs. The
         # preview's ! row says so before the word; --yes, the end's (NOT_LOCKED).
         _keep_text(f"! the teardown lock was not taken ({holding.noted}): a rollback started now is not refused")
-    # No clone: no target to read the facts from, and no _dfr_meta on it.
-    if cloned:
-        with LiveLine(err, "reading the state store", ticks=ticks, color=color):
-            facts = _gather(config_path, runner=runner, environ=environ, saved=saved)
-    else:
-        facts = saved or HostFacts(meta=False)
+    if not cloned:
+        return saved or HostFacts(meta=False)
+    return _gather(config_path, runner=runner, environ=environ, saved=saved)
+
+
+def _after_hold(holding: Any, facts: HostFacts, *, cfg: Any, config_path: str, yes: bool, delete_clone: bool,
+                out: TextIO, err: TextIO, stdin: TextIO, runner: Callable[..., Any],
+                read_unit: Callable[..., Optional[UnitState]], environ: Mapping[str, str],
+                clock: Callable[[], datetime], instance_id: Callable[[], Optional[str]],
+                role: Callable[[], Optional[str]], ticks: Callable[[], float], color: bool, service: bool,
+                kept_shared: bool, now: datetime, cloned: bool, directory: Path, record: Any, recheck: Any,
+                again: bool, terminal: bool, access: Any = None, installed: bool = True) -> int:
+    """``run_teardown`` from the lock on (``holding``, which it gives back however this ends), with
+    the facts read under it."""
+    from ..host_state import current_teardown
+
     # With _dfr_meta gone, the record stands unless a newer 50-clone.yaml says otherwise: a later
     # setup line alone (a refresh of the admin shell's tools) is no new fallback, and the host part
     # must not run again over it (it would rewrite the final reports and the record without them).
@@ -2354,7 +2369,7 @@ def _host_part(plan: _Plan, *, delete_clone: bool, out: TextIO, err: TextIO, run
         with LiveLine(err, "saving the final status", ticks=ticks, color=color) as live:
             for name, words in FINAL_REPORTS:
                 if words[0] == "rollback":
-                    live.say("saving the final trust report (it runs the rollback's checks: minutes)")
+                    live.say(TRUST_REPORT_LIVE)
                 code, text, _ = _run(runner, program_argv(plan.config_path, words, environ), SECONDS[words[0]])
                 _write(directory / name, text.encode())
                 reports[name] = code

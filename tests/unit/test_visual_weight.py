@@ -183,7 +183,7 @@ def test_status_paints_its_verdict_word_by_the_state() -> None:
     ready = report(cache=_verified(), cfg=NOTIFIED)
     assert _first(ready) == "<green>READY</green>  replication is current; every table matches DSQL"
     unverified = report(cfg=NOTIFIED)             # no verify block yet: not verified, a first round
-    assert _first(unverified) == "<bold>READY</bold>  replication is current; verifying tables"
+    assert _first(unverified) == "<bold>READY</bold>  replication is current; comparing tables"
     broken = report(cache=_verified(), cfg=NOTIFIED, alive=False)
     assert broken.assessment.verdict is Verdict.BROKEN
     assert _first(broken).startswith("<bold-red>BROKEN</bold-red>  ")

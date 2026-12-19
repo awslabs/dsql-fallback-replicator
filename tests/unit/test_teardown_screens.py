@@ -27,7 +27,9 @@ from .test_prepare_screens import _ended, _ends, _env, _typed
 from .test_setup_forms import ACCOUNT, STREAM, tag_and_time, teardown_script
 
 RUN = "cd ~/dfr-setup && ./dfr-run teardown"
-HEAD = "would delete in ap-northeast-2, account 111122223333 (cannot be undone):"
+# The header counts the deletes (8 of _rows()'s rows: not the final snapshot kept nor what stays;
+# the 2026-12-19 retest, problem 73).
+HEAD = "would delete 8 in ap-northeast-2, account 111122223333 (cannot be undone):"
 QUESTION = "Type teardown to delete them (Enter cancels): "
 ONE = "Type teardown to delete it (Enter cancels): "
 STAYS = "  stays            the original app, the DSQL cluster"
@@ -127,7 +129,7 @@ def test_the_first_run_previews_asks_and_ends_with_what_is_left(tmp_path: Path) 
     assert _ends(screen, [HEAD, *_rows(), "", QUESTION + "teardown", "done: the fallback is taken down",
                           f"  left  final snapshot {_snapshot()} (billed)", HOST, ""])
     assert not any(screen[:screen.index(HEAD)]), screen
-    before = raw.split("would delete in")[0]
+    before = raw.split("would delete 8 in")[0]
     assert "\x1b[2m◌\x1b[m reading what is there in AWS, 0s" in before and "safe to Ctrl-C" not in before
     assert "\x1b[32mdone:\x1b[m the fallback is taken down" in raw and "next:" not in raw.split("(Enter cancels): ")[1]
     assert f"Type \x1b[1mteardown\x1b[m to delete them (Enter cancels): " in raw
@@ -149,7 +151,7 @@ def test_the_first_run_previews_asks_and_ends_with_what_is_left(tmp_path: Path) 
         "done: the fallback is taken down", f"  left  final snapshot {_snapshot()} (billed)", HOST]
     assert _ended(log[-1], 0) and "# ended" not in raw, log
     # The counts by the preview's rows, with the calls they took; what was never there last (G11-10).
-    at = log.index("this run: 8 of 8 deleted (10 calls); never there: the")
+    at = log.index("this run: 8 of 8 deleted; never there: the")
     assert log[at + 1] == "  CloudFormation stack dfr-setup-c3611d53", log
     assert not _state(home).exists()
     # The snapshot the preview named is the one the delete asked for.
@@ -367,8 +369,8 @@ def test_a_run_again_while_aws_deletes_the_clone_only_waits(tmp_path: Path) -> N
 
 def test_a_clone_that_stays_is_left_with_its_state_and_its_protection(tmp_path: Path) -> None:
     """A record that keeps the clone: its groups say they go only if no database uses it, and the
-    end leaves it to you, running with its protection on; the command that turns it off is in the
-    log (ADM-07)."""
+    end leaves it to you, running with its protection on, line 1 saying so (the 2026-12-19
+    retest, problem 74); the command that turns it off is in the log (ADM-07)."""
     home = _home(tmp_path, delete_clone=False)
     screen, status, raw = _typed(tmp_path, home, RUN, [(QUESTION, b"teardown\n")])
     assert status == 0, raw
@@ -378,6 +380,8 @@ def test_a_clone_that_stays_is_left_with_its_state_and_its_protection(tmp_path: 
     assert screen[at + 1] == STAYS
     assert _ends(screen, ["done: the fallback is taken down",
                           "  left  the clone app-fallback (running, deletion protection on)", HOST, ""])
+    assert screen[screen.index("Type teardown to delete them (Enter cancels): teardown") - 11] == (
+        "would delete 7 in ap-northeast-2, account 111122223333 (cannot be undone):")
     log = _log(home)
     at = log.index("    aws rds modify-db-cluster --db-cluster-identifier app-fallback \\")
     assert log[at + 1] == "      --no-deletion-protection --apply-immediately --region ap-northeast-2"

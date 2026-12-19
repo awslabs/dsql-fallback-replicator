@@ -264,17 +264,18 @@ def test_a_failure_ends_with_the_step_the_answer_once_and_a_run_line_that_pastes
 def test_a_plain_call_that_fails_prints_aws_s_answer_folded(tmp_path: Path) -> None:
     """A call that is not a check (here Session Manager's, the clone's first after the account's,
     G05): the aws function prints AWS's answer folded to 76 columns, once, in the log; line 1 still
-    says to renew, and the details line names the log."""
+    says to renew, and the details line names the log. A stop exits 1, not the AWS CLI's 254 (the
+    2026-12-19 retest, problem 20)."""
     expired = f'*) echo "{EXPIRED.replace("DescribeStreamSummary", "DescribeInstanceInformation")}" >&2; exit 254;;'
     script = setup_cmd.render_clone(clone_config(), SERVICE_CONFIG, role="dfr-host", instance_id=INSTANCE,
                                     host_groups=["sg-0aaa1111bbbb2222c"])
     directory, env = _home(tmp_path, "dfr-clone.sh", script, [STS, expired])
     done = subprocess.run([bash_or_skip(), "-c", run_command("clone", yes=True, local=True).text],
                           capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL, env=env, cwd=tmp_path)
-    assert done.returncode == 254, done.stdout + done.stderr
+    assert done.returncode == 1, done.stdout + done.stderr
     log = (directory / "clone.log").read_text()
     # The first call: line 1 says nothing was created, and why (conventions §6).
-    assert _logged(log, 254)[-10:] == [
+    assert _logged(log, 1)[-10:] == [
         "An error occurred (ExpiredTokenException) when calling the",
         "DescribeInstanceInformation operation: The security token included in the",
         "request is expired",
@@ -285,5 +286,5 @@ def test_a_plain_call_that_fails_prints_aws_s_answer_folded(tmp_path: Path) -> N
         "    cd ~/dfr-setup && ./dfr-run clone",
         "",
         "details: ~/dfr-setup/clone.log"]
-    assert done.stdout.splitlines() == _logged(log, 254)[-6:], done.stdout
+    assert done.stdout.splitlines() == _logged(log, 1)[-6:], done.stdout
     assert printed_problems(log) == []

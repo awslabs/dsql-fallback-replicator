@@ -310,7 +310,7 @@ def _teardown_helpers(*, clone: bool = True) -> list[str]:
     conflict = "|".join(f'*"{code}"*' for code in CONFLICT)
     pad = " " * (2 + _ROW_LABEL)
     return [
-        'DELETED=0; ABSENT=0; KEPT_COUNT=0; PLAN=""; NAMES=""; WAITER=""; ROWS=(); TODO_ROWS=(); PLANNED=0',
+        'ABSENT=0; KEPT_COUNT=0; PLAN=""; NAMES=""; WAITER=""; ROWS=(); TODO_ROWS=(); PLANNED=0',
         # NEED_FIRST: the kind of the first item left to you (needs: canary, role, or the role a
         # delete kept), which chooses how the run ends.
         'KEY=""; ROW_KIND=""; GOING_KEY=""; TAKEN=""; IN_USE_LEFT=""; QUESTION=""; NEED_FIRST=""',
@@ -373,7 +373,7 @@ def _teardown_helpers(*, clone: bool = True) -> list[str]:
         *(['    if [[ " ${args[*]} " == *" --final-db-snapshot-identifier "* ]]; then snap=1 TAKEN=$SNAPSHOT LOOK=""',
            '      echo "SNAPSHOT=$TAKEN" 2>/dev/null >>"$STATE" || :; fi'] if clone else []),
         '    if [[ ${#after[@]} -gt 0 ]]; then waited "$what" "${after[@]}"; fi',
-        '    step ✓ "$what${glue}deleted${snap:+, final snapshot $TAKEN}"; DELETED=$((DELETED + 1)); return 0',
+        '    step ✓ "$what${glue}deleted${snap:+, final snapshot $TAKEN}"; return 0',
         "  fi",
         "  case $err in",
         *[f"    {arm}|\\" for arm in arms[:-1]],
@@ -524,7 +524,7 @@ def _clone_lines(cfg: "ReplicatorConfig", label: str, noun: str) -> list[str]:
         f'      KEPT_COUNT=$((KEPT_COUNT + 1)); DELETE_CLONE=no; OWN="the {noun} $CLONE${{OWN:+, $OWN}}"',
         "    elif [[ $CLONE_STATUS == deleting ]]; then",
         f'      waited "the {noun} $CLONE" {wait}',
-        f'      step ✓ "the {noun} $CLONE deleted"; DELETED=$((DELETED + 1))',
+        f'      step ✓ "the {noun} $CLONE deleted"',
         "    else",
         "      if [[ $PROTECTED != False ]]; then",
         f'        aws rds modify-db-{kind} --db-{kind}-identifier "$CLONE" --no-deletion-protection --apply-immediately \\',
@@ -539,11 +539,14 @@ def _clone_lines(cfg: "ReplicatorConfig", label: str, noun: str) -> list[str]:
             "        --query 'DBClusters[0].DBClusterMembers[].DBInstanceIdentifier' --output text || MEMBERS=\"\"",
             "      for I in $MEMBERS; do",
             '        if ! given "$I"; then continue; fi',
-            "        kind \"clone's instance\"",
+            # Where a stop names and what AWS goes on deleting, but the live line stays the row's,
+            # one timer for the whole clone (the 2026-12-19 retest, problem 82: "deleting the clone"
+            # came again from 0s after its instance, read as a second delete).
+            "        KIND=\"clone's instance\" WHERE=\"at the clone's instance\"",
             '        remove "the clone\'s instance $I" rds delete-db-instance --db-instance-identifier "$I" \\',
             '          --region "$REGION" -- rds wait db-instance-deleted --db-instance-identifier "$I" --region "$REGION"',
             "      done",
-            f"      kind {shlex.quote(noun)}",
+            f"      KIND={shlex.quote(noun)} WHERE={shlex.quote('at the ' + noun)}",
         ]
     lines += [
         f'      remove "the {noun} $CLONE" rds delete-db-{kind} --db-{kind}-identifier "$CLONE" \\',
@@ -767,7 +770,7 @@ def _clone_plan(cfg: "ReplicatorConfig", group: str, label: str, noun: str, *, m
     tag_read, tag_query = _read_tag(cfg)
     return [
         # The clone with its tag (F2): one without it, or with another original's, stays (CLONE_WHY).
-        'CLONE_FOUND=""; CLONE_WHY=""; STAYING=""; CLONE_STATUS=""; PROTECTED=""; FALLBACK_OF=""',
+        'CLONE_FOUND=""; CLONE_WHY=""; STAYING=""; CLONE_STATUS=""; PROTECTED=""; FALLBACK_OF=""; BY_AWS=0',
         'if [[ -n $CLONE ]]; then',
         f"  if ! {tag_read}",
         f"      {tag_query}; then",
@@ -777,7 +780,8 @@ def _clone_plan(cfg: "ReplicatorConfig", group: str, label: str, noun: str, *, m
         '    if [[ $DELETE_CLONE != yes ]]; then :',
         '    elif [[ -n $ORIGINAL ]] && given "$FALLBACK_OF" && [[ $FALLBACK_OF == "$ORIGINAL" ]]; then',
         f'      CLONE_FOUND=yes NOTE="{_glued("(deletion protection off first)")}"; [[ $PROTECTED != False ]] || NOTE=""',
-        f'      [[ $CLONE_STATUS != deleting ]] || NOTE="{_glued("(AWS is deleting it)")}"; row {label} "$CLONE" "$NOTE"',
+        f'      [[ $CLONE_STATUS != deleting ]] || NOTE="{_glued("(AWS is deleting it)")}" BY_AWS=1'
+        f'; row {label} "$CLONE" "$NOTE"',
         f'      [[ $CLONE_STATUS == deleting ]] || aside "final snapshot" "$SNAPSHOT {_glued("(kept, billed)")}"',
         "    else",
         '      if [[ -z $ORIGINAL ]]; then CLONE_WHY="the record names no original"',
@@ -1016,6 +1020,15 @@ def _finish_lines(cfg: "ReplicatorConfig", record: "TeardownRecord", *, noun: st
             *([f'    ! {ours} || kept+=", deletion protection on"'] if not record.rolled_back else []),
             "  fi",
         ]
+    # A clone left that the run would have deleted (not tagged as the original's fallback: CLONE_WHY;
+    # or delete was typed but the record names no original, so DELETE_CLONE is no: held): line 1
+    # says so, its left row says it runs and bills (the 2026-12-19 retest, problem 74). One the
+    # record keeps (the operator's choice, or after a rollback, when it is the application's
+    # database) is the left row alone (G11-10).
+    held = record.delete_clone and not record.rolled_back and not record.original
+    if existing is None:
+        lines.append(f'  [[ -z $kept || {"" if held else "-z $CLONE_WHY || "}$1 != done:* ]] ||'
+                     f' set -- "$1, except the {noun}" "${{2-}}"')
     lines.append('  LIVE_TEXT=""; live ""; echo; show lead "$1$total"; [[ -z ${2-} ]] || show step ! "$2"')
     if existing is None:
         lines += [
@@ -1055,13 +1068,16 @@ def render_teardown(cfg: "ReplicatorConfig", config_label: str, *, record: Optio
     screen gets only the preview, the question and the end (``show``). First it checks that this
     shell's AWS credentials are for the record's account (its Kinesis stream's: decision 1), then
     it reads what is there under one live line. The preview names every delete by its kind and
-    exact name (``would delete in <Region>, account <id> (cannot be undone):``), the clone's
-    deletion protection when the run turns it off, the final snapshot it keeps (billed, R-06), and
-    what stays (the original, the DSQL cluster); what is not there is in the log. One word,
-    teardown, deletes; anything else cancels (exit 0), and without a terminal it is a dry run
-    (exit 2) whose run line has ``TEARDOWN=yes``. A stop names where and why on line 1, with the
-    planned rows done and to do. The end, ``done: the fallback is taken down``, has a ``left``
-    row for each thing that is now yours (``_finish_lines``).
+    exact name under a header that counts them (``would delete <n> in <Region>, account <id>
+    (cannot be undone):``, so that the final snapshot it keeps (billed, R-06) and what stays (the
+    original, the DSQL cluster) are not counted as deletes: the 2026-12-19 retest, problem 73),
+    and the clone's deletion protection when the run turns it off; what is not there is in the
+    log. One word, teardown, deletes (``it`` when one is left to delete: a clone AWS is deleting
+    already is waited for, problem 83); anything else cancels (exit 0), and without a terminal it
+    is a dry run (exit 2) whose run line has ``TEARDOWN=yes``. A stop names where and why on line
+    1, with the planned rows done and to do. The end, ``done: the fallback is taken down`` (``,
+    except the clone`` when a clone it would have deleted is left: problem 74), has a ``left`` row
+    for each thing that is now yours (``_finish_lines``).
 
     The state file (decision 4), ``~/dfr-setup/dfr-teardown.state``, is written once the word is
     typed: the record's ``DONE_AT``, the start, the planned rows (``ROW=label|name``), then the
@@ -1249,7 +1265,7 @@ def render_teardown(cfg: "ReplicatorConfig", config_label: str, *, record: Optio
         # host part's G11-02b), then the original and the DSQL cluster, the application's database
         # (re-test Q-02). The host and the SNS topic are the end's left rows.
         *(['STAYS_ROWS=""; if [[ $DELETE_CLONE != yes && -n $STAYING ]]; then WHY_SHORT=""',
-           f'  [[ -z $CLONE_WHY ]] || WHY_SHORT=" (${{CLONE_WHY/#it is not tagged*/not tagged {FALLBACK_TAG}}})"',
+           '  [[ -z $CLONE_WHY ]] || WHY_SHORT=" (${CLONE_WHY/#it is not tagged*/not tagged})"',
            '  STAYS_ROWS="$(line stays "the clone $STAYING$WHY_SHORT")"$\'\\n\'; fi',
            f'STAYS_ROWS+="$(line stays "${{ORIGINAL:+the original $ORIGINAL, }}{_glued("the DSQL cluster")}")"']
           if existing is None else
@@ -1259,8 +1275,11 @@ def render_teardown(cfg: "ReplicatorConfig", config_label: str, *, record: Optio
         *(_canary_first() if left else []),
         # The preview: a run again after a stop finishes the one its state file names, the rows
         # left only (G11-08); one with more rows than it planned is a new one.
-        'THEM=them; ((${#ROWS[@]} != 1)) || THEM=it; QUESTION="Type teardown to delete $THEM (Enter cancels)"',
-        f'HEAD="would delete in $REGION, account {account} (cannot be undone):"',
+        # The question counts what this run deletes: a clone AWS is deleting already is waited for
+        # (BY_AWS; the 2026-12-19 retest, problem 83). The header counts the deletes, so that the
+        # final snapshot kept and the stays rows under it are not read as deletes (problem 73).
+        'THEM=them; ((${#ROWS[@]} - ${BY_AWS:-0} > 1)) || THEM=it; QUESTION="Type teardown to delete $THEM (Enter cancels)"',
+        f'HEAD="would delete ${{#ROWS[@]}} in $REGION, account {account} (cannot be undone):"',
         'if [[ $RESUMED ]] && ((${#ROWS[@]} <= PLANNED)); then',
         '  HEAD="would finish the teardown started $STARTED ($((PLANNED - ${#ROWS[@]})) of $PLANNED done):"',
         'else RESUMED=""; fi',
@@ -1362,13 +1381,13 @@ def render_teardown(cfg: "ReplicatorConfig", config_label: str, *, record: Optio
            "fi"]),
         "",
         # The counts in the log (R-06: the screen counts the whole job, done:): the preview's rows
-        # deleted of those planned, with the calls that took (a role's policies, a clone's
-        # instance), or, for a run again, split by who deleted what; what was never there last, so
-        # that ", 1 kept" is never read as one of its names.
+        # deleted of those planned, the same count as the header's and the stop's (no count of
+        # calls: problem 73), or, for a run again, split by who deleted what; what was never there
+        # last, so that ", 1 kept" is never read as one of its names.
         'VERDICT=1; ROWS_LEFT=0; for R in ${TODO_ROWS[@]+"${TODO_ROWS[@]}"}; do [[ -z $R ]] || ROWS_LEFT=$((ROWS_LEFT + 1)); done',
-        'T="this run: $((PLANNED - ROWS_LEFT)) of $PLANNED deleted ($DELETED calls)"; ((DELETED != 1)) || T=${T/calls/call}',
-        '[[ -z $RESUMED ]] || T="this run: $DELETED deleted; $((PLANNED - ${#ROWS[@]})) by the run of $STARTED or by'
-        ' AWS after it${NAMES:+; never there: $NAMES}"',
+        'T="this run: $((PLANNED - ROWS_LEFT)) of $PLANNED deleted"',
+        '[[ -z $RESUMED ]] || T="this run: $((${#ROWS[@]} - ROWS_LEFT)) deleted; $((PLANNED - ${#ROWS[@]})) by the run of'
+        ' $STARTED or by AWS after it${NAMES:+; never there: $NAMES}"',
         '((KEPT_COUNT == 0)) || T+=", $KEPT_COUNT kept"',
         *(['T+=$REVOKED'] if existing is not None and not shared else []),
         '[[ $RESUMED || -z $NAMES ]] || T+="; never there: $NAMES"',

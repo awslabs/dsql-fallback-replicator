@@ -220,8 +220,9 @@ def test_setup_tools_typed_on_the_host_s_terminal_shows_the_tools_only_block(tmp
         output.copy_marker(len(block), indent=2)], shown
     assert lines[4:] == [*(f"    {line}" for line in block), output.copy_marker(None, indent=2)], shown
     assert (commands.TOOLS_FOR, commands.TOOLS_INTO) == (lines[0], "write the tools into ~/dfr-setup")
-    # The service's block is 23 lines (G12-14); a rehearsal's names the program and its file.
-    assert len(block) == 23 if config == SERVICE_CONFIG else any(line.startswith("F=") for line in block)
+    # The service's block is 28 lines (G12-14, with the wait's live line and the expired arm of the
+    # 2026-12-19 retest, problems 18 and 22); a rehearsal's names the program and its file.
+    assert len(block) == 28 if config == SERVICE_CONFIG else any(line.startswith("F=") for line in block)
     assert _block_between_markers(screen.out) == block
     assert "./dfr-run" not in shown and "More:" not in shown and "# dfr-end" not in shown
     assert "(getting started" not in shown and "setup tools prints" not in shown

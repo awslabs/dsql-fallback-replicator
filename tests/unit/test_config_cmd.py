@@ -230,6 +230,20 @@ def test_verbose_shows_the_items_the_facts_and_every_value_with_its_origin(tmp_p
     assert "  mapping.on_infeasible = fail   (default)\n" in screen and "More:" not in screen
     assert screen.endswith(_left(path := tmp_path / "config.yaml"))     # the one next:, after the values
     assert all(len(line) <= 76 for line in screen.splitlines()), screen
+    assert "  target.database = postgres   (default)\n" in screen
+
+
+def test_verbose_leaves_out_the_database_a_mysql_target_never_reads(tmp_path: Path) -> None:
+    """Retest P12: ``target.database = postgres (default)`` under an aurora-mysql target read as a
+    wrong setting; it is not listed. Asked for by its key, and in --json, it stays."""
+    path = _installed(tmp_path, extra={"target": {"engine": "aurora-mysql"}})
+    code, text = _view(path, "--verbose")
+    assert code == 0 and "  target.engine = aurora-mysql   (config.yaml:" in text
+    assert "target.database" not in text, text
+    assert "  target.database = postgres   (default)" in _view(path, keys=("target.database",))[1]
+    values = json.loads(_view(path, "--json")[1])["values"]
+    assert {"key": "target.database", "value": "postgres", "origin": "default", "default": True,
+            "over": []} in values
 
 
 def test_a_key_90_local_replaces_needs_a_look_with_the_command_that_takes_it_out(tmp_path: Path) -> None:

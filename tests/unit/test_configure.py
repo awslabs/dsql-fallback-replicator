@@ -102,6 +102,27 @@ def test_configure_asks_again_until_an_answer_fits() -> None:
         ask("Again", None, lambda a: None)
 
 
+def test_the_input_s_end_is_line_1_under_the_question_with_a_tagged_next() -> None:
+    """Retest P14: at Ctrl-D the terminal echoes no newline, so the error went on the question's
+    line, with ``next: run it again in a terminal`` untagged and no command, and the why off the
+    screen. Now: a line of its own that says nothing was written, then [host] and the command."""
+    from dsql_fallback_replicator.cli.output import format_error
+
+    stderr = io.StringIO()
+    again = Command("dfr --config /tmp/rehearsal.yaml configure")
+    with pytest.raises(ConfigError) as raised:
+        configure_cmd.terminal_ask(io.StringIO(""), stderr, again)("Again", None, lambda a: None)
+    assert stderr.getvalue() == "Again: \n"
+    assert format_error(raised.value) == ("error: the input ended before the last answer; nothing was written\n"
+                                          "\n"
+                                          "next: [host] run it again:\n"
+                                          "    dfr --config /tmp/rehearsal.yaml configure")
+    # Without its command (a caller's own), dfr configure.
+    with pytest.raises(ConfigError) as raised:
+        configure_cmd.terminal_ask(io.StringIO(""), io.StringIO())("Again", None, lambda a: None)
+    assert format_error(raised.value).endswith("next: [host] run it again:\n    dfr configure")
+
+
 @pytest.mark.parametrize(("answer", "hint"), [
     ("arn:aws:secretsmanager:ap-northeast-2:111122223333:secret:x-AbC123", "the ARN comes next"),
     ("/etc/dsql-fallback-replicator/env", "not a path"),

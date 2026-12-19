@@ -30,13 +30,19 @@ What a topic names, tried in this order:
    (``ALIASES``, re-test P-24).
 5. The beginning of exactly one title.
 
-A title or a letter shows its section, from its heading down to the next heading of its level
-or a higher one: through ``less`` in a terminal (``PAGER_ENV``: no shell escape, no editor, no
-log file, no history; ``-FRXMK``: one screen prints and returns), else printed. Its first line
-names the document, the heading and the file. A code's paragraph is shown so too, under its
-section's title and the file; a code's rows (a code with no paragraph) are printed in either
-case, with the table's heading and header row, and a ``More:`` line with the section's topic. The lines are the
-documents' own, not dfr's: they are not wrapped at 76 columns (STYLE rule 40).
+A title or a letter shows its section, from below its heading down to the next heading of its
+level or a higher one: through ``less`` in a terminal (``PAGER_ENV``: no shell escape, no editor,
+no log file, no history; ``-FRXMK``: one screen prints and returns), else printed. Its first line
+names the document and the heading, the second the file. A code's paragraph is shown so too, under
+its section's title and the file; a code's rows (a code with no paragraph) are printed in either
+case, under the table's heading and its header row. No ``More:`` line: a title two documents
+have shows the one the topic names first (the 2026-12-18 conventions have no More: line).
+
+The text is the documents' own, shown as a 76-column screen (``plain``; the 2026-12-19 retest,
+which overrides STYLE rule 40 here): prose, list items, quotes and table rows are wrapped at 76
+columns, without Markdown's ``**``, backticks, link targets and ``#`` marks. A command or other
+code is never broken: a code block's lines are kept whole and as written (only its fences go),
+and an inline code span stays on one line.
 
 None found: ``error: no section is named "…"`` with the closest titles in ``why:`` (at most 3,
 difflib) and the first as the ``next:`` command, or a command's help when the word is close to a
@@ -58,6 +64,7 @@ from typing import Optional, TextIO
 
 from ..errors import ConfigError
 from ..runnable import BINARY, Command, dfr, quote
+from .output import GLUE, WIDTH, unglued, wrap
 
 # The guides and the runbook on the host (install.sh): main.DOCS, dfr --help's last line.
 DOCS = f"{os.path.dirname(os.path.dirname(BINARY))}/docs"
@@ -97,6 +104,16 @@ _CELL_CODE = re.compile(r"`([a-z][a-z0-9_]*)`")
 _PARAGRAPH_CODE = re.compile(r"(?:\*\*)?`([a-z][a-z0-9_]*)`(?:\*\*)? \(")
 # What ends a code's text: a run-in heading (``**How a match is recorded.**``), a table, a rule.
 _RUN_IN = re.compile(r"^\*\*[^*]+[.:]\*\*")
+# Markdown as the terminal shows it (``plain``): a code block's fence, a table's rule row, a list
+# item's mark, a quote's callout (``> [!WARNING]``), an inline code span, a link, bold.
+_FENCE = re.compile(r"^\s*```")
+_TABLE_RULE = re.compile(r"^\|?(?:\s*:?-+:?\s*\|)+\s*:?-*:?\s*$")
+_ITEM = re.compile(r"^(\s*)([-*+]|\d+[.)]) +")
+_CALLOUT = re.compile(r"^\[!([A-Za-z]+)\]$")
+_SPAN = re.compile(r"(`+)(.+?)\1")
+_LINK = re.compile(r"\[([^\]]+)\]\([^)]*\)")
+_STRONG = re.compile(r"\*\*(.+?)\*\*")
+_KEPT = "\ue000"                        # a code span's place while links and bold are taken off
 
 
 @dataclass(frozen=True)
@@ -398,36 +415,155 @@ def refusal(topic: str, documents: dict[str, Document]) -> ConfigError:
                        action="did you mean", commands=(_topic_command(*named[0]),))
 
 
-def section_text(document: Document, section: Section) -> str:
-    """The document and the heading (wrapped at 76 columns, a Korean heading that keeps its English
-    title can be longer), the file on a line of its own (STYLE rule 40; the review of batch D,
-    D-UX-8), then the section as written."""
-    from .output import WIDTH, prose_lines
+def inline(text: str) -> str:
+    """One line's text without Markdown's link targets (``[runbook, Holds](runbook.md#holds)`` is
+    ``runbook, Holds``) and bold's ``**``. A code span keeps its backticks, so that a command or a
+    screen's words stand out from the prose and a period after one is not read as part of it (the
+    retest of 2026-12-20, 19); its spaces are made ``GLUE``, so that a wrap keeps it on one line
+    (``unglued`` gives them back)."""
+    spans: list[str] = []
 
-    lines = [*prose_lines(f"{LABELS[document.file]}, {section.heading}", indent=0, hang=2, width=WIDTH),
-             f"({document.path})", *document.lines[section.start:section.end]]
-    while len(lines) > 1 and not lines[-1].strip():
-        lines.pop()
-    return "\n".join(lines) + "\n"
+    def keep(found: re.Match[str]) -> str:
+        span = found.group(2).strip().replace(" ", GLUE)
+        spans.append(span if "`" in span else f"`{span}`")         # a literal backtick: alone
+        return f"{_KEPT}{len(spans) - 1}{_KEPT}"
+
+    text = _STRONG.sub(r"\1", _LINK.sub(r"\1", _SPAN.sub(keep, text)))
+    return re.sub(f"{_KEPT}(\\d+){_KEPT}", lambda found: spans[int(found.group(1))], text)
+
+
+def _row_cells(row: str) -> list[str]:
+    """A table row's cells, split at the ``|`` outside code spans."""
+    cells_, cell, span = [], "", False
+    for char in row.strip().strip("|"):
+        if char == "`":
+            span = not span
+        if char == "|" and not span:
+            cells_.append(cell.strip())
+            cell = ""
+        else:
+            cell += char
+    return [*cells_, cell.strip()]
+
+
+def _bare(cell: str) -> str:
+    """A table cell that is one code span alone (a code's own cell, ``verify_mismatch``) without
+    its backticks: the row's first word names it already."""
+    return cell[1:-1] if len(cell) > 2 and cell[0] == cell[-1] == "`" and "`" not in cell[1:-1] else cell
+
+
+def plain(lines: Sequence[str], *, width: int = WIDTH) -> list[str]:
+    """Markdown ``lines`` as a screen of ``width`` columns (the module docstring): a paragraph, a
+    list item (its further lines under its text), a quote (at 2 more, a callout's ``[!WARNING]``
+    its ``Warning:``), a heading (its text) and a table row (its cells joined by `` · ``, further
+    lines 2 in) are wrapped (``output.wrap``), at the indentation they have; a rule and a table's
+    rule row go. A code block's lines are kept as written, without its fences. One blank line
+    between blocks, none first or last."""
+    out: list[str] = []
+    words: list[str] = []
+    lead = hang = ""
+    quoted = fence = False
+
+    def flush() -> None:
+        # The block's lines joined first: a code span may go on over a line break.
+        if words:
+            out.extend(unglued(line) for line in wrap(inline(" ".join(words)), width, initial_indent=lead,
+                                                       subsequent_indent=hang))
+            words.clear()
+
+    def start(first: str, then: str, text: str) -> None:
+        nonlocal lead, hang
+        flush()
+        lead, hang = first, then
+        words.append(text)
+
+    for raw in lines:
+        line = raw.rstrip()
+        if fence:
+            if _FENCE.match(line):
+                fence = False
+            else:
+                out.append(line)
+            continue
+        if _FENCE.match(line):
+            flush()
+            fence = True
+            continue
+        text = line.strip()
+        indent = line[:len(line) - len(line.lstrip())]
+        quote = text.startswith(">")
+        if quote:
+            text, indent = text[1:].strip(), indent + "  "
+        if not text:
+            flush()
+            if out and out[-1]:
+                out.append("")
+            continue
+        if quote != quoted:
+            flush()
+            quoted = quote
+        heading = _HEADING.fullmatch(text)
+        item = _ITEM.match(text)
+        callout = _CALLOUT.match(text) if quote else None
+        if callout:
+            start(indent, indent, callout.group(1).capitalize() + ":")
+        elif heading:
+            start(indent, indent + "  ", heading.group(2))
+            flush()
+        elif text.startswith("|"):
+            flush()
+            if not _TABLE_RULE.match(text):
+                start(indent, indent + "  ", " · ".join(_bare(cell) for cell in _row_cells(text) if cell))
+                flush()
+        elif text in ("---", "***", "___"):
+            flush()
+        elif item:
+            first = indent + item.group(0).lstrip()
+            start(first, " " * len(first), text[item.end():])
+        elif words:
+            words.append(text)
+        else:
+            start(indent, indent, text)
+    flush()
+    while out and not out[-1]:
+        out.pop()
+    while out and not out[0]:
+        out.pop(0)
+    return out
+
+
+def _head(document: Document, title: str) -> list[str]:
+    """What a topic shows, first: the document and the title (wrapped at 76 columns, a Korean
+    heading that keeps its English title can be longer), then the file on a line of its own (the
+    review of batch D, D-UX-8)."""
+    from .output import prose_lines
+
+    return [*prose_lines(inline(f"{LABELS[document.file]}, {title}"), indent=0, hang=2, width=WIDTH),
+            f"({document.path})"]
+
+
+def section_text(document: Document, section: Section) -> str:
+    """The document and the heading, the file (``_head``), one blank line, then the section below
+    its heading as a 76-column screen (``plain``)."""
+    body = plain(document.lines[section.start + 1:section.end])
+    return "\n".join([*_head(document, section.heading), *([""] + body if body else [])]) + "\n"
 
 
 def paragraph_text(found: Found) -> str:
-    """A code's paragraph (``paragraphs``): the document and its section's title, the file on a
-    line of its own (as ``section_text``), one blank line, then the paragraph as written."""
+    """A code's paragraph (``paragraphs``): the document and its section's title, the file (as
+    ``section_text``), one blank line, then the paragraph as a 76-column screen (``plain``)."""
     assert found.paragraph is not None
     document, section, lines = found.paragraph
-    return "\n".join([f"{LABELS[document.file]}, {section.title}", f"({document.path})", "", *lines]) + "\n"
+    return "\n".join([*_head(document, section.title), "", *plain(lines)]) + "\n"
 
 
 def code_text(found: Found) -> str:
-    """Each table's heading, its file on the next line (as ``section_text``), its header row and
-    the code's rows as the runbook has them (a row is as wide as it is written: STYLE rule 40), then
-    where the whole table is."""
+    """Each table's heading and its file (as ``section_text``), one blank line, then its header
+    row and the code's rows, each a wrapped line of its cells (``plain``)."""
     parts = []
     for document, section, rows in found.rows:
-        parts.append("\n".join([f"{LABELS[document.file]}, {section.title}", f"({document.path})", *rows]))
-    more = " or ".join(dict.fromkeys(dfr("help", section.title).text for _, section, _ in found.rows))
-    return "\n\n".join(parts) + f"\nMore: {more}\n"
+        parts.append("\n".join([*_head(document, section.title), "", *plain(rows)]))
+    return "\n\n".join(parts) + "\n"
 
 
 def _terminal(stream: TextIO) -> bool:
@@ -471,13 +607,11 @@ def show(topic: str, *, out: Optional[TextIO] = None, directory: Optional[str] =
     if found.code is not None:
         out.write(code_text(found))
         return
-    (document, section), *others = found.sections
-    text = section_text(document, section)
-    if others:
-        text += "More: " + " or ".join(_topic_command(d, s, named=True).text for d, s in others) + "\n"
-    page(text, out)
+    document, section = found.sections[0]
+    page(section_text(document, section), out)
 
 
 __all__ = ["CODE_HEADERS", "DOCS", "FILES", "GUIDE", "KOREAN_GUIDE", "PAGER", "PAGER_ENV", "RUNBOOK", "Document",
-           "Found", "Section", "codes", "korean", "page", "pager_environ", "paragraph_text", "paragraphs", "read",
-           "refusal", "resolve", "section_text", "sections", "show", "tables", "title_of"]
+           "Found", "Section", "code_text", "codes", "inline", "korean", "page", "pager_environ", "paragraph_text",
+           "paragraphs", "plain", "read", "refusal", "resolve", "section_text", "sections", "show", "tables",
+           "title_of"]

@@ -177,7 +177,7 @@ def describe(state: UnitState, now: datetime) -> str:
             return f"{dead} after {_ending(state, now)}"
         if state.exited_at is not None:                         # ended by a signal: no code of its own
             return f"{dead}: {_ending(state, now)}"
-        return f"{dead} since {_clock(state.since, now)}" if state.since else f"{dead}: never started"
+        return f"{dead} since {_clock(state.since, now)}" if state.since else dead
     return f"{state.active} ({state.sub}){pid}"
 
 

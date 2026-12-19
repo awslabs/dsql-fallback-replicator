@@ -211,9 +211,17 @@ def test_a_command_as_the_view_shows_it() -> None:
     ("teardown  → exit 1 · 47m 40s · said: stopped (Ctrl-C) at the final snapshot · error: interrupted", "stopped"),
     ("init  → exit 1 · 0.4s · said: refused: the target has rows · error: the target has rows", "refused"),
     ("setup clone --packed  → exit 0 · 0.2s · tools 5 · said: fetched", "fetched"),
+    # A clean word with an exit other than 0 reads by its exit: a verify that found a difference,
+    # a dry run that would be refused, one without a terminal (G09: ``rollback --dry-run  exit 1``).
+    ("verify --tables app.t  → exit 1 · 1.2s · said: done: 1 table differs from DSQL, only in rows replication "
+     "never wrote", "exit 1"),
+    ("rollback --dry-run  → exit 1 · 0.0s · said: dry run: a rollback now would be refused (5 of 7 tables not "
+     "proven equal)", "exit 1"),
+    ("teardown  → exit 2 · 0.3s · said: dry run: nothing changed (no terminal to ask in)", "exit 2"),
     # An older record, before line 1 was kept: by its notes and its error.
     ("verify --tables app.t  → exit 0 · 9.1s · declined at the prompt", "cancelled"),
     ("rollback  → exit 0 · 3.0s · previewed", "dry run"),
+    ("rollback --dry-run  → exit 1 · 3.0s · previewed", "exit 1"),
     ("teardown  → exit 1 · 2.0s · refused: the stream is still there", "refused"),
     ("teardown  → exit 1 · 9m 0s · stopped at the final snapshot", "stopped"),
     ("teardown  → exit 0 · 9m 0s · host part done", "done"),
@@ -384,6 +392,42 @@ def test_output_shows_what_a_record_without_a_kept_screen_said(tmp_path: Path, c
         "  03:11:00  ssm-user  teardown  refused (exit 1, 2.0s)",
         "                      refused: the stream is still there",
         "                      error: the stream is still there"]
+
+
+def test_a_command_that_exited_non_zero_never_reads_as_a_clean_end(tmp_path: Path, capsys: Any) -> None:
+    """A verify that found a difference says ``done: …`` and exits 1, a refused dry run says ``dry
+    run: …`` and exits 1: each is listed by its exit (G09's ``rollback --dry-run  exit 1``), so
+    that the list alone never reads like a match or a go-ahead; a dry run that would go ahead
+    stays ``dry run``. --output's header has the exit and the time, the line 1 it said under it."""
+    config = _config(tmp_path, [
+        "2026-12-18T03:10:50Z  ssm-user  verify --tables ecommerce.orders  → exit 1 · 8.0s · said: done: 1 table "
+        "differs from DSQL, only in rows replication never wrote",
+        f"{activity.OUTPUT_PREFIX}done: 1 table differs from DSQL, only in rows replication never wrote",
+        "2026-12-18T03:12:58Z  ssm-user  rollback --dry-run  → exit 1 · 1.4s · said: dry run: a rollback now would "
+        "be refused (6 of 7 tables not proven equal)",
+        f"{activity.OUTPUT_PREFIX}dry run: a rollback now would be refused (6 of 7 tables not proven equal)",
+        "2026-12-18T03:13:30Z  ssm-user  rollback --dry-run  → exit 0 · 1.4s · said: dry run: a rollback now would "
+        "go ahead",
+        f"{activity.OUTPUT_PREFIX}dry run: a rollback now would go ahead"])
+    assert _shown(config, capsys)[2:] == [
+        "2026-12-18 UTC",
+        "  03:10:50  ssm-user  verify --tables ecommerce.orders  exit 1",
+        "  03:12:58  ssm-user  rollback --dry-run                exit 1",
+        "  03:13:30  ssm-user  rollback --dry-run                dry run"]
+    assert _shown(config, capsys, "-n", "3", "--output")[2:] == [
+        "2026-12-18 UTC",
+        "  03:10:50  ssm-user  verify --tables ecommerce.orders  exit 1 (8.0s)",
+        "",
+        "done: 1 table differs from DSQL, only in rows replication never wrote",
+        "",
+        "  03:12:58  ssm-user  rollback --dry-run  exit 1 (1.4s)",
+        "",
+        "dry run: a rollback now would be refused (6 of 7 tables not proven equal)",
+        "",
+        "  03:13:30  ssm-user  rollback --dry-run  dry run (exit 0, 1.4s)",
+        "",
+        "dry run: a rollback now would go ahead"]
+    assert _shown(config, capsys, "--grep", "^exit")[0] == 'the 2 commands matching "^exit"'
 
 
 @pytest.mark.parametrize(("words", "said", "command"), [

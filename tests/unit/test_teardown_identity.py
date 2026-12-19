@@ -310,7 +310,7 @@ def test_the_aws_part_of_a_shared_record_deletes_only_the_clone_and_its_group(tm
                                                "delete-security-group"]
     assert "--group-id sg-0reh1234" in changed[-1]
     # The clone and its security group (the final snapshot is kept: no delete of its own).
-    assert "\nthis run: 2 of 2 deleted (3 calls)\n\ndone: the fallback is taken down\n" in ran.out
+    assert "\nthis run: 2 of 2 deleted\n\ndone: the fallback is taken down\n" in ran.out
     assert ran.out.endswith(f"  left  final snapshot {REHEARSAL_CLONE}-dfr-final-{changed[2].split('-dfr-final-')[1][:8]}"
                             " (billed)\n")
     pastes(ran)
@@ -620,8 +620,8 @@ def test_a_clone_made_since_the_plan_is_kept_alone(tmp_path: Path, second: str) 
                 "    another preparation's\n") in ran.out
     assert "kinesis delete-stream --stream-name dfr-cdc --region ap-northeast-2" in ran.calls
     # Left to you as it is (G11-09), nothing about its protection.
-    assert re.search(r"\nthis run: \d+ of \d+ deleted \(\d+ calls\), 1 kept; never there: ", ran.out), ran.out
-    assert ran.out.endswith("\n\ndone: the fallback is taken down\n  left  the clone app-fallback (running)\n")
+    assert re.search(r"\nthis run: \d+ of \d+ deleted, 1 kept; never there: ", ran.out), ran.out
+    assert ran.out.endswith("\n\ndone: the fallback is taken down, except the clone\n  left  the clone app-fallback (running)\n")
     assert "no-deletion-protection" not in ran.out + ran.err
     pastes(ran)
 

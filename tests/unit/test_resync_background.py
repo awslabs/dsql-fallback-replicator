@@ -164,7 +164,7 @@ def test_in_a_terminal_as_root_it_previews_as_dfr_asks_and_starts_the_unit() -> 
         "Type yes to overwrite app.orders on the target (Enter cancels): "
         "running: app.orders is reloading from DSQL in the background",
         "",                                             # one blank line before next: (R-D)
-        "next: [host] wait until every table is verified:",
+        "next: [host] wait until every table is compared:",
         "    dfr status --wait"]
     assert rendered_problems(text) == []
     assert activity._notes == ["started in the background (dsql-fallback-replicator-resync)"]
@@ -201,7 +201,7 @@ def test_yes_in_a_terminal_starts_the_unit_without_asking() -> None:
     code, text = resync(runner=runner, yes=True, tables="app.orders,app.users", typed="")
     assert code == ExitCode.OK and "Type yes" not in text
     assert text.splitlines()[:3] == ["running: 2 tables are reloading from DSQL in the background", "",
-                                     "next: [host] wait until every table is verified:"]
+                                     "next: [host] wait until every table is compared:"]
     assert runner.named("runuser")[0][-4:] == ["resync", "--tables", "app.orders,app.users", "--json"]
     assert runner.named("systemd-run")[0][-6:] == ["admin", "resync", "--tables", "app.orders,app.users", "--yes",
                                                    "--foreground"]
@@ -275,7 +275,7 @@ def test_the_started_line_wraps_at_80() -> None:
     code, text = resync(runner=runner, yes=True, typed="")
     assert code == ExitCode.OK and all(len(line) <= 80 for line in text.splitlines())
     assert text.splitlines()[:3] == ["running: app.order_lines is reloading from DSQL in the background", "",
-                                     "next: [host] wait until every table is verified:"]
+                                     "next: [host] wait until every table is compared:"]
     code, text = resync(runner=Runner(child=preview_document(("app.order_lines",))), yes=True, typed="", verbose=True)
     # With --verbose the unit's name, a row of its own.
     assert text.splitlines()[:2] == ["running: app.order_lines is reloading from DSQL in the background",

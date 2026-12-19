@@ -203,7 +203,7 @@ def test_a_bound_rule_is_revoked_by_its_id_only_after_the_word(tmp_path: Path) -
     assert f"✓ the ingress rule {RULE} on {DB_GROUP} revoked" in ran.out
     assert not [c for c in ran.calls if NEVER.search(c) and "parameter-group" not in c]
     # The revoke counted apart from the deletes (F-UX-23); nothing is left to you.
-    assert ("this run: 6 of 6 deleted (6 calls), the access revoked; never there: the CloudFormation stack "
+    assert ("this run: 6 of 6 deleted, the access revoked; never there: the CloudFormation stack "
             "dfr-setup-c3611d53, the parameter group dfr-c3611d53") in flat(ran.out)
     assert ran.out.endswith("dfr-c3611d53\n\ndone: the fallback is taken down\n")
     pastes(ran)
@@ -221,7 +221,7 @@ def test_a_rule_that_is_not_bound_is_kept_and_never_revoked(tmp_path: Path, brok
     assert revokes(ran) == [] and ran.code == 0, ran.out + ran.err
     said = flat(ran.out + ran.err)
     assert f"! rule {RULE} on {DB_GROUP} is not the rule the access script recorded: kept" in said
-    assert re.search(r"\nthis run: (\d+) of \1 deleted \(\d+ calls\), 1 kept; never there: ", ran.out), ran.out
+    assert re.search(r"\nthis run: (\d+) of \1 deleted, 1 kept; never there: ", ran.out), ran.out
     assert "the access revoked" not in said and "stopped short" not in said
     # Its owner's now: a left row (G11-09).
     assert ran.out.endswith(f"done: the fallback is taken down\n  left  ingress rule {RULE} (not the one dfr recorded)\n")
@@ -239,7 +239,7 @@ def test_other_rules_of_dfr_s_are_kept_and_named_for_the_owner(tmp_path: Path) -
     # The bound one only; the kept ones are an outcome, counted and named for the owner (F-UX-23).
     assert revokes(ran) == [f"ec2 revoke-security-group-ingress --group-id {DB_GROUP} --security-group-rule-ids "
                             f"{RULE} --region ap-northeast-2"] and ran.code == 0
-    assert "this run: 6 of 6 deleted (6 calls), 2 kept, the access revoked; never there: " in said
+    assert "this run: 6 of 6 deleted, 2 kept, the access revoked; never there: " in said
     assert "stopped short" not in said
     assert ran.out.endswith("done: the fallback is taken down\n"
                             "  left  ingress rule sgr-0aaaa1111bbbb2222 (not the one dfr recorded)\n"

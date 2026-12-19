@@ -766,6 +766,22 @@ def test_installed_a_new_sns_topic_runs_the_preparation_again_first(etc: Path, s
     assert "dfr status" not in screen and rendered_problems(screen, strict_width=True) == []
 
 
+def test_installed_a_preparation_key_before_any_preparation_gives_bare_dfr_s_first_preparation(
+        etc: Path, service_file: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Retest P3: no preparation has run since the teardown, so bare dfr's own next step is the
+    first preparation (its block): configure gives that one, never "run the preparation again"
+    with a script that is not there yet; the two screens agree."""
+    _installed(etc, extra={"target": {"host": CLONE}})
+    block = ("mkdir -p ~/dfr-setup && cd ~/dfr-setup", "./dfr-run prepare")
+    asked = _decided(monkeypatch, "create the AWS resources:", state="aws_missing", block=block)
+    code, screen, _ = configure(service_file, "\n" * 12 + TOPIC + "\n")
+    assert code == 0 and asked == [(service_file, False)]
+    assert screen.startswith("done: changed observability.sns_topic_arn\n\n"
+                             "next: [admin shell] create the AWS resources:\n"), screen
+    assert "run the preparation again" not in screen and "cd ~/dfr-setup && ./dfr-run prepare" not in screen
+    assert rendered_problems(screen, strict_width=True) == []
+
+
 def test_installed_nothing_to_change_asks_nothing(etc: Path, service_file: Path,
                                                   monkeypatch: pytest.MonkeyPatch) -> None:
     path = _installed(etc, extra={"target": {"host": CLONE}})
@@ -979,9 +995,9 @@ def test_on_a_taken_down_fallback_configure_refuses_before_the_first_question(
         "next: [host] for a new fallback, move its files away and configure again:\n"
         f"{copy_marker(5, indent=2)}\n"
         f"    E={ETC}\n"
-        "    D=$E/taken-down-$(date -u +%Y%m%d-%H%M)\n"
-        '    sudo mkdir "$D"\n'
-        '    sudo mv $E/config.yaml $E/config.d "$D"/\n'
+        "    D=$E/taken-down-$(date -u +%Y%m%d-%H%M) &&\n"
+        '    sudo mkdir "$D" &&\n'
+        '    sudo mv $E/config.yaml $E/config.d "$D"/ &&\n'
         "    dfr configure\n"
         f"{copy_marker(None, indent=2)}\n")
     # Canonical 1: the label and the block are bare dfr's own, from the one shared function.
@@ -994,7 +1010,8 @@ def test_on_a_taken_down_fallback_configure_refuses_before_the_first_question(
     assert service_file.read_bytes() == before and sorted(p.name for p in (etc / "config.d").iterdir()) == []
     assert rendered_problems(screen, strict_width=True) == []
     # The commands, run, move the files away and keep them.
-    script = "\n".join(line.strip() for line in screen.splitlines()[4:8]).replace("sudo ", "")
+    script = "\n".join(line.strip() for line in screen.splitlines()[4:9]).replace("sudo ", "").replace(
+        "dfr configure", "true")
     done = subprocess.run(["bash", "-euc", script], capture_output=True, text=True, check=False)
     assert done.returncode == 0, done.stderr
     moved = [p for p in etc.iterdir() if p.name.startswith("taken-down-")]
@@ -1011,7 +1028,7 @@ def test_a_taken_down_answer_without_its_commands_gives_the_move_away_block(
     assert code == ExitCode.CONFIG_ERROR
     assert screen.startswith("refused: this host's fallback is taken down\n\n"
                              f"next: [host] {host_state.NEW_FALLBACK_NOTE}:\n")
-    assert '    sudo mv $E/config.yaml "$D"/\n' in screen
+    assert '    sudo mv $E/config.yaml "$D"/ &&\n' in screen
 
 
 def test_a_leftover_that_needs_a_person_is_a_row_without_its_citation(

@@ -76,8 +76,8 @@ def test_every_allowed_plural_is_still_there() -> None:
     assert set(ALLOWED) - set(_bare_plurals()) == set()
 
 
-# The scripts count the nouns above, and the teardown its AWS calls (``($DELETED calls)``: since
-# the 2026-12-18 redesign its log's count; the screen's ``$NEED_COUNT items`` went with R-06).
+# The scripts count the nouns above, and once the teardown its AWS calls (``($DELETED calls)``,
+# its log's count, which the 2026-12-19 retest (problem 73) took away: the log counts rows now).
 SCRIPT_NOUNS = (*NOUNS, "calls")
 _SCRIPT_PLURAL = re.compile(rf"\$\{{?(?P<name>\w+)\}}? (?:{'|'.join(SCRIPT_NOUNS)})\b")
 
@@ -102,8 +102,8 @@ def test_the_typical_clone_and_teardown_scripts_count_in_the_singular_too() -> N
     clone = setup_cmd.render_clone(cfg, SERVICE_CONFIG, role="dfr-host", instance_id=INSTANCE,
                                    host_groups=["sg-0aaa1111bbbb2222c"])
     teardown = setup_forms.render_teardown(cfg, SERVICE_CONFIG, record=record())
+    assert _SCRIPT_PLURAL.search(clone)                   # the scan sees the guarded count there today
     for script in (clone, teardown):
-        assert _SCRIPT_PLURAL.search(script)              # the scan sees the guarded counts there today
         assert _unguarded(script) == []
 
 

@@ -10,6 +10,7 @@ import copy
 import io
 import json
 import os
+import subprocess
 import threading
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
@@ -552,19 +553,22 @@ def test_a_rehearsal_s_canary_left_is_checked_again_by_its_own_command(world: Wo
     assert "sudo -u dfr" not in text and "dfr teardown" not in text, text
 
 
-def _move_away(world: World) -> list[str]:
+def _move_away(world: World, named: str = "20261203-0500") -> list[str]:
+    """The block for the host part at 05:00 UTC (the tests' teardown an hour before NOW)."""
     folder = world.path.with_name(world.path.stem + ".d")
     moved = "$E/config.yaml" + (" $E/config.d" if folder.is_dir() else "")
-    return [f"E={world.tmp}", "D=$E/taken-down-$(date -u +%Y%m%d-%H%M)", 'sudo mkdir "$D"',
-            f'sudo mv {moved} "$D"/', "dfr configure"]
+    return [f"E={world.tmp}", f"D=$E/taken-down-{named} &&", 'sudo mkdir "$D" &&',
+            f'sudo mv {moved} "$D"/ &&', "dfr configure"]
 
 
 @pytest.mark.parametrize("service", [True, False])
 def test_taken_down(world: World, service: bool) -> None:
     """G02-taken-down (canonical 1): ``done: the fallback is taken down``; the service's next:
     moves its files away and configures again, a block of 5 lines between copy markers (each
-    within 76 cells, paste-safe: no ``&&``, no continuation); a rehearsal is made again under a
-    new name: nothing for the tool to run, no next:."""
+    within 76 cells, paste-safe: no continuation), one chain that stops at its first failure,
+    into a directory named after the host part's time (problem 11 of the 2026-12-19 guide run:
+    safe to paste twice); a rehearsal is made again under a new name: nothing for the tool to
+    run, no next:."""
     world.service = service
     world.teardown(NOW - timedelta(hours=1))
     world.kinesis = KinesisRead("missing", "dfr-cdc does not exist")
@@ -575,7 +579,7 @@ def test_taken_down(world: World, service: bool) -> None:
         block = _move_away(world)
         assert lines == [next_cmd.TAKEN_DOWN, "", f"next: [host] {host_state.NEW_FALLBACK_NOTE}:",
                          copy_marker(5, indent=2), *(f"    {line}" for line in block), copy_marker(None, indent=2)], text
-        assert not any("&&" in line or line.endswith("\\") for line in block)
+        assert all(line.endswith(" &&") for line in block[1:-1]) and not any(line.endswith("\\") for line in block)
     else:
         assert lines[-1] == next_cmd.TAKEN_DOWN and "next:" not in text, text
     verbose = world.run(verbose=True)[1]
@@ -596,11 +600,42 @@ def test_the_move_away_block_leaves_out_a_drop_in_directory_that_is_not_there(wo
     world.teardown(NOW - timedelta(hours=1))
     world.kinesis = KinesisRead("missing", "dfr-cdc does not exist")
     text = world.run()[1]
-    assert '    sudo mv $E/config.yaml "$D"/' in text.splitlines(), text
+    assert '    sudo mv $E/config.yaml "$D"/ &&' in text.splitlines(), text
     world.drop_in("90-local.yaml", {"observability": {"activity_log_verbose": True}}, NOW - timedelta(days=2))
     text = world.run()[1]
-    assert '    sudo mv $E/config.yaml $E/config.d "$D"/' in text.splitlines(), text
-    assert host_state.move_away_block(world.path) == _move_away(world)
+    assert '    sudo mv $E/config.yaml $E/config.d "$D"/ &&' in text.splitlines(), text
+    assert host_state.move_away_block(world.path, NOW - timedelta(hours=1)) == _move_away(world)
+    # Without the host part's time (a caller that has none): named after the paste's minute.
+    assert host_state.move_away_block(world.path)[1] == "D=$E/taken-down-$(date -u +%Y%m%d-%H%M) &&"
+
+
+@pytest.mark.parametrize("at", [NOW - timedelta(hours=1), None])
+def test_the_move_away_block_is_safe_to_paste_twice(tmp_path: Path, at: Optional[datetime]) -> None:
+    """Problem 11 of the 2026-12-19 guide run: pasted again from the scrollback after dfr
+    configure wrote the new config.yaml, the block stops at its mkdir (the directory is there):
+    the kept config.yaml is never overwritten, the new one never moved, configure not run again.
+    Each line pasted with the 2 leading spaces a copy adds; sudo left out, configure a stand-in.
+    Without the host part's time, both pastes in the same minute (a stand-in date)."""
+    etc = tmp_path / "etc"
+    (etc / "config.d").mkdir(parents=True)
+    (etc / "config.yaml").write_text("old\n")
+    (etc / "config.d" / "50-clone.yaml").write_text("old clone\n")
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "date").write_text("#!/bin/sh\necho 20261219-0838\n")
+    (tmp_path / "bin" / "date").chmod(0o755)
+    configure = f"{{ printf 'new\\n' > {etc}/config.yaml; echo configured; }}"
+    paste = "".join(f"  {line.replace('sudo ', '').replace('dfr configure', configure)}\n"
+                    for line in host_state.move_away_block(etc / "config.yaml", at))
+    environ = {**os.environ, "PATH": f"{tmp_path / 'bin'}:{os.environ.get('PATH', '/usr/bin:/bin')}"}
+    first, second = (subprocess.run(["bash"], input=paste, capture_output=True, text=True, check=False, env=environ)
+                     for _ in range(2))
+    assert (first.returncode, first.stdout) == (0, "configured\n"), first.stderr
+    assert second.returncode != 0 and second.stdout == "" and "File exists" in second.stderr, second
+    kept = [path for path in etc.iterdir() if path.name.startswith("taken-down-")]
+    assert len(kept) == 1 and (kept[0] / "config.yaml").read_text() == "old\n"
+    assert (kept[0] / "config.d" / "50-clone.yaml").read_text() == "old clone\n"
+    assert (etc / "config.yaml").read_text() == "new\n" and not (etc / "config.d").exists()
+    assert kept[0].name == ("taken-down-20261203-0500" if at is not None else "taken-down-20261219-0838")
 
 
 @pytest.mark.parametrize("canary, why", [("unchecked", "DSQL did not answer"), ("failed", "a statement failed")])
@@ -1450,20 +1485,20 @@ def test_a_command_in_progress_and_one_left_over_are_rows_under_line_1(world: Wo
 
 
 def test_a_step_a_command_in_progress_would_refuse_waits_for_it(world: World) -> None:
-    """Batch B's review, B-UX-1: on a frozen host with a teardown in progress, dfr teardown would
-    be refused (one teardown at a time). Its row is the ✗ (it blocks), next: is dfr status under
-    the way out, and no then: (conventions §3: one next:): dfr says the step again once it ended.
-    Line 1 and the exit code stay; --json's next.note is the refusal's whole way out."""
+    """Batch B's review, B-UX-1: on a frozen host with a rollback finishing, dfr teardown would
+    be refused (a rollback refuses a teardown). Its row is the ✗ (it blocks), next: is dfr status
+    under the way out, and no then: (conventions §3: one next:): dfr says the step again once it
+    ended. Line 1 and the exit code stay; --json's next.note is the refusal's whole way out."""
     from dsql_fallback_replicator.meta import operation
 
     world.unit = _unit(enabled="disabled")
-    teardown = operation.InProgress("teardown", command="teardown --yes", by="carol", pid=77, host="ip-10-0-1-5",
-                                    session=8, phase="stopping run", since=NOW - timedelta(minutes=2))
-    world.target = prepared(world_cfg(world), started=True, lease=_lease(frozen=True), in_progress=(teardown,))
+    finishing = operation.InProgress("rollback", command="rollback --apply", by="carol", pid=77, host="ip-10-0-1-5",
+                                     session=8, phase="finishing", since=NOW - timedelta(minutes=2))
+    world.target = prepared(world_cfg(world), started=True, lease=_lease(frozen=True), in_progress=(finishing,))
     code, text = world.run()
     assert code == 0, text
     _check_screen(text)
-    assert text == (f"{FROZEN}\n  ✗ dfr teardown by carol is running (since 05:58 UTC)\n\n"
+    assert text == (f"{FROZEN}\n  ✗ dfr rollback by carol is running (since 05:58 UTC)\n\n"
                     "next: [host] let it finish; see when it ends:\n    dfr status\n"), text
     document = json.loads(world.run(as_json=True)[1])
     assert document["data"]["state"] == "frozen" and document["exit_code"] == 0
@@ -1483,8 +1518,98 @@ def test_a_step_a_command_in_progress_would_refuse_waits_for_it(world: World) ->
     assert note.startswith("it waits for an answer and has changed nothing: ask alice to answer it"), note
     # A left-over row holds no lock: the step stays.
     world.target = prepared(world_cfg(world), started=True, lease=_lease(frozen=True),
-                            in_progress=(replace(teardown, stale=True),))
+                            in_progress=(replace(finishing, stale=True),))
     assert _command_lines(world.run()[1]) == ["dfr teardown"]
+
+
+RUNNING_TEARDOWN = ("waiting: dfr teardown by ssm-user is running (since 05:59 UTC)\n\n"
+                    "next: [host] let it finish; see when it ends:\n    dfr status\n")
+
+
+def _teardown_in(world: World, phase: str, *, unit: systemd.UnitState, facts: bool) -> Any:
+    """A second session's dfr while dfr teardown runs in another (its lock and row on the target),
+    with the host part's kept facts as the host has them once it is past its question."""
+    from dsql_fallback_replicator.meta import operation
+
+    entry = operation.InProgress("teardown", command="teardown", by="ssm-user", pid=77, host="ip-172-16-10-20",
+                                 session=8, phase=phase, since=NOW - timedelta(minutes=1))
+    world.clone(at=NOW - timedelta(days=1))
+    world.unit = unit
+    world.target = prepared(world_cfg(world), started=True, lease=_lease(held=unit.active == "active"),
+                            in_progress=(entry,))
+    os.utime(world.path, ((NOW - timedelta(days=1)).timestamp(),) * 2)
+    world.write = lambda: None                       # type: ignore[method-assign]
+    if facts:
+        (world.state_dir / TEARDOWN_FACTS).write_text("{}")
+    return entry
+
+
+@pytest.mark.parametrize("phase, active, facts", [
+    ("saving the final reports", "active", False), ("saving the final reports", "active", True),
+    ("stopping run", "inactive", True), ("dropping _dfr_meta", "inactive", False),
+    ("dropping _dfr_meta", "inactive", True)])
+def test_a_teardown_that_runs_is_the_state_whatever_the_host_says(world: World, phase: str, active: str,
+                                                                    facts: bool) -> None:
+    """Problem 63 of the 2026-12-19 guide run: in a second session, past the teardown's question,
+    dfr said ``stopped: replication is off`` and ``start replication again: dfr start`` (run
+    disabled), or ``stopped at the teardown's host part`` (its kept facts, written once past the
+    question). Line 1 says it runs, the one next: lets it finish; no row repeats it."""
+    since = NOW - timedelta(minutes=13)
+    _teardown_in(world, phase, unit=_unit(active, pid=16941, since=since, enabled="enabled" if active == "active"
+                                          else "disabled"), facts=facts)
+    code, text = world.run()
+    assert (code, text) == (0, RUNNING_TEARDOWN), text
+    _check_screen(text)
+    assert "dfr start" not in text and "dfr teardown\n" not in text
+    document = json.loads(world.run(as_json=True)[1])
+    assert document["data"]["state"] == "teardown_unfinished" and document["exit_code"] == 0
+    assert document["verdict"] == RUNNING_TEARDOWN.splitlines()[0]
+    assert document["next"] == {"note": "let it finish; see when it ends (it changes nothing)",
+                                "commands": [{"text": "dfr status", "where": "host"}]}
+    assert [entry["phase"] for entry in document["data"]["in_progress"]] == [phase]
+    # --verbose: the same line 1, the target's read among the reads.
+    verbose = world.run(verbose=True)[1]
+    assert verbose.splitlines()[0] == RUNNING_TEARDOWN.splitlines()[0] and "  target " in verbose, verbose
+
+
+def test_a_teardown_past_the_drop_still_holds_its_lock(world: World) -> None:
+    """Past the drop of _dfr_meta its row went with the table, its lock stays (operation.read reads
+    it alone): still running, by the kind alone. Without the lock: the host part stopped there."""
+    from dsql_fallback_replicator.meta import operation
+
+    _teardown_in(world, "dropping _dfr_meta", unit=_unit(enabled="disabled"), facts=True)
+    world.target = TargetFacts(0, LATEST, in_progress=(operation.InProgress("teardown", session=8, written=False),))
+    code, text = world.run()
+    assert (code, text) == (0, "waiting: dfr teardown is running\n\n"
+                               "next: [host] let it finish; see when it ends:\n    dfr status\n"), text
+    world.target = TargetFacts(0, LATEST)
+    text = world.run()[1]
+    assert text.startswith("stopped at the teardown's host part\n") and _command_lines(text) == ["dfr teardown"], text
+    # Stopped before the drop: its own row left over adds no row to the stop.
+    left = operation.InProgress("teardown", command="teardown", by="ssm-user", session=8, phase="stopping run",
+                                since=NOW - timedelta(minutes=1), stale=True)
+    world.target = prepared(world_cfg(world), started=True, in_progress=(left,))
+    assert world.run()[1] == ("stopped at the teardown's host part\n\n"
+                              f"next: [host] {next_cmd.GO_ON_AGAIN}:\n    dfr teardown\n")
+
+
+def test_a_teardown_at_its_question_holds_back_every_step_but_a_look(world: World) -> None:
+    """At its question nothing is changed yet: replication running keeps its screen (G02-running-
+    in-progress: a ! row, dfr status); stopped, start replication again waits for the answer
+    (problem 63: never told to start replication while a teardown runs), its row the ✗."""
+    _teardown_in(world, "at its question", unit=_unit("active", pid=16941, since=NOW - timedelta(minutes=13)),
+                 facts=False)
+    assert world.run()[1] == ("running: replication is on (since 05:47 UTC)\n"
+                              "  ! dfr teardown by ssm-user waits at its question (since 05:59 UTC)\n\n"
+                              "next: [host] see how it is doing:\n    dfr status\n")
+    world.unit = _unit()
+    world.target = replace(world.target, lease=_lease())
+    code, text = world.run()
+    assert (code, text) == (0, "stopped: replication is off (since 05:00 UTC)\n"
+                               "  ✗ dfr teardown by ssm-user waits at its question (since 05:59 UTC)\n\n"
+                               "next: [host] once ssm-user answers or ends it, see where it stands:\n"
+                               "    dfr status\n"), text
+    _check_screen(text)
 
 
 def test_running_rehearsal(world: World) -> None:
@@ -1528,6 +1653,21 @@ def test_started_and_stopped(world: World) -> None:
     # NEXT-6: systemd's "inactive (dead)" is the --verbose unit row's, at the minute.
     assert text.splitlines()[0] == "stopped: replication is off (since 05:00 UTC)"
     assert "inactive (dead) since 05:00 UTC" in world.run(verbose=True)[1]
+
+
+def test_a_unit_systemd_keeps_no_time_of_is_not_said_never_started(world: World) -> None:
+    """Problem 13 of the 2026-12-19 guide run: after a reboot systemd keeps no time of the unit
+    (nor once it unloads a disabled one), and systemd.describe's "never started" read as never
+    ran of a unit that ran the day before. The unit row says what systemd says, line 1 the state."""
+    world.target = prepared(world_cfg(world), started=True)
+    world.unit = replace(_unit(enabled="disabled"), since=None)
+    text = _expect(world, state="stopped", first="stopped: replication is off", command="dfr start")
+    assert text.splitlines()[0] == "stopped: replication is off", text
+    verbose = world.run(verbose=True)[1]
+    assert "  unit             inactive (dead)" in verbose.splitlines() and "never" not in verbose, verbose
+    # Not installed keeps systemd.describe's own words.
+    world.unit = replace(_unit(load="not-found"), since=None)
+    assert host_state.NOT_YET in world.run()[1].splitlines()[0]
 
 
 def test_stopped_by_a_failed_unit_keeps_how_it_ended(world: World) -> None:
@@ -1590,6 +1730,17 @@ def test_a_setup_teardown_line_does_not_supersede_the_record(world: World) -> No
 
 def _tools_block(form: str, config: Optional[str] = None) -> list[str]:
     return runnable.admin_shell_setup(INSTANCE, "ap-northeast-2", form, config)
+
+
+def test_a_teardown_s_script_fetched_after_the_preparation_ends_the_activity_row(world: World) -> None:
+    """The activity row says what the version row says (version.tools_line): after a teardown's
+    script was fetched, no preparation's tools are reported for the admin shell."""
+    world.clone_of()
+    world.setup_line(datetime(2026, 12, 2, 9, 0, tzinfo=utc), tools=TOOLS_VERSION - 1)
+    world.setup_line(datetime(2026, 12, 2, 11, 0, tzinfo=utc), form="teardown")
+    verbose = world.run(verbose=True)[1]
+    assert "  activity         no setup line since the teardown" in verbose.splitlines(), verbose
+    assert "this host's:" not in verbose
 
 
 def test_an_old_setup_line_is_one_block_that_writes_the_tools_and_runs_the_clone(world: World) -> None:

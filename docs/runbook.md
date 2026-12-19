@@ -416,7 +416,7 @@ directions would undo each other's changes, and nothing would tell you.
    | the target has more rows, or far fewer | the clone is probably not from the cut over: make it again, or accept and reload those tables with `dfr admin resync --tables <table>` once `run` is going |
    | you cannot trust the target at all | `dfr config set baseline.mode=snapshot`, then start; its `next:` gives `dfr admin resync --all`, which loads every table ([reloading tables](#reloading-tables-admin-resync)) |
 
-7. [host] Wait until every table is verified:
+7. [host] Wait until every table is compared:
 
    ```bash
    dfr status --wait
@@ -424,7 +424,7 @@ directions would undo each other's changes, and nothing would tell you.
 
    **You see:** at the end, `READY  replication is current; every table matches DSQL`, or DEGRADED
    with the tables that differ and `next:` with what to do. Until then `dfr status` says
-   `READY  replication is current; verifying tables (1 of 7 done)`, and `rollback --apply` refuses
+   `READY  replication is current; comparing tables (1 of 7 done)`, and `rollback --apply` refuses
    the tables not verified yet. The first round compares every table row by row: hours on a large
    database ([verification](#verification)).
 8. Within the first weeks, run the rollback dry run ([l](#l-rollback-dry-run)).
@@ -1060,7 +1060,7 @@ takes every replicated one.
    Type yes to overwrite app.orders on the target (Enter cancels): yes
    running: app.orders is reloading from DSQL in the background
 
-   next: [host] wait until every table is verified:
+   next: [host] wait until every table is compared:
        dfr status --wait
    ```
 
@@ -1178,7 +1178,7 @@ the count back to 0.
    $ dfr start
    done: replication is on
 
-   next: [host] wait until every table is verified:
+   next: [host] wait until every table is compared:
        dfr status --wait
    ```
 
@@ -1727,7 +1727,7 @@ there has never been one.
      ✗ 3 tables are not verified yet (verification is running)
      ✗ 3 tables differ from DSQL, only in rows replication never wrote
 
-   next: [host] wait until every table is verified:
+   next: [host] wait until every table is compared:
        dfr status --wait
    ```
 
@@ -1818,7 +1818,7 @@ clone, the same two parts undo the preparation.
    With the clone to delete (`delete` typed in the host part):
 
    ```
-   would delete in ap-northeast-2, account 111122223333 (cannot be undone):
+   would delete 7 in ap-northeast-2, account 111122223333 (cannot be undone):
      DSQL CDC stream  v5ukdqys32mrnxr6gskqf23iza
      Kinesis stream   dfr-cdc
      CDC role         dfr-dsql-cdc-a1b2c3d4
@@ -2074,16 +2074,17 @@ after `    | `. The word typed at a question is kept too. With
 `run`'s output (the journal has it), `config set-password`'s, a script `dfr setup` prints for the
 admin shell and the row values of `verify --pk --show-values` and `admin dlq --raw` are never kept.
 
-`dfr logs --activity` shows them: a date line a day, then a row a command with the time, who ran
-it, the command and how it ended: `done`, `not yet`, `cancelled`, `refused`, `stopped`, `error`,
-`cannot tell`, `dry run`, a status word (`READY`), `started`, `fetched` (the admin shell got its
-script: how it ran there is in `~/dfr-setup/<form>.log`), or `exit N` for a shell or an older
-record. Without `-n`, `--since` and `--until` the list starts at this fallback's `configure` (the
-one after a teardown) and holds at most the last 20. `-n N` reaches further: the dim line
-`above: the fallback taken down <YYYY-MM-DD HH:MM> UTC` marks where the earlier fallback's
-commands end. `--grep RE` matches who ran it, the command or how it ended, never the kept output
-(`--grep '^teardown'` is the command teardown, not `setup teardown --packed`). `--output` shows
-the last command (`-n N`: the last N) in full: its row, then the screen it kept.
+`dfr logs --activity` shows them: a date line a day, then a row a command with the time, who ran it,
+the command and how it ended: `done`, `not yet`, `cancelled`, `refused`, `stopped`, `error`, `cannot
+tell`, `dry run`, a status word (`READY`), `started`, `fetched` (the admin shell got its script: how
+it ran there is in `~/dfr-setup/<form>.log`), or `exit N` for a shell, an older record, or a `done`,
+`nothing to do` or `dry run` that exited other than 0 (a verify that found a difference, a refused
+dry run). Without `-n`, `--since` and `--until` the list starts at this fallback's `configure` (the
+one after a teardown) and holds at most the last 20. `-n N` reaches further: the dim line `above:
+the fallback taken down <YYYY-MM-DD HH:MM> UTC` marks where the earlier fallback's commands end.
+`--grep RE` matches who ran it, the command or how it ended, never the kept output (`--grep
+'^teardown'` is the command teardown, not `setup teardown --packed`). `--output` shows the last
+command (`-n N`: the last N) in full: its row, then the screen it kept.
 
 After a failure, a stop or cannot tell, the screen ends with a dim `details:` line that leads
 here, such as `dfr logs --activity --grep verify -n 1 --output`: the record of that command.

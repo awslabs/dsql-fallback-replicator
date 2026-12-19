@@ -130,7 +130,7 @@ def test_read_unit_is_none_when_systemctl_hangs() -> None:
     (FAILED_2, "failed: exit 2 at 12:31:02 UTC (an operator must act: not restarted)"),
     (AUTO_RESTART, "activating (auto-restart) after exit 1 · 3 restarts"),
     (FROZEN_4, "inactive (dead) after exit 4 at 2026-12-01 23:40 UTC (frozen by rollback)"),
-    (NEVER, "inactive (dead): never started"),
+    (NEVER, "inactive (dead)"),
     (show(ExecMainCode="1", ExecMainStatus="0", ExecMainExitTimestamp="Wed 2026-12-02 07:00:00 UTC"),
      "inactive (dead) after exit 0 at 07:00:00 UTC"),
     (show(InactiveEnterTimestamp="Wed 2026-12-02 07:00:00 UTC"), "inactive (dead) since 07:00:00 UTC"),

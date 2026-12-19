@@ -303,8 +303,8 @@ def _running_refusal(what: str) -> ReplicatorError:
 
 
 # The next: of a resync started in the background: status --wait ends by itself once every table
-# is verified (D13 of batch B; the 2026-12-18 redesign's goal, G07, in status's words).
-RESYNC_WAIT_NOTE = "wait until every table is verified"
+# is compared (D13 of batch B; the 2026-12-18 redesign's goal, G07, in status's words: WAIT_LABEL).
+RESYNC_WAIT_NOTE = "wait until every table is compared"
 
 
 def _hold(db: TargetDb, *, by: str, now: datetime) -> operation.Holder:

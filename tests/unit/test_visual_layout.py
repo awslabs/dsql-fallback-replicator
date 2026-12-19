@@ -122,7 +122,7 @@ def test_a_headline_of_two_lines_breaks_at_its_last_clause_that_fits() -> None:
     cache = copy.deepcopy(CACHE)
     cache["verify"] = copy.deepcopy(ROUND)
     lines = status_cmd.render(_installed(2, cache=cache)).splitlines()
-    assert lines[0] == "READY  replication is current; verifying tables (3 of 46 done)" and lines[1] == ""
+    assert lines[0] == "READY  replication is current; comparing tables (3 of 46 done)" and lines[1] == ""
     # Not when a clause would leave fewer than 3 words on a line: then by words.
     assert prose_lines("start: " + "x" * 60 + "; one two three", indent=0, hang=0, width=76, clauses=True) == \
         ["start: " + "x" * 60 + "; one", "two three"]
@@ -519,7 +519,7 @@ def test_a_watch_ends_with_the_verification_sentence_not_a_command_to_watch() ->
     cache["verify"] = {**copy.deepcopy(ROUND), "round_eta_seconds": 7_512}
     result = _installed(2, cache=cache)
     framed = status_cmd.render(result, watch=True)
-    assert framed.splitlines() == ["READY  replication is current; verifying tables (3 of 46 done)"]
+    assert framed.splitlines() == ["READY  replication is current; comparing tables (3 of 46 done)"]
     verbose = status_cmd.render(result, watch=True, verbose=True)
     assert "next:" not in verbose and "dfr status --watch" not in verbose
     assert status_cmd.render(result).splitlines()[-1] == "    dfr status --wait"         # not a watch

@@ -301,20 +301,19 @@ def test_dfr_fetch_s_own_screen_is_in_sections(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("through_dfr_run", [False, True])
 def test_a_refused_fetch_is_in_sections(tmp_path: Path, through_dfr_run: bool) -> None:
-    """AWS's answer and what it means, then next: with the run line (dfr-run's own, through it).
-    The AWS CLI writes its error between two newlines of its own (awscli.errorformat.write_error):
-    one blank line before it all the same (PASTE-2 of the review of 2026-12-08)."""
+    """What it means on line 1, then next: with the run line (dfr-run's own, through it): two
+    sections, no blank line first, AWS's answer only in dfr-fetch.err (the 2026-12-19 retest,
+    problems 17 and 71; before, AWS's answer came first, after a blank line: PASTE-2)."""
     home = install(tmp_path)
     refused = f'"ssm send-command"*) printf "\\n%s\\n" "{EXPIRED}" >&2; exit 254;;'
     line = run_command("clone").text if through_dfr_run else "cd ~/dfr-setup && ./dfr-fetch clone"
     done = shell_line("bash", tmp_path, home, line, [refused])
     assert done.returncode == (1 if through_dfr_run else 3), done.stderr
-    assert done.stderr.startswith("\nAn error occurred (ExpiredTokenException)")
-    parts = sections(done.stderr)
-    assert parts[0][-1] == "could not reach the host through Session Manager: nothing was fetched"
     again = "./dfr-run clone" if through_dfr_run else "./dfr-fetch clone"
-    assert parts[1:] == [["next: renew this shell's AWS credentials, then run it again:",
-                          f"    cd ~/dfr-setup && {again}"]]
+    assert sections(done.stderr) == [["refused: this shell's AWS credentials expired"],
+                                     ["next: [admin shell] renew this shell's AWS credentials, then run it again:",
+                                      f"    cd ~/dfr-setup && {again}"]]
+    assert done.stderr.startswith("refused: ") and EXPIRED in (home / "dfr-setup" / "dfr-fetch.err").read_text()
     assert blank_problems(done.stderr) == [] and rendered_problems(done.stderr, here="admin shell") == []
 
 
@@ -322,11 +321,10 @@ def test_a_refused_fetch_is_in_sections(tmp_path: Path, through_dfr_run: bool) -
     ("./dfr-run", "usage: ./dfr-run NAME [--yes] [--local], which runs dfr-NAME.sh: prepare,"),
     ("./dfr-run clone stream", "usage: ./dfr-run NAME [--yes] [--local], which runs dfr-NAME.sh: prepare,"),
     ("./dfr-fetch", "usage: ./dfr-fetch FORM, where FORM is one of: prepare clone access stream"),
-    ("./dfr-fetch clone", "dfr-fetch does not know the replicator host: give its instance id (I=i-...)"),
 ])
 def test_the_tools_refusals_start_apart_from_the_typed_line(tmp_path: Path, line: str, first: str) -> None:
-    """F5, F6: a usage and a host dfr-fetch does not know start with a blank line, as the rest of
-    the tools' screens do; nothing is asked of AWS."""
+    """F5, F6: a usage starts with a blank line; nothing is asked of AWS. (A host dfr-fetch does not
+    know is one screen since the 2026-12-19 retest: test_fetch_scripts.)"""
     home = install(tmp_path, instance=None)
     done = shell_line("bash", tmp_path, home, f"cd ~/dfr-setup && {line}")
     assert done.returncode == 2 and done.stdout == "", done.stderr
@@ -411,7 +409,8 @@ def test_a_cut_preparation_runs_nothing_on_an_empty_machine(tmp_path: Path, shel
     assert done.stdout.splitlines()[-1] == runnable.NOTHING_CAME and done.stderr == ""
     assert [line for line in calls(tmp_path) if line.startswith("ssm send-command")] != []
     assert len([line for line in calls(tmp_path) if line.startswith("ssm send-command")]) == 1
-    assert sorted(path.name for path in (home / "dfr-setup").iterdir()) == []
+    # send-command's answer only (the 2026-12-19 retest, problem 18: as dfr-fetch keeps it).
+    assert sorted(path.name for path in (home / "dfr-setup").iterdir()) == ["dfr-fetch.err"]
 
 
 @pytest.mark.parametrize("set_by_you, lines", [
@@ -930,7 +929,7 @@ def test_ctrl_c_right_after_a_section_s_blank_line_prints_no_second_one(tmp_path
     assert above[0].startswith("Type yes once " if form == "clone" else
                                "Type teardown to delete them (Enter cancels): teardown (--yes)"), log
     assert form != "clone" or above[-1].startswith("  ! cutover_at "), log
-    assert form == "clone" or sections(text)[-4][0].startswith("would delete in ap-northeast-2, account "), text
+    assert form == "clone" or sections(text)[-4][0].startswith("would delete 7 in ap-northeast-2, account "), text
 
 
 def _teardown_at_its_question(tmp_path: Path, answer: bytes = b"") -> tuple[str, int, str]:
@@ -975,7 +974,7 @@ def test_an_answer_at_the_teardown_s_question_is_followed_by_what_it_does(tmp_pa
     result = ("done: the fallback is taken down" if said == "teardown" else
               f'cancelled: nothing changed (got "{said}", not teardown)' if said else
               "cancelled: nothing changed (got an empty line, not teardown)")
-    for each, typed in ((text.split("would delete in ", 1)[1], said), (log, said)):
+    for each, typed in ((text.split("would delete 7 in ", 1)[1], said), (log, said)):
         question = (QUESTION + typed).rstrip()
         [section] = [part for part in sections(each) if part[0].rstrip() == question]
         if each is log and said == "teardown":
@@ -1029,7 +1028,7 @@ def test_the_teardown_s_question_shows_through_dfr_run_s_pipeline_before_any_inp
     text = shown(screen)
     # What the answer does follows it directly (re-test Q-04), then next: (G11-08).
     cancel = 'cancelled: nothing changed (got "no", not teardown)'
-    assert sections(text.split("would delete in ", 1)[1])[-2] == [QUESTION + "no", cancel], text
+    assert sections(text.split("would delete 7 in ", 1)[1])[-2] == [QUESTION + "no", cancel], text
     log = logged(directory / "teardown.log")
     assert ESCAPE not in log and [QUESTION + "no", cancel] in sections(log), log
 
@@ -1260,11 +1259,11 @@ def test_the_teardown_is_in_sections(tmp_path: Path, typed: Optional[str]) -> No
         assert parts[2:] == [["next: [admin shell] delete them in ap-northeast-2, account 111122223333:",
                               "    cd ~/dfr-setup && TEARDOWN=yes ./dfr-run teardown"]]
     else:
-        assert parts[1][0] == "would delete in ap-northeast-2, account 111122223333 (cannot be undone):"
+        assert parts[1][0] == "would delete 7 in ap-northeast-2, account 111122223333 (cannot be undone):"
         assert ran.err == QUESTION + "\n"
         # A step's command of 2 lines or more between copy markers (the packed transport's extra 5);
         # the counts by the preview's rows, what was never there on the line after (G11-10).
-        at = parts[2].index("this run: 7 of 7 deleted (8 calls); never there: the")
+        at = parts[2].index("this run: 7 of 7 deleted; never there: the")
         assert parts[2][at + 1] == "  CloudFormation stack dfr-setup-c3611d53", parts[2]
         assert len(parts) == 4 and all(line.startswith(("  ✓ ", "  · ", "    ", "this run: ")) or
                                        output.is_copy_marker(line) for line in parts[2][:at] + parts[2][at + 2:])
@@ -1280,7 +1279,7 @@ def test_a_teardown_with_the_canary_left_is_in_sections(tmp_path: Path) -> None:
     ran = run_form(teardown_script(canary="unchecked"), tmp_path, ACCOUNT, env={"TEARDOWN": "yes"})
     assert ran.code == 1, ran.err
     parts = sections(ran.out)
-    assert parts[1][0].startswith("would delete in ") and parts[1][-2:] == [
+    assert parts[1][0].startswith("would delete 7 in ") and parts[1][-2:] == [
         "  ! the DSQL canary is not dropped: run dfr teardown on the host first",
         "not there: the CloudFormation stack dfr-setup-c3611d53"], parts[1]
     assert parts[2][0] == "  ✓ the CDC stream wxyz2345abcd6789efgh0ijklm deleted"
@@ -1350,13 +1349,14 @@ def test_the_wait_for_the_host_is_one_live_line_taken_away_once_it_answered(
         assert screen.count(asking) == 1 and screen.index(asking) < screen.index("\n", screen.index(asking))
     text = shown(screen)
     assert asking not in text and blank_problems(text) == [], text
-    first = {"answers": f"dfr-run: got dfr-clone.sh from {INSTANCE} ({REGION})",
-             "pending": f"no answer from {INSTANCE} in {setup_cmd.SSM_WAITER}: its SSM agent is not online,",
-             "refuses": "An error occurred (ExpiredTokenException) when calling the"}[host]
-    assert text.startswith(f"\n{first}"), text
+    # A failure is dfr-fetch's one screen, line 1 first (the 2026-12-19 retest, problems 17 and 29).
+    first = {"answers": f"\ndfr-run: got dfr-clone.sh from {INSTANCE} ({REGION})",
+             "pending": "error: the host does not answer (stopped, or its SSM agent is offline)\n",
+             "refuses": "refused: this shell's AWS credentials expired\n"}[host]
+    assert text.startswith(first), text
     if host == "pending":
-        assert sections(text)[1:] == [["nothing ran"], ["next: run it again once the host answers:",
-                                                        "    cd ~/dfr-setup && ./dfr-run clone"]]
+        assert sections(text)[1:] == [["next: [admin shell] once the host answers, run it again:",
+                                       "    cd ~/dfr-setup && ./dfr-run clone"]]
 
 
 def test_a_ctrl_c_while_it_waits_for_the_host_takes_the_live_line_away(tmp_path: Path) -> None:
@@ -1438,8 +1438,9 @@ def test_the_tools_say_their_version_and_the_tools_only_block_writes_them_over_o
     made = calls(tmp_path)
     assert len(made) == len(SESSION_MANAGER) and all(map(str.startswith, made, SESSION_MANAGER)), made
     # prepare.log: the line, with its time (G04: the log's first line before dfr-run's record).
-    assert sorted(path.name for path in directory.iterdir()) == ["dfr-aws.err", "dfr-fetch", "dfr-prepare.sh",
-                                                                  "dfr-run", "prepare.log"]
+    # dfr-fetch.err: the block's send-command's answer (the 2026-12-19 retest, problem 18).
+    assert sorted(path.name for path in directory.iterdir()) == ["dfr-aws.err", "dfr-fetch", "dfr-fetch.err",
+                                                                  "dfr-prepare.sh", "dfr-run", "prepare.log"]
     assert re.fullmatch(r"dfr-fetch and dfr-run written in ~/dfr-setup \(\d\d:\d\d UTC\)\n",
                         (directory / "prepare.log").read_text())
 

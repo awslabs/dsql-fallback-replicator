@@ -294,7 +294,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
         activity.note(activity.SHOWN_BLOCK)
         color = _color(args, sys.stdout)
         screen = (_tools_screen(cfg, path, color=color) if form == "prepare" and tools_only
-                  else _instead_of_the_script(cfg, form, path, script, color=color))
+                  else _instead_of_the_script(cfg, form, path, color=color))
         sys.stdout.write("\n".join(screen) + "\n")
         return ExitCode.OK
     return _emit(args, cfg, form, path, script, tools_only=tools_only)
@@ -486,55 +486,34 @@ def _terminal(stream: Any) -> bool:
 
 
 # The forms the admin shell gets through Session Manager (dfr-fetch runs them on the host), with
-# what the screen a terminal gets instead calls the script and the guide's section on running it,
-# as cited (stream and teardown since batch C, benchmark rank 7 (b): they printed the script).
+# what the screen a terminal gets instead calls the script (line 1) and the next: it gives with
+# the block (stream and teardown since batch C, benchmark rank 7 (b): they printed the script).
 _ADMIN_SHELL_SCRIPTS = {
-    "prepare": ("dfr setup", "the AWS preparation script", "getting started, Create the AWS resources"),
-    "clone": ("dfr setup clone", "the cut over day's clone script", "getting started, Create the clone"),
+    "prepare": ("the preparation script", "create the AWS resources"),
+    "clone": ("the clone script", "create the clone"),
     # A database that exists now (target.existing, batch F): any day before the cut over.
-    "access": ("dfr setup access", "the access script of the existing database",
-               "getting started, Grant access to an existing database"),
-    "stream": ("dfr setup stream", "the CDC stream script", "runbook, CDC stream FAILED"),
-    "teardown": ("dfr setup teardown", "the AWS part of the teardown", "getting started, Taking the fallback down"),
+    "access": ("the access script", "grant access to the existing database"),
+    "stream": ("the CDC stream script", "create the CDC stream again"),
+    "teardown": ("the teardown script", "delete the AWS resources"),
 }
 
 
-def _block_gets(form: str) -> str:
-    """How a form's block gets its script, said after "the block": the preparation's fetches it;
-    another form's writes the tools first, then its ./dfr-run FORM fetches it
-    (``runnable.admin_shell_setup``)."""
-    return ("gets it from this host" if form == "prepare"
-            else "writes the tools into ~/dfr-setup, then gets the script from this host")
+def _instead_of_the_script(cfg: Any, form: str, config: str, *, color: bool = False) -> list[str]:
+    """``dfr setup FORM`` (an admin-shell form: prepare, clone, access, stream, teardown) typed in a
+    terminal on the host: what the script is and where it runs, then the block that gets it from
+    this host, instead of some hundreds of lines of bash scrolling past (the 2026-12-07 output
+    review, finding CRIT-04; stream and teardown since batch C, benchmark rank 7 (b)). The shape of
+    ``_tools_screen`` (the 2026-12-18 redesign, G12-14; the 2026-12-19 retest, problems 31 and 80):
+    line 1 says what is shown, plain, for the service and a rehearsal alike; one ``next: [admin
+    shell] <what it does>:`` line; no citation and no More: line. The preparation's block is the
+    bootstrap block; the others' the tools-only block whose last ``if`` runs ``./dfr-run FORM``: a
+    new admin shell has no tools to run it with (``runnable.admin_shell_setup``). A pipe, a file,
+    Session Manager (no terminal) and a machine off EC2 get the script as before."""
+    from .output import apart
 
-
-def _instead_of_the_script(cfg: Any, form: str, config: str, script: str, *, color: bool = False) -> list[str]:
-    """``dfr setup FORM`` (an admin-shell form: prepare, clone, stream, teardown) typed in a
-    terminal on the host: what the script is for and where it runs, the block that gets it from
-    this host, and how to read the script itself, instead of some hundreds of lines of bash
-    scrolling past (the 2026-12-07 output review, finding CRIT-04; stream and teardown since batch
-    C, benchmark rank 7 (b)). The preparation's is the bootstrap block; the others' the tools-only
-    block whose last ``if`` runs ``./dfr-run FORM``: a new admin shell has no tools to run it with
-    (``runnable.admin_shell_setup``). A pipe, a file, Session Manager (no terminal) and a machine
-    off EC2 get the script as before. One blank line before ``next:``, the block between copy
-    markers (bold with ``color``; R-A and R-D of the 2026-12-08 output batch)."""
-    from .output import apart, count, prose_lines, quiet
-
-    from ..runnable import in_context, shown
-
-    command, what, citation = _ADMIN_SHELL_SCRIPTS[form]
-    # Under a rehearsal's context its own command (dfr --config NAME setup FORM: batch D, D12).
-    service = os.path.abspath(config) == DEFAULT_CONFIG or in_context(config)
-    command = shown(command)
-    said = command if service else command.removeprefix("dfr ")
-    lines = prose_lines(f"{said} prints {what} ({count(script.count(chr(10)), 'line')}) "
-                        "for the admin shell: it needs admin AWS credentials, which this host does not have",
-                        indent=0, hang=0, width=76)
-    # No "paste this block": the copy markers say it (V2-10 c of the 2026-12-09 visual style v2).
-    lines += _admin_shell_lines(cfg, form, config, f"run it on your PC or in CloudShell: the block "
-                                f"{_block_gets(form)} ({citation})", color=color)
-    lines.append(quiet(f"More: {command} | less (the script itself)" if service
-                       else "More: the same command with | less after it (the script itself)", color=color))
-    return apart(lines)
+    what, does = _ADMIN_SHELL_SCRIPTS[form]
+    return apart([f"{what} for the admin shell: it needs admin AWS credentials",
+                  *_admin_shell_lines(cfg, form, config, does, color=color)])
 
 
 # dfr setup tools' line 1 on the host's terminal (G12-14), and the next: note of its block, which

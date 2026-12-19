@@ -159,7 +159,7 @@ REASON_ATTEMPTS = 2
 # (status and the rollback dry run say them with it). The name stays: other code imports it.
 NEVER_WROTE = verify_cmd.NEVER_WROTE
 # The steps a screen's next: gives (Check.step): waiting first, one-command fixes next, dfr help last.
-WAIT_VERIFIED = ("wait until every table is verified", (dfr("status", "--wait"),))
+WAIT_VERIFIED = (status_cmd.WAIT_LABEL, (dfr("status", "--wait"),))
 DECIDE_NEXT = (verify_cmd.DECIDE, (verify_cmd.DECIDE_HELP,))
 MISMATCH_NEXT = ("read what to do", (dfr("help", "verify_mismatch"),))
 CHECK_AGAIN_NEXT = ("fix it, then check again", (dfr("rollback", "--dry-run"),))
@@ -984,30 +984,31 @@ def _differing_rows(db: TargetDb, mappings: Any, entries: Mapping[str, verify_lo
     """The rows of the tables that differ (G10-01b, canonical 4), one per line of the text: the
     tables whose recorded mismatch counts rows replication wrote first (``…, including rows
     replication wrote``, read what to do), then the others: ``N tables differ from DSQL, only in
-    rows replication never wrote`` when that can be known of each (one table: named, when it
-    fits), with the decision as the step; the plain ``N tables differ from DSQL`` when a record
-    does not say (recorded before the count was kept) or it cannot be known."""
+    rows replication never wrote`` when that can be known of each, with the decision as the step;
+    the plain ``N tables differ from DSQL`` when a record does not say (recorded before the count
+    was kept) or it cannot be known. One table is named in each form, when its row fits."""
     if not differing:
         return None, None
 
-    def differ(n: int) -> str:
-        return f"{count(n, 'table')} {'differs' if n == 1 else 'differ'} from DSQL"
+    def differ(keys: Sequence[str], tail: str = "") -> str:
+        named = f"{keys[0]} differs from DSQL{tail}"
+        if len(keys) == 1 and cells(named) <= WIDTH - 4:
+            return named
+        return f"{count(len(keys), 'table')} {'differs' if len(keys) == 1 else 'differ'} from DSQL{tail}"
 
     written = {k: _written(entries.get(k)) for k in differing}
     wrote = [k for k in differing if written[k]]
     rest = [k for k in differing if not written[k]]
-    rows = [f"{differ(len(wrote))}, including rows replication wrote"] if wrote else []
+    rows = [differ(wrote, ", including rows replication wrote")] if wrote else []
     step = MISMATCH_NEXT if wrote else DECIDE_NEXT
     if rest:
         targets = {k: (mappings.tables[k].target_key if k in mappings.tables else k) or k for k in rest}
         known = (_origin_known(db, sorted(set(targets.values())))
                  if all(written[k] == 0 for k in rest) else set())
         if all(targets[k] in known for k in rest):
-            named = f"{rest[0]} differs from DSQL, {NEVER_WROTE}"
-            rows.append(named if len(rest) == 1 and cells(named) <= WIDTH - 4
-                        else f"{differ(len(rest))}, {NEVER_WROTE}")
+            rows.append(differ(rest, f", {NEVER_WROTE}"))
         else:
-            rows.append(differ(len(rest)))
+            rows.append(differ(rest))
             step = MISMATCH_NEXT
     return "\n".join(rows), step
 

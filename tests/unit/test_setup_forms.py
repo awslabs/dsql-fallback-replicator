@@ -553,7 +553,7 @@ def test_a_terminal_asks_for_the_word(tmp_path: Path) -> None:
     ran = run(teardown_script(), tmp_path / "go", ACCOUNT, typed="teardown\n")
     assert ran.code == 0, ran.err
     assert "Type teardown to delete them (Enter cancels): " in ran.err
-    assert deletes(ran) and "this run: 7 of 7 deleted (8 calls); never there: the CloudFormation stack" in flat(ran.out)
+    assert deletes(ran) and "this run: 7 of 7 deleted; never there: the CloudFormation stack" in flat(ran.out)
     assert "stopped" not in ran.out + ran.err
     pastes(ran)
 
@@ -577,7 +577,7 @@ def test_teardown_yes_deletes_in_order_and_waits_for_each(tmp_path: Path) -> Non
     assert ran.out.splitlines()[-2:] == ["done: the fallback is taken down",
                                          "  left  the clone app-fallback (running, deletion protection on)"]
     # The preview's rows deleted of those planned, the calls they took, what was never there (G11-10).
-    assert (f"this run: 7 of 7 deleted (8 calls); never there: the\n  CloudFormation stack {NAMES.cfn_stack}\n"
+    assert (f"this run: 7 of 7 deleted; never there: the\n  CloudFormation stack {NAMES.cfn_stack}\n"
             in ran.out), ran.out
     # The clone stays protected: the command for the day it goes (ADM-07).
     assert ("· the clone app-fallback stays, with its deletion protection on; to delete it one day, turn that off "
@@ -688,7 +688,7 @@ def test_after_a_rollback_the_groups_the_clone_uses_are_kept_and_the_teardown_is
         "  left  security group dfr-fallback-db-app-fallback (in use by a database)",
         f"  left  parameter group {NAMES.parameter_group} (in use by a database)"]
     # The kept ones before what was never there, so that ", 2 kept" is no name of it.
-    assert "this run: 5 of 7 deleted (6 calls), 2 kept; never there: the\n" in ran.out, ran.out
+    assert "this run: 5 of 7 deleted, 2 kept; never there: the\n" in ran.out, ran.out
     assert "needs you" not in ran.out and "stopped short" not in ran.out
     assert index(ran, "ec2 delete-security-group") < index(ran, "rds delete-db-cluster-parameter-group")
     pastes(ran)
@@ -843,7 +843,7 @@ def test_a_teardown_before_the_clone_takes_the_preparation_down(tmp_path: Path) 
     assert len([c for c in ran.calls if "describe-db-clusters --db-cluster-identifier app-fallback " in c]) == 1
     assert not [c for c in ran.calls if "modify-db" in c or "delete-db-cluster " in c or "delete-db-instance" in c]
     # No clone is left to you, and no final snapshot (G11-09).
-    assert ran.out.endswith(f"this run: 6 of 6 deleted (7 calls); never there: the\n  CloudFormation stack"
+    assert ran.out.endswith(f"this run: 6 of 6 deleted; never there: the\n  CloudFormation stack"
                             f" {NAMES.cfn_stack}, the clone app-fallback, the\n"
                             "  security group dfr-fallback-db-app-fallback\n\ndone: the fallback is taken down\n")
     pastes(ran)

@@ -973,9 +973,9 @@ def test_ready_with_tables_never_verified_does_not_say_safe_to_roll_back() -> No
     cache["verify"] = copy.deepcopy(ROUND)
     result = _installed(2, cache=cache)
     assert result.assessment.verdict is Verdict.READY and result.exit_code == StatusExitCode.READY
-    assert render(result).splitlines() == ["READY  replication is current; verifying tables (3 of 46 done)",
+    assert render(result).splitlines() == ["READY  replication is current; comparing tables (3 of 46 done)",
                                            "",
-                                           "next: [host] wait until every table is verified:",
+                                           "next: [host] wait until every table is compared:",
                                            "    dfr status --wait"]
     document = to_json(result)
     assert document["verdict"] == "READY" and document["reasons"] == []
@@ -983,9 +983,9 @@ def test_ready_with_tables_never_verified_does_not_say_safe_to_roll_back() -> No
     assert render(_installed(2, cache=cache)).splitlines() == [
         "READY  replication is current; every table matches DSQL"]
     # Without a verification figure at all (run's first document), not safe either (H20).
-    assert render(report()).splitlines() == ["READY  replication is current; verifying tables",
+    assert render(report()).splitlines() == ["READY  replication is current; comparing tables",
                                              "",
-                                             "next: [host] wait until every table is verified:",
+                                             "next: [host] wait until every table is compared:",
                                              "    dfr status --wait"]
     # That document has no verify block: whether verification is on is the configuration's word.
     no_verify = CFG.model_copy(update={"verify": CFG.verify.model_copy(update={"enabled": False})})
@@ -1014,15 +1014,15 @@ def test_the_first_round_s_next_line_says_how_long_it_has_left() -> None:
                        "round_eta_seconds": 300}
     result = _installed(2, cache=cache)
     assert render(result).splitlines()[0] == (
-        "READY  replication is current; verifying tables (1 of 7 done, about 5m left)")
+        "READY  replication is current; comparing tables (1 of 7 done, about 5m left)")
     assert to_json(result)["verify"]["round_eta_seconds"] == 300
     many = copy.deepcopy(CACHE)
     many["verify"] = {**copy.deepcopy(ROUND), "round_eta_seconds": 7_512}     # 46 tables: no room
     assert render(_installed(2, cache=many)).splitlines()[0] == (
-        "READY  replication is current; verifying tables (3 of 46 done)")
+        "READY  replication is current; comparing tables (3 of 46 done)")
     cache["verify"]["round_eta_seconds"] = 10                        # written 12 seconds ago: run out
     assert render(_installed(2, cache=cache)).splitlines()[0] == (
-        "READY  replication is current; verifying tables (1 of 7 done)")
+        "READY  replication is current; comparing tables (1 of 7 done)")
     del cache["verify"]["round_eta_seconds"]
     ran = _installed(2, cache=cache)
     assert "left" not in render(ran) and "round_eta_seconds" not in to_json(ran)["verify"]

@@ -318,18 +318,19 @@ def test_dfr_setup_into_a_file_off_the_host_gives_the_service_s_block(tmp_path: 
     assert (tmp_path / "dfr-prepare.sh").read_text().rstrip("\n").endswith("# dfr-end")
 
 
-@pytest.mark.parametrize(("form", "verdict", "last", "gets"), [
-    ([], "dfr setup prints the AWS preparation script (", "./dfr-run prepare --local", "gets it from this host"),
-    (["clone"], "dfr setup clone prints the cut over day's clone script (", "./dfr-run clone",
-     "writes the tools into ~/dfr-setup, then gets the script from this host"),
+@pytest.mark.parametrize(("form", "verdict", "last", "does"), [
+    ([], "the preparation script", "./dfr-run prepare --local", "create the AWS resources"),
+    (["clone"], "the clone script", "./dfr-run clone", "create the clone"),
 ])
 def test_dfr_setup_in_a_terminal_shows_the_admin_shell_s_block_not_the_script(
         monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path, form: list[str],
-        verdict: str, last: str, gets: str) -> None:
+        verdict: str, last: str, does: str) -> None:
     """Typed on the host, ``dfr setup`` scrolled some 400 lines of bash past and said nothing of
-    where they run: a terminal gets what the script is for, the block that gets it from this host,
-    and how to read the script (the 2026-12-07 output review, finding CRIT-04). Session Manager
-    (no terminal) still gets the script. The terminal's line in the activity log is not a
+    where they run: a terminal gets what the script is and where it runs, then the block that gets
+    it from this host (the 2026-12-07 output review, finding CRIT-04), in the shape of dfr setup
+    tools' screen (G12-14; the 2026-12-19 retest, problems 31 and 80): line 1 says what is shown,
+    one ``next: [admin shell] <what it does>:`` line, no citation and no More: line. Session
+    Manager (no terminal) still gets the script. The terminal's line in the activity log is not a
     preparation: no tools note, and setup_lines (what dfr alone reads) skips it. The clone's block
     writes the tools first, then ./dfr-run clone gets a fresh copy (batch C, benchmark rank 7 (b))."""
     for name, value in (("ec2_instance_id", INSTANCE), ("instance_role", "dfr-host"), ("ec2_security_group_ids", [])):
@@ -351,14 +352,13 @@ def test_dfr_setup_in_a_terminal_shows_the_admin_shell_s_block_not_the_script(
     assert out != screen.getvalue()
     lines = out.splitlines()
     assert "# dfr-end" not in out and "#!/usr/bin/env bash" not in out
-    assert " ".join(out.split()).startswith(verdict)
-    assert ("for the admin shell: it needs admin AWS credentials, which this host does not have next: [admin "
-            f"shell] run it on your PC or in CloudShell: the block {gets}") in flat(out)
+    assert lines[:3] == [f"{verdict} for the admin shell: it needs admin AWS credentials", "",
+                         f"next: [admin shell] {does}:"], out
     # The preparation's run ends in "; fi" (tools 2's setup, or prepare: the review of 2026-12-08, M1),
-    # the block's last line after it, then its "to here" marker (R-A).
-    assert f"I={INSTANCE} R=ap-northeast-2" in out and lines[-4].strip().removesuffix("; fi").endswith(last)
-    assert lines[-2].startswith("  -- to here -") and output.is_copy_marker(lines[-2])
-    assert lines[-1] == f"More: dfr {' '.join(['setup', *form])} | less (the script itself)"
+    # the block's last line after it, then its "to here" marker (R-A), the screen's last line.
+    assert f"I={INSTANCE} R=ap-northeast-2" in out and lines[-3].strip().removesuffix("; fi").endswith(last)
+    assert lines[-1].startswith("  -- to here -") and output.is_copy_marker(lines[-1])
+    assert "More:" not in out and "getting started" not in out
     assert max(len(line) for line in lines) <= 76 and printed_problems(out) == []
     logged = (tmp_path / "activity.log").read_text()
     assert f" · {activity.SHOWN_BLOCK}\n" in logged and "tools" not in logged and "\x1b" not in logged
@@ -407,30 +407,28 @@ REHEARSAL = "/etc/dsql-fallback-replicator/rehearsal.yaml"
 
 
 @pytest.mark.parametrize("config", [SERVICE_CONFIG, REHEARSAL], ids=["service", "rehearsal"])
-@pytest.mark.parametrize(("form", "what", "citation"), [
-    ("clone", "the cut over day's clone script", "getting started, Create the clone"),
-    ("stream", "the CDC stream script", "runbook, CDC stream FAILED"),
-    ("teardown", "the AWS part of the teardown", "getting started, Taking the fallback down"),
+@pytest.mark.parametrize(("form", "what", "does"), [
+    ("clone", "the clone script", "create the clone"),
+    ("stream", "the CDC stream script", "create the CDC stream again"),
+    ("teardown", "the teardown script", "delete the AWS resources"),
 ])
 def test_an_admin_shell_form_on_the_host_s_terminal_gives_the_block_that_writes_the_tools_first(
-        tmp_path: Path, config: str, form: str, what: str, citation: str) -> None:
+        tmp_path: Path, config: str, form: str, what: str, does: str) -> None:
     """dfr setup clone, stream and teardown typed in a terminal on the host (benchmark rank 7 (b),
     batch C): before, the clone's block ended in ./dfr-run clone --local, which an empty machine
     (a new admin shell) does not have (exit 127), and stream and teardown printed hundreds of
-    lines of bash. Now each says what its script is for and gives the tools-only block whose last
-    if runs ./dfr-run FORM (a fresh copy: no --local), a rehearsal's with its names; SHOWN_BLOCK,
-    no tools note; the script still goes to a pipe."""
+    lines of bash. Now each says what its script is and gives the tools-only block whose last if
+    runs ./dfr-run FORM (a fresh copy: no --local), a rehearsal's with its names: line 1 the same
+    for the service and a rehearsal (G12-14's shape, problems 31 and 80), one next: line, no
+    citation and no More: line; SHOWN_BLOCK, no tools note; the script still goes to a pipe."""
     from .setup_harness import OVER_SSH, host_setup
     from .test_setup_forms import record
 
     done = host_setup(tmp_path, clone_config(), ["setup", form], config=config, stdout_terminal=True, stdin="terminal",
                       record=record())
     shown = output.plain(done.out)
-    # A rehearsal's file names its context, whichever way the program was run (D-C3).
-    words = f"dfr setup {form}" if config == SERVICE_CONFIG else f"dfr --config rehearsal setup {form}"
-    assert done.code == 0 and flat(shown).startswith(f"{words} prints {what} ("), shown
-    assert (f"next: [admin shell] run it on your PC or in CloudShell: the block writes the tools into ~/dfr-setup, "
-            f"then gets the script from this host ({citation}):") in flat(shown)
+    assert done.code == 0 and shown.splitlines()[:3] == [
+        f"{what} for the admin shell: it needs admin AWS credentials", "", f"next: [admin shell] {does}:"], shown
     stem = "" if config == SERVICE_CONFIG else "-rehearsal"
     block = _between_markers(done.out)
     # The stream's and the teardown's call aws dsql: their block asks the AWS CLI first (other34).
@@ -438,7 +436,7 @@ def test_an_admin_shell_form_on_the_host_s_terminal_gives_the_block_that_writes_
                                       then=f"./dfr-run {form}{stem}", probe=form in runnable.PROBE_FORMS)
     assert block == admin_shell_setup(INSTANCE, "ap-northeast-2", form, None if config == SERVICE_CONFIG else config)
     assert f"./dfr-run {form}{stem}" in " ".join(block) and "--local" not in "\n".join(block)
-    assert shown.splitlines()[-1] == f"More: {words} | less (the script itself)"
+    assert output.is_copy_marker(shown.splitlines()[-1]) and "More:" not in shown and "(getting" not in shown
     assert max(len(line) for line in shown.splitlines()) <= 76 and printed_problems(shown) == []
     logged = (tmp_path / "activity.log").read_text()
     assert f" · {activity.SHOWN_BLOCK}\n" in logged and "tools" not in logged

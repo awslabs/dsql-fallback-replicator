@@ -912,7 +912,11 @@ def test_the_bootstrap_block_ends_in_dfr_run_and_the_tools_block_writes_only_the
     with no request: an older CLI is said before the fetch, in two lines. Since the 2026-12-18
     redesign (canonical 2) both refusals are kept in W (emptied on the block's second line, so a
     second paste never says an old one) and said once, as the last line's line 1 in place of
-    NOTHING_CAME: 26 lines."""
+    NOTHING_CAME. Since the 2026-12-19 retest (problems 18 and 22) a live line stands on a
+    terminal's stderr while the host runs it (BLOCK_WAIT, erased after the wait), and expired credentials at send-command are
+    said in plain words (EXPIRED, in W), its error kept in dfr-fetch.err; another error is
+    printed in 76 columns: 31 lines. Since the review of 2026-12-19 send-command's error goes to
+    dfr-fetch.err through 2>|, so a second paste in a zsh with noclobber set still calls AWS."""
     setup = runnable.admin_shell_setup("i-0abc1234def567890", "us-east-1")
     probe = ["elif ! aws dsql create-stream \\", "  --generate-cli-skeleton > /dev/null 2>&1; then",
              # An older CLI, or none (the review of batch D, D-UX-11).
@@ -923,14 +927,22 @@ def test_the_bootstrap_block_ends_in_dfr_run_and_the_tools_block_writes_only_the
     assert setup[3:9] == ["if [ -d /opt/dsql-fallback-replicator ]; then",
                          '  W="refused: this is the replicator host; paste it in the admin shell"',
                          *probe, "elif C=$(aws ssm send-command --region $R --instance-ids $I \\"]
-    assert setup[-6:-1] == ["  S=$(printf '%s\\n' \"$O\" | base64 --decode 2> /dev/null |",
+    live = "  L='  ◌ getting the prepare script from the host, up to 1m 40s'"
+    assert setup[11:16] == ["  --query Command.CommandId --output text 2>| dfr-fetch.err); then", live,
+                            "  [ -t 2 ] && printf '%s\\r' \"$L\" >&2",
+                            "  aws ssm wait command-executed --region $R --command-id $C \\",
+                            "    --instance-id $I 2> /dev/null; [ -t 2 ] && printf '\\033[K' >&2"]
+    assert runnable.BLOCK_WAIT.format("prepare script") in live
+    assert setup[-9:-1] == ["  S=$(printf '%s\\n' \"$O\" | base64 --decode 2> /dev/null |",
                             "    gunzip -c 2> /dev/null) && printf '%s\\n' \"$S\" > dfr-prepare.sh",
+                            "elif grep -qE 'xpiredToken|has expired' dfr-fetch.err; then",
+                            f'  W="{runnable.EXPIRED}"', "else fold -s -w 76 dfr-fetch.err",
                             "fi", "if grep -qs 'dfr-end$' dfr-prepare.sh; then",
                             "  DFR_TOOLS_ONLY=yes bash dfr-prepare.sh && ./dfr-run prepare --local"]
     assert setup[-1] == NOTHING_LINE
     assert runnable.NOTHING_CAME in NOTHING_LINE
-    assert "    --instance-id $I 2> /dev/null" in setup and "    --output text) &&" in setup
-    assert len(setup) == 26 and not any(line.startswith("sed ") for line in setup)
+    assert "    --output text) &&" in setup and runnable.EXPIRED == "refused: this shell's AWS credentials expired; renew them"
+    assert len(setup) == 31 and not any(line.startswith("sed ") for line in setup)
     assert max(len(line) for line in setup) == 72 == runnable.BLOCK_WIDTH and "dfr-tools 2" not in "\n".join(setup)
     assert "  --parameters 'commands=[\"/usr/local/bin/dfr setup --packed\"]' \\" in setup
     tools = runnable.admin_shell_tools("i-0abc1234def567890", "us-east-1")
@@ -939,8 +951,10 @@ def test_the_bootstrap_block_ends_in_dfr_run_and_the_tools_block_writes_only_the
     unprobed = [line for line in setup if line not in probe]
     sent = unprobed.index("  --parameters 'commands=[\"/usr/local/bin/dfr setup --packed\"]' \\")
     assert tools[sent] == "  --parameters 'commands=[\"/usr/local/bin/dfr setup tools --packed\"]' \\"
-    assert tools == [*unprobed[:sent], tools[sent], *unprobed[sent + 1:-2], "  DFR_TOOLS_ONLY=yes bash dfr-prepare.sh",
-                     NOTHING_LINE]
+    said = unprobed.index(live)
+    assert tools[said] == "  L='  ◌ getting the tools from the host, up to 1m 40s'"
+    assert tools == [*unprobed[:sent], tools[sent], *unprobed[sent + 1:said], tools[said], *unprobed[said + 1:-2],
+                     "  DFR_TOOLS_ONLY=yes bash dfr-prepare.sh", NOTHING_LINE]
     rehearsal_tools = runnable.admin_shell_tools(None, None, "/etc/dsql-fallback-replicator/rehearsal.yaml")
     assert '  --parameters "commands=[\\"sudo -u dfr $B $F setup tools --packed\\"]" \\' in rehearsal_tools
     assert max(len(line) for line in [*tools, *rehearsal_tools]) <= runnable.BLOCK_WIDTH

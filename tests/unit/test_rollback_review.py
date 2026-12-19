@@ -197,7 +197,7 @@ def test_a_refusal_offers_to_check_again_first_then_to_accept_on_purpose(monkeyp
     assert text.startswith("refused: 15 checks fail, and --force was not given\n"
                            "  ✗ 1 table is not verified yet (verification is running)\n")
     assert len([line for line in text.splitlines() if line.startswith("  ✗ ")]) == 15
-    assert text.endswith("next: [host] wait until every table is verified:\n    dfr status --wait\n")
+    assert text.endswith("next: [host] wait until every table is compared:\n    dfr status --wait\n")
     assert "Or," not in text and "More:" not in text and "--force" not in text.split("\n", 1)[1]
     _, full = cutback(monkeypatch, problems(), "apply", reason="DSQL incident INC-1", verbose=True)
     assert ("\n\nOr, accept all 16 on purpose, confirmed:\n"

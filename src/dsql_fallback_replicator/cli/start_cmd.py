@@ -586,6 +586,8 @@ class _Start:
             self.quiet()                # an error or Ctrl-C under a stage: its live line goes first
         self.keep_detail()
         if self.wants_details:
+            # start's own record (G06; output.log_pointer), as service_cmd's systemd screens: run's
+            # "started" row after a restart, or the dfr status of next:, is newer (-n 1 alone).
             say_details(self.out, COMMAND, color=self.color)
         return code
 
@@ -782,7 +784,7 @@ class _Start:
             read = reads.get("Kinesis stream")
             kinesis = _prose(f"Kinesis stream: {read}") if read else []
             if answer is not None and answer.state == "taken_down" and answer.look is None:
-                return self.moved_away("\n".join([host_part, *kinesis]), refused)
+                return self.moved_away("\n".join([host_part, *kinesis]), refused, record.host_done_at)
             if (answer is not None and answer.state == "teardown_aws_next" and answer.look is None
                     and not answer.blocks and answer.headline == AWS_PART_STATE):
                 code = self.refuse("refused: the fallback is being taken down", [], ExitCode.CONFIG_ERROR,
@@ -817,7 +819,7 @@ class _Start:
                                activity_note=refused, details=False)
             self.keep(host_part)
             return code
-        return self.moved_away(host_part, refused)
+        return self.moved_away(host_part, refused, record.host_done_at)
 
     def teardown_judgement(self) -> tuple[Optional[Any], Mapping[str, str]]:
         """Bare dfr's teardown judgement for this host (``next_cmd.teardown_answer``, as configure's
@@ -833,15 +835,16 @@ class _Start:
             return None, {}
         return answer, dict(ctx.reads)
 
-    def moved_away(self, record_lines: str, refused: str) -> int:
+    def moved_away(self, record_lines: str, refused: str, at: datetime) -> int:
         """Canonical 1 (G06-start-taken-down): ``refused: the fallback is taken down`` and the block
-        that moves this host's files away and configures again; ``record_lines`` for the record."""
+        that moves this host's files away and configures again, into the directory named after the
+        host part's time ``at``, as bare dfr's; ``record_lines`` for the record."""
         self.quiet()
         line = state_line("refused", "the fallback is taken down", color=self.color)
         # Canonical 1: the block bare dfr and configure print, for this host's configuration (its
         # directory; config.d only when it is there).
         screen = "\n".join([line, "", *next_block(host_state.NEW_FALLBACK_NOTE,
-                                                  block=host_state.move_away_block(self.path), where="host",
+                                                  block=host_state.move_away_block(self.path, at), where="host",
                                                   color=self.color)]) + "\n"
         activity.said(plain(line))
         self.show(screen)

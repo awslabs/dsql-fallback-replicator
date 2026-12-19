@@ -56,9 +56,13 @@ def test_a_runbook_letter(docs: dict[str, topics.Document], topic: str) -> None:
 def test_a_citation_names_its_document_and_a_part_after_a_comma(docs: dict[str, topics.Document]) -> None:
     assert _shown(topics.resolve("(runbook, CDC stream FAILED)", docs)) == [(topics.RUNBOOK, "(f) CDC stream FAILED")]
     assert _shown(topics.resolve("runbook, Infrastructure, step 3", docs)) == [(topics.RUNBOOK, "(a) Infrastructure")]
-    # A title of both: the one the citation names first, the other under More:.
+    # A title of both: the one the citation names first, which dfr help shows (no More: line for
+    # the other: the 2026-12-18 conventions have none).
     assert [file for file, _ in _shown(topics.resolve("runbook, Taking the fallback down", docs))] == [
         topics.RUNBOOK, topics.GUIDE]
+    out = io.StringIO()
+    topics.show("runbook, Taking the fallback down", out=out)
+    assert out.getvalue().startswith("runbook, (m) Taking the fallback down\n") and "More:" not in out.getvalue()
 
 
 def test_a_korean_title_is_the_korean_guides(docs: dict[str, topics.Document]) -> None:
@@ -92,14 +96,27 @@ def test_the_aliases_name_runbook_titles_and_change_no_other_topic(docs: dict[st
 
 def test_a_code_prints_its_rows_with_the_tables_header(docs: dict[str, topics.Document],
                                                        capsys: pytest.CaptureFixture[str]) -> None:
+    """The file on a line of its own (D-UX-8), then the header row and the code's row, each a line
+    of its cells wrapped at 76 columns (the 2026-12-19 retest, 35: the row was one 225-column line,
+    with a More: line under it, which the conventions do not have)."""
+    from dsql_fallback_replicator.cli.output import cells
+
+    found = topics.resolve("resync_incomplete", docs)
+    assert found is not None and found.code == "resync_incomplete" and found.paragraph is None
+    lines = topics.code_text(found).splitlines()
+    assert lines[:4] == ["runbook, Reloading tables (admin resync)", f"({DOCS / topics.RUNBOOK})", "",
+                         "Code · Meaning"]
+    assert lines[4].startswith("resync_incomplete · the end screen's item for a table with held rows ")
+    assert all(line.startswith("  ") for line in lines[5:]) and len(lines) > 5
+    assert all(cells(line) <= 76 for line in lines[2:]) and "More:" not in "\n".join(lines)
+    # The code's own cell bare; a span in the meaning keeps its backticks (2026-12-20, 19).
+    assert not any("**" in line or "|" in line or line.count("`") % 2 for line in lines)
     found = topics.resolve("no_clone", docs)
     assert found is not None and found.code == "no_clone"
-    text = topics.code_text(found)
-    lines = text.splitlines()
-    # The file on a line of its own (STYLE rule 40; D-UX-8); the rows as the runbook has them.
-    assert lines[:2] == ["runbook, Why run does not start", f"({DOCS / topics.RUNBOOK})"]
-    assert lines[2].startswith("| Code |") and all("`no_clone`" in line for line in lines[3:-1])
-    assert lines[-1] == 'More: dfr help "Why run does not start"'
+    lines = topics.code_text(found).splitlines()
+    assert lines[:4] == ["runbook, Why run does not start", f"({DOCS / topics.RUNBOOK})", "",
+                         "Code · Mark · Meaning · What to do"]
+    assert lines[4].startswith("no_clone · ")
 
 
 def test_a_code_with_a_paragraph_prints_the_paragraph(docs: dict[str, topics.Document],
@@ -107,6 +124,8 @@ def test_a_code_with_a_paragraph_prints_the_paragraph(docs: dict[str, topics.Doc
     """Canonical 4 of the 2026-12-18 redesign: a screen's ``dfr help verify_mismatch`` gives what
     to do, the runbook's paragraph the code opens (``**`verify_mismatch`** (DEGRADED): …``), not
     the table rows that point to it; a code with no paragraph (no_clone) still shows its rows."""
+    from dsql_fallback_replicator.cli.output import unglued
+
     found = topics.resolve("verify_mismatch", docs)
     assert found is not None and found.code == "verify_mismatch" and found.paragraph is not None
     # The runbook's own lines, from the paragraph the code opens: whatever the runbook says in it
@@ -115,11 +134,17 @@ def test_a_code_with_a_paragraph_prints_the_paragraph(docs: dict[str, topics.Doc
     within, start, end = topics.paragraphs(docs[topics.RUNBOOK])["verify_mismatch"]
     assert document.file == topics.RUNBOOK and within == section and paragraph == tuple(document.lines[start:end])
     lines = topics.paragraph_text(found).splitlines()
-    assert lines[:3] == [f"runbook, {section.title}", f"({DOCS / topics.RUNBOOK})", ""] and lines[3:] == list(paragraph)
+    assert lines[:3] == [f"runbook, {section.title}", f"({DOCS / topics.RUNBOOK})", ""]
     # Opened by the code: ``**`verify_mismatch`** (DEGRADED): …``.
-    assert re.match(r"(?:\*\*)?`verify_mismatch`(?:\*\*)? \(DEGRADED\)", lines[3]), lines[3]
+    assert re.match(r"(?:\*\*)?`verify_mismatch`(?:\*\*)? \(DEGRADED\)", paragraph[0]), paragraph[0]
     # The paragraph only: it ends before the next code's paragraph, a table or a heading.
-    assert not any(line.startswith(("#", "|", "**`verify_")) for line in lines[4:]) and lines[-1].strip()
+    assert not any(line.startswith(("#", "|", "**`verify_")) for line in paragraph[1:]) and paragraph[-1].strip()
+    # As a 76-column screen (the 2026-12-19 retest, 44, 54, 55): wrapped, without **, every word
+    # of the paragraph kept, a command on one line and in its backticks (2026-12-20, 19).
+    assert lines[3:] == topics.plain(paragraph) and lines[3].startswith("`verify_mismatch` (DEGRADED): ")
+    assert all(len(line) <= 76 and "**" not in line and line.count("`") % 2 == 0 for line in lines), lines
+    assert " ".join(" ".join(lines[3:]).split()) == " ".join(unglued(topics.inline(" ".join(paragraph))).split())
+    assert any("dfr logs --activity --grep verify -n 1 --output" in line for line in lines)
     # The section the code table's row links to.
     [row] = [row for _, rows in topics.tables(docs[topics.RUNBOOK]) for row in rows[2:]
              if row.split(" | ")[0].strip("| ") == "`verify_mismatch`"]
@@ -152,11 +177,13 @@ def test_a_section_runs_from_its_heading_to_the_next_of_its_level(docs: dict[str
     document, section = found.sections[0]
     text = topics.section_text(document, section)
     lines = text.splitlines()
-    # The file on a line of its own: the first line fits 76 columns with the host's path (D-UX-8).
-    assert lines[:2] == ["getting started, Step 5. Create the clone [admin shell]", f"({DOCS / topics.GUIDE})"]
-    assert lines[2] == "### Step 5. Create the clone [admin shell]"
-    inner = topics.sections(lines[2:], topics.GUIDE)        # outside its code blocks
-    assert inner[0].level == 3 and all(other.level > 3 for other in inner[1:]) and text.endswith("\n")
+    # The file on a line of its own: the first line fits 76 columns with the host's path (D-UX-8);
+    # line 1 names the heading, so the section's lines start below it.
+    assert lines[:3] == ["getting started, Step 5. Create the clone [admin shell]", f"({DOCS / topics.GUIDE})", ""]
+    assert lines[3:] == topics.plain(document.lines[section.start + 1:section.end]) and text.endswith("\n")
+    assert not any(line.startswith("#") for line in lines) and "Step 6." not in text
+    # A code block's lines stay whole and as written, without its fences.
+    assert "cd ~/dfr-setup && ./dfr-run clone" in lines and not any(line.startswith("```") for line in lines)
 
 
 @pytest.mark.parametrize(("topic", "why", "command"), [
@@ -327,3 +354,47 @@ def test_an_action_of_two_admin_groups_names_each(docs: dict[str, topics.Documen
     assert lines[0] == f"{word} is an action of 2 admin groups:"
     assert [line.split(":", 1)[0] for line in lines[1:3]] == groups
     assert [c.text for c in err.commands] == ["dfr admin --help"]
+
+
+def _code_lines(document: topics.Document) -> set[str]:
+    found, inside = set(), False
+    for line in document.lines:
+        if line.strip().startswith("```"):
+            inside = not inside
+        elif inside:
+            found.add(line.rstrip())
+    return found
+
+
+def test_every_topic_is_a_76_column_screen_without_markdown(docs: dict[str, topics.Document]) -> None:
+    """The 2026-12-19 retest, 44, 54, 55 and 35: what dfr help shows fits the 76 columns of the
+    screens around it. Prose, list items, quotes and table rows are wrapped; a line is longer only
+    when it keeps a code block's line as written or an inline code span whole (a command is never
+    broken). No ``**`` or link targets of Markdown, no More: line, no ``#`` heading marks; a
+    callout says its kind (``Warning:``). A code span keeps its backticks, whole on its line (the
+    retest of 2026-12-20, 19)."""
+    from dsql_fallback_replicator.cli.output import cells
+
+    texts: list[tuple[topics.Document, str]] = []
+    for document in docs.values():
+        texts += [(document, topics.section_text(document, section)) for section in document.sections]
+    runbook = docs[topics.RUNBOOK]
+    for code in sorted(topics.codes(runbook) | set(topics.paragraphs(runbook))):
+        found = topics.resolve(code, docs)
+        assert found is not None and found.code == code, code
+        texts.append((runbook, topics.paragraph_text(found) if found.paragraph else topics.code_text(found)))
+    spans = {document.file: {span.strip() for span in re.findall(r"(?<!`)`([^`]+)`(?!`)", "\n".join(document.lines))}
+             for document in docs.values()}
+    for document, text in texts:
+        kept = _code_lines(document)
+        for line in text.splitlines():
+            if line in kept:
+                continue
+            assert "**" not in line and "](" not in line and not line.startswith(("#", "More:", "|")), line
+            assert line.replace(" ` ", " ").count("`") % 2 == 0, line   # spans whole; the literal one alone
+            if cells(line) > 76:
+                # A span over a line break in the document is one line here: its spaces joined.
+                whole = [span for span in spans[document.file] if span in line or " ".join(span.split()) in line]
+                assert whole and cells(line) - max(cells(span) for span in whole) <= 12, line
+    guide = topics.section_text(docs[topics.GUIDE], topics.resolve("Create the clone", docs).sections[0][1])
+    assert "\n  Warning: `cutover_at` must be before " in guide

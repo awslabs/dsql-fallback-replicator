@@ -665,8 +665,8 @@ def _print(report: Report, loaded: Optional[LoadedConfig], out: TextIO, *, keys:
     following = [] if own else next_lines(LEFT_TO_DO, bare, color=color)
     plain = [] if own else next_lines(LEFT_TO_DO, bare)
     values = ["", "values (each with the file and line that set it):",
-              *(line for dotted, value, origin in rows for line in value_lines(dotted, value, origin,
-                                                                               _over(loaded, dotted), base))]
+              *(line for dotted, value, origin in rows if not _unused(dotted, loaded.config)
+                for line in value_lines(dotted, value, origin, _over(loaded, dotted), base))]
     activity.said(report.screen_line)
     full = "\n".join(apart([render_text(report, verbose=True, color=False, width=WIDTH), *values, *plain]))
     if verbose:
@@ -676,6 +676,13 @@ def _print(report: Report, loaded: Optional[LoadedConfig], out: TextIO, *, keys:
         screen = "\n".join(apart([render_text(report, verbose=False, color=color, width=WIDTH), *following]))
         activity.show(out, screen + "\n", full=full + "\n")
     return report.exit_code
+
+
+def _unused(dotted: str, cfg: ReplicatorConfig) -> bool:
+    """A value the target's engine never reads, left out of the listing: target.database for
+    aurora-mysql (``postgres (default)`` read as a wrong setting: retest P12). ``dfr config
+    target.database`` and --json still show it."""
+    return dotted == "target.database" and cfg.target.engine == "aurora-mysql"
 
 
 def config_path_of(loaded: LoadedConfig) -> str:

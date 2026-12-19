@@ -855,9 +855,11 @@ def wrap_command(text: str, *, width: int = 76, indent: int = 4, more: int = 2) 
 # cluster a rehearsal's clone is made from, when config.yaml names none (configure_cmd). <your
 # SQL> and <SQL 1>; <SQL 2>: the SQL of dfr shell's usage errors' fixes (G12-16), the person's own,
 # which is right above or one up-arrow away; never their SQL echoed (a password literal in it).
+# <form>: the one dfr-fetch and dfr-run name in their next: after a form the host does not have
+# (a typo); <instance-id>: the host's, in the line of a dfr-fetch printed off the host.
 OPERATOR_PLACEHOLDERS = ("<why you roll back>", "<why you unfreeze>", "<sns-topic-arn>", "<cut over time>",
                          "<security-group-id>", "<key>", "<value>", "<original>", "<your SQL>",
-                         "<SQL 1>; <SQL 2>")
+                         "<SQL 1>; <SQL 2>", "<form>", "<instance-id>")
 
 
 def script_names(form: str, config: Optional[str]) -> tuple[str, str]:
@@ -948,6 +950,17 @@ HOST_MARK = "/opt/dsql-fallback-replicator"
 # What the block says there instead of fetching (within BLOCK_WIDTH as its W= line), in place of
 # NOTHING_CAME: one line 1 with its action (canonical 2; G03-bootstrap-wrong-shell).
 ON_THE_HOST = "refused: this is the replicator host; paste it in the admin shell"
+# What the block says in place of AWS's own error when send-command is refused for expired
+# credentials (the 2026-12-19 retest, problem 18): the likeliest stop of a paste after ada's hour,
+# one line 1 with its action (canonical 2), as the scripts' "refused: this shell's AWS credentials
+# expired". AWS's answer stays in ~/dfr-setup/dfr-fetch.err; any other refusal is shown folded to
+# 76 columns (it was one line of about 149), then NOTHING_CAME.
+EXPIRED = "refused: this shell's AWS credentials expired; renew them"
+# The block's live line while the host prints the script (problem 22: up to the waiter's 1m 40s of
+# silence after the paste; conventions §5), as dfr-fetch's: on stderr when it is a terminal only
+# (none without one), taken away (``\\033[K``) once the waiter returns, so the host's empty stderr
+# line and the preview come after it.
+BLOCK_WAIT = "  ◌ getting the {} from the host, up to 1m 40s"
 
 
 def _block_lines(text: str, indent: int) -> list[str]:
@@ -985,9 +998,13 @@ def _fetch_lines(instance_id: Optional[str], region: Optional[str], config: Opti
       the current directory, after the shell's own error (an edge case its review left as it is).
     - ``GUNZIP_CHECK`` before the fetch: a shell without gunzip says so, since the decode's
       stderr goes to /dev/null.
-    - The fetch is one ``if`` on send-command's command id: refused (an expired token), it is that
-      one error, and nothing else runs. It ends at the block's first ``fi``: pasting the block up
-      to there gets the script without running it (F6, read it first).
+    - The fetch is one ``if`` on send-command's command id: refused, nothing else runs. Its error
+      goes to ``dfr-fetch.err``, written with ``2>|`` (noclobber would keep an earlier one):
+      expired credentials are ``EXPIRED`` (kept in ``W``, the block's line 1), any other refusal
+      is shown folded to 76 columns (the 2026-12-19 retest, problem 18). It ends at the block's first ``fi``: pasting the block up to there gets the script
+      without running it (F6, read it first).
+    - While the host prints the script, one live line on a terminal's stderr (``BLOCK_WAIT`` in
+      ``L``, problem 22), taken away once the waiter returns.
     - Its first arm is the replicator host's (``HOST_MARK`` there): pasted on the host, the block
       keeps where it belongs (``ON_THE_HOST``) in ``W`` and asks AWS nothing, so the host's role
       is never named in an AccessDenied that reads as a permission to grant it; the block's last
@@ -1046,9 +1063,13 @@ def _fetch_lines(instance_id: Optional[str], region: Optional[str], config: Opti
         "elif C=$(aws ssm send-command --region $R --instance-ids $I \\",
         "  --document-name AWS-RunShellScript \\",
         *parameters,
-        "  --query Command.CommandId --output text); then",
+        # >|: a shell with noclobber would keep an earlier paste's file (dfr-fetch writes it too),
+        # never run send-command, and say what that file holds.
+        "  --query Command.CommandId --output text 2>| dfr-fetch.err); then",
+        f"  L='{BLOCK_WAIT.format('tools' if tools_only else 'prepare script')}'",
+        "  [ -t 2 ] && printf '%s\\r' \"$L\" >&2",
         "  aws ssm wait command-executed --region $R --command-id $C \\",
-        "    --instance-id $I 2> /dev/null",
+        "    --instance-id $I 2> /dev/null; [ -t 2 ] && printf '\\033[K' >&2",
         "  O=$(aws ssm get-command-invocation --region $R --command-id $C \\",
         "    --instance-id $I --query StandardOutputContent \\",
         "    --output text) &&",
@@ -1057,6 +1078,10 @@ def _fetch_lines(instance_id: Optional[str], region: Optional[str], config: Opti
         "    --output text --no-cli-pager",
         "  S=$(printf '%s\\n' \"$O\" | base64 --decode 2> /dev/null |",
         *_and_lines("gunzip -c 2> /dev/null)", f"printf '%s\\n' \"$S\" > {script}", indent=4),
+        # send-command refused: expired credentials are W (EXPIRED); any other answer is shown.
+        "elif grep -qE 'xpiredToken|has expired' dfr-fetch.err; then",
+        f'  W="{EXPIRED}"',
+        "else fold -s -w 76 dfr-fetch.err",
         "fi",
     ]
 
