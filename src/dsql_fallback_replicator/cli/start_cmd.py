@@ -27,7 +27,10 @@ It runs as root through the wrapper; the database work runs in children as the s
 Progress lines go to stderr in a terminal: the step log (``preparing the target (init)…``, then
 ``  ✓ init passed``) and, on a real terminal, one live line under the running step, ``  ◌
 preparing the target (init), 4m 10s``, taken away when the child ends; a ✓ that took 10 seconds
-or more says how long (F8; STYLE rule 7). Without a terminal nothing new is printed. The command
+or more says how long (F8; STYLE rule 7). The steps after the question count on that one line
+(decision A of 2026-12-20): ``  ◌ checking that recent changes convert (1 of 3 done), 41s``, n
+fixed when they start (the preparation, the conversion check of a first start, then starting
+replication), one clock for them all. Without a terminal nothing new is printed. The command
 keeps to one activity line, with what it noted.
 
 A refusal says what the command did first (the 2026-12-07 output review, findings F10 and X18):
@@ -63,6 +66,7 @@ from ..startup import APPLICATION_WRITES
 from ..systemd import UnitState
 from . import live, prompt, service_cmd
 from .check_cmd import AWS_NOT_CREATED, screen_rows
+from .live_line import Steps
 from .output import (CANCELLED_CTRL_C, GLUE, GO_ON_AGAIN, RUN_AGAIN, STOPPED_CTRL_C, Check, after_ctrl_c, cells,
                      color_enabled, count, format_duration, labelled_rows, lead, look_row, next_block, padded, plain,
                      preview_header, prose_lines, say_details, state_line, steps, stop_rows)
@@ -411,6 +415,11 @@ class _Start:
         self.step = text
         if self.live is not None and self.live.what != text:
             self.live.show(text)
+
+    def counting(self, total: int) -> Steps:
+        """The steps after the question, counted on the live line from now on (decision A of
+        2026-12-20); a ``Steps`` of its own without a terminal (it shows nowhere)."""
+        return self.live.counting(total) if self.live is not None else Steps(total)
 
     def quiet(self) -> None:
         """The live line taken away before the screen goes on (on stdout, below it)."""
@@ -1131,6 +1140,10 @@ class _Start:
 
     def go(self, judged: _Judgement, *, restart: bool, first: bool) -> int:
         prompt.going()                      # from here a Ctrl-C may have changed something
+        # The steps after the question on one live line (decision A of 2026-12-20), n fixed now:
+        # the preparation (the check after it is its own end), the conversion check before a first
+        # start, then starting replication. A restart alone is one step: no count.
+        counted = self.counting(((2 if first else 1) if judged.init else 0) + 1)
         if judged.init:
             self.init(judged)
             began = time.monotonic()
@@ -1151,6 +1164,7 @@ class _Start:
             else:
                 self.record_step("✓", "the check passed" if not _fails(again) else
                                  "the check passed but for the restart stop", seconds)
+            counted.finished()
             if first:
                 self.stage = "sample"
                 sampled = self.sample()
@@ -1159,6 +1173,7 @@ class _Start:
                     return self.sample_stopped(sampled)
                 if outcome == "failed":
                     self.forced = self.failed_reason(sampled)[0]
+                counted.finished()
         elif first:
             self.record_step("·", f"reads from {_reads_from(judged.fact('reads from'), self.cfg, started=False, seconds=True)}")
         else:

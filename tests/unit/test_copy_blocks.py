@@ -223,9 +223,50 @@ def test_the_labels_are_bold_cyan_and_the_tags_bold_magenta_or_blue() -> None:
 def test_only_the_mark_is_painted_in_its_color(glyph: str, code: str) -> None:
     assert mark(glyph, color=True) == f"\x1b[{code}m{glyph}\x1b[0m"
     assert mark(glyph, color=False) == glyph
-    assert marked(f"  {glyph} the text stays", color=True) == f"  \x1b[{code}m{glyph}\x1b[0m the text stays"
+    if glyph != "!":
+        assert marked(f"  {glyph} the text stays", color=True) == f"  \x1b[{code}m{glyph}\x1b[0m the text stays"
     assert marked(f"  {glyph} the text stays", color=False) == f"  {glyph} the text stays"
-    assert set(MARK_COLORS) == {"✓", "✗", "!", "·", "◌"}
+    assert set(MARK_COLORS) == {"✓", "✗", "!", "·", "◌"} and output.WHOLE_LINE == {"!"}
+
+
+def test_a_look_row_is_yellow_on_its_whole_line() -> None:
+    """Decision C of 2026-12-20 (colors 2): a ``!`` row is yellow, SGR 33, not bold, on its whole
+    line and on each line of a wrapped row; the spans painted in it keep the line yellow (33 opened
+    again after an inner reset, an inner hue dropped, its bold kept). ✓, ✗ and · stay mark-only."""
+    assert marked("  ! deletion protection is still on", color=True) == \
+        "  \x1b[33m! deletion protection is still on\x1b[0m"
+    long = "a rollback started now is not refused: the teardown lock was not taken, nor asked for"
+    rows = output.look_row(long, color=True).split("\n")
+    assert rows == ["  \x1b[33m! a rollback started now is not refused: the teardown lock was not taken,\x1b[0m",
+                    "    \x1b[33mnor asked for\x1b[0m"]
+    assert [plain(row) for row in rows] == output.look_row(long).split("\n")
+    assert output.blocker_row(long, color=True).split("\n")[1] == "    nor asked for"     # ✗: the mark alone
+    inner = f"  ! run {output.paint('dfr status', 'bold', enabled=True)} on " \
+            f"{output.paint('[host]', 'bold blue', enabled=True)} now"
+    held = output.look_line(inner, color=True)
+    assert held == "  \x1b[33m! run \x1b[1mdfr status\x1b[0;33m on \x1b[1m[host]\x1b[0;33m now\x1b[0m"
+    assert plain(held) == plain(inner) and "\x1b[1;34m" not in held
+    ends = output.look_line(f"  ! see {output.paint('[c]', 'dim', enabled=True)}", color=True)
+    assert ends == "  \x1b[33m! see \x1b[2m[c]\x1b[0m"            # no empty yellow span after the last reset
+    assert output.look_line("  ! as it is", color=False) == "  ! as it is"
+    # A citation dimmed after the row was painted: the yellow goes on after it.
+    assert output.cited(marked("  ! see it (runbook, Verification) now", color=True), color=True) == \
+        "  \x1b[33m! see it \x1b[2m(runbook, Verification)\x1b[0;33m now\x1b[0m"
+    # On a wrapped line of the row too (no "! " on it), line by line or the row as one text.
+    cited = "a rollback started now is not refused: the teardown lock was not taken, see the guide " \
+            "(runbook, Rollback) for what it means here"
+    row = output.look_row(cited, color=True)
+    second = "    \x1b[33msee the guide \x1b[2m(runbook, Rollback)\x1b[0;33m for what it means here\x1b[0m"
+    assert [output.cited(line, color=True) for line in row.split("\n")][1] == second
+    assert output.cited(row, color=True).split("\n")[1] == second
+    # A lead painted yellow, or a ! mark alone, is no yellow line: its citation is dimmed, the rest
+    # left as it was.
+    assert output.cited("\x1b[33mdone:\x1b[0m see (runbook, Rollback) now", color=True) == \
+        "\x1b[33mdone:\x1b[0m see \x1b[2m(runbook, Rollback)\x1b[0m now"
+    # A section's ! row, given as lines: each line of it at its text column, not the next label.
+    section = output.section_lines(["  ! a row that goes on", "    under its text", "next: see it:"], color=True)
+    assert section[:2] == ["  \x1b[33m! a row that goes on\x1b[0m", "    \x1b[33munder its text\x1b[0m"]
+    assert section[2].startswith("\x1b[1;36mnext:")
 
 
 def test_a_line_that_does_not_start_with_a_mark_is_left_as_it_is() -> None:

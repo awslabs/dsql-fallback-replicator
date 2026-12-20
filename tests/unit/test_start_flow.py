@@ -1691,8 +1691,9 @@ def test_a_sample_that_fails_after_a_preparation_stops_with_what_is_done() -> No
                     sample=sample(failed=3))
     code, screen = start(runner, Units(NEVER, RUNNING), gate="go", confirm_migration=True, force=True, color=True)
     assert code == 0 and runner.systemctl_calls == [["systemctl", "enable", "--now", UNIT]]
+    # The ! row yellow on its whole line (decision C of 2026-12-20).
     assert screen.startswith("\x1b[32mdone:\x1b[0m replication is on\n"
-                             "  \x1b[33m!\x1b[0m 3 records of app.orders went to dead letters\n\n"), screen
+                             "  \x1b[33m! 3 records of app.orders went to dead letters\x1b[0m\n\n"), screen
 
 
 def test_h_init_that_fails_after_the_word_stops_with_its_items() -> None:
@@ -1917,8 +1918,51 @@ class _ShownLive:
     def show(self, what: str, **kwargs: Any) -> None:
         self.what, self.shown = what, True
 
+    def counting(self, total: int, **kwargs: Any) -> Any:
+        from dsql_fallback_replicator.cli.live_line import Steps
+
+        return Steps(total, **kwargs)
+
     def clear(self) -> None:
         self.what, self.shown = None, False
+
+
+class _CountedLive(_ShownLive):
+    """``_ShownLive`` that keeps each step shown with the count its line says (decision A)."""
+
+    shows: list[tuple[str, Optional[tuple[int, int]]]] = []
+
+    def __init__(self, stream: Any, **kwargs: Any) -> None:
+        super().__init__(stream, **kwargs)
+        self.steps: Any = None
+        _CountedLive.shows = []
+
+    def counting(self, total: int, **kwargs: Any) -> Any:
+        self.steps = super().counting(total, **kwargs)
+        return self.steps
+
+    def show(self, what: str, **kwargs: Any) -> None:
+        super().show(what, **kwargs)
+        _CountedLive.shows.append((what, self.steps.count() if self.steps is not None else None))
+
+
+def test_the_steps_after_the_question_count_on_one_live_line(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Decision A of 2026-12-20: a first start's steps after the word, ``(k of n done)`` with n
+    fixed at the start (the preparation and the check after it, the conversion check, starting
+    replication); the check before the question is not counted (a run of one step shows no
+    count: ``Steps``, test_live_lines)."""
+    from dsql_fallback_replicator.cli import live
+
+    monkeypatch.setattr(live, "Live", _CountedLive)
+    monkeypatch.setattr(live, "terminal", lambda stream: True)
+    monkeypatch.setattr(start_cmd, "_clone_confirmed", lambda cfg: True)
+    runner = Runner(run=[NOT_PREPARED_RUN, run_check(started=False)], check=full_check(), init=init_result(),
+                    sample=sample())
+    code, _ = start(runner, Units(NEVER, RUNNING))
+    assert code == 0
+    assert _CountedLive.shows == [("checking the clone and DSQL…", None), ("preparing the clone…", (0, 3)),
+                                  ("checking that recent changes convert…", (1, 3)),
+                                  ("starting replication…", (2, 3))]
 
 
 @pytest.mark.parametrize(("at", "head"), [

@@ -56,7 +56,7 @@ from .admin_tables import _table_list, open_session
 from .live_line import SAFE, LiveLine, fitted
 from .live_line import terminal as live_terminal
 from .output import (Check, WIDTH, after_ctrl_c, blocker_row, cells, count, format_duration, labelled_rows,
-                     listed, look_row, marked, next_block, padded, paint, prose_lines, say_details, state_line,
+                     listed, look_row, marked_lines, next_block, padded, paint, prose_lines, say_details, state_line,
                      stop_rows, total)
 from .prompt import GO, Gate
 from .report import Fact, Report, cannot_tell, render_json
@@ -939,7 +939,7 @@ def _row_lines(ending: _Ending, *, color: bool) -> list[str]:
     for kind, text in ending.rows:
         if kind == "row":
             parts = text.split("\n")
-            lines += [marked(parts[0], color=color), *parts[1:]]
+            lines += marked_lines(parts, color=color)       # a ! row yellow on every line
         elif kind == "✗":
             lines += blocker_row(text, color=color).split("\n")
         else:

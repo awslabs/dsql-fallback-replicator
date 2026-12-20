@@ -486,6 +486,10 @@ def test_without_a_measured_lag_the_shard_check_is_named_as_status_prints_it(
         assert "every open shard is behind 0.0s" in (check.action or ""), check
         assert [c.text for c in check.commands] == ["dfr status --verbose"]
         assert "0 ms" not in (check.action or "")
+    # The shards' figure in the check itself as status says it: "shards up to 0.0s behind" (the
+    # 2026-12-20 retest; before, "shards up to 0 ms behind").
+    assert checks.items[-1].detail.endswith("the lag is not measured, shards up to 0.0s behind")
+    assert cutback_cmd.status_cmd.seconds_text(75.0) == "1m 15s" and cutback_cmd.status_cmd.seconds_text(None) == "-"
 
 
 # --------------------------------------------------------------------------- writes still arriving

@@ -529,7 +529,10 @@ def _when(value: Any, now: datetime, *, ago: bool = True) -> Optional[str]:
     return when(moment if moment.tzinfo is not None else moment.replace(tzinfo=timezone.utc), now, ago=ago)
 
 
-def _seconds(value: Optional[float]) -> str:
+def seconds_text(value: Optional[float]) -> str:
+    """A lag or how far a shard is behind, as status says it: ``0.0s``, ``12.4s``, from a minute on
+    ``4m 12s``; ``-`` for none. dfr rollback's lag check says it so too (``shards up to 0.0s
+    behind``, never ``0 ms``: the 2026-12-20 retest)."""
     if value is None:
         return "-"
     return f"{value:.1f}s" if value < 60 else format_duration(value)
@@ -603,7 +606,7 @@ def _lag_text(doc: dict[str, Any]) -> Optional[str]:
     seconds = lag.get("canary_seconds")
     if seconds is None and lag.get("max_millis_behind") is not None:
         seconds = lag["max_millis_behind"] / 1000
-    return f"lag {_seconds(seconds)}" if seconds is not None else None
+    return f"lag {seconds_text(seconds)}" if seconds is not None else None
 
 
 def headline(report: StatusReport) -> str:
@@ -1204,7 +1207,7 @@ def _figures(report: StatusReport, *, color: bool = False) -> list[str]:
     elif lag.get("canary_seconds") is None:
         canary = "no canary yet"
     else:
-        canary = _seconds(lag["canary_seconds"])
+        canary = seconds_text(lag["canary_seconds"])
     applied = _when(lag.get("last_applied_at"), now)
     # What a rollback now could lose, and when a change last arrived: one line, one question.
     lines += _row("Lag", canary + (f" · last change applied {applied}" if applied else ""))
@@ -1489,7 +1492,7 @@ def _verbose(report: StatusReport, *, color: bool = False) -> list[str]:
             where = RUN_DOWN
         else:
             behind = None if frozen else lag.get(shard_id)      # run's figure from before the freeze
-            where = f"behind {_seconds(behind / 1000)}" if behind is not None else "open"
+            where = f"behind {seconds_text(behind / 1000)}" if behind is not None else "open"
         arrival = _when(state.last_arrival_at, now)
         line = f"    {padded(shard_id, 22)}{where}"
         if arrival and cells(f"{line} · last record {arrival}") <= WIDTH:
@@ -1678,7 +1681,7 @@ def _seen_text(seen: dict[str, Any], now: datetime) -> str:
     lag = seen.get("canary_seconds")
     if lag is None and seen.get("max_millis_behind") is not None:
         lag = seen["max_millis_behind"] / 1000
-    parts = [f"lag {_seconds(lag)}" if lag is not None else None,
+    parts = [f"lag {seconds_text(lag)}" if lag is not None else None,
              f"{int(seen.get('hold') or 0):,} held", _plural(int(seen.get("dlq_pending") or 0), "dead letter")]
     return f"{_when(seen.get('updated_at'), now) or '?'}: " + _items([p for p in parts if p])
 
@@ -2224,7 +2227,7 @@ def run_status(cfg: ReplicatorConfig, services: Services, *, config_label: str, 
         if framed:
             text += "\n"            # one blank line between the frame and its footer (G07)
         if framed and changed is not None:
-            text += "\n" + marked(changed, color=color)              # its ! yellow, the text plain (R-C)
+            text += "\n" + marked(changed, color=color)      # a ! row: yellow whole (decision C, 2026-12-20)
         if framed:
             text += "\n" + quiet(watch_footer(moment, watch), color=color)     # one dim span (V2-14)
         if framed and clear_screen:
@@ -2287,20 +2290,23 @@ def wait_ended(report: StatusReport) -> bool:
 def live_forms(report: Optional[StatusReport], said: str, elapsed: float, now: datetime) -> list[str]:
     """``--wait``'s live line after its mark, longest first (conventions §5): ``<doing what>,
     <elapsed>[ of about <estimate>] · safe to Ctrl-C``. Past 76 cells it drops, in this order, the
-    Ctrl-C hint, the estimate, then the count of tables that differ; it never cuts a word (G07).
-    ``said``: what it does without a report (before the first look, a target that does not answer).
-    While the round holds for a re-check it says so, with the time to it (``_doing``)."""
+    Ctrl-C hint, then the estimate, and only then the count of tables that differ (the shorter
+    words, which then keep the estimate and the hint again where they fit: each wording tried as
+    ``live_line.line_text`` tries its forms); it never cuts a word (G07). ``said``: what it does
+    without a report (before the first look, a target that does not answer). While the round holds
+    for a re-check it says so, with the time to it (``_doing``). Plain text: ``LiveLine`` paints
+    its time and `` of about`` cyan, the ◌ dim and the count plain (``live_line.painted``,
+    decision C of 2026-12-20)."""
     from .live_line import SAFE
 
     took = format_duration(max(elapsed, 0.0))
     if report is None:
         return [f"{said}, {took}{SAFE}", f"{said}, {took}"]
     full, short, est = _doing(report, elapsed, now)
-    # The hint before the count of tables that differ (line 1 has that count): the wait can last
-    # half an hour, and that is when the operator needs to know Ctrl-C is safe (the retest of
-    # 2026-12-20, 16).
-    forms = [f"{full}, {took}{est}{SAFE}", f"{short}, {took}{est}{SAFE}", f"{short}, {took}{SAFE}",
-             f"{full}, {took}{est}", f"{full}, {took}", f"{short}, {took}"]
+    # Decision A of 2026-12-20, final, over the retest's 16 (which kept the hint and dropped the
+    # estimate and the count of tables that differ first): the hint goes first, then the estimate,
+    # and only then are the words made shorter. Line 1 has the count of tables that differ too.
+    forms = [f"{what}, {took}{tail}" for what in (full, short) for tail in (f"{est}{SAFE}", est, "")]
     return list(dict.fromkeys(forms))
 
 
@@ -2436,4 +2442,4 @@ def _once(cfg: ReplicatorConfig, services: Services, *, config_label: str, verbo
 
 __all__ = ["ACTIONS", "STATUS_SCHEMA_VERSION", "STEPS", "StatusReport", "clone_running", "collect", "headline",
            "live_forms", "render", "render_not_yet", "render_unavailable", "run_status", "screen_state",
-           "start_deadline", "to_json", "wait_ended"]
+           "seconds_text", "start_deadline", "to_json", "wait_ended"]

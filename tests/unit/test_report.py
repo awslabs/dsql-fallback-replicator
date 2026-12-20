@@ -427,7 +427,8 @@ def test_the_code_never_wraps_away_from_the_word_before_it() -> None:
         "            missing, 1 diff [verify_mismatch]"]
     colored = render_text(_report(checks=[Check("warn", "verify", "x", code="c")], facts=[], next=()), color=True,
                           verbose=True)
-    assert "\x1b[2m[c]\x1b[0m" in colored and "\x1b[33m!\x1b[0m" in colored
+    # A ! item's row is yellow on its whole line (decision C of 2026-12-20), its dim [code] in it.
+    assert "  \x1b[33m! verify  x \x1b[2m[c]\x1b[0m\n" in colored
 
 
 def test_only_the_verdict_s_outcome_is_colored_by_what_the_screen_shows() -> None:
@@ -701,7 +702,10 @@ def test_the_renderers_default_to_76_columns() -> None:
     assert 70 < max(len(line) for line in checklist.render().splitlines()) <= 76
     assert max(len(line) for line in checklist.render(width=100).splitlines()) > 76
     assert checklist.render().splitlines()[0].startswith("  ! label  word0 word1")
-    assert checklist.render(color=True).splitlines()[0].startswith("  \x1b[33m!\x1b[0m label  word0 word1")
+    # The ! item's row yellow on each of its lines (decision C of 2026-12-20), its remedy plain.
+    colored = checklist.render(color=True).splitlines()
+    assert colored[0].startswith("  \x1b[33m! label  word0 word1") and colored[0].endswith("\x1b[0m")
+    assert colored[1].startswith("           \x1b[33mword") and colored[1].endswith("\x1b[0m")
 
 
 def test_an_error_document_carries_the_runbooks_code() -> None:

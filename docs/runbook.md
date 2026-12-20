@@ -35,6 +35,7 @@ dsql-fallback-replicator, and taking it down at the end. New to the tool? Read
   - [configuration files (config.d)](#configuration-files-configd)
   - [using it as a continuous replica](#using-it-as-a-continuous-replica)
   - [using an existing database](#using-an-existing-database)
+  - [more than one replicator](#more-than-one-replicator)
 - Recovery:
   - [why run does not start](#why-run-does-not-start)
   - [(d) run is not running (process_down)](#d-run-is-not-running-process_down)
@@ -274,10 +275,12 @@ session, `tmux attach`.
    `dfr-fetch` and `dfr-run`): to read that one first, paste the block only up to its first `fi`,
    read `~/dfr-setup/dfr-prepare.sh`, then paste the rest of the block (from `if grep`).
 
-   **You see:** first `done: the AWS resources are created`, then `next:` with the clone's script.
-   Its steps are in `~/dfr-setup/prepare.log`; `VERBOSE=yes` on the run line also shows them on the
-   screen, with each `aws` call. It is safe to run again: after a failure, fix the cause and run the
-   same line again.
+   **You see:** while it runs, one line with the step and how many of the preview's rows are done
+   (`◌ creating the CDC stream (2 of 5 done), 41s · safe to Ctrl-C`); then
+   `done: 5 AWS resources are created`, counting those rows (`up to date` when it created none),
+   then `next:` with the clone's script. Its steps are in `~/dfr-setup/prepare.log`; `VERBOSE=yes`
+   on the run line also shows them on the screen, with each `aws` call. It is safe to run again:
+   after a failure, fix the cause and run the same line again.
 
    **What the preparation creates:**
    - a Kinesis data stream: on-demand, records up to 10 MiB, at least 168 hours of retention
@@ -770,6 +773,28 @@ run `cd ~/dfr-setup && ./dfr-run access` after the stack is deployed.
 
 The access script's IAM actions are in [the admin shell's policy](#the-admin-shells-policy). What
 the teardown takes off: [m](#m-taking-the-fallback-down).
+
+### More than one replicator
+
+One host runs one replicator: the systemd unit `dsql-fallback-replicator` with one
+`/etc/dsql-fallback-replicator/config.yaml`. Another terminal on that host is the same replicator,
+and `dfr --config NAME` is for a [rehearsal](#rehearsal-before-the-cut-over), which runs in the
+foreground, not a second service. For more DSQL clusters or more targets, set up one replicator
+per host:
+
+- Each gets its own EC2 instance and its own `dfr configure`, from [a](#a-infrastructure) on.
+- Each gets its own Kinesis stream: answer configure's `Kinesis stream for the CDC records` with
+  another name than `dfr-cdc`. The names the preparation makes (`dfr-dsql-cdc-<h8>`,
+  `dsql-fallback-replicator-<h8>`, `dfr-<h8>`) come from the stream's ARN, so each replicator gets
+  its own.
+- At most 5 replicators per DSQL cluster, one CDC stream each, all with the same
+  `source.canary_schema` ([known limitations](#known-limitations)).
+- One replicator per target: the lease in `_dfr_meta` keeps a second one from writing.
+- The admin shell's `~/dfr-setup` serves one host at a time: its tools get the scripts from the
+  host whose block wrote them last, and it has one teardown state file (`dfr-teardown.state`). Do
+  one replicator's admin shell steps at a time, and finish a teardown before the next. Before a
+  step for another host, paste the block that the step's form prints on that host (`dfr setup
+  clone`, for example), or put `I=<its instance id>` before `./dfr-run`.
 
 ## Recovery
 
@@ -1830,16 +1855,19 @@ clone, the same two parts undo the preparation.
      stays            the original app, the DSQL cluster
 
    Type teardown to delete them (Enter cancels): teardown
-   done: the fallback is taken down (14m 47s)
+   done: the fallback is taken down (7 deleted, 14m 47s)
      left  final snapshot app-fallback-dfr-final-20261204 (billed)
      left  the host i-0123456789abcdef0 (running)
    ```
 
-   Each `left` row is now yours: the final snapshot bills until you delete it. What was not there,
-   the values and every step are in `~/dfr-setup/teardown.log`. Anything but the word changes
-   nothing: `cancelled: nothing changed (got an empty line, not teardown)`, then
-   `next: [admin shell] to go ahead after all, run it again:` with the same line. Without a
-   terminal it is a dry run (exit 2) whose run line has `TEARDOWN=yes`.
+   While it deletes, one line shows the step and how many of the deletes are done
+   (`◌ deleting the clone (5 of 7 done), 9m 2s · safe to Ctrl-C`). Line 1 of the end counts what it
+   deleted (`7 deleted`, as many as `would delete 7` when nothing is kept), with the run's total
+   from a minute on. Each `left` row is now yours: the final snapshot bills until you delete it.
+   What was not there, the values and every step are in `~/dfr-setup/teardown.log`. Anything but the
+   word changes nothing: `cancelled: nothing changed (got an empty line, not teardown)`, then
+   `next: [admin shell] to go ahead after all, run it again:` with the same line. Without a terminal
+   it is a dry run (exit 2) whose run line has `TEARDOWN=yes`.
 
    It deletes in this order, skipping what is not there:
 
@@ -1875,11 +1903,12 @@ clone, the same two parts undo the preparation.
 
    Run again, it finishes what is left: it previews
    `would finish the teardown started 03:22 UTC (6 of 7 done):` with the rows left, asks
-   `Type teardown to delete it (Enter cancels):`, and its end names the first run's final snapshot
-   in a `left` row. It keeps where it is in `~/dfr-setup/dfr-teardown.state` until done. A consumer
+   `Type teardown to delete it (Enter cancels):`, and its end counts the whole job
+   (`done: the fallback is taken down (7 deleted)`) and names the first run's final snapshot in a
+   `left` row. It keeps where it is in `~/dfr-setup/dfr-teardown.state` until done. A consumer
    registered on the Kinesis stream, another reader's, makes AWS refuse its delete.
-   `aws kinesis list-stream-consumers --stream-arn <arn>` names it: deregister it, then run the
-   line again.
+   `aws kinesis list-stream-consumers --stream-arn <arn>` names it: deregister it, then run the line
+   again.
 
    A new fallback on this host: the guide's Taking the fallback down, 4.
 3. [admin shell] The SNS topic of `run`'s notices, `~/dfr-setup` and a deleted clone's final
@@ -2359,6 +2388,13 @@ a stopping command at once.
   in the admin shell its log (`~/dfr-setup/teardown.log`).
 - A command that cannot be undone shows what it changes first and, in a terminal, asks for a word
   ([read-only and write commands](#read-only-and-write-commands)).
+- While it runs, one line on standard error says what it does and for how long, and is erased
+  before the screen goes on: `◌ creating the CDC stream (2 of 5 done), 41s · safe to Ctrl-C`. A run
+  of several steps after its question counts them, a run again the whole job, and its time is the
+  run's since the answer, not the step's. An end whose subject is a set of AWS resources counts
+  them too (`done: 5 AWS resources are created`, `done: the fallback is taken down (7 deleted)`).
+  `· safe to Ctrl-C`: a Ctrl-C now leaves nothing half done. In a terminal the line's time is cyan
+  and a whole `!` row is yellow; `✓`, `✗` and `·` color only their mark.
 - `dfr help` with a code (`dfr help verify_mismatch`) or a title (`dfr help Verification`) shows
   that part of this runbook or the guides on the host. `NO_COLOR`, `--no-color` or `TERM=dumb` turn
   the colors off.

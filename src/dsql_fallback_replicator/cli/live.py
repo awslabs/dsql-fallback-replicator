@@ -13,6 +13,11 @@ new: a pipe, ``--json``; the tests' stand-in terminals (``isatty`` without a des
 
 ``Live`` reads as a text stream too (``write``): each line written is the step it shows, so that
 init's and check's progress (``_say``) need no change to use it.
+
+The steps of a run after its question (dfr start's) are counted on the line (``counting``,
+decision A of 2026-12-20): ``  ◌ checking that recent changes convert (1 of 3 done), 41s``, one
+clock for them all. The text is ``live_line.line_text``'s and its paint ``live_line.painted``'s: the
+◌ dim, the ticking time cyan (decision C of 2026-12-20), the count and the time never cut.
 """
 
 from __future__ import annotations
@@ -23,7 +28,8 @@ from types import TracebackType
 from typing import Any, Callable, Optional, TextIO
 
 from .. import activity, calltrace
-from .output import WIDTH, cursor_ok, format_duration, marked
+from .live_line import Steps, line_text, painted
+from .output import WIDTH, cursor_ok, format_duration
 
 CLEAR = "\r\033[K"
 MARK = "◌"
@@ -56,7 +62,9 @@ class Live:
     """The live line of one stream: ``show(what)`` starts a step (and the second's tick), ``clear``
     takes the line away; ``write`` takes text as a progress stream gets it. Thread-safe: the tick
     runs in a daemon thread, which ``clear`` stops. ``color``: the ◌ dim (R-C of the 2026-12-08
-    output batch), painted after the line is cut to ``width`` so that a cut never parts a color."""
+    output batch) and the ticking time cyan (decision C of 2026-12-20), painted after the line is
+    fitted to ``width`` so that a cut never parts a color. ``steps``: the run's ``Steps`` once it
+    counts them (``counting``)."""
 
     def __init__(self, stream: TextIO, *, width: int = WIDTH, interval: float = INTERVAL,
                  clock: Callable[[], float] = time.monotonic, color: bool = False) -> None:
@@ -73,6 +81,7 @@ class Live:
         self.clock = clock
         self.what: Optional[str] = None
         self.since = 0.0
+        self.steps: Optional[Steps] = None
         self.shown = False
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -94,6 +103,13 @@ class Live:
 
     # ------------------------------------------------------------------ the line
 
+    def counting(self, total: int, *, done: int = 0) -> Steps:
+        """From now on the line counts the run's ``total`` steps, ``done`` of them done already
+        (decision A of 2026-12-20): ``(k of n done)`` after each step's words, and the time since
+        now, whatever step shows. The ``Steps`` returned is told each step that ends."""
+        self.steps = Steps(total, done=done, ticks=self.clock)
+        return self.steps
+
     def show(self, what: str, *, keep_clock: bool = False) -> None:
         """The step now running: ``checking DSQL…`` shows as ``  ◌ checking DSQL, 4s``.
         ``keep_clock``: the same stage goes on under this label (dfr start's two children, one
@@ -113,9 +129,11 @@ class Live:
     def _draw(self) -> None:
         if self.what is None:
             return
-        text = f"  {MARK} {self.what}, {format_duration(self.clock() - self.since)}"
+        steps = self.steps
+        took = format_duration(self.clock() - (steps.began if steps is not None else self.since))
+        text = line_text(self.what, took, count=steps.count() if steps is not None else None, width=self.width)
         try:
-            self.stream.write(CLEAR + marked(text[:self.width], color=self.color))
+            self.stream.write(CLEAR + painted(text, color=self.color))
             self.stream.flush()
         except (OSError, ValueError):       # the terminal went away: the screen says what happened
             return

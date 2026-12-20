@@ -131,7 +131,8 @@ def test_a_clone_without_the_original_s_tag_is_kept(tmp_path: Path, cfg: Replica
     # Not this deployment's: left to you as it is, nothing about its protection, no command that
     # turns it off (the review of K5; G11-09).
     assert re.search(r"\nthis run: (\d+) of \1 deleted, 1 kept; never there: the\n"
-                     rf"  CloudFormation stack dfr-setup-c3611d53\n\ndone: the fallback is taken down, except {noun(cfg)}\n"
+                     rf"  CloudFormation stack dfr-setup-c3611d53\n\ndone: the fallback is taken down, except {noun(cfg)}"
+                     r" \(\1 deleted\)\n"    # this run's count (decision A of the 2026-12-20 retest)
                      rf"  left  {noun(cfg)} app-fallback \(running\)\n$", ran.out), ran.out
     # What stays one row each (conventions §2): the clone kept, then the original and DSQL.
     assert f" stays {noun(cfg)} app-fallback (not tagged) stays the original app," in flat(ran.out)
@@ -163,7 +164,7 @@ def test_a_record_without_the_original_keeps_the_clone(tmp_path: Path, cfg: Repl
         f"{tag_query(plural)} --output text"], ran.calls
     # No original: no tag can say it is ours, so no command that unprotects it (the review of K5).
     assert f"  stays            {noun(cfg)} app-fallback\n  stays            {DSQL[:-2]}\n" in ran.out
-    assert ran.out.endswith(f"done: the fallback is taken down, except {noun(cfg)}\n"
+    assert ran.out.endswith(f"done: the fallback is taken down, except {noun(cfg)} (7 deleted)\n"
                             f"  left  {noun(cfg)} app-fallback (running)\n")
     assert "no-deletion-protection" not in ran.out
     script = script.replace("\nDELETE_CLONE=no\n", "\nDELETE_CLONE=yes\n")
@@ -175,7 +176,7 @@ def test_a_record_without_the_original_keeps_the_clone(tmp_path: Path, cfg: Repl
         assert f"stays {noun(cfg)} app-fallback (the record names no original) stays {DSQL[:-2]} " in flat(ran.out)
         assert f"· {noun(cfg)} app-fallback is kept: the record names no original\n" in ran.out
         assert ran.out.endswith(f", 1 kept; never there: the\n  CloudFormation stack dfr-setup-c3611d53\n\n"
-                                f"done: the fallback is taken down, except {noun(cfg)}\n"
+                                f"done: the fallback is taken down, except {noun(cfg)} (7 deleted)\n"
                                 f"  left  {noun(cfg)} app-fallback (running)\n"), ran.out
         pastes(ran)
 
@@ -191,7 +192,7 @@ def test_a_clone_gone_since_the_plan_is_not_there(tmp_path: Path, cfg: Replicato
     # Gone by then (another shell's run, by hand): the snapshot AWS may have made is the one this
     # run cannot name (decision 4).
     assert re.search(r" deleted; never there: the\n  CloudFormation stack dfr-setup-c3611d53\n\n"
-                     r"done: the fallback is taken down\n"
+                     r"done: the fallback is taken down \(8 deleted\)\n"   # not there counts as done
                      r"  left  the final snapshot of app-fallback, if AWS made one \(billed\)\n$", ran.out), ran.out
     pastes(ran)
 

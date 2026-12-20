@@ -56,7 +56,8 @@ The blocks a person copies (the 2026-12-08 output batch, R-A, R-C and R-D, the u
   ``--no-color``), each command line is bold and each marker dim, line by line (a line copied
   alone is whole); ``next:`` and ``then:`` bold cyan, ``[admin shell]`` bold magenta and
   ``[host]`` bold blue (``labelled``); a step's or an item's mark in its color (``mark``,
-  ``marked``: ✓ green, ✗ red, ! yellow, · and ◌ dim), never its text. Without color, the same
+  ``marked``: ✓ green, ✗ red, · and ◌ dim), never its text; a ``!`` row yellow on its whole
+  line (``look_line``: decision C of 2026-12-20). Without color, the same
   text plain; ``--json``, files, scripts and the activity log never get a color (the log keeps
   the plain text, ``activity.output_lines``). Widths are measured on the plain text.
 - ``apart``: exactly one blank line before a screen's first ``next:`` (none at the top of the
@@ -187,8 +188,15 @@ def _after_indent(line: str, color: str, *, enabled: bool) -> str:
 
 # The marks of a step or an item (R-C of the 2026-12-08 output batch): only the mark is painted,
 # never its text, so that the text reads on any terminal theme. ◌ is the live line's (live.MARK).
+# A ``!`` row is the exception since decision C of 2026-12-20 (colors, 2): yellow on its whole
+# line (``WHOLE_LINE``, ``look_line``), the one row the user must see now; ✓, ✗ and · stay
+# mark-only.
 MARK_COLORS = {"✓": "green", "✗": "red", "!": "yellow", "·": "dim", "◌": "dim"}
+WHOLE_LINE = frozenset({"!"})
 _STEP_MARK = re.compile(r"(?P<indent> *)(?P<mark>[✓✗!·◌])(?= |$)")
+# An SGR escape's parameters that set a foreground hue (30-37, 39, 90-97): inside a ``!`` row they
+# would make it half yellow (``look_line`` drops them; bold, dim and the like stay).
+_HUE = re.compile(r"(?:3[0-79]|9[0-7])")
 
 
 def mark(glyph: str, *, color: bool) -> str:
@@ -197,13 +205,53 @@ def mark(glyph: str, *, color: bool) -> str:
     return paint(glyph, tint, enabled=color) if tint else glyph
 
 
+def look_line(line: str, *, color: bool) -> str:
+    """A line of a ``!`` row yellow on its whole line after its indent (decision C of 2026-12-20,
+    colors 2: SGR 33, not bold), when ``color``. The yellow holds over the spans already painted
+    in it: after each inner reset it is opened again, and an inner hue (a tag's blue) is dropped,
+    its bold or dim kept, so that the line is never half yellow. Measured and kept plain, as every
+    line (``plain``)."""
+    text = line.lstrip(" ")
+    if not color or not text:
+        return line
+    yellow = _COLORS["yellow"]
+    again = f"\x1b[0;{yellow}m"
+
+    def held(found: re.Match[str]) -> str:
+        params = [part for part in found.group(0)[2:-1].split(";") if part]
+        if not params or "0" in params:
+            return again
+        kept = [part for part in params if not _HUE.fullmatch(part)]
+        return f"\x1b[{';'.join(kept)}m" if kept else ""
+
+    body = SGR.sub(held, text)
+    while body.endswith(again):         # a span that ended the line: the line's own reset closes it
+        body = body[:-len(again)]
+    return line[:len(line) - len(text)] + f"\x1b[{yellow}m{body}\x1b[0m"
+
+
 def marked(line: str, *, color: bool) -> str:
     """A step line (``  ✓ the resync stopped``) with its mark painted, when ``color``: the mark
-    that starts it after its indent, and nothing else of the line."""
+    that starts it after its indent, and nothing else of the line; a ``!`` line yellow whole
+    (``look_line``, decision C of 2026-12-20)."""
     found = _STEP_MARK.match(line)
     if not color or found is None:
         return line
+    if found.group("mark") in WHOLE_LINE:
+        return look_line(line, color=True)
     return found.group("indent") + mark(found.group("mark"), color=True) + line[found.end():]
+
+
+def marked_lines(lines: Sequence[str], *, color: bool) -> list[str]:
+    """A row of one or more lines (its text wrapped under it): the first line's mark painted
+    (``marked``), and every line of a ``!`` row yellow whole (``look_line``: the wrapped half of a
+    row is the row too, decision C of 2026-12-20)."""
+    if not lines:
+        return []
+    found = _STEP_MARK.match(lines[0])
+    whole = color and found is not None and found.group("mark") in WHOLE_LINE
+    return [marked(lines[0], color=color),
+            *(look_line(line, color=True) if whole else line for line in lines[1:])]
 
 
 # The outcome table (V2-02 of the 2026-12-09 visual style v2): each verdict word or phrase has one
@@ -330,12 +378,29 @@ def own_lead(line: str, word: str, role: Role, *, color: bool, look: bool = Fals
 _CITATION = re.compile(r"(?<!\x1b\[2m)\((?:getting started|runbook), [^()\x1b]*\)")
 
 
+def _yellow_whole(line: str) -> bool:
+    """Whether ``line`` is a ``!`` row's line as ``look_line`` paints it: one yellow span from its
+    indent to its end, its inner resets opening the yellow again. A wrapped line of the row is one
+    too, without the ``! `` of the first (a lead painted yellow, or a mark alone, is not)."""
+    text = line.lstrip(" ")
+    yellow, reset = f"\x1b[{_COLORS['yellow']}m", "\x1b[0m"
+    return text.startswith(yellow) and text.endswith(reset) and reset not in text[len(yellow):-len(reset)]
+
+
 def cited(line: str, *, color: bool) -> str:
     """``line`` with each guide citation ``(getting started, …)`` or ``(runbook, …)`` dim, when
-    ``color``; painted once (a line painted already keeps its spans)."""
+    ``color``; painted once (a line painted already keeps its spans). On a ``!`` row's line,
+    the first or a wrapped one, the yellow is opened again after the citation (``look_line``):
+    never a half-yellow line (decision C of 2026-12-20). A row given as one text (``look_row``'s
+    lines joined) is cited line by line."""
     if not color or "(" not in line:
         return line
-    return _CITATION.sub(lambda found: paint(found.group(0), "dim", enabled=True), line)
+    if "\n" in line:
+        return "\n".join(cited(part, color=True) for part in line.split("\n"))
+    shown = _CITATION.sub(lambda found: paint(found.group(0), "dim", enabled=True), line)
+    if shown != line and _yellow_whole(line):
+        return look_line(shown, color=True)
+    return shown
 
 
 def quiet(line: str, *, color: bool) -> str:
@@ -457,6 +522,11 @@ class Check:
     # clears it (next:'s phrase and its commands) when it is the first blocker.
     short: Optional[str] = None
     step: Optional[tuple[str, tuple[Command, ...]]] = None
+    # Rendering-only, never in a JSON document: each list ``detail`` gives cut, as --json always
+    # gave it (up to five names, then ``… N more``), with every name of it (``(cut, whole)``
+    # pairs), which the full rendering (the record, --verbose) shows in its place (the 2026-12-20
+    # retest: ``… 1 more`` there named five of six). --json stays as it was (conventions §7, §8).
+    whole: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
         # A list given for the commands would make the item unhashable, and the renderer keys
@@ -467,12 +537,29 @@ class Check:
                                                        for note, commands in self.alternatives))
         if self.step is not None and not isinstance(self.step[1], tuple):
             object.__setattr__(self, "step", (self.step[0], tuple(self.step[1])))
+        object.__setattr__(self, "whole", tuple((cut, every) for cut, every in self.whole))
 
     @property
     def remedies(self) -> tuple[tuple[Optional[str], tuple[Command, ...]], ...]:
         """The first remedy (``action`` and ``commands``) when it has either, then the alternatives."""
         first = ((self.action, self.commands),) if self.action or self.commands else ()
         return first + self.alternatives
+
+    @property
+    def full_detail(self) -> str:
+        """``detail`` as a screen and the full rendering show it: each cut list whole (``whole``)."""
+        return wholly(self.detail, self.whole)
+
+
+def wholly(text: str, whole: Sequence[tuple[str, str]]) -> str:
+    """``text`` with each cut list of ``whole`` (``Check.whole``: ``(cut, every name)``) in full,
+    at its last place in the text: a prefix such as ``now: `` or a suffix such as `` (accepted
+    with --force)`` added since leaves it in place."""
+    for cut, every in whole:
+        head, found, tail = text.rpartition(cut)
+        if found:
+            text = head + every + tail
+    return text
 
 
 @dataclass
@@ -522,10 +609,12 @@ class Checklist:
         lines = []
         for item, following in zip(items, [*items[1:], None]):
             mark, tint = _CHECK_MARKS[item.state]
-            detail_lines = item.detail.splitlines() or [""]
+            detail_lines = item.full_detail.splitlines() or [""]
             first = prose_lines(detail_lines[0], indent=0, hang=column, width=width,
                                 lead=f"  {mark} {padded(item.label, label_width)}  ")
-            if color:
+            if color and mark in WHOLE_LINE:
+                first = [look_line(line, color=True) for line in first]     # decision C of 2026-12-20
+            elif color:
                 first[0] = f"  {paint(mark, tint, enabled=True)}{first[0][3:]}"
             lines += first
             for line in detail_lines[1:]:
@@ -905,6 +994,13 @@ def labelled(line: str, *, color: bool) -> str:
 _SECTION_MARK = re.compile(r" *[✓✗!◌] ")
 
 
+def _row_goes_on(line: str, column: int) -> bool:
+    """``line`` is the next line of a row whose text starts at ``column``: at that indent exactly,
+    not a mark, a label, a command's copy marker or a blank line."""
+    return (line.startswith(" " * column) and line[column:column + 1] not in ("", " ")
+            and not _SECTION_MARK.match(line) and not _LABEL_LINE.match(line) and not is_copy_marker(line))
+
+
 def section_lines(lines: Sequence[str], *, color: bool = False,
                   labels: Sequence[str] = ("next:", "then:")) -> list[str]:
     """A report section's plain lines as the screen prints them (``report.render_text``): each
@@ -913,7 +1009,9 @@ def section_lines(lines: Sequence[str], *, color: bool = False,
     further lines up to the one that ends in ``:``, then its commands (every line after it at
     indent 4 or more, up to a blank or a less indented line) through ``copy_block``. A block marked
     already is painted, not marked again. With ``color``, a step's ``✓``, ``✗`` or ``!`` that
-    starts a line is painted too (``marked``). Every other line is as it was."""
+    starts a line is painted too (``marked``), a ``!`` row on each of its lines: those of a row
+    given as one text (``look_row``'s) and the lines right under it at its text column (decision C
+    of 2026-12-20). Every other line is as it was."""
     heads = re.compile("(?:" + "|".join(re.escape(label) for label in labels) + ")(?= |$)")
     shown: list[str] = []
     number = 0
@@ -921,7 +1019,16 @@ def section_lines(lines: Sequence[str], *, color: bool = False,
         line = lines[number]
         number += 1
         if not heads.match(line):
-            shown.append(marked(line, color=color) if _SECTION_MARK.match(line) else line)
+            if not _SECTION_MARK.match(line):
+                shown.append(line)
+                continue
+            parts = line.split("\n")
+            shown.append("\n".join(marked_lines(parts, color=color)))
+            column = len(line) - len(line.lstrip(" ")) + 2
+            while color and line.lstrip(" ").startswith("! ") and number < len(lines) \
+                    and _row_goes_on(lines[number], column):
+                shown.append(look_line(lines[number], color=True))
+                number += 1
             continue
         head = [line]
         while not head[-1].endswith(":") and len(head) < 4 and number < len(lines) \
@@ -1261,7 +1368,7 @@ def format_error(err: ReplicatorError, *, color: bool = False, here: Optional[Wh
     lines[0] = lead(lines[0], color=color, phrases=False)
     rows, why_lines = _error_rows(err, keep)
     for row in rows:
-        lines += [marked(line, color=color) for line in prose_lines(row, indent=2, hang=4, width=width)]
+        lines += marked_lines(prose_lines(row, indent=2, hang=4, width=width), color=color)
     if verbose and why_lines:
         hang = 9 if len(why_lines) > 1 else 7
         lines += prose_lines(why_lines[0], indent=0, hang=hang, width=width, lead="  why: ")
@@ -1429,12 +1536,11 @@ def status_line(word: str, reason: Union[str, Sequence[str]], *, role: Optional[
 
 
 def _mark_row(sign: str, text: str, *, color: bool, width: int) -> str:
-    """``  <sign> <text>``, its mark painted with ``color``; a text too long for ``width`` goes on at
-    indent 4, under the text (the walkthrough's rollback dry run: ``  ✗ 5 tables differ …
-    wrote:`` / ``    ecommerce.inventory, …``). The lines joined with line ends."""
-    lines = prose_lines(text, indent=4, hang=4, width=width, lead=f"  {sign} ")
-    lines[0] = marked(lines[0], color=color)
-    return "\n".join(lines)
+    """``  <sign> <text>``, its mark painted with ``color`` (a ``!`` row yellow on every line of
+    it: ``marked_lines``); a text too long for ``width`` goes on at indent 4, under the text (the
+    walkthrough's rollback dry run: ``  ✗ 5 tables differ … wrote:`` / ``    ecommerce.inventory,
+    …``). The lines joined with line ends."""
+    return "\n".join(marked_lines(prose_lines(text, indent=4, hang=4, width=width, lead=f"  {sign} "), color=color))
 
 
 def blocker_row(text: str, *, color: bool = False, width: int = WIDTH) -> str:
@@ -1447,7 +1553,7 @@ def blocker_row(text: str, *, color: bool = False, width: int = WIDTH) -> str:
 def look_row(text: str, *, color: bool = False, width: int = WIDTH) -> str:
     """``  ! <what you must see now>`` (conventions §2): only when it changes what to do next, and
     a moment during a run the user acts on (``  ! cutover_at 02:53 UTC: …``). Wrapped as
-    ``blocker_row``."""
+    ``blocker_row``; with ``color`` yellow on each of its lines (decision C of 2026-12-20)."""
     return _mark_row("!", text, color=color, width=width)
 
 

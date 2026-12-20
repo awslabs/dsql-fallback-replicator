@@ -173,9 +173,10 @@ def test_in_a_terminal_as_root_it_previews_as_dfr_asks_and_starts_the_unit() -> 
 def test_started_is_yellow_under_the_preview_s_look_item_and_green_without_one() -> None:
     """The lead running: is a planned state, bold with no hue (conventions §1), under the
     preview's "! overwrites" and with --yes alike: nothing is green before the resync has done
-    anything. The plain text is the same."""
+    anything. The plain text is the same; the "!" row yellow on its whole line (decision C of
+    2026-12-20)."""
     code, text = resync(runner=Runner(), color=True)
-    assert code == ExitCode.OK and "\x1b[33m!\x1b[0m overwrites" in text
+    assert code == ExitCode.OK and "\x1b[33m! overwrites" in text
     assert "\x1b[1mrunning:\x1b[0m app.orders is reloading" in text and "\x1b[32m" not in text
     assert plain(text) == resync(runner=Runner())[1]
     code, text = resync(runner=Runner(), yes=True, typed="", color=True)

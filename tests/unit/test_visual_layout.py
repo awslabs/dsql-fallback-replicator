@@ -652,7 +652,8 @@ def test_the_configuration_s_line_is_only_in_a_framed_watch(tmp_path: Any) -> No
     piped = _watch_config(tmp_path, touch)                  # a pipe: as it always was
     assert not any(line.startswith("  ! the configuration") for frame in piped for line in frame)
     shown = _watch_config(tmp_path, touch, clear_screen=True, color=True, room=lambda: (40, 80))
-    assert shown[1][-2] == "  \x1b[33m!\x1b[0m the configuration changed at 14:31 UTC: run it again to read it"
+    # A ! row: yellow on its whole line (decision C of 2026-12-20).
+    assert shown[1][-2] == "  \x1b[33m! the configuration changed at 14:31 UTC: run it again to read it\x1b[0m"
 
 
 def test_a_configuration_changed_another_day_says_its_date(tmp_path: Any) -> None:

@@ -619,7 +619,9 @@ def test_the_script_holds_none_of_the_clone_s_changes(label: str, cfg: Replicato
     assert [line.strip()[:22] for line in script.splitlines() if "ssm send-command" in line] == ["if ! id=$(aws ssm send"]
     assert {match for match in re.findall(r"ssm_run (\S+)", script)} == {"dfr-reach.json", "dfr-host-config.json",
                                                                           "FILE"}
-    assert len(setup_cmd.packed(script)) <= setup_cmd.SSM_SAFE and len(script.encode()) <= 40_000
+    # 40,500 since decisions A and C of the 2026-12-20 retest, in the helpers every form holds (the
+    # live line's count and the cut that keeps it, its cyan time, a ! row yellow): 40,304 at its worst.
+    assert len(setup_cmd.packed(script)) <= setup_cmd.SSM_SAFE and len(script.encode()) <= 40_500
 
 
 def test_every_credential_variant_runs_under_set_u(tmp_path: Path) -> None:

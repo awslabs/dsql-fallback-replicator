@@ -126,12 +126,18 @@ def test_the_first_run_previews_asks_and_ends_with_what_is_left(tmp_path: Path) 
     home = _home(tmp_path)
     screen, status, raw = _typed(tmp_path, home, RUN, [(QUESTION, b"teardown\n")])
     assert status == 0, raw
-    assert _ends(screen, [HEAD, *_rows(), "", QUESTION + "teardown", "done: the fallback is taken down",
+    assert _ends(screen, [HEAD, *_rows(), "", QUESTION + "teardown", "done: the fallback is taken down (8 deleted)",
                           f"  left  final snapshot {_snapshot()} (billed)", HOST, ""])
     assert not any(screen[:screen.index(HEAD)]), screen
     before = raw.split("would delete 8 in")[0]
-    assert "\x1b[2m◌\x1b[m reading what is there in AWS, 0s" in before and "safe to Ctrl-C" not in before
-    assert "\x1b[32mdone:\x1b[m the fallback is taken down" in raw and "next:" not in raw.split("(Enter cancels): ")[1]
+    assert "\x1b[2m◌\x1b[m reading what is there in AWS, \x1b[36m0s\x1b[m" in before and "safe to Ctrl-C" not in before
+    assert " done), " not in before                       # no count before the question (decision A)
+    assert "\x1b[32mdone:\x1b[m the fallback is taken down (8 deleted)" in raw and "next:" not in raw.split("(Enter cancels): ")[1]
+    # From the word on, the live line counts the preview's rows, its time cyan (decisions A and C of
+    # the 2026-12-20 retest).
+    after = raw.split("(Enter cancels): ")[1]
+    assert "\x1b[2m◌\x1b[m deleting the CDC stream (0 of 8 done), \x1b[36m0s\x1b[m · safe to Ctrl-C" in after
+    assert re.search(r"◌\x1b\[m deleting the clone \(5 of 8 done\), \x1b\[36m\d+s\x1b\[m · safe to Ctrl-C", after), after
     assert f"Type \x1b[1mteardown\x1b[m to delete them (Enter cancels): " in raw
     assert all(len(line) <= 76 for line in screen)
     log = _log(home)
@@ -148,7 +154,7 @@ def test_the_first_run_previews_asks_and_ends_with_what_is_left(tmp_path: Path) 
     # The screen's end, then dfr-run's last line, in the log only (G05-clone-ready's, every script
     # that asks itself).
     assert "  ✓ the clone app-fallback deleted, final snapshot" in log and log[-4:-1] == [
-        "done: the fallback is taken down", f"  left  final snapshot {_snapshot()} (billed)", HOST]
+        "done: the fallback is taken down (8 deleted)", f"  left  final snapshot {_snapshot()} (billed)", HOST]
     assert _ended(log[-1], 0) and "# ended" not in raw, log
     # The counts by the preview's rows, with the calls they took; what was never there last (G11-10).
     at = log.index("this run: 8 of 8 deleted; never there: the")
@@ -253,7 +259,7 @@ def test_a_canary_left_ends_done_with_its_row_and_one_next_on_the_host(tmp_path:
     screen, status, raw = _typed(tmp_path, home, RUN, [(QUESTION, b"teardown\n")])
     assert status == 1, raw
     canary = "  ! the DSQL canary is not dropped: run dfr teardown on the host first"
-    assert _ends(screen, [HEAD, *_rows(), canary, "", QUESTION + "teardown", "done: the fallback is taken down",
+    assert _ends(screen, [HEAD, *_rows(), canary, "", QUESTION + "teardown", "done: the fallback is taken down (8 deleted)",
                           "  ! the host part did not drop the DSQL canary",
                           f"  left  final snapshot {_snapshot()} (billed)", HOST, "",
                           "next: [host] read what to do with the DSQL canary:", "    dfr help m", "",
@@ -310,7 +316,8 @@ def test_a_run_again_finishes_the_teardown_it_started(tmp_path: Path) -> None:
     home = _home(tmp_path, NOTHING[:-1])
     screen, status, raw = _typed(tmp_path, home, RUN, [(ONE, b"teardown\n")])
     assert status == 0, raw
-    assert _ends(screen, [*preview, ONE + "teardown", "done: the fallback is taken down",
+    # The whole job counted, the rows the stopped run deleted too (decision A of the 2026-12-20 retest).
+    assert _ends(screen, [*preview, ONE + "teardown", "done: the fallback is taken down (8 deleted)",
                           f"  left  final snapshot {_snapshot()} (billed)", HOST, ""])
     assert _changes(tmp_path) == ["rds delete-db-cluster-parameter-group --db-cluster-parameter-group-name"
                                   " dfr-c3611d53 --region ap-northeast-2"]
@@ -325,7 +332,7 @@ def test_a_run_again_on_another_day_names_the_first_run_s_snapshot(tmp_path: Pat
     _stopped_state(home, started, _snapshot(started))
     screen, status, raw = _typed(tmp_path, home, RUN)
     assert status == 0, raw
-    assert _ends(screen, ["done: the fallback is taken down", f"  left  final snapshot {_snapshot(started)} (billed)",
+    assert _ends(screen, ["done: the fallback is taken down (8 deleted)", f"  left  final snapshot {_snapshot(started)} (billed)",
                           HOST, ""])
     assert _snapshot() not in raw or _snapshot() == _snapshot(started)
     assert not _state(home).exists() and _changes(tmp_path) == []
@@ -360,7 +367,7 @@ def test_a_run_again_while_aws_deletes_the_clone_only_waits(tmp_path: Path) -> N
     home = _home(tmp_path, [tag_and_time(status="deleting", protected="False")])
     screen, status, raw = _typed(tmp_path, home, RUN, [(QUESTION, b"teardown\n")])
     assert status == 0, raw
-    assert _ends(screen, ["done: the fallback is taken down",
+    assert _ends(screen, ["done: the fallback is taken down (8 deleted)",
                           "  left  the final snapshot of app-fallback, if AWS made one (billed)", HOST, ""])
     assert "  clone            app-fallback (AWS is deleting it)" in screen and "final snapshot   " not in raw
     clone = [call for call in _calls(tmp_path) if "app-fallback " in f"{call} " and "describe" not in call]
@@ -378,7 +385,7 @@ def test_a_clone_that_stays_is_left_with_its_state_and_its_protection(tmp_path: 
     # One line a row (conventions §2): the clone that stays on its own, then the original and DSQL.
     at = screen.index("  stays            the clone app-fallback")
     assert screen[at + 1] == STAYS
-    assert _ends(screen, ["done: the fallback is taken down",
+    assert _ends(screen, ["done: the fallback is taken down (7 deleted)",
                           "  left  the clone app-fallback (running, deletion protection on)", HOST, ""])
     assert screen[screen.index("Type teardown to delete them (Enter cancels): teardown") - 11] == (
         "would delete 7 in ap-northeast-2, account 111122223333 (cannot be undone):")
@@ -403,7 +410,7 @@ def test_without_a_terminal_it_is_a_dry_run_and_yes_runs_it(tmp_path: Path) -> N
     yes = subprocess.run([bash, "-c", RUN + " --yes"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
                          env=env, cwd=tmp_path, timeout=60)
     assert yes.returncode == 0, yes.stdout + yes.stderr
-    assert yes.stdout.splitlines()[-3:] == ["done: the fallback is taken down",
+    assert yes.stdout.splitlines()[-3:] == ["done: the fallback is taken down (8 deleted)",
                                             f"  left  final snapshot {_snapshot()} (billed)", HOST]
     assert QUESTION + "teardown (--yes)" in _log(home)
 
@@ -415,5 +422,5 @@ def test_tools_5_s_dfr_run_still_shows_the_question_before_any_input(tmp_path: P
     screen, status, raw = _typed(tmp_path, home, RUN, [(QUESTION, b"teardown\n")])
     assert status == 0, raw
     assert QUESTION + "teardown" in screen and "  ✓ the parameter group dfr-c3611d53 deleted" in screen
-    assert _ends(screen, ["done: the fallback is taken down", f"  left  final snapshot {_snapshot()} (billed)", ""])
+    assert _ends(screen, ["done: the fallback is taken down (8 deleted)", f"  left  final snapshot {_snapshot()} (billed)", ""])
     assert os.path.exists(home / "dfr-setup" / "teardown.log")

@@ -345,17 +345,19 @@ def test_batch_f_s_new_names_are_no_value_protocol_name_or_the_shell_s() -> None
 # can have changed (a Ctrl-C at the question is a cancel); DONE and TODO, a script's own done and
 # to do rows (the teardown's, G11-07); MILESTONE, a line kept above the stop (G05); LOOK, the stop's
 # ! row a script chose (the teardown's clone without its protection, G11-07); ABOUT, the live line's
-# estimate.
+# estimate; STEPS, STEPS_DONE and DONE_BEFORE, the live line's count (decision A of the 2026-12-20
+# retest: n, k, and the kinds a stopped preparation did).
 EMPTIED = {"NEXT": "x-dfr-probe next", "KEEP": "echo INJECTED;", "AGAIN": "teardown --yes",
            "OTHER_WAY": "x-dfr-probe other way", "VERDICT": "1", "STOPPED": "1", "LIVE": "1",
            "LEAD": "x-dfr-probe lead", "CAUSE": "x-dfr-probe cause", "KIND": "x-dfr-probe kind",
            "LIVE_TEXT": "x-dfr-probe live", "GOES_ON": "x-dfr-probe goes on", "GOING": "x-dfr-probe going",
            "WAITING": "1", "DONE_KINDS": "x-dfr-probe done", "STEP_KINDS": "x-dfr-probe kinds", "ASKING": "1",
            "DONE": "x-dfr-probe done row", "TODO": "x-dfr-probe to do", "MILESTONE": "1",
-           "LOOK": "x-dfr-probe look", "ABOUT": "7"}
+           "LOOK": "x-dfr-probe look", "ABOUT": "7", "STEPS": "9", "STEPS_DONE": "4",
+           "DONE_BEFORE": "x-dfr-probe before"}
 EMPTYING = ("NEXT='' KEEP=() AGAIN='' OTHER_WAY='' VERDICT='' STOPPED='' LEAD='' CAUSE='' KIND='' LIVE_TEXT=''"
             " GOES_ON='' GOING='' WAITING='' DONE_KINDS='' STEP_KINDS='' ASKING='' DONE='' TODO='' MILESTONE=''"
-            " LOOK='' ABOUT=0 RUN_START=$SECONDS LIVE=")
+            " LOOK='' ABOUT=0 STEPS=0 STEPS_DONE=0 DONE_BEFORE='' RUN_START=$SECONDS LIVE=")
 
 
 @pytest.mark.parametrize("key", sorted(FORMS))

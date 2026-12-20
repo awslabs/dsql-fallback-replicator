@@ -205,7 +205,7 @@ def test_a_bound_rule_is_revoked_by_its_id_only_after_the_word(tmp_path: Path) -
     # The revoke counted apart from the deletes (F-UX-23); nothing is left to you.
     assert ("this run: 6 of 6 deleted, the access revoked; never there: the CloudFormation stack "
             "dfr-setup-c3611d53, the parameter group dfr-c3611d53") in flat(ran.out)
-    assert ran.out.endswith("dfr-c3611d53\n\ndone: the fallback is taken down\n")
+    assert ran.out.endswith("dfr-c3611d53\n\ndone: the fallback is taken down (6 deleted)\n")
     pastes(ran)
     assert cli_problems(ran.calls) == []
 
@@ -224,7 +224,9 @@ def test_a_rule_that_is_not_bound_is_kept_and_never_revoked(tmp_path: Path, brok
     assert re.search(r"\nthis run: (\d+) of \1 deleted, 1 kept; never there: ", ran.out), ran.out
     assert "the access revoked" not in said and "stopped short" not in said
     # Its owner's now: a left row (G11-09).
-    assert ran.out.endswith(f"done: the fallback is taken down\n  left  ingress rule {RULE} (not the one dfr recorded)\n")
+    # The end counts what this run deleted (decision A of the 2026-12-20 retest), as this run: does.
+    assert ran.out.endswith(f"done: the fallback is taken down (5 deleted)\n"
+                            f"  left  ingress rule {RULE} (not the one dfr recorded)\n")
 
 
 def test_other_rules_of_dfr_s_are_kept_and_named_for_the_owner(tmp_path: Path) -> None:
@@ -241,7 +243,7 @@ def test_other_rules_of_dfr_s_are_kept_and_named_for_the_owner(tmp_path: Path) -
                             f"{RULE} --region ap-northeast-2"] and ran.code == 0
     assert "this run: 6 of 6 deleted, 2 kept, the access revoked; never there: " in said
     assert "stopped short" not in said
-    assert ran.out.endswith("done: the fallback is taken down\n"
+    assert ran.out.endswith("done: the fallback is taken down (6 deleted)\n"
                             "  left  ingress rule sgr-0aaaa1111bbbb2222 (not the one dfr recorded)\n"
                             "  left  ingress rule sgr-0cccc3333dddd4444 (not the one dfr recorded)\n")
     query = next(c for c in ran.calls if f"Values={DB_GROUP}" in c)

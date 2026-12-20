@@ -375,10 +375,12 @@ QUOTED: dict[str, tuple[str, ...]] = {
         " (empty: all)", "SNS topic ARN for alerts (empty: no alerts)",
         "the configuration is written", ", for a clone made on the cut over day",
         "create the AWS resources", "mkdir -p ~/dfr-setup && cd ~/dfr-setup"),
-    # The preparation (G04): the preview, its question, line 1, then the clone in the admin shell.
+    # The preparation (G04): the preview, its question, line 1 (counting the preview's rows:
+    # decision A of the 2026-12-20 retest, test_the_quoted_end_lines_count_as_their_previews), then
+    # the clone in the admin shell.
     "would create in us-east-1, account 111122223333 (billed from now on):": (
         "(billed from now on)", "Kinesis stream", "CDC role", "from DSQL cluster ", "host policy",
-        "parameter group", "Type yes to ", "(Enter cancels)", "done: the AWS resources are ",
+        "parameter group", "Type yes to ", "(Enter cancels)", " AWS resources are ",
         "once the migration's replication has stopped", "./dfr-run clone"),
     # A stop (G04): where and why on line 1, the done and to do rows, the line that runs it again.
     "stopped at the Kinesis stream: this shell's AWS credentials expired": (
@@ -414,11 +416,12 @@ QUOTED: dict[str, tuple[str, ...]] = {
         "replication, and keep it off at boot", "saved trigger definition", "the DSQL canary",
         ", in the AWS part", "take the fallback down", "take the host part down", "the host part is taken down",
         "delete the AWS resources", "./dfr-run teardown"),
-    # The AWS part (G11-06, G11-10): every delete by its kind, the final snapshot kept, the left rows.
+    # The AWS part (G11-06, G11-10): every delete by its kind, the final snapshot kept, line 1 with
+    # what it deleted (decision A of the 2026-12-20 retest), the left rows.
     "$ cd ~/dfr-setup && ./dfr-run teardown": (
         "DSQL CDC stream", "(deletion protection off first)", "-dfr-final-", "(kept, billed)", "would delete ",
-        "(cannot be undone)", "Type teardown to delete ", "done: the fallback is taken down", "(billed)",
-        "(running)"),
+        "(cannot be undone)", "Type teardown to delete ", "done: the fallback is taken down", " deleted",
+        "(billed)", "(running)"),
     # dfr alone once both parts are done (G02): the move-away block of a new fallback.
     "$ dfr": (
         "the fallback is taken down", "for a new fallback, move its files away and configure again",
@@ -445,6 +448,41 @@ def test_the_quoted_output_is_the_tool_s() -> None:
         for fragment in QUOTED[lines[0]]:
             assert fragment in block, (lines[0], fragment)
             assert fragment in source, (lines[0], fragment)
+
+
+# Decision A of the 2026-12-20 retest: an end whose subject is a set of AWS resources counts them,
+# the preparation's as many as its preview's rows, the AWS part of the teardown's as its preview's
+# "would delete N" (each of those rows deleted). The prose and the runbook's blocks say the same.
+_PREPARED = re.compile(r"^done: (\d+) AWS resources are (?:created|up to date)(?: \(\d+[hms](?: \d+[ms])?\))?$")
+_TAKEN_DOWN = re.compile(r"^done: the fallback is taken down \((\d+) deleted(?:, \d+[hms](?: \d+[ms])?)?\)$")
+
+
+@pytest.mark.parametrize("path", (GUIDE, KOREAN, RUNBOOK), ids=lambda p: p.name)
+def test_the_quoted_end_lines_count_as_their_previews(path: Path) -> None:
+    """The preparation's ``done: 5 AWS resources are created (2m 14s)`` under a preview of 5 rows,
+    the AWS part's ``done: the fallback is taken down (7 deleted, 14m 47s)`` under ``would delete
+    7``; no quote is left of the uncounted ends, ``done: the AWS resources are …`` and a bare
+    ``done: the fallback is taken down (14m 47s)``. A screen's count is what the scripts print:
+    ``setup_cmd._prepare_end_lines`` and ``setup_forms._finish_lines``."""
+    text = read(path)
+    prepared = taken_down = 0
+    for _, lines in code_blocks(text):
+        for at, line in enumerate(lines):
+            if (found := _PREPARED.match(line)) is not None:
+                head = next(i for i in range(at, -1, -1) if lines[i].startswith("would create"))
+                rows = [row for row in lines[head + 1:at] if row and not row.startswith("Type ")]
+                assert int(found.group(1)) == len(rows), (path.name, line, rows)
+                prepared += 1
+            if (found := _TAKEN_DOWN.match(line)) is not None:
+                head = next(lines[i] for i in range(at, -1, -1) if lines[i].startswith("would delete "))
+                assert head.startswith(f"would delete {found.group(1)} in "), (path.name, line, head)
+                taken_down += 1
+    assert (prepared, taken_down) == ((0, 1) if path == RUNBOOK else (1, 1)), path.name
+    assert "done: the AWS resources are" not in flat(text)
+    assert not re.search(r"done: the fallback is taken down \(\d+m", text), path.name
+    source = _source_text()
+    assert 'show lead "done: $STEPS AWS resources are $HOW$TOTAL"' in source
+    assert 'total="$STEPS_DONE deleted${total:+, $total}"' in source
 
 
 # F6 (G11-12's safety_kept): bare dfr says `done: the fallback is taken down` as soon as the
@@ -805,9 +843,12 @@ def test_the_guides_say_what_the_packed_transport_can_print(path: Path) -> None:
 def test_the_guides_say_once_what_the_markers_and_the_colors_are() -> None:
     """The guide shows screens plain; next to its first marked block it says, once in each
     language, to copy the lines between the markers and that a terminal shows the commands bold
-    and the labels, tags and marks in color."""
-    for path, words in ((GUIDE, ("copy the lines between the two markers", "the commands are bold", "in color")),
-                        (KOREAN, ("두 구분 줄 사이의 줄들을 복사한다", "명령이 굵게", "색으로"))):
+    and the labels, tags and marks in color: a ``!`` row yellow on its whole line, the live line's
+    time cyan (decision C of the 2026-12-20 retest)."""
+    for path, words in ((GUIDE, ("copy the lines between the two markers", "the commands are bold", "in color",
+                                 "a whole `!` row is yellow", "the running step is cyan")),
+                        (KOREAN, ("두 구분 줄 사이의 줄들을 복사한다", "명령이 굵게", "색으로",
+                                  "`!` 줄은 줄 전체가 노란색", "단계를 보여 주는 줄의 시간은 청록색"))):
         text = read(path)
         assert flat(text).count("`-- copy from here: <n> lines`") == 1 and "`-- to here`" in text, path.name
         for said in words:

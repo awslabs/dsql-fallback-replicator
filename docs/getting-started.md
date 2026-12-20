@@ -31,9 +31,10 @@ application ──writes──▶ Aurora DSQL ──CDC stream──▶ Kinesis 
 ```
 
 It writes to a **copy-on-write clone** taken at the cut over. The Aurora you cut over from ("the
-original") stays as it was: a second way back. In the configuration, `source.*` is Aurora DSQL.
-The replicator is one process on the host, `run`. Every `dfr` command runs there, and `dfr`
-alone says what to do next.
+original") stays as it was: a second way back. In the configuration, `source.*` is Aurora DSQL. The
+replicator is one process on the host, `run`. Every `dfr` command runs there, and `dfr` alone says
+what to do next. One host runs one replicator: for more DSQL clusters or targets, set up one host
+each ([runbook, More than one replicator](runbook.md#more-than-one-replicator)).
 
 ### Three things to know
 
@@ -193,7 +194,8 @@ AWS. The terminal breaks a long answer at the screen's edge, as above.
 The tool puts each block of two or more lines to copy between `-- copy from here: <n> lines` and
 `-- to here`: copy the lines between the two markers. A command that asks is always the last line of
 its block: paste the block, then answer. In a terminal the commands are bold, and `next:`, the
-machine tags and the marks are in color.
+machine tags and the marks are in color: a whole `!` row is yellow, and the time on the line that
+shows the running step is cyan.
 
 To change a value later, use `dfr config set KEY=VALUE`, not an editor.
 
@@ -250,8 +252,9 @@ else echo "${W:-stopped: no whole script came from the host}"; false; fi
 
 It writes `dfr-fetch` and `dfr-run` in `~/dfr-setup`, which get and run every later script. Then
 the preparation checks this shell's AWS account, shows what it creates, each by its kind and name,
-and asks; one line shows each step while it runs, and `~/dfr-setup/prepare.log` keeps the values,
-the steps and their times.
+and asks. While it runs, one line shows the step and how many of the preview's rows are done
+(`◌ creating the CDC stream (2 of 5 done), 41s · safe to Ctrl-C`), and its end counts them all;
+`~/dfr-setup/prepare.log` keeps the values, the steps and their times.
 
 **You see:**
 
@@ -264,7 +267,7 @@ would create in us-east-1, account 111122223333 (billed from now on):
   parameter group  dfr-fcfbe198
 
 Type yes to create them (Enter cancels): yes
-done: the AWS resources are created (2m 14s)
+done: 5 AWS resources are created (2m 14s)
 
 next: [admin shell] once the migration's replication has stopped:
     cd ~/dfr-setup && ./dfr-run clone
@@ -464,8 +467,9 @@ next: [host] wait until every table is compared:
     dfr status --wait
 ```
 
-While it checks, prepares and samples the conversion, one line shows the step; the steps and the
-times are in its record (`dfr logs --activity --grep '^start\b' -n 1 --output`).
+While it checks, prepares and samples the conversion, one line shows the step, and after the
+question how many steps are done (`◌ checking that recent changes convert (1 of 3 done), 41s`); the
+steps and the times are in its record (`dfr logs --activity --grep '^start\b' -n 1 --output`).
 
 **If it fails:** its first line says `refused:` or `stopped at …` and why, each blocker is a `✗`
 row, and `next:` gives the command that clears it: do that, then `dfr start` again. Once the
@@ -717,7 +721,9 @@ again. Until the AWS part is done, `dfr` says `not yet: the AWS part of the tear
 cd ~/dfr-setup && ./dfr-run teardown
 ```
 
-It shows what it deletes in AWS, which cannot be undone, and asks for `teardown`.
+It shows what it deletes in AWS, which cannot be undone, and asks for `teardown`. While it deletes,
+one line shows the step and how many of the deletes are done, and its end counts them (`7 deleted`,
+the preview's `would delete 7`).
 
 **You see:**
 
@@ -735,7 +741,7 @@ would delete 7 in us-east-1, account 111122223333 (cannot be undone):
   stays            the original app, the DSQL cluster
 
 Type teardown to delete them (Enter cancels): teardown
-done: the fallback is taken down (14m 47s)
+done: the fallback is taken down (7 deleted, 14m 47s)
   left  final snapshot app-fallback-dfr-final-20270104 (billed)
   left  the host i-0abc1234def567890 (running)
 ```
@@ -747,7 +753,7 @@ Each `left` row is yours now; 3 below says what to do with each. A clone you kep
 deleted and what is left, and `next:` gives the line that runs it again: do that. AWS goes on
 deleting what it had started to delete. Run again, it shows
 `would finish the teardown started 05:02 UTC (5 of 7 done):` with only the rows left, and asks
-again. `~/dfr-setup/teardown.log` keeps the steps.
+again; its end still counts the whole job, `7 deleted`. `~/dfr-setup/teardown.log` keeps the steps.
 
 `refused: another preparation uses these names`, with a `! kept:` row and no `next:`: this script
 is an older copy, and it deleted nothing. Nothing is left to do for it. To take the later

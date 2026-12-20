@@ -303,7 +303,7 @@ def test_a_record_after_a_rollback_never_deletes_the_clone(tmp_path: Path) -> No
     # Nothing about its protection either, nor the command that turns it off (the review of K5):
     # left to you as it is, running (G11-09).
     assert f"  stays            the clone app-fallback\n  stays            the original app, {DSQL[:-2]}\n" in ran.out
-    assert ran.out.endswith("done: the fallback is taken down\n  left  the clone app-fallback (running)\n")
+    assert ran.out.endswith("done: the fallback is taken down (7 deleted)\n  left  the clone app-fallback (running)\n")
     assert "deletion protection" not in ran.out + ran.err
     assert "deletion protection" not in ran.out
 
@@ -491,7 +491,7 @@ def test_the_aws_plan_lists_a_clone_without_the_original_s_tag_under_what_stays(
     # and is left to you as it is (G11-09); line 1 says it is left, since the run would have deleted
     # a clone of its own (problem 74), unlike one the record keeps (G11-10).
     assert re.search(r"\nthis run: (\d+) of \1 deleted, 1 kept; never there: ", ran.out), ran.out
-    assert ran.out.endswith("\n\ndone: the fallback is taken down, except the clone\n"
+    assert ran.out.endswith("\n\ndone: the fallback is taken down, except the clone (7 deleted)\n"
                             "  left  the clone app-fallback (running)\n")
     assert "no-deletion-protection" not in ran.out
 

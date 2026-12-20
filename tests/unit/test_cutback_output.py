@@ -1001,8 +1001,9 @@ def test_a_refusing_dry_run_is_recorded_and_exits_1(monkeypatch: pytest.MonkeyPa
     [item] = [i for i in json.loads(raw)["items"] if i["label"] == "dead letters"]
     assert [c["text"] for c in item["commands"]] == ["dfr admin dlq", "dfr admin dlq replay --all"]
     _, verbose = cutback(monkeypatch, Scenario(dlq=(1, 1)), verbose=True)
-    assert "  ✓ lag           1.2s (threshold 5s; last canary 3s ago), shards up to\n                  1,200 ms" \
-        in verbose
+    # The shards in status's seconds (``behind 1.2s``), never milliseconds (the 2026-12-20 retest).
+    assert "  ✓ lag           1.2s (threshold 5s; last canary 3s ago), shards up to\n                  1.2s behind\n" \
+        in verbose and " ms" not in verbose
 
 
 def test_a_dry_run_names_the_commands_in_progress(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1452,6 +1453,39 @@ def test_one_table_that_differs_is_named_in_either_form(monkeypatch: pytest.Monk
     assert "  ✗ 1 table differs from DSQL, including rows replication wrote\n" in cutback(monkeypatch, wide)[1]
 
 
+def test_the_full_rendering_names_every_table_that_differs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The 2026-12-20 retest: the record (--verbose) of the dry run said ``✗ verified  6 tables
+    differed from DSQL …: ecommerce.inventory, …, ecommerce.products … 1 more``. The full
+    rendering exists to hold everything: it names each table, wrapped at the row's text column;
+    the short screen keeps ``and 3 more``, and --json its item's text as it was (five, then ``… 1
+    more``: conventions §7, --json is unchanged)."""
+    monkeypatch.setattr(cutback_cmd, "_origin_known", lambda db, keys: set(keys))
+    detail = {"missing": 0, "different": 572, "extra": 0, "columns": {"shipping_address": 572}, "samples": [],
+              "ranges": [], "differences_on_written_rows": 0}
+    six = [k for k in ECOMMERCE if k != "ecommerce.categories"]
+    s = Scenario(tables=[mapping(k, Classification.OK) for k in ECOMMERCE],
+                 entries={k: Entry(k, None, None, NOW - timedelta(hours=1), dict(detail)) if k in six
+                          else matched(1) for k in ECOMMERCE})
+    _, short = cutback(monkeypatch, s)
+    assert "    ecommerce.inventory, ecommerce.order_items, ecommerce.orders and 3 more\n" in short
+    _, full = cutback(monkeypatch, s, verbose=True)
+    lines = full.splitlines()
+    at = next(i for i, line in enumerate(lines) if line.startswith("  ✗ verified") and "6 tables differed" in line)
+    column = lines[at].index("6 tables")
+    row = [lines[at]] + list(itertools.takewhile(lambda line: line.startswith(" " * column) and
+                                                 line[column] != " ", lines[at + 1:]))
+    text = " ".join(line.strip() for line in row)
+    assert text.endswith("differed from DSQL at their last verification: " + ", ".join(six)), row
+    assert " more" not in text and all(len(line) <= 76 for line in row) and len(row) > 1
+    _, raw = cutback(monkeypatch, s, as_json=True)
+    document = json.loads(raw)
+    cut = "differed from DSQL at their last verification: " + ", ".join(six[:5]) + " … 1 more"
+    assert [i["text"] for i in document["items"] if i["label"] == "verified" and i["mark"] == "fail"] == [
+        "6 tables " + cut]
+    assert [c["detail"] for c in document["checks"] if c["label"] == "verified" and c["state"] == "fail"] == [
+        "6 tables " + cut]
+
+
 def test_long_names_of_the_tables_that_differ_keep_the_row_to_two_lines(monkeypatch: pytest.MonkeyPatch) -> None:
     """F7 (walkthrough step 19 / G10-01b with long names): the names line names as many tables as
     fit on it, then how many more; the row is one line and the names line, never a third."""
@@ -1622,7 +1656,7 @@ def test_a_forced_lag_does_not_accept_run_stopping_before_the_freeze(monkeypatch
     document = json.loads(raw)
     assert code == 1 and document["refused"] and not document["would_apply"] and document["actions"] == []
     assert checks(document, "lag") == [
-        ("fail", "replication lag is at least 6.0s (threshold 5s), shards up to 1,200 ms behind"),
+        ("fail", "replication lag is at least 6.0s (threshold 5s), shards up to 1.2s behind"),
         ("fail", "now: run is not running: changes still in Kinesis are not being applied")]
     _, text = cutback(monkeypatch, run_stopped(), "apply", force=True)
     # The verdict says when it changed; the row says what is true now (finding F4).
@@ -1633,7 +1667,7 @@ def test_a_forced_lag_does_not_accept_run_stopping_before_the_freeze(monkeypatch
                     "    dfr rollback\n")
     # The full rendering keeps the first look's failure as accepted, above the one of now.
     _, verbose = cutback(monkeypatch, run_stopped(), "apply", force=True, verbose=True)
-    assert "! lag replication lag is at least 6.0s (threshold 5s), shards up to 1,200 ms behind " \
+    assert "! lag replication lag is at least 6.0s (threshold 5s), shards up to 1.2s behind " \
            "(accepted with --force) ✗ lag now: run is not running" in flat(verbose)
 
 

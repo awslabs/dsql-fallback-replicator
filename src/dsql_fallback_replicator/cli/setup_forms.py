@@ -326,8 +326,10 @@ def _teardown_helpers(*, clone: bool = True) -> list[str]:
         '  for entry in ${TODO_ROWS[@]+"${TODO_ROWS[@]}"}; do [[ $entry ]] || continue; left=$((left + 1))',
         f'    item="${{entry%%|*}} ${{entry#*|}}"; [[ $entry == "$GOING_KEY" ]] || TODO+="${{TODO:+$\'\\n\'}}${{item// /{_CITE_GLUE}}}"',
         "  done",
+        # The live line's count too (decision A of the 2026-12-20 retest): the planned rows, the
+        # state file's for a run again, which so counts the whole job; a row not there is done.
         '  DONE="$((PLANNED - left)) of $PLANNED deleted"; ((left < PLANNED)) || DONE="nothing yet"'
-        '; DONE+=${GOES_ON:+; $GOES_ON}; }',
+        '; DONE+=${GOES_ON:+; $GOES_ON}; STEPS=$PLANNED STEPS_DONE=$((PLANNED - left)); }',
         'kind() { begin "$1" "deleting the $1"; }',
         'at_row() { KEY="$1|$2" ROW_KIND=${3:-$1}; kind "$ROW_KIND"; }',
         'done_row() { local index; for ((index = 0; index < ${#TODO_ROWS[@]}; index++)); do'
@@ -984,7 +986,8 @@ def _own_deletes(cfg: "ReplicatorConfig", *, on: str, left: bool) -> list[str]:
 def _finish_lines(cfg: "ReplicatorConfig", record: "TeardownRecord", *, noun: str, unprotect: Command,
                   cloned: bool) -> list[str]:
     """``finish LINE [ROW]``: the end of a teardown that is done (G11-09, G11-10): line 1
-    (``done:``, with the run's total from a minute on, or ``nothing to do:``), ROW under it as a
+    (``done:``, with what it deleted and the run's total from a minute on, ``(7 deleted, 12m
+    40s)``, decision A of the 2026-12-20 retest; or ``nothing to do:``), ROW under it as a
     ``!`` row (a canary the host part did not drop: ``needs``), then one ``left`` row for each
     thing that is now yours, and no next: (decision 3): the final snapshot, by its name (this
     run's, or the state file's when an earlier run deleted the clone; from another shell, "the
@@ -1012,7 +1015,7 @@ def _finish_lines(cfg: "ReplicatorConfig", record: "TeardownRecord", *, noun: st
         "}",
         "finish() {   # LINE",
         f"  local total=''{' kept=' + repr('') if existing is None else ''} text",
-        '  [[ $1 != done:* ]] || ((SECONDS - RUN_START < 60)) || total=" ($(dur $((SECONDS - RUN_START))))"',
+        '  [[ $1 != done:* ]] || ((SECONDS - RUN_START < 60)) || total=$(dur $((SECONDS - RUN_START)))',
     ]
     if existing is None:
         lines += [
@@ -1029,7 +1032,12 @@ def _finish_lines(cfg: "ReplicatorConfig", record: "TeardownRecord", *, noun: st
     if existing is None:
         lines.append(f'  [[ -z $kept || {"" if held else "-z $CLONE_WHY || "}$1 != done:* ]] ||'
                      f' set -- "$1, except the {noun}" "${{2-}}"')
-    lines.append('  LIVE_TEXT=""; live ""; echo; show lead "$1$total"; [[ -z ${2-} ]] || show step ! "$2"')
+    # A done: line counts what was deleted (its subject is a set of AWS resources): the whole job's,
+    # the planned rows (a run again's state file's), with the total after it from a minute on;
+    # past 76 columns the total goes first, then the count (decision A of the 2026-12-20 retest).
+    lines += ['  if [[ $1 == done:* ]] && ((PLANNED > 0)); then progress; total="$STEPS_DONE deleted${total:+, $total}"',
+              '    ((${#1} + ${#total} < 74)) || total="$STEPS_DONE deleted"; ((${#1} + ${#total} < 74)) || total=; fi',
+              '  LIVE_TEXT=""; live ""; echo; show lead "$1${total:+ ($total)}"; [[ -z ${2-} ]] || show step ! "$2"']
     if existing is None:
         lines += [
             '  if [[ $TAKEN$OLD_SNAPSHOT ]]; then left "final snapshot ${TAKEN:-$OLD_SNAPSHOT} (billed)"',
@@ -1075,9 +1083,11 @@ def render_teardown(cfg: "ReplicatorConfig", config_label: str, *, record: Optio
     log. One word, teardown, deletes (``it`` when one is left to delete: a clone AWS is deleting
     already is waited for, problem 83); anything else cancels (exit 0), and without a terminal it
     is a dry run (exit 2) whose run line has ``TEARDOWN=yes``. A stop names where and why on line
-    1, with the planned rows done and to do. The end, ``done: the fallback is taken down`` (``,
-    except the clone`` when a clone it would have deleted is left: problem 74), has a ``left`` row
-    for each thing that is now yours (``_finish_lines``).
+    1, with the planned rows done and to do. While it deletes, the live line counts the planned
+    rows (``◌ deleting the clone (3 of 7 done), 1m 2s · safe to Ctrl-C``; a run again's from the
+    state file: the whole job, decision A of the 2026-12-20 retest). The end, ``done: the fallback
+    is taken down (7 deleted, 12m 40s)`` (``, except the clone`` when a clone it would have deleted
+    is left: problem 74), has a ``left`` row for each thing that is now yours (``_finish_lines``).
 
     The state file (decision 4), ``~/dfr-setup/dfr-teardown.state``, is written once the word is
     typed: the record's ``DONE_AT``, the start, the planned rows (``ROW=label|name``), then the

@@ -23,7 +23,7 @@ application ──writes──▶ Aurora DSQL ──CDC stream──▶ Kinesis 
             clone of the original Aurora ◀──applies── replicator (EC2)
 ```
 
-복제기는 cut over 때 만든 **copy-on-write 클론**에 쓴다. cut over하기 전의 Aurora("원래 클러스터", the original)는 그대로 남아 두 번째 되돌아갈 곳이 된다. 설정의 `source.*`는 Aurora DSQL이다. 복제기는 호스트의 프로세스 하나(`run`)다. `dfr` 명령은 모두 호스트에서 실행한다. `dfr`만 실행하면 다음에 할 일을 알려 준다.
+복제기는 cut over 때 만든 **copy-on-write 클론**에 쓴다. cut over하기 전의 Aurora("원래 클러스터", the original)는 그대로 남아 두 번째 되돌아갈 곳이 된다. 설정의 `source.*`는 Aurora DSQL이다. 복제기는 호스트의 프로세스 하나(`run`)다. `dfr` 명령은 모두 호스트에서 실행한다. `dfr`만 실행하면 다음에 할 일을 알려 준다. 호스트 하나는 복제기 하나를 돌린다. DSQL 클러스터나 타깃이 더 있으면 호스트를 하나씩 따로 준비한다([runbook, More than one replicator](runbook.md#more-than-one-replicator)).
 
 ### 꼭 알아 둘 세 가지
 
@@ -156,7 +156,7 @@ next: [admin shell] create the AWS resources:
 
 마지막 답을 받으면 `config.yaml`을 쓰고 더 묻지 않는다. 이 파일은 AWS에서 아무것도 바꾸지 않는다. 긴 답은 위처럼 터미널이 화면 끝에서 줄을 바꾼다.
 
-도구가 복사하라고 출력하는 두 줄 이상의 블록은 `-- copy from here: <n> lines`와 `-- to here` 사이에 있다. 두 구분 줄 사이의 줄들을 복사한다. 묻는 명령은 늘 그 블록의 마지막 줄이다. 블록을 붙여 넣은 뒤 답한다. 터미널에서는 명령이 굵게 보이고, `next:`, 머신 태그, 표시가 색으로 보인다.
+도구가 복사하라고 출력하는 두 줄 이상의 블록은 `-- copy from here: <n> lines`와 `-- to here` 사이에 있다. 두 구분 줄 사이의 줄들을 복사한다. 묻는 명령은 늘 그 블록의 마지막 줄이다. 블록을 붙여 넣은 뒤 답한다. 터미널에서는 명령이 굵게 보이고, `next:`, 머신 태그, 표시가 색으로 보인다. `!` 줄은 줄 전체가 노란색이고, 실행 중인 단계를 보여 주는 줄의 시간은 청록색이다.
 
 나중에 값을 바꿀 때는 파일을 고치지 않고 `dfr config set KEY=VALUE`를 쓴다.
 
@@ -203,7 +203,7 @@ if grep -qs 'dfr-end$' dfr-prepare.sh; then
 else echo "${W:-stopped: no whole script came from the host}"; false; fi
 ```
 
-블록은 `~/dfr-setup`에 `dfr-fetch`와 `dfr-run`을 만든다. 이 둘이 이후의 모든 스크립트를 받고 실행한다. 그다음 준비 스크립트가 이 셸의 AWS 계정을 확인하고, 만들 것을 종류와 이름으로 하나씩 보여 준 뒤 묻는다. 실행하는 동안 한 줄이 각 단계를 보여 주고, `~/dfr-setup/prepare.log`에 값과 단계, 그 시각이 남는다.
+블록은 `~/dfr-setup`에 `dfr-fetch`와 `dfr-run`을 만든다. 이 둘이 이후의 모든 스크립트를 받고 실행한다. 그다음 준비 스크립트가 이 셸의 AWS 계정을 확인하고, 만들 것을 종류와 이름으로 하나씩 보여 준 뒤 묻는다. 실행하는 동안 한 줄이 지금 단계와, 보여 준 줄 가운데 몇 개가 끝났는지를 보여 주고(`◌ creating the CDC stream (2 of 5 done), 41s · safe to Ctrl-C`), 끝 줄은 그 전부를 센다. `~/dfr-setup/prepare.log`에 값과 단계, 그 시각이 남는다.
 
 **이렇게 보이면 된다:**
 
@@ -216,7 +216,7 @@ would create in us-east-1, account 111122223333 (billed from now on):
   parameter group  dfr-fcfbe198
 
 Type yes to create them (Enter cancels): yes
-done: the AWS resources are created (2m 14s)
+done: 5 AWS resources are created (2m 14s)
 
 next: [admin shell] once the migration's replication has stopped:
     cd ~/dfr-setup && ./dfr-run clone
@@ -373,7 +373,7 @@ next: [host] wait until every table is compared:
     dfr status --wait
 ```
 
-점검하고, 준비하고, 변환을 샘플링하는 동안 한 줄이 그 단계를 보여 준다. 단계와 시간은 그 기록(`dfr logs --activity --grep '^start\b' -n 1 --output`)에 있다.
+점검하고, 준비하고, 변환을 샘플링하는 동안 한 줄이 그 단계를 보여 주고, 질문에 답한 뒤에는 몇 단계가 끝났는지도 보여 준다(`◌ checking that recent changes convert (1 of 3 done), 41s`). 단계와 시간은 그 기록(`dfr logs --activity --grep '^start\b' -n 1 --output`)에 있다.
 
 **실패하면:** 첫 줄이 `refused:`나 `stopped at …`과 그 이유를 말하고, 막는 것마다 `✗` 줄이 있으며, `next:`가 그것을 푸는 명령을 준다. 그대로 한 뒤 `dfr start`를 다시 실행한다. 애플리케이션이 DSQL에 쓰기 시작한 뒤라면(6단계) M개 중 N개 테이블이 저마다 DSQL 쪽에 몇 행 더 있어 다르다는 `✗` 줄이 나온다. `next:` 아래의 명령 `dfr start --accept-row-count-mismatch`를 실행한다. 30초 샘플에서 변환되지 않는 레코드가 나오면 멈추고, 어느 테이블의 레코드가 몇 개인지 알려 준다. `dfr help conversion_failed`를 읽는다. `dfr start --force`는 그 레코드가 적용하지 못한 레코드(dead letter)로 남는 것을 받아들일 때만 실행한다.
 자세히: [runbook, Why run does not start](runbook.md#why-run-does-not-start).
@@ -574,7 +574,7 @@ next: [admin shell] delete the AWS resources:
 cd ~/dfr-setup && ./dfr-run teardown
 ```
 
-AWS에서 지울 것(되돌릴 수 없다)을 보여 주고 `teardown`을 묻는다.
+AWS에서 지울 것(되돌릴 수 없다)을 보여 주고 `teardown`을 묻는다. 지우는 동안 한 줄이 지금 단계와, 지울 것 가운데 몇 개가 끝났는지를 보여 주고, 끝 줄은 지운 수를 센다(`would delete 7`이면 `7 deleted`).
 
 **이렇게 보이면 된다:**
 
@@ -592,14 +592,14 @@ would delete 7 in us-east-1, account 111122223333 (cannot be undone):
   stays            the original app, the DSQL cluster
 
 Type teardown to delete them (Enter cancels): teardown
-done: the fallback is taken down (14m 47s)
+done: the fallback is taken down (7 deleted, 14m 47s)
   left  final snapshot app-fallback-dfr-final-20270104 (billed)
   left  the host i-0abc1234def567890 (running)
 ```
 
 `left` 줄은 이제 직접 맡을 것이다. 각각을 어떻게 할지는 아래 3에 있다. 남겨 둔 클론도 그런 줄로 나온다: `left  the clone app-fallback (running, deletion protection on)`.
 
-**실패하면:** 첫 줄이 `stopped at …`과 그 이유를, `done`과 `to do` 줄이 지운 것과 남은 것을, `next:`가 다시 실행하는 줄을 알려 준다. 그대로 한다. AWS는 지우기 시작한 것을 계속 지운다. 다시 실행하면 `would finish the teardown started 05:02 UTC (5 of 7 done):`과 함께 남은 줄만 보여 주고 다시 묻는다. 단계는 `~/dfr-setup/teardown.log`에 남는다.
+**실패하면:** 첫 줄이 `stopped at …`과 그 이유를, `done`과 `to do` 줄이 지운 것과 남은 것을, `next:`가 다시 실행하는 줄을 알려 준다. 그대로 한다. AWS는 지우기 시작한 것을 계속 지운다. 다시 실행하면 `would finish the teardown started 05:02 UTC (5 of 7 done):`과 함께 남은 줄만 보여 주고 다시 묻는다. 끝 줄은 그래도 작업 전체를 센다(`7 deleted`). 단계는 `~/dfr-setup/teardown.log`에 남는다.
 
 `refused: another preparation uses these names`와 `! kept:` 줄이 나오고 `next:`가 없으면: 이 스크립트는 예전 사본이고, 아무것도 지우지 않았다. 그 사본으로는 더 할 일이 없다. 그 뒤에 만든 배포도 해체하려면 먼저 그 배포의 호스트 부분을 실행한 뒤, `cd ~/dfr-setup && ./dfr-run teardown`을 새로 실행한다. 예전 사본을 `./dfr-run teardown --local`로 절대 실행하지 않는다. `may use these names`는 그중 하나가 언제 만들어졌는지 읽지 못했다는 뜻이다. 원인은 둘 중 하나다. RDS 인스턴스가 아직 만들어지는 중이다(사용할 수 있게 된 뒤 다시 실행한다). 또는 `~/.aws/config`의 `cli_timestamp_format`이 `iso8601`이나 `wire`가 아니다(그 두 값 중 하나로 바꾼다).
 자세히: [runbook, (m) Taking the fallback down](runbook.md#m-taking-the-fallback-down).

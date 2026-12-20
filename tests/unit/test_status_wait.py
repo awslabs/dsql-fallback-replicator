@@ -15,6 +15,7 @@ from __future__ import annotations
 import dataclasses
 import io
 import json
+import re
 from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -456,7 +457,8 @@ def test_a_re_check_says_why_the_count_stands_still() -> None:
     """The 2026-12-19 retest, 36 and 47: continuous verification records a difference only after a
     re-check minutes after it found it (5 minutes, one table at a time), and the round's count
     stands still meanwhile. The live line says so in place of ``comparing tables``, with one clock
-    (the wait's), and keeps the Ctrl-C hint before the count of tables that differ."""
+    (the wait's). Past 76 cells the Ctrl-C hint goes before the count of tables that differ
+    (decision A of 2026-12-20, over the retest's 16)."""
     recheck = {"table": "app.inventory", "keys": 54, "recheck_at": (NOW + timedelta(seconds=178)).isoformat()}
     verifying = {**VERIFIED, **FIRST_ROUND, "tables": 7, "verified": 1, "unverified": 6, "rechecking": recheck}
     look = report(cfg=NOTIFIED, cache={**CACHE, "verify": verifying})
@@ -468,7 +470,8 @@ def test_a_re_check_says_why_the_count_stands_still() -> None:
     with LiveLine(err, enabled=True, form=lambda: status_cmd.live_forms(look, "", 370.0, NOW)) as live:
         drawn = live.text()
     assert drawn == "  ◌ re-checking a difference (1 of 7 done), 6m 10s · safe to Ctrl-C", drawn
-    # With tables that differ and minutes gone, the hint stays and the count goes (line 1 has it).
+    # With tables that differ and minutes gone, the hint goes and the count of tables that differ
+    # stays (decision A: the hint first).
     differing = {**verifying, "verified": 1, "unverified": 6, "mismatching": 3,
                  "mismatching_tables": ["app.a", "app.b", "app.c"],
                  "by_state": {"verified": 1, "differs": 3, "never": 3}}
@@ -476,9 +479,37 @@ def test_a_re_check_says_why_the_count_stands_still() -> None:
     assert forms[0] == "re-checking a difference (4 of 7 done, 3 differ), 25m 10s · safe to Ctrl-C", forms
     with LiveLine(err, enabled=True, form=lambda: forms) as live:
         drawn = live.text()
-    assert drawn == "  ◌ re-checking a difference (4 of 7 done), 25m 10s · safe to Ctrl-C", drawn
+    assert drawn == "  ◌ re-checking a difference (4 of 7 done, 3 differ), 25m 10s", drawn
     # Line 1 keeps the round's count; the re-check is --verbose's row.
     assert render(look).splitlines()[0] == "READY  replication is current; comparing tables (1 of 7 done)"
+
+
+def test_the_live_line_drops_the_hint_then_the_estimate_before_the_count_of_tables_that_differ() -> None:
+    """Decision A of 2026-12-20 (final, over the retest's 16): past 76 cells ``--wait``'s live line
+    drops `` · safe to Ctrl-C`` first, then `` of about <estimate>``, and only then the count of
+    tables that differ; the shorter words keep the estimate and the hint again where they fit."""
+    from dsql_fallback_replicator.cli.live_line import LiveLine
+    from dsql_fallback_replicator.cli.output import cells
+
+    differ = [f"app.t{i}" for i in range(23)]
+    verifying = {**VERIFIED, **FIRST_ROUND, "tables": 147, "verified": 17, "unverified": 130, "mismatching": 23,
+                 "mismatching_tables": differ, "by_state": {"verified": 17, "differs": 23, "never": 107},
+                 "round_eta_seconds": 3140}
+    look = report(cfg=NOTIFIED, cache={**CACHE, "verify": verifying})
+    forms = status_cmd.live_forms(look, "", 760.0, NOW)
+    assert [re.sub(r" of about \d+[hm](?: \d+[ms])?", " of about E", form) for form in forms] == [
+        "comparing tables (40 of 147 done, 23 differ), 12m 40s of about E · safe to Ctrl-C",
+        "comparing tables (40 of 147 done, 23 differ), 12m 40s of about E",
+        "comparing tables (40 of 147 done, 23 differ), 12m 40s",
+        "comparing tables (40 of 147 done), 12m 40s of about E · safe to Ctrl-C",
+        "comparing tables (40 of 147 done), 12m 40s of about E",
+        "comparing tables (40 of 147 done), 12m 40s"], forms
+    with LiveLine(Terminal(), enabled=True, form=lambda: forms) as live:
+        drawn = live.text()
+    # The hint goes; the estimate and the count of tables that differ stay.
+    assert re.fullmatch(r"  ◌ comparing tables \(40 of 147 done, 23 differ\), 12m 40s of about \d+h(?: \d+m)?",
+                        drawn), drawn
+    assert cells(drawn) <= 76
 
 
 def test_the_wait_s_label_live_line_and_end_say_the_round_in_one_wording(monkeypatch: pytest.MonkeyPatch) -> None:

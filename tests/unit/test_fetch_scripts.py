@@ -1107,7 +1107,7 @@ def test_dfr_run_prepare_survives_the_script_rewriting_dfr_run(tmp_path: Path, s
     # The screen is the preview, line 1 and next: (G04); the log has the run, its steps and its end.
     log, ended = logged(directory / "prepare.log").rstrip("\n").rsplit("\n", 1)
     assert "\ndfr-prepare.sh: AWS preparation of DSQL cluster " in log and "  ✓ the CDC stream " in log
-    assert (log + "\n").endswith(done.stdout[done.stdout.index("done: the AWS resources are "):])
+    assert (log + "\n").endswith(done.stdout[done.stdout.index("done: 5 AWS resources are "):])
     assert re.fullmatch(LOG_ENDED.format(0), ended), ended
 
 

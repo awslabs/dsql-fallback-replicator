@@ -530,6 +530,36 @@ def test_a_refused_drop_stops_with_no_record_and_the_next_run_keeps_the_facts(tm
     assert not (tmp_path / teardown_cmd.TEARDOWN_FACTS).exists()
 
 
+def test_a_host_part_run_again_counts_the_reports_it_saved_before(tmp_path: Path,
+                                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    """Decision A of 2026-12-20: n is fixed when the work starts, and a resumed run counts the whole
+    job: the reports an earlier run saved are done from the start (``(2 of 4 done)`` at run's
+    disable), as the first run counted them one by one."""
+    shown: list[tuple[str, Any]] = []
+
+    class Counted(teardown_cmd.LiveLine):
+        def __enter__(self) -> Any:
+            shown.append((self.what, self.steps.count() if self.steps is not None else None))
+            return super().__enter__()
+
+        def say(self, what: Any, **kwargs: Any) -> None:
+            shown.append((what, self.steps.count() if self.steps is not None else None))
+            super().say(what, **kwargs)
+
+    monkeypatch.setattr(teardown_cmd, "LiveLine", Counted)
+    state = tmp_path / "state"
+    code, _, _ = teardown(state, Host(drop_code=1), yes=True, monkeypatch=monkeypatch)
+    assert code == 1
+    assert shown[1:] == [("saving the final status", (0, 4)), (teardown_cmd.TRUST_REPORT_LIVE, (1, 4)),
+                         ("stopping and disabling run", (2, 4)), (teardown_cmd.DROPPING_LIVE, (3, 4))]
+    shown.clear()
+    code, _, _ = teardown(state, Host(facts=HostFacts(meta=False), active=False, ordered=False), yes=True,
+                          monkeypatch=monkeypatch)
+    assert code == 0
+    assert [entry for entry in shown if entry[1] is not None] == [("stopping and disabling run", (2, 4)),
+                                                                  (teardown_cmd.DROPPING_LIVE, (3, 4))]
+
+
 def pending(n: int = 2) -> Host:
     """No rollback, and n saved trigger definitions never restored, which the facts child counts in
     clone mode too (re-test P-27); the drop refuses them unless --force 2."""
@@ -1064,7 +1094,12 @@ def test_a_live_line_shows_each_child_on_a_terminal_and_nothing_without_one(tmp_
     assert ("  ✓ final status and trust report saved in state (final-status.json,\n"
             "    final-trust-report.json) (1m 45s)\n"
             "  ✓ run disabled: stopped, and not started at boot\n") in kept()
-    assert f"\r\033[K  ◌ {teardown_cmd.TRUST_REPORT_LIVE}, 3s\r" in live
+    # One count and one clock for the host part's steps after the word (decision A of 2026-12-20):
+    # n fixed at the start (the two reports, run's disable, the drop), the time the run's.
+    assert f"\r\033[K  ◌ {teardown_cmd.TRUST_REPORT_LIVE} (1 of 4 done), 3s\r" in live
+    assert "\r\033[K  ◌ stopping and disabling run (2 of 4 done), 1m 45s\r" in live
+    assert "\r\033[K  ◌ dropping _dfr_meta and the DSQL canary (3 of 4 done), 1m 48s\r" in live
+    assert "reading the state store, 0s" in live and "reading the state store (" not in live    # before the word
 
 
 @pytest.mark.parametrize("elapsed", [3.0, 42.0, 83.0, 29 * 60 + 59.0, 3 * 3600 + 3599.0])

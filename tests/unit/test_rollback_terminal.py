@@ -68,9 +68,10 @@ class Terminal(io.StringIO):
 
 
 def terminal(monkeypatch: pytest.MonkeyPatch, s: Scenario, answers: str, *, verified: Optional[list[str]] = None,
-             gate: Optional[Gate] = None, **options: Any) -> tuple[int, str]:
+             gate: Optional[Gate] = None, err: Optional[io.StringIO] = None, **options: Any) -> tuple[int, str]:
     """``dfr rollback`` (and ``options``) with a terminal on both sides, typing ``answers``;
-    ``gate``: the CLI's for ``--verify`` (``ask``: its question on the same terminal)."""
+    ``gate``: the CLI's for ``--verify`` (``ask``: its question on the same terminal); ``err``: its
+    stderr (a ``Terminal`` gets the live line)."""
     install(monkeypatch, s)
     monkeypatch.setenv("DFR_BY", "ssm-user")
     monkeypatch.delenv("DFR_NO_PROMPT", raising=False)
@@ -93,7 +94,7 @@ def terminal(monkeypatch: pytest.MonkeyPatch, s: Scenario, answers: str, *, veri
     ticks = itertools.count(0.0, 4.0)         # each look at the clock 4 s after the one before
     code = run_cutback(config(), found, config_label="/etc/dsql-fallback-replicator/config.yaml", out=out,
                        options=CutbackOptions(**options), clock=lambda: next(ticks), stdin=stdin,
-                       gate=GO if gate is None else replace(gate, stdin=stdin, out=out))
+                       gate=GO if gate is None else replace(gate, stdin=stdin, out=out), err=err)
     return code, out.getvalue()
 
 
@@ -117,6 +118,22 @@ def test_a_clean_target_asks_the_reason_then_the_word(monkeypatch: pytest.Monkey
     assert "dry run" not in head and "next:" not in head and "More:" not in head
     assert tail.startswith(DONE)
     assert s.applies[-1][2]["reason"] == "DSQL incident INC-1" and s.applies[-1][2]["by"] == "ssm-user"
+
+
+def test_after_the_word_the_live_line_counts_the_recheck_and_the_freeze(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Decision A of 2026-12-20: after ``Type rollback`` the run walks through two steps on its one
+    live line, ``(0 of 2 done)`` while it checks once more, ``(1 of 2 done)`` while it freezes;
+    the checks before the question are not counted. Erased before the screen."""
+    err = Terminal()
+    s = Scenario()
+    code, _ = terminal(monkeypatch, s, "DSQL incident INC-1\nrollback\n", err=err)
+    assert code == 0 and s.freezes == 1
+    painted = err.getvalue()
+    before, after = painted.split("checking replication once more", 1)
+    assert " done)" not in before
+    assert "  ◌ checking replication once more, before the freeze (0 of 2 done), 0s\r\x1b[K" in painted
+    assert "  ◌ freezing replication, then the sequences and triggers (1 of 2 done), 0s\r\x1b[K" in after
+    assert painted.endswith("\r\x1b[K")
 
 
 @pytest.mark.parametrize("answer", ["y", "yes", "", "Rollback"])
@@ -218,7 +235,9 @@ def test_rollback_verify_does_not_offer_to_verify_again(monkeypatch: pytest.Monk
 def test_tables_verify_could_not_compare_are_verified_again_on_one_line(monkeypatch: pytest.MonkeyPatch,
                                                                         tables: list[str], step: list[str]) -> None:
     """F1: the --tables list of the tables that could not be verified stays when it fits on its
-    line; else next: verifies every table, one command. --json keeps the list."""
+    line; else next: verifies every table, one command. --json keeps the list, and the item's text
+    as it was (five names, then ``… 2 more``: conventions §7, --json is unchanged); the full
+    rendering names every table (the 2026-12-20 retest: no ``… 2 more`` there)."""
     def lost(cfg: Any, services: Any, *, tables: Any, out: Any, **kwargs: Any) -> int:
         out.write(json.dumps({"tables": [{"table": k, "ok": False, "complete": False, "error": "lost"}
                                          for k in names]}))
@@ -232,9 +251,13 @@ def test_tables_verify_could_not_compare_are_verified_again_on_one_line(monkeypa
     assert lines[-2:] == step and "-- copy from here" not in text
     assert rendered_problems(text, strict_width=True) == []
     _, raw = cutback(monkeypatch, Scenario(), "dry-run", verify=True, gate=GO, as_json=True)
-    [failed] = [c for c in json.loads(raw)["items"] if c["text"].endswith("could not be verified: " + ", ".join(
+    document = json.loads(raw)
+    [failed] = [c for c in document["items"] if c["text"].endswith("could not be verified: " + ", ".join(
         tables[:5]) + (f" … {len(tables) - 5} more" if len(tables) > 5 else ""))]
     assert [c["text"] for c in failed["commands"]] == ["dfr verify --tables " + ",".join(tables)]
+    assert failed["text"] in [c["detail"] for c in document["checks"]]     # the document's checks: the same
+    _, full = cutback(monkeypatch, Scenario(), "dry-run", verify=True, gate=GO, verbose=True)
+    assert "could not be verified: " + ", ".join(tables) in " ".join(full.split()) and " more" not in full, full
 
 
 @pytest.mark.parametrize("answer", ["", "y", "yes"])

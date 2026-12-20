@@ -140,7 +140,7 @@ def test_ctrl_c_during_a_wait_ends_with_the_verdict_on_the_screen_and_in_the_log
     The live line says what the step does, how long it has taken and that Ctrl-C is safe."""
     directory, env = _home(tmp_path, "dfr-prepare.sh", _prepare(), [CREATING, *PREPARE, *DEFAULTS])
     screen, status = _in_terminal(directory, env, ["prepare", "--local"], b"yes\n",
-                                  stop_at="◌ creating the Kinesis stream, 0s · safe to Ctrl-C")
+                                  stop_at="◌ creating the Kinesis stream (0 of 5 done), 0s · safe to Ctrl-C")
     assert status == 130, screen
     after = _after_the_stop(screen)
     verdict = ["stopped (Ctrl-C) at the Kinesis stream",

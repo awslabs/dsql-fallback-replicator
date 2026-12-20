@@ -112,7 +112,7 @@ from ..runnable import BINARY, ENV_FILE, STATE_DIR, Command, dfr, plain_path, pr
 from ..sentinel import state_dir as default_state_dir
 from ..systemd import UnitState
 from . import prompt, surface
-from .live_line import LiveLine, took
+from .live_line import LiveLine, Steps, took
 from .output import (TRACE_LEAD, Check, blocker_row, cells, command_lines, count, details_lines, is_copy_marker,
                      labelled, labelled_rows, listed, look_row, next_block, preview_header, prose_lines, skeleton,
                      state_line, stop_rows, trace_lines, when)
@@ -136,9 +136,16 @@ SECONDS = {"facts": 120.0, "status": 300.0, "rollback": 1800.0, "drop": 600.0, "
 # slow target that answers the facts in time answers the holder too), and each phase's "ok".
 HOLD_SECONDS = {"start": SECONDS["facts"], "phase": 10.0, "end": 10.0}
 # The live lines whose step takes long (conventions §5): never cut at 76 cells, whatever the
-# elapsed time (the trust report's longer label lost its "minutes" from 3s on: retest P64).
+# elapsed time (the trust report's longer label lost its "minutes" from 3s on: retest P64), with
+# the host part's count too (decision A of 2026-12-20: 75 cells at "(2 of 4 done), 59m 59s").
 READING_LIVE = "reading the state store"
 TRUST_REPORT_LIVE = "saving the final trust report (it takes minutes)"
+# The drop on a database dfr did not make, its saved triggers first (NC-45), and a shorter form
+# that keeps its words whole beside the count (decision A of 2026-12-20: never cut while a shorter
+# wording fits).
+RESTORING_LIVE = ("creating the saved triggers again, then dropping _dfr_meta",
+                  "creating the triggers again, dropping _dfr_meta")
+DROPPING_LIVE = "dropping _dfr_meta and the DSQL canary"
 _PASSED_ON = ("DFR_STATE_DIR", "DFR_ENV_FILE")
 _RUNNING = ("active", "activating", "reloading", "deactivating")
 _WIDTH = 76                  # every printed line (S27)
@@ -2338,7 +2345,10 @@ def _host_part(plan: _Plan, *, delete_clone: bool, out: TextIO, err: TextIO, run
     end follows what the drop did (findings F1, F2, F9, F21 and X13). ``holding``: the teardown
     lock's holder, told each phase (``saving the final reports``, ``stopping run``, ``dropping
     _dfr_meta``). ``begun``: ``ticks()`` at the word (the end's total); ``rows``: ``!`` rows for
-    the end (the lock not taken under --yes)."""
+    the end (the lock not taken under --yes). The steps count on their one live line (decision A
+    of 2026-12-20): ``  ◌ stopping and disabling run (2 of 4 done), 1m 5s``, n fixed here from
+    what the preview listed (the resync's stop, the final status and the trust report, run's
+    disable, the drop), the reports an earlier run saved counted done, one clock from here."""
     holding = holding if holding is not None else _NoHold()
     begun = ticks() if begun is None else begun
     facts = plan.facts
@@ -2346,6 +2356,9 @@ def _host_part(plan: _Plan, *, delete_clone: bool, out: TextIO, err: TextIO, run
     # Its first change is the next phase, written before it: "at its question" means nothing was
     # changed (operation.UNCHANGED), and the resync's stop came before the reports' phase.
     stops_resync = bool(facts.resync_running and facts.resync_unit)
+    disables = plan.service and plan.installed          # the preview's "stop replication" row
+    counted = Steps(stops_resync + 3 * plan.cloned + disables,
+                    done=2 if plan.cloned and facts.final_reports else 0, ticks=ticks)
     holding.phase("stopping the resync" if stops_resync else "saving the final reports")
     if plan.replaces is not None:
         # The AWS part must not be rendered from it while this one runs.
@@ -2355,7 +2368,7 @@ def _host_part(plan: _Plan, *, delete_clone: bool, out: TextIO, err: TextIO, run
            owner=_record_owner())
     rest = _to_do(plan)
     if facts.resync_running and facts.resync_unit:
-        with LiveLine(err, "stopping the resync", ticks=ticks, color=color):
+        with LiveLine(err, "stopping the resync", ticks=ticks, color=color, steps=counted):
             code, _, error = _run(runner, ["systemctl", "stop", systemd.RESYNC_UNIT], SECONDS["systemctl"])
         if code != 0:
             return _stopped(out, f"the resync did not stop: {_last_line(error) or f'systemctl exit {code}'}",
@@ -2363,16 +2376,18 @@ def _host_part(plan: _Plan, *, delete_clone: bool, out: TextIO, err: TextIO, run
                             to_do=f"stop the resync and replication, {rest}", delete_clone=delete_clone,
                             config_path=plan.config_path, color=color)
         _step(out, "✓", "the resync stopped")
+        counted.finished()
         holding.phase("saving the final reports")
     reports = dict(facts.final_reports)
     if plan.cloned and not reports:
-        with LiveLine(err, "saving the final status", ticks=ticks, color=color) as live:
+        with LiveLine(err, "saving the final status", ticks=ticks, color=color, steps=counted) as live:
             for name, words in FINAL_REPORTS:
                 if words[0] == "rollback":
                     live.say(TRUST_REPORT_LIVE)
                 code, text, _ = _run(runner, program_argv(plan.config_path, words, environ), SECONDS[words[0]])
                 _write(directory / name, text.encode())
                 reports[name] = code
+                counted.finished()
         facts = replace(facts, final_reports=reports)
         _write(facts_path, json.dumps(kept_facts_json(facts, plan.config_path), indent=2).encode() + b"\n",
                owner=_record_owner())
@@ -2390,7 +2405,7 @@ def _host_part(plan: _Plan, *, delete_clone: bool, out: TextIO, err: TextIO, run
         _step(out, "·", f"the service's unit is not touched: it runs only {_service_path()}")
     elif unit is not None and unit.load != "not-found":
         holding.phase("stopping run")
-        with LiveLine(err, "stopping and disabling run", ticks=ticks, color=color) as live:
+        with LiveLine(err, "stopping and disabling run", ticks=ticks, color=color, steps=counted) as live:
             code, _, error = _run(runner, ["systemctl", "disable", "--now", UNIT], SECONDS["systemctl"])
         after = read_unit()
         if code != 0 or after is None or after.active in _RUNNING:
@@ -2399,8 +2414,10 @@ def _host_part(plan: _Plan, *, delete_clone: bool, out: TextIO, err: TextIO, run
                             to_do=f"stop replication, {rest}", delete_clone=delete_clone,
                             config_path=plan.config_path, color=color)
         _step(out, "✓", f"run disabled: stopped, and not started at boot{took(live.elapsed)}")
+        counted.finished(disables)
     else:
         _step(out, "·", f"{UNIT} is not installed: nothing to disable")
+        counted.finished(disables)          # not needed after all: done (decision A)
     if not plan.cloned:
         return _no_clone_done(plan, out=out, environ=environ, clock=clock, directory=directory, color=color,
                               took_s=ticks() - begun, rows=rows)
@@ -2420,9 +2437,8 @@ def _host_part(plan: _Plan, *, delete_clone: bool, out: TextIO, err: TextIO, run
     # goes that was not said.
     restoring = plan.existing is not None
     force = _forced(plan)
-    say = ("creating the saved triggers again, then dropping _dfr_meta" if restoring and plan.mysql
-           and plan.facts.triggers else "dropping _dfr_meta and the DSQL canary")
-    with LiveLine(err, say, ticks=ticks, color=color) as live:
+    say = RESTORING_LIVE if restoring and plan.mysql and plan.facts.triggers else DROPPING_LIVE
+    with LiveLine(err, say, ticks=ticks, color=color, steps=counted) as live:
         code, text, error = _run(runner, drop_argv(plan.config_path, child_environ, drop_freeze=plan.rolled_back,
                                                    force=force,
                                                    **({"restore_triggers": True} if restoring else {})),

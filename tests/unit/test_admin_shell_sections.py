@@ -873,9 +873,9 @@ def test_ctrl_c_prints_the_same_sections_as_a_failure(tmp_path: Path) -> None:
     (AWS goes on with what it was creating) and left, next:, the log."""
     directory, env = _home(tmp_path, "dfr-prepare.sh", _prepare(), [CREATING, *PREPARE, *DEFAULTS])
     screen, status = _terminal(directory, env, ["prepare", "--yes", "--local"],
-                               stop_at="◌ creating the Kinesis stream, ")
+                               stop_at="◌ creating the Kinesis stream (0 of 5 done), ")
     assert status == 130, screen
-    assert f"{DIM}◌{OFF} creating the Kinesis stream, 0s · safe to Ctrl-C" in screen
+    assert f"{DIM}◌{OFF} creating the Kinesis stream (0 of 5 done), {CYAN}0s{OFF} · safe to Ctrl-C" in screen
     end = [["stopped (Ctrl-C) at the Kinesis stream",
             "  done   nothing yet; AWS goes on creating the Kinesis stream",
             "  to do  CDC role, CDC stream, host policy, parameter group"],
@@ -971,7 +971,7 @@ def test_an_answer_at_the_teardown_s_question_is_followed_by_what_it_does(tmp_pa
     assert status == 0, text
     # The end's line 1 right under the question (G11-09, G11-08); the log has the answer too, and
     # the steps under it.
-    result = ("done: the fallback is taken down" if said == "teardown" else
+    result = ("done: the fallback is taken down (7 deleted)" if said == "teardown" else
               f'cancelled: nothing changed (got "{said}", not teardown)' if said else
               "cancelled: nothing changed (got an empty line, not teardown)")
     for each, typed in ((text.split("would delete 7 in ", 1)[1], said), (log, said)):
@@ -1221,16 +1221,27 @@ MARKS = ('step ✓ "done"; step ✗ "failed"; step ! "needs a look"; step · "a 
          'step ✓ "a step whose text is long enough to wrap at the edge of the terminal, each ✓ in it plain"\n')
 
 
-def test_step_colors_its_mark_only_and_wraps_as_without_color(tmp_path: Path) -> None:
-    plain = run_script(_probe(MARKS), tmp_path / "plain", defaults=(), name="probe.sh")
-    colored = run_script(_probe(MARKS), tmp_path / "colored", defaults=(), name="probe.sh", env={"DFR_COLOR": "1"})
+MARKS_BANG = ('step ! "a ! row whose text is long enough to wrap at the edge of the terminal, so it'
+              ' is yellow on both"\nstep ! "with a ${ESC:+${ESC}1m}bold${ESC:+${ESC}m} word inside"\n')
+
+
+def test_step_colors_its_mark_a_bang_row_whole_and_wraps_as_without_color(tmp_path: Path) -> None:
+    """R-C: ✓ ✗ · color their mark only; a ! row is yellow on its whole line, each line of it after
+    the indent, and yellow again after a reset inside it, never half yellow (decision C (colors) of
+    the 2026-12-20 retest). The wrap is the plain text's."""
+    plain = run_script(_probe(MARKS + MARKS_BANG), tmp_path / "plain", defaults=(), name="probe.sh")
+    colored = run_script(_probe(MARKS + MARKS_BANG), tmp_path / "colored", defaults=(), name="probe.sh",
+                         env={"DFR_COLOR": "1"})
     assert plain.code == colored.code == 0, plain.err + colored.err
     assert ESCAPE not in plain.out
     assert colored.out.splitlines() == [
-        f"  {GREEN}✓{OFF} done", f"  {RED}✗{OFF} failed", f"  {YELLOW}!{OFF} needs a look",
+        f"  {GREEN}✓{OFF} done", f"  {RED}✗{OFF} failed", f"  {YELLOW}! needs a look{OFF}",
         f"  {DIM}·{OFF} a note",
         f"  {GREEN}✓{OFF} a step whose text is long enough to wrap at the edge of the terminal,",
-        "    each ✓ in it plain"]
+        "    each ✓ in it plain",
+        f"  {YELLOW}! a ! row whose text is long enough to wrap at the edge of the terminal,{OFF}",
+        f"    {YELLOW}so it is yellow on both{OFF}",
+        f"  {YELLOW}! with a \x1b[1mbold{OFF}{YELLOW} word inside{OFF}"]
     assert ANSI.sub("", colored.out) == plain.out and printed_problems(plain.out) == []
 
 
@@ -1238,10 +1249,60 @@ def test_the_live_line_s_mark_is_dim_and_the_line_76_columns(tmp_path: Path, mon
     monkeypatch.setenv("DFR_COLOR", "1")
     done, terminal = _live(tmp_path, WAITED + f'live "{"x" * 100}"; live ""\n')
     assert done.returncode == 0, done.stdout
-    assert f"\r\x1b[K  {DIM}◌{OFF} the CDC stream: CREATING" in terminal
+    # The time waited ticks: cyan (decision C (colors) of the 2026-12-20 retest).
+    assert f"\r\x1b[K  {DIM}◌{OFF} the CDC stream: CREATING, {CYAN}0s{OFF}" in terminal
     assert f"  {GREEN}✓{OFF} the CDC stream is ACTIVE (1m " in done.stdout       # dfr-run's sed takes it off
     lines = [ANSI.sub("", part) for part in terminal.split("\r\x1b[K") if part]
     assert lines and max(len(line) for line in lines) == 76 and f"  ◌ {'x' * 72}" in lines
+
+
+# The live line's steps, each drawn once (tick) and taken away: from the second on, a step that
+# began 37s ago with ABOUT=900, 4m 37s into the run (its estimate on the run's clock: 4m + 15m);
+# the last one began long before the run (a clone found there already): past its estimate.
+COUNTED = "".join(f'LIVE_TEXT="{text}"; tick; live ""\n{after}' for text, after in (
+    ("creating the CDC stream", "ABOUT=900 STEP_BEGAN=$((SECONDS - 37)) RUN_START=$((SECONDS - 277))\n"),
+    ("creating the clone", ""), ("creating the clone's disk", ""), ("creating the clone of a long-named cluster", ""),
+    ("x" * 80, "STEP_BEGAN=$((SECONDS - 86400))\n"), ("creating the clone", "")))
+
+
+def test_the_live_line_counts_and_never_loses_its_count_or_time_to_the_cut(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Decision A of the 2026-12-20 retest: ``  ◌ <doing what> (k of n done), <elapsed>[ of about
+    <estimate>][ · safe to Ctrl-C]``; past 76 columns `` · safe to Ctrl-C`` goes first, then the
+    estimate, and only then is the text cut. Decision C: the ticking time and its estimate cyan
+    (36), the ◌ dim, the count and the rest plain; no count before a script sets STEPS, nor safe to
+    Ctrl-C while it asks (ASKING). A counted line has one clock, the run's since the answer
+    (RUN_START), as the host's: a step's own time never shows next to the count, and its estimate
+    is the run's time when it should be done (conventions §5)."""
+    monkeypatch.setenv("DFR_COLOR", "1")
+    body = ('ASKING=1 STEP_BEGAN=$((SECONDS - 3)) RUN_START=$((SECONDS - 600)); LIVE_TEXT="checking app and '
+            'the host"; tick; live ""\n'
+            'ASKING= STEPS=5 STEPS_DONE=0 RUN_START=$SECONDS STEP_BEGAN=$SECONDS; LIVE_TEXT="creating the CDC stream"'
+            '; tick; live ""\n'
+            "STEPS_DONE=2 STEP_BEGAN=$((SECONDS - 5)) RUN_START=$((SECONDS - 41))\n" + COUNTED)
+    done, terminal = _live(tmp_path, body)
+    assert done.returncode == 0, done.stdout
+    # A busy machine may pass a second boundary between two lines: the seconds are matched.
+    drawn = [re.sub(r"\b[34]s\b", "3s", re.sub(r"\d+m \d+s", "4m 37s", re.sub(r"\b4\ds\b", "41s", part)))
+             for part in terminal.split("\r\x1b[K") if part]
+    on = f"  {DIM}◌{OFF} "
+    assert drawn == [
+        f"{on}checking app and the host, {CYAN}3s{OFF}",          # no count: the step's own time
+        f"{on}creating the CDC stream (0 of 5 done), {CYAN}0s{OFF} · safe to Ctrl-C",
+        f"{on}creating the CDC stream (2 of 5 done), {CYAN}41s{OFF} · safe to Ctrl-C",
+        f"{on}creating the clone (2 of 5 done), {CYAN}4m 37s of about 19m{OFF} · safe to Ctrl-C",
+        f"{on}creating the clone's disk (2 of 5 done), {CYAN}4m 37s of about 19m{OFF}",
+        f"{on}creating the clone of a long-named cluster (2 of 5 done), {CYAN}4m 37s{OFF}",
+        f"{on}{'x' * 50} (2 of 5 done), {CYAN}4m 37s{OFF}",
+        f"{on}creating the clone (2 of 5 done), {CYAN}4m 37s{OFF} · safe to Ctrl-C"], terminal
+    assert max(len(ANSI.sub("", line)) for line in drawn) == 76
+    # Without DFR_COLOR (a pipe, NO_COLOR, TERM=dumb: dfr-run passes none) no escape at all.
+    monkeypatch.delenv("DFR_COLOR")
+    (tmp_path / "plain").mkdir()
+    done, terminal = _live(tmp_path / "plain", body)
+    assert done.returncode == 0 and "\x1b[3" not in terminal and "\x1b[2m" not in terminal, terminal
+    assert [ANSI.sub("", part) for part in terminal.split("\r\x1b[K") if part][1] == \
+        "  ◌ creating the CDC stream (0 of 5 done), 0s · safe to Ctrl-C", terminal
 
 
 @pytest.mark.parametrize("typed", [None, "teardown\n"])
@@ -1267,7 +1328,7 @@ def test_the_teardown_is_in_sections(tmp_path: Path, typed: Optional[str]) -> No
         assert parts[2][at + 1] == "  CloudFormation stack dfr-setup-c3611d53", parts[2]
         assert len(parts) == 4 and all(line.startswith(("  ✓ ", "  · ", "    ", "this run: ")) or
                                        output.is_copy_marker(line) for line in parts[2][:at] + parts[2][at + 2:])
-        assert parts[3] == ["done: the fallback is taken down",
+        assert parts[3] == ["done: the fallback is taken down (7 deleted)",
                             "  left  the clone app-fallback (running, deletion protection on)"]
     assert blank_problems(ran.out) == [] and printed_problems(ran.out) == []
 
@@ -1284,7 +1345,7 @@ def test_a_teardown_with_the_canary_left_is_in_sections(tmp_path: Path) -> None:
         "not there: the CloudFormation stack dfr-setup-c3611d53"], parts[1]
     assert parts[2][0] == "  ✓ the CDC stream wxyz2345abcd6789efgh0ijklm deleted"
     assert parts[2][-1] == "    DROP SCHEMA dfr;"
-    assert parts[3:] == [["done: the fallback is taken down", "  ! the host part did not drop the DSQL canary",
+    assert parts[3:] == [["done: the fallback is taken down (7 deleted)", "  ! the host part did not drop the DSQL canary",
                           "  left  the clone app-fallback (running, deletion protection on)"],
                          ["next: [host] read what to do with the DSQL canary:", "    dfr help m"]], parts
     assert blank_problems(ran.out) == [] and printed_problems(ran.out) == []
@@ -1305,7 +1366,7 @@ def test_the_aws_teardown_with_the_canary_left_exits_1_through_dfr_run(tmp_path:
     text = shown(screen)
     assert status == 1, text
     assert "stopped short" not in text and "_dfr_canary" not in text, text
-    assert "done: the fallback is taken down\n  ! the host part did not drop the DSQL canary\n" in text, text
+    assert "done: the fallback is taken down (7 deleted)\n  ! the host part did not drop the DSQL canary\n" in text, text
     assert text.rstrip("\n").endswith("next: [host] read what to do with the DSQL canary:\n    dfr help m\n\n"
                                       "details: ~/dfr-setup/teardown.log"), text
     log = logged(directory / "teardown.log")
@@ -1396,7 +1457,7 @@ def test_the_stream_the_clone_and_the_preparation_are_in_sections(tmp_path: Path
     prepared = prepare(tmp_path / "prepare")
     for ran, first, verdict in ((stream, "dfr-stream.sh: ", "CDC stream ready: newstream1"),
                                 (clone, "dfr-clone.sh: ", "done: clone app-fallback is ready"),
-                                (prepared, "dfr-prepare.sh: ", "done: the AWS resources are created")):
+                                (prepared, "dfr-prepare.sh: ", "done: 5 AWS resources are created")):
         assert ran.code == 0 and ran.err == "", ran.err
         parts = sections(ran.out)
         assert len(parts) == 4, ran.out
@@ -1482,7 +1543,7 @@ def test_the_teardown_s_plan_names_dfr_setup_among_what_stays(tmp_path: Path) ->
     assert "stays the clone app-fallback stays the original app, the DSQL cluster not there:" in plan, plan
     ran = run_form(teardown_script(), tmp_path / "ran", ACCOUNT, env={"TEARDOWN": "yes"})
     assert ran.code == 0, ran.err
-    assert sections(ran.out)[-1] == ["done: the fallback is taken down",
+    assert sections(ran.out)[-1] == ["done: the fallback is taken down (7 deleted)",
                                      "  left  the clone app-fallback (running, deletion protection on)"]
     assert "~/dfr-setup (" not in ran.out and f"the host {INSTANCE} (running)" not in ran.out
     ran = run_form(teardown_script(), tmp_path / "dfr-run", ACCOUNT, env={"TEARDOWN": "yes", "DFR_TOOLS": "6"})
@@ -1520,7 +1581,7 @@ def test_a_long_canary_schema_s_statements_stay_within_76_columns(tmp_path: Path
     # The item's statements, then the end (done, its ! row; the review's teardown F2 and F3).
     assert (f"    SELECT written_at FROM\n      {schema}._dfr_canary;\n"
             f"    DROP TABLE\n      {schema}._dfr_canary;\n"
-            f"    DROP SCHEMA\n      {schema};\n\ndone: the fallback is taken down\n") in ran.out, ran.out
+            f"    DROP SCHEMA\n      {schema};\n\ndone: the fallback is taken down (7 deleted)\n") in ran.out, ran.out
     assert printed_problems(ran.out) == []
     assert rendered_problems(ran.out, strict_width=True, tolerate=(), script=True) == [], ran.out
     done = Dropped(meta=True, canary="left", statements=(f"DROP TABLE {schema}._dfr_canary", f"DROP SCHEMA {schema}"))

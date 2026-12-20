@@ -574,7 +574,8 @@ def test_teardown_yes_deletes_in_order_and_waits_for_each(tmp_path: Path) -> Non
     assert not [c for c in ran.calls if "db-cluster --db-cluster-identifier app-fallback" in c and "delete" in c]
     # The end (G11-10): line 1, then what is now yours: the clone that stays, running, with its
     # protection on (what stays was in the preview: ADM-25, F25); the counts in the log.
-    assert ran.out.splitlines()[-2:] == ["done: the fallback is taken down",
+    # Line 1 counts the deletes (decision A of the 2026-12-20 retest): the preview's 7.
+    assert ran.out.splitlines()[-2:] == ["done: the fallback is taken down (7 deleted)",
                                          "  left  the clone app-fallback (running, deletion protection on)"]
     # The preview's rows deleted of those planned, the calls they took, what was never there (G11-10).
     assert (f"this run: 7 of 7 deleted; never there: the\n  CloudFormation stack {NAMES.cfn_stack}\n"
@@ -582,7 +583,7 @@ def test_teardown_yes_deletes_in_order_and_waits_for_each(tmp_path: Path) -> Non
     # The clone stays protected: the command for the day it goes (ADM-07).
     assert ("· the clone app-fallback stays, with its deletion protection on; to delete it one day, turn that off "
             "first: aws rds modify-db-cluster --db-cluster-identifier app-fallback --no-deletion-protection "
-            "--apply-immediately --region ap-northeast-2 done: the fallback is taken down") in \
+            "--apply-immediately --region ap-northeast-2 done: the fallback is taken down (7 deleted)") in \
         flat(ran.out).replace(" \\ ", " ")
     pastes(ran)
     assert cli_problems(ran.calls) == []
@@ -684,7 +685,8 @@ def test_after_a_rollback_the_groups_the_clone_uses_are_kept_and_the_teardown_is
     # After a rollback the clone is the database the application uses: no command that turns its
     # protection off (the review of K5). The groups it uses are left rows (G11-09).
     assert ran.out.splitlines()[-4:] == [
-        "done: the fallback is taken down", "  left  the clone app-fallback (running)",
+        # What was deleted: the 2 groups in use are kept, each a left row (decision A counts deletes).
+        "done: the fallback is taken down (5 deleted)", "  left  the clone app-fallback (running)",
         "  left  security group dfr-fallback-db-app-fallback (in use by a database)",
         f"  left  parameter group {NAMES.parameter_group} (in use by a database)"]
     # The kept ones before what was never there, so that ", 2 kept" is no name of it.
@@ -806,7 +808,7 @@ def test_the_clone_goes_only_when_the_record_says_so(tmp_path: Path) -> None:
     # The snapshot it keeps by the name the delete gave it: in the preview, the step and the end.
     assert f"  final snapshot   {snapshot[1]} (kept, billed)\n" in ran.out
     assert f"✓ the clone app-fallback deleted, final snapshot {snapshot[1]}" in flat(ran.out)
-    assert ran.out.endswith(f"done: the fallback is taken down\n  left  final snapshot {snapshot[1]} (billed)\n")
+    assert ran.out.endswith(f"done: the fallback is taken down (8 deleted)\n  left  final snapshot {snapshot[1]} (billed)\n")
     pastes(ran)
     assert cli_problems(ran.calls) == []
 
@@ -845,7 +847,7 @@ def test_a_teardown_before_the_clone_takes_the_preparation_down(tmp_path: Path) 
     # No clone is left to you, and no final snapshot (G11-09).
     assert ran.out.endswith(f"this run: 6 of 6 deleted; never there: the\n  CloudFormation stack"
                             f" {NAMES.cfn_stack}, the clone app-fallback, the\n"
-                            "  security group dfr-fallback-db-app-fallback\n\ndone: the fallback is taken down\n")
+                            "  security group dfr-fallback-db-app-fallback\n\ndone: the fallback is taken down (6 deleted)\n")
     pastes(ran)
     assert cli_problems(ran.calls) == []
 
@@ -1035,7 +1037,7 @@ CANARY_ROW = "  ! the DSQL canary is not dropped: run dfr teardown on the host f
 # The end once everything else is deleted (the record keeps the clone): done, the canary's ! row,
 # the left rows, then next: on the host with the runbook's entry (m) (G11-12's variant).
 CANARY_NEXT = "\nnext: [host] read what to do with the DSQL canary:\n    dfr help m\n"
-CANARY_END = ("\ndone: the fallback is taken down\n  ! the host part did not drop the DSQL canary\n"
+CANARY_END = ("\ndone: the fallback is taken down (7 deleted)\n  ! the host part did not drop the DSQL canary\n"
               "  left  the clone app-fallback (running, deletion protection on)\n" + CANARY_NEXT)
 # The host's policies deleted by a run before this one (or by hand): the rest is still there.
 POLICIES_GONE = (f"*\"get-role-policy --role-name {ROLE} --policy-name dsql-fallback-replicator-\"*) "
@@ -1057,7 +1059,8 @@ def test_a_run_after_the_host_s_policies_went_leaves_the_canary_to_the_dsql_admi
     assert "\nnot there: the CloudFormation stack dfr-setup-c3611d53, the host's policies\n" in asked.out
     assert CANARY_ROW not in asked.out and "dfr teardown\n" not in asked.out, asked.out
     ran = run(script, tmp_path / "ran", POLICIES_GONE, env={"TEARDOWN": "yes"})
-    assert ran.code == 1 and ran.out.endswith(CANARY_ITEM + CANARY_END), ran.out
+    # The host's policies were not there to plan: the 5 the preview would delete are deleted.
+    assert ran.code == 1 and ran.out.endswith(CANARY_ITEM + CANARY_END.replace("(7 deleted)", "(5 deleted)")), ran.out
     assert not any("delete-role-policy --role-name ecommerce-host-role" in c for c in ran.calls)
     assert CANARY_ROW not in ran.out
     assert rendered_problems(asked.out + ran.out, strict_width=True, tolerate=(), script=True) == [], ran.out

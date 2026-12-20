@@ -208,11 +208,12 @@ def test_degraded_is_yellow_and_bold_while_run_is_starting_and_the_marks_keep_th
     assert starting.assessment.codes == ("starting",)
     assert _first(starting) == "<bold>DEGRADED</bold>  replication is starting"
     # A FROZEN item's ✗ (a rollback not finished; ■ is gone, V2-06) and a BROKEN item's ✗ stay plain
-    # red (31), never the verdict's bold red; what the freeze left is a yellow !.
+    # red (31), never the verdict's bold red; what the freeze left is a ! row, yellow on its whole
+    # line (decision C of 2026-12-20).
     frozen = tags(status_cmd.render(report(frozen=True, applied=(NOW - timedelta(minutes=1), None)), color=True))
     assert "  <red>✗</red> rollback" in frozen and "<bold-red>✗" not in frozen and "■" not in frozen
     left = tags(status_cmd.render(report(frozen=True, holds=1), color=True))
-    assert "  <yellow>!</yellow> left at the freeze: 1 hold" in left
+    assert "  <yellow>! left at the freeze: 1 hold" in left
     sentinel = tags(status_cmd.render(report(cache=_verified(), cfg=NOTIFIED, alive=False, sentinel=True), color=True))
     assert "  <red>✗</red> " in sentinel
 
@@ -304,8 +305,9 @@ def test_an_error_s_label_is_bold_red_and_a_not_yet_bold() -> None:
 
 
 def test_dfr_alone_paints_only_a_state_s_lead() -> None:
-    """Line 1's lead is the state's weight (output.state_line); the rest of the line, a ! row's
-    text and the commands' words keep theirs (the 2026-12-18 redesign)."""
+    """Line 1's lead is the state's weight (output.state_line); the rest of the line and the
+    commands' words keep theirs (the 2026-12-18 redesign); a ! row is yellow on its whole line
+    (decision C of 2026-12-20)."""
     answer = next_cmd.Next("taken_down", next_cmd.TAKEN_DOWN, note="nothing is left for the tool to do", closed=True)
     painted = next_cmd.render(answer, config_path=HOST_CONFIG, service=True, verbose=False, reads={}, color=True)
     assert plain(painted) == "done: the fallback is taken down"                                # V2-10 a
@@ -313,7 +315,7 @@ def test_dfr_alone_paints_only_a_state_s_lead() -> None:
     left = next_cmd.Next("taken_down", next_cmd.TAKEN_DOWN, note=next_cmd.CANARY_NOTE, look=next_cmd.CANARY_LEFT,
                          commands=(next_cmd.CANARY_HELP,))
     shown = tags(next_cmd.render(left, config_path=HOST_CONFIG, service=True, verbose=False, reads={}, color=True))
-    assert shown.splitlines()[1] == "  <yellow>!</yellow> the host part did not drop the DSQL canary"
+    assert shown.splitlines()[1] == "  <yellow>! the host part did not drop the DSQL canary</yellow>"
     assert "getting started" not in shown and "More:" not in shown
     running = next_cmd.Next("running", "running: replication is on (since 03:06 UTC)", note="see how it is doing",
                             commands=(dfr("status"),))

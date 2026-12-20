@@ -335,6 +335,15 @@ def _helper_lines(*, ask: bool = True, not_found: Sequence[str] = NOT_FOUND, rds
       (a ``·`` is no step) says how long (``dur``, ``output.format_duration``'s spelling: ``4s``,
       ``2m``, ``14m 20s``, ``1h 5m``). The log gets only the steps: the 2026-12-07 hands-on test
       asked to see a wait go on, not a line every two minutes.
+    - Progress counts (the 2026-12-20 retest, decision A): a run that walks through several steps
+      after its question keeps one live line that says how far it is, ``◌ creating the CDC stream
+      (2 of 5 done), 41s · safe to Ctrl-C``: ``STEPS`` (n) is fixed by the script when the work
+      starts, ``STEPS_DONE`` (k) counts the finished steps (one not needed counts as done), and a
+      resumed preparation starts at what its stopped run did (``DONE_BEFORE``, the kinds the
+      preview counted as done). A counted line's time is the run's since the answer
+      (``RUN_START``), one clock as on the host (``live_line.Steps``), and a step's estimate is
+      rebased to it. ``tick`` never lets the 76-column cut take the count or the time:
+      `` · safe to Ctrl-C`` goes first, then `` of about <estimate>``, before the text is cut.
     - ``end``: the EXIT trap's screen of a run that stopped (the 2026-12-18 redesign, G04 and
       conventions §6; it replaces the verdict as the last line, V2-12, and the "(it continues from
       there)" note): line 1 first, ``stopped (Ctrl-C) <WHERE>`` (bold), ``stopped <WHERE>:
@@ -364,7 +373,12 @@ def _helper_lines(*, ask: bool = True, not_found: Sequence[str] = NOT_FOUND, rds
     - Colors (R-C): with ``DFR_COLOR`` (dfr-run sets it for a run on a terminal without
       NO_COLOR; the script clears it on a dumb terminal, TERM=dumb, since tools 4's dfr-run set it
       there too), ``step`` colors its mark only, after the wrap (widths are of the plain text):
-      ``✓`` green, ``✗`` red, ``!`` yellow, ``·`` dim; ``live`` makes its ``◌`` dim; ``say``
+      ``✓`` green, ``✗`` red, ``·`` dim; a ``!`` row is yellow on its whole line, each of its
+      lines (``paint``, which ``cmd``'s bold shares; decision C (colors) of the 2026-12-20
+      retest, over R-C's mark-only rule for ``!``);
+      ``live`` makes its ``◌`` dim and the ticking time (the elapsed value and its `` of about
+      <estimate>``) cyan, 36, not bold: the count and a fixed wait (``up to 1m 40s``) stay plain
+      (decision C); ``say``
       paints a leading ``next:`` or ``then:`` bold cyan (1;36), after the wrap too, so every
       label a script says has it (V2-10, V2-18 of the visual style v2), and the ``[host]`` tag
       right after it or after a ``→`` bold blue (1;34), as the host's ``labelled`` (the packed
@@ -402,11 +416,13 @@ def _helper_lines(*, ask: bool = True, not_found: Sequence[str] = NOT_FOUND, rds
         # MILESTONE: a line the person acts on was shown (the clone's cutover_at), and line 1 then
         # follows one blank line; ABOUT: the step's estimate in seconds, which the live line names;
         # LOOK: a ! row under the to do row, what a stop left changed (the teardown's clone, its
-        # deletion protection off: G11-07).
+        # deletion protection off: G11-07). STEPS and STEPS_DONE: the live line's count, n and k (0
+        # of 0: none), DONE_BEFORE the kinds a stopped preparation did, which its resume counts
+        # (the 2026-12-20 retest, decision A).
         # '' but for the last: an empty one followed by another is SC1007.
         "NEXT='' KEEP=() AGAIN='' OTHER_WAY='' VERDICT='' STOPPED='' LEAD='' CAUSE='' KIND='' LIVE_TEXT=''"
         " GOES_ON='' GOING='' WAITING='' DONE_KINDS='' STEP_KINDS='' ASKING='' DONE='' TODO='' MILESTONE=''"
-        " LOOK='' ABOUT=0 RUN_START=$SECONDS LIVE=",
+        " LOOK='' ABOUT=0 STEPS=0 STEPS_DONE=0 DONE_BEFORE='' RUN_START=$SECONDS LIVE=",
         # The values set by the person on dfr-run's line (DFR_OWN, printf %q's words), kept on every
         # run line the script gives (again).
         'RUN_OWN=(); read -r -a RUN_OWN <<<"${DFR_OWN-}" || :',
@@ -419,23 +435,40 @@ def _helper_lines(*, ask: bool = True, not_found: Sequence[str] = NOT_FOUND, rds
         # each run: empty without one, or with NO_COLOR); dfr-run takes the escapes out of the log
         # (R-C). WHERE: where a run stopped, which each step sets (end's line 1).
         "ESC=${DFR_COLOR:+$'\\e['}; WHERE=\"before anything was created\"",
-        # live TEXT: "  ◌ TEXT", cut to 76 columns before the ◌ is made dim. live "" takes it away
+        # live TEXT [TIME [AFTER]]: "  ◌ TEXTTIMEAFTER", TEXT cut so that the line is 76 columns at
+        # most, before the ◌ is made dim and TIME, the ticking time, cyan (36, not bold: decision C
+        # (colors) of the 2026-12-20 retest; the widths are of the plain text). live "" takes it away
         # only while one shows (LIVE): fd 4 is the terminal itself, the script's lines come later
         # through tee and cat, so an erase with no line up could cut into a line still on its way
-        # (say calls live "" before every line; the flake of 2026-12-11).
-        'live() { [[ -z $DFR_TTY || -z $1$LIVE ]] ||',
-        '  { LIVE=$1; printf \'\\r\\e[K%s\' "${1:+  ${ESC:+${ESC}2m}◌${ESC:+${ESC}m} ${1:0:72}}" >&4; }; }',
+        # (say calls live "" before every line; the flake of 2026-12-11). TIME and AFTER are a few
+        # columns each: the cut is never below 0.
+        'live() { [[ -z $DFR_TTY || -z $1$LIVE ]] || { LIVE=$1; set -- "$1" "${2-}" "${3-}"; printf \'\\r\\e[K%s\''
+        ' "${1:+  ${ESC:+${ESC}2m}◌${ESC:+${ESC}m} ${1:0:72 - ${#2} - ${#3}}${2:+${ESC:+${ESC}36m}$2${ESC:+${ESC}m}}$3}" >&4; }; }',
         # tick: the step's live line (LIVE_TEXT, the time since it began: G04-prepare-progress), with
-        # its estimate while under it (ABOUT, G05-clone-progress), and safe to Ctrl-C once nothing is
-        # asked (the reads before a question are a cancel: G05-clone-fetch-wait). doing TEXT [ABOUT]:
-        # what the live line says from now on; begin KIND [TEXT [ABOUT]]: a step starts (where a stop
-        # names), its line drawn here, in the script's own shell, so that end knows to take it away.
-        'tick() { [[ -z $LIVE_TEXT ]] || { local took=$((SECONDS - STEP_BEGAN)) of=; ((took >= ABOUT)) ||'
-        ' of=" of about $(dur "$ABOUT")"; [[ $ASKING ]] || of+=" · safe to Ctrl-C"; live "$LIVE_TEXT, $(dur $took)$of"; }; }',
+        # how far the run is (STEPS_DONE of STEPS, decision A of the 2026-12-20 retest), its estimate
+        # while under it (ABOUT, G05-clone-progress), and safe to Ctrl-C once nothing is asked (the
+        # reads before a question are a cancel: G05-clone-fetch-wait). A counted line (STEPS) has one
+        # clock, the run's since the answer (RUN_START), as the host's (live_line.Steps): a time that
+        # fell back to 0s at each step next to a count that went on read as a restart (the review of
+        # decision A, conventions §5). The step's estimate is then the run's time when the step should
+        # be done (its start on that clock plus ABOUT), shown while the step is under ABOUT. The count
+        # and the time are never cut (decision A): past 76 columns safe to Ctrl-C goes first, then
+        # the estimate, and only then is the text cut. doing TEXT [ABOUT]: what the live line says
+        # from now on; begin KIND [TEXT [ABOUT]]: a step starts (where a stop names), its line drawn
+        # here, in the script's own shell, so that end knows to take it away.
+        'tick() { [[ -z $LIVE_TEXT ]] || { local from=$STEP_BEGAN count=", " of=\'\' safe=\'\' took room',
+        '  ((STEPS == 0)) || { from=$RUN_START; count=" ($STEPS_DONE of $STEPS done), "; }',
+        '  ((SECONDS - STEP_BEGAN >= ABOUT)) || of=" of about $(dur $((STEP_BEGAN - from + ABOUT)))"',
+        '  [[ $ASKING ]] || safe=" · safe to Ctrl-C"; took=$(dur $((SECONDS - from))); room=$((72 - ${#count} - ${#took}))',
+        '  ((${#LIVE_TEXT} + ${#of} + ${#safe} <= room)) || safe=; ((${#LIVE_TEXT} + ${#of} <= room)) || of=',
+        '  live "${LIVE_TEXT:0:room - ${#of}}$count" "$took$of" "$safe"; }; }',
         'doing() { LIVE_TEXT=$1 STEP_BEGAN=$SECONDS ABOUT=${2:-0}; tick; }',
         'begin() { KIND=$1 WHERE="at the $1"; doing "${2:-creating the $1}" "${3-}"; }',
-        # kind_done: the step's kind is in place (a ✓ step, or one found there already).
-        'kind_done() { [[ -z $KIND || ", $DONE_KINDS, " == *", $KIND, "* ]] || DONE_KINDS+=${DONE_KINDS:+, }$KIND; }',
+        # kind_done: the step's kind is in place (a ✓ step, or one found there already); in the
+        # preparation (the only script with STEP_KINDS) one more of its steps is done, unless the
+        # stopped run it resumes did it (DONE_BEFORE, counted when the work started: decision A).
+        'kind_done() { [[ -z $KIND || ", $DONE_KINDS, " == *", $KIND, "* ]] || { DONE_KINDS+=${DONE_KINDS:+, }$KIND',
+        '  [[ -z $STEP_KINDS || ", $DONE_BEFORE, " == *", $KIND, "* ]] || ((++STEPS_DONE)); }; }',
         # format_duration's two largest units: 4s, 2m, 14m 20s, 1h 5m, 3d 2h.
         'dur() { local parts=() left=$1 unit size; for unit in 86400d 3600h 60m 1s; do size=${unit%?};'
         ' ((left < size)) ||',
@@ -483,15 +516,21 @@ def _helper_lines(*, ask: bool = True, not_found: Sequence[str] = NOT_FOUND, rds
         '  while IFS= read -r line; do pad=${line%%[! ]*} part=${line#"$pad"}; if ((left <= 0)); then echo "$line"',
         '    elif ((${#part} >= left)); then echo "$pad$ESC${color}m${part:0:left}${ESC}m${part:left}"; left=0',
         '    else echo "$pad$ESC${color}m$part${ESC}m"; left=$((left - ${#part} - 1)); fi; done <<<"$text"; }',
-        # The mark is colored once the line is wrapped (R-C): ✓ green, ✗ red, ! yellow, · dim.
+        # paint SGR: each line it reads painted after its indent with DFR_COLOR, opened again after
+        # a reset inside it, so that no line is half painted (decision C (colors) of the 2026-12-20
+        # retest); as it came without.
+        'paint() { local on=${ESC:+$ESC$1m} off=${ESC:+${ESC}m} line pad; while IFS= read -r line; do'
+        ' pad=${line%%[! ]*} line=${line#"$pad"}; echo "$pad$on${line//"$off"/$off$on}$off"; done; }',
+        # The mark is colored once the line is wrapped (R-C): ✓ green, ✗ red, · dim. A ! row is
+        # yellow on the whole of each of its lines (decision C (colors) of the 2026-12-20 retest;
+        # R-C painted its mark only).
         'step() { local took=$((SECONDS - STEP_START)) text=$2 color=2; BLANK=; [[ $1 == · ]] || STEP_START=$SECONDS',
         f'  [[ $1 != ✓ ]] || {{ kind_done; ((took < 10)) || text+=" ($(dur $took | tr \' \' \'{_CITE_GLUE}\'))"; }}',
-        '  text=$(say "  $1 " "    " "$text"); case $1 in ✓)color=32;;✗)color=31;;!)color=33;;esac',
+        '  text=$(say "  $1 " "    " "$text"); case $1 in ✓)color=32;;✗)color=31;;!)paint 33 <<<"$text"; return 0;;esac',
         '  echo "${text/"$1"/${ESC:+$ESC${color}m}$1${ESC:+${ESC}m}}"; }',
         # cmd WORD...: a command as a person copies it, wrapped; each line bold after its indent
         # with DFR_COLOR, as the host's (output.copy_block; the packed transport's extra 6).
-        'cmd() { local line; wrap "    " "      " " \\\\" "$@" | while IFS= read -r line; do',
-        '  echo "${line%%[! ]*}${ESC:+${ESC}1m}${line#"${line%%[! ]*}"}${ESC:+${ESC}m}"; done; }',
+        'cmd() { wrap "    " "      " " \\\\" "$@" | paint 1; }',
         # again: this script's run line, with the values set by the person (RUN_OWN) and a
         # placeholder to fill in (KEEP) in front of ./dfr-run, as one command to paste.
         'again() { cmd cd \\~/dfr-setup "&&" ${KEEP[@]+"${KEEP[@]}"} ${RUN_OWN[@]+"${RUN_OWN[@]}"} ./dfr-run "${AGAIN:-$RUN_NAME}"; }',
@@ -611,8 +650,10 @@ def _helper_lines(*, ask: bool = True, not_found: Sequence[str] = NOT_FOUND, rds
         '      step · "$what: $state, $text"',
         "    fi",
         "    ((++tries))",
+        # Without a step's live line, the state and the time waited, which ticks too: cyan, and
+        # never cut (decision C).
         '    if [[ -z $DFR_TTY ]]; then sleep 10; else',
-        '      for _ in {1..10}; do sleep 1; if [[ $LIVE_TEXT ]]; then tick; else live "$what: $state, $(dur $((SECONDS - began)))"; fi; done',
+        '      for _ in {1..10}; do sleep 1; if [[ $LIVE_TEXT ]]; then tick; else live "$what: $state, " "$(dur $((SECONDS - began)))"; fi; done',
         "    fi",
         "  done",
         "}",
@@ -831,6 +872,9 @@ def render_cli(cfg: ReplicatorConfig, config_label: str, role: Optional[str] = N
         _stream_name(n),
         f'STEP_KINDS="{"|".join(kind for kind, _ in rows)}"; MADE_ANY=',
         *_preview_lines(n.account, rows, teardown_log=f"{_run_name('teardown', path)}.log"),
+        # The live line's count from here (decision A of the 2026-12-20 retest): the preview's rows,
+        # each kind one step; a resume starts at what its stopped run did (the preview's DONE_BEFORE).
+        f"STEPS={len(rows)}",
         # dfr-prepare.sh (the 2026-12-07 rename) is 2 characters longer than dfr-setup.sh: "AWS
         # preparation", without "the", keeps a 26-character cluster id on the first line (76).
         f'say "" "" "$(basename "$0"): AWS preparation of DSQL cluster $DSQL_CLUSTER in $REGION, for'
@@ -917,7 +961,9 @@ def _preview_lines(account: str, rows: Sequence[tuple[str, str]], *, teardown_lo
         '    elif [[ $GONE && $GONE != "nothing yet" ]]; then',
         "      SHOWN=(); for R in \"${ROWS[@]}\"; do [[ \", $GONE, \" == *\", ${R%%|*}, \"* ]] || SHOWN+=(\"$R\"); done",
         '      [[ ${SINCE%% *} != "$(date -u +%F)" ]] || SINCE=${SINCE#* }',
-        '      HEAD="would finish the preparation started $SINCE ($((${#ROWS[@]} - ${#SHOWN[@]})) of ${#ROWS[@]} done):"',
+        # The live line counts the whole job (decision A): it starts at the rows done then.
+        '      DONE_BEFORE=$GONE STEPS_DONE=$((${#ROWS[@]} - ${#SHOWN[@]}))',
+        '      HEAD="would finish the preparation started $SINCE ($STEPS_DONE of ${#ROWS[@]} done):"',
         "    fi",
         "  fi",
         '  THEM=them; ((${#SHOWN[@]} > 1)) || THEM=it',
@@ -943,9 +989,9 @@ def _preview_lines(account: str, rows: Sequence[tuple[str, str]], *, teardown_lo
 
 
 def _prepare_end_lines(cfg: ReplicatorConfig, path: str, existing: Optional[str]) -> list[str]:
-    """The preparation's end (G04-prepare-done): line 1, ``done: the AWS resources are created``
-    when a step created one (``MADE_ANY``), else ``up to date``, with the run's total from a minute
-    on; then one next:, picked here by the host's state: a database that exists now gets its
+    """The preparation's end (G04-prepare-done): line 1, ``done: 5 AWS resources are created``
+    when a step created one (``MADE_ANY``), else ``up to date``, counting the whole job's resources
+    (decision A of the 2026-12-20 retest), with the run's total from a minute on; then one next:, picked here by the host's state: a database that exists now gets its
     access; a rehearsal, its own clone; the service's configuration whose clone is made (a run again
     after an SNS topic or namespace change), bare dfr on the host, never a second clone; else the
     clone, once the migration's replication has stopped. No citation: the guide's step names it."""
@@ -963,7 +1009,9 @@ def _prepare_end_lines(cfg: ReplicatorConfig, path: str, existing: Optional[str]
     return [
         'TOTAL=; ((SECONDS - RUN_START < 60)) || TOTAL=" ($(dur $((SECONDS - RUN_START))))"',
         'HOW="up to date"; [[ -z $MADE_ANY ]] || HOW=created',
-        'live ""; echo; show lead "done: the AWS resources are $HOW$TOTAL"',
+        # Its subject is a set of AWS resources: line 1 counts them, the whole job's (STEPS, a
+        # resumed run's too: decision A of the 2026-12-20 retest).
+        'live ""; echo; show lead "done: $STEPS AWS resources are $HOW$TOTAL"',
         f'show echo; show say "" "" "next: {label.replace(" shell]", _CITE_GLUE + "shell]")}:"',
         "show " + _blk(command),
     ]
@@ -2077,6 +2125,8 @@ def _secret_swap_lines(cfg: ReplicatorConfig, target: str, *, instance: bool) ->
         # Its name is enough to know it: the whole ARN is in what the host is given.
         f'  step ✓ "{owner} own admin user secret ${{SECRET_ARN##*:secret:}}, in place of the original\'s"',
         '  [[ $LIVE_TEXT != making* ]] || doing "setting up the host"',
+        # One of the live line's steps (the preview's admin secret row), made or there already.
+        "  ((++STEPS_DONE))",
         "fi",
         'for S in $OLD_SECRETS; do EDITS="${EDITS:+$EDITS;}s|$S|$SECRET_ARN|g"; done',
     ]
@@ -2243,11 +2293,15 @@ def _aurora_clone_lines(cfg: ReplicatorConfig, n: Names, names: SetupNames) -> l
     again: after a failure, fix the cause and run the script again. The live line says the clone's
     step and its estimate (G05-clone-progress), counted from the clone's creation on a run again
     (G05-clone-run-again); a stop names what AWS goes on doing and what is left (``DONE``,
-    ``TODO``: G05-clone-ctrl-c)."""
+    ``TODO``: G05-clone-ctrl-c). A clone there already counts as done as soon as the run passes
+    it, AWS still creating it or not: its step is not needed, and a run again counts the whole job
+    (decision A of the 2026-12-20 retest; ``CLONE_LEFT``, the clone's step still to count once the
+    instance is available, else its wait would read ``(0 of 5 done)`` for the instance's 10 to 20
+    minutes)."""
     mysql = cfg.target.engine == "aurora-mysql"
     policy = _iam_auth(cfg) or bool(_secret_arns(cfg))
     return [
-        'begin clone "creating the clone" 900',
+        'CLONE_LEFT=1; begin clone "creating the clone" 900',
         'if [[ $TARGET_EXISTS == no ]]; then',
         "  SUBNET_GROUP=$(rds_get cluster \"$SOURCE_CLUSTER\" 'DBClusters[0].DBSubnetGroup')",
         "  SECURITY_GROUPS=$(rds_get cluster \"$SOURCE_CLUSTER\" \\",
@@ -2266,7 +2320,7 @@ def _aurora_clone_lines(cfg: ReplicatorConfig, n: Names, names: SetupNames) -> l
         *(["  pin made"] if cfg.baseline.mode != "snapshot" else []),
         '  step ✓ "clone $FALLBACK_CLUSTER asked for: a copy-on-write clone of $SOURCE_CLUSTER"',
         "else",
-        '  step · "the clone $FALLBACK_CLUSTER is there already"',
+        '  step · "the clone $FALLBACK_CLUSTER is there already"; ((++STEPS_DONE)); CLONE_LEFT=0',
         '  [[ $CREATE_TIME =~ ^(.{19})(\\.[0-9]+)?(Z|\\+00:00)$ ]] && MADE_EPOCH=$(epoch "${BASH_REMATCH[1]}Z") &&'
         ' STEP_BEGAN=$((SECONDS + MADE_EPOCH - $(date -u +%s))) || :',
         "fi",
@@ -2284,21 +2338,25 @@ def _aurora_clone_lines(cfg: ReplicatorConfig, n: Names, names: SetupNames) -> l
         ' TODO="wait until they are available, then set up the host"',
         "wait_until 45 available \"$FALLBACK_CLUSTER-1\" rds_get instance \"$FALLBACK_CLUSTER-1\" \\",
         "  'DBInstances[0].DBInstanceStatus'",
-        *_ready_lines("clone and instance available", policy),
+        *_ready_lines("clone and instance available", policy, made="1 + CLONE_LEFT"),
         *_made_lines(cfg, instance=False, name="$FALLBACK_CLUSTER", member="$FALLBACK_CLUSTER-1"),
         *_target_policy_lines(cfg, n, "$FALLBACK_CLUSTER", instance=False, policy=names.target_policy),
-        *(['DONE+=", the host\'s target policy written" TODO="the host\'s reach and configuration"'] if policy else []),
+        *(['DONE+=", the host\'s target policy written" TODO="the host\'s reach and configuration"'
+           ' STEPS_DONE=$((STEPS_DONE + 1))'] if policy else []),
         "WHERE=\"at the host's reach of the clone\"",
         "ENDPOINT=$(rds_get cluster \"$FALLBACK_CLUSTER\" 'DBClusters[0].Endpoint')",
     ]
 
 
-def _ready_lines(done: str, policy: bool) -> list[str]:
-    """Once the target is available: a stop's rows from here (``DONE``, ``TODO``), and the live
-    line of the host's steps, which are no kind of AWS resource (``KIND``: a wait that runs out
-    names what it waited for)."""
+def _ready_lines(done: str, policy: bool, *, made: str) -> list[str]:
+    """Once the target is available: a stop's rows from here (``DONE``, ``TODO``), the ``made``
+    steps of the preview's rows it was (the clone's instance and the clone unless it was counted
+    when found there already, ``1 + CLONE_LEFT``; or the restored instance), an arithmetic
+    expression, counted done on the live line (decision A of the 2026-12-20 retest; one there
+    already too), and the live line of the host's steps, which are no kind of AWS resource
+    (``KIND``: a wait that runs out names what it waited for)."""
     todo = "the host's target policy, reach and configuration" if policy else "the host's reach and configuration"
-    return [f'DONE="{done}" TODO="{todo}"', 'KIND=; doing "setting up the host"']
+    return [f'DONE="{done}" TODO="{todo}" STEPS_DONE=$((STEPS_DONE + {made}))', 'KIND=; doing "setting up the host"']
 
 
 def _rds_restore_lines(cfg: ReplicatorConfig, n: Names, names: SetupNames) -> list[str]:
@@ -2330,10 +2388,11 @@ def _rds_restore_lines(cfg: ReplicatorConfig, n: Names, names: SetupNames) -> li
         ' TODO="wait until it is available, then set up the host"',
         "wait_until 120 available \"$FALLBACK_INSTANCE\" rds_get instance \"$FALLBACK_INSTANCE\" \\",
         "  'DBInstances[0].DBInstanceStatus'",
-        *_ready_lines("restored instance available", policy),
+        *_ready_lines("restored instance available", policy, made="1"),
         *_made_lines(cfg, instance=True, name="$FALLBACK_INSTANCE", member=None),
         *_target_policy_lines(cfg, n, "$FALLBACK_INSTANCE", instance=_rds_instance(cfg), policy=names.target_policy),
-        *(['DONE+=", the host\'s target policy written" TODO="the host\'s reach and configuration"'] if policy else []),
+        *(['DONE+=", the host\'s target policy written" TODO="the host\'s reach and configuration"'
+           ' STEPS_DONE=$((STEPS_DONE + 1))'] if policy else []),
         "WHERE=\"at the host's reach of the restored instance\"",
         "ENDPOINT=$(rds_get instance \"$FALLBACK_INSTANCE\" 'DBInstances[0].Endpoint.Address')",
     ]
@@ -2407,8 +2466,9 @@ def _reach_lines(cfg: ReplicatorConfig, config: str) -> list[str]:
         "fi",
         f'NO="the replicator host does not reach $ENDPOINT:{port}"',
         'case "$REACH" in',
+        # The preview's security group row done, made or not needed (decision A: counted done).
         f'  reachable) step ✓ "the replicator host reaches $ENDPOINT:{port}'
-        '${VIA:+ through $DB_GROUP ($DB_GROUP_NAME)}";;',
+        '${VIA:+ through $DB_GROUP ($DB_GROUP_NAME)}"; ((++STEPS_DONE));;',
         '  unreachable) if [[ -n $SHARED && -z $OWN_GROUPS ]]; then',
         '    need "$NO; its security groups are shared with other network interfaces ($SHARED), and a rule for them'
         ' would let those in too" "give the host a security group of its own, then run this script again with'
@@ -2532,7 +2592,7 @@ def _host_lines(cfg: ReplicatorConfig, path: str) -> list[str]:
         f'    "[host] {"start replication" if path == SERVICE_CONFIG else "then see what to do next for it"}:"'
         f' "$({_blk(start)})"',
         'elif ssm_run dfr-host-config.json "dsql-fallback-replicator: the clone in the configuration"; then',
-        '  step ✓ "written to the host\'s config.d/50-clone.yaml: $WRITTEN"',
+        '  step ✓ "written to the host\'s config.d/50-clone.yaml: $WRITTEN"; ((++STEPS_DONE))',
         "else",
         # The command that takes the value out: dfr config set KEY= (S17), or the older dfr config unset KEY.
         "  UNSET=$(printf '%s\\n%s\\n' \"$SSM_OUT\" \"$SSM_ERR\" | sed -n"
@@ -2870,6 +2930,17 @@ def _clone_preview_lines(cfg: ReplicatorConfig, n: Names, names: SetupNames, pat
     ]
 
 
+def _clone_steps_lines(cfg: ReplicatorConfig) -> list[str]:
+    """``STEPS``, the live line's n from the yes on (decision A of the 2026-12-20 retest): the rows
+    of a first run's preview, each one step (the clone and its instance, or the restored
+    instance; the admin secret when the configuration's is replaced, ``OLD_SECRETS``; the host's
+    target policy; the security group, if needed), and the host's setup, which is no AWS resource.
+    A run again counts the whole job: what is there already counts as done once the run passes
+    it (``_ready_lines``, ``_secret_swap_lines``, ``_reach_lines``, ``_host_lines``)."""
+    steps = (1 if cfg.target.platform == "rds" else 2) + (1 if _iam_auth(cfg) or _secret_arns(cfg) else 0) + 2
+    return [f"STEPS={steps}" + (f"; [[ -z $OLD_SECRETS ]] || STEPS={steps + 1}" if _secret_arns(cfg) else "")]
+
+
 def _clone_end_lines(cfg: ReplicatorConfig, path: str) -> list[str]:
     """The clone's end (G05-clone-ready): what is left to the operator (``need``'s items: the
     clone is made, exit 1), else line 1, ``done: clone <name> is ready`` with the run's total from
@@ -3011,6 +3082,7 @@ def render_clone(cfg: ReplicatorConfig, config_label: str, role: Optional[str] =
         *_instance_read_lines(cfg),
         *_secret_read_lines(cfg, target, instance=_rds_instance(cfg) if rds else False),
         *_clone_preview_lines(cfg, n, names, path),
+        *_clone_steps_lines(cfg),
         *_pin_lines(cfg, path == SERVICE_CONFIG),
         "",
         *(_rds_restore_lines(cfg, n, names) if rds else _aurora_clone_lines(cfg, n, names)),

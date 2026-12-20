@@ -16,10 +16,17 @@ log keeps the screen and never a repaint.
         run_the_step()
         live.say("saving the final trust report")
     live.elapsed            # seconds the step took, terminal or not
+
+A run that walks through several steps after its question counts them on its one line (decision
+A of 2026-12-20, ``Steps``): ``  ◌ stopping and disabling run (2 of 4 done), 41s``, n fixed when
+the work starts, the time the run's. With color, the ticking time (the elapsed value and its `` of
+about <estimate>``, or a countdown's ``<left> left``) is cyan and the ◌ dim (decision C of
+2026-12-20, ``painted``); a fixed wait (``up to 1m 40s``) and the count stay plain.
 """
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -27,13 +34,102 @@ from types import TracebackType
 from typing import Optional, TextIO, Union
 
 from .. import activity, calltrace
-from .output import WIDTH, cells, dumb_terminal, format_duration, marked
+from .output import WIDTH, cells, dumb_terminal, format_duration, marked, paint
 
 MARK = "◌"
 CLEAR = "\r\033[K"
 # After the elapsed time while a Ctrl-C leaves nothing half done (conventions §5): the checks
-# before a question, a wait, a compare. Never cut: the what is cut first.
+# before a question, a wait, a compare. The first part to go past 76 cells (decision A of
+# 2026-12-20: then `` of about <estimate>``, and only then the words are cut).
 SAFE = " · safe to Ctrl-C"
+_DURATION = r"\d+[dhms](?: \d+[dhms])?"
+# The ticking time of a line (decision C of 2026-12-20, colors 1): the elapsed value after the
+# line's last ", " with its " of about <estimate>", or a countdown's "· <left> left"; at most one
+# " · <hint>" after it to the end. A fixed wait ("up to 1m 40s") has no comma right before its
+# figure, and the count "(2 of 5 done)" none after: neither ticks.
+_TICKING = re.compile(rf"(?:, |· )(?P<time>{_DURATION}(?: of about {_DURATION}| left)?)(?=(?: · [^·]*)?$)")
+# The count right before the time (decision A of 2026-12-20): a cut keeps it whole, as the time.
+_COUNT = re.compile(r" \(\d+ of \d+ done[^()]*\)$")
+
+
+class Steps:
+    """The steps a run walks through after its question, on its one live line (decision A of
+    2026-12-20): ``(k of n done)`` after the step's words. ``total`` (n) is fixed when the work
+    starts: the steps the preview listed, plus a step of the run's own; ``done`` (k) the steps
+    finished, a step not needed counted done, a resumed run's from what was done before. The time
+    on the line is the run's, from here (one clock: a clock that starts again at each step reads
+    as a restart, the retest of 2026-12-20, 15). A run of one step shows no count."""
+
+    def __init__(self, total: int, *, done: int = 0, ticks: Callable[[], float] = time.monotonic) -> None:
+        self.total = max(total, 0)
+        self.done = min(max(done, 0), self.total)
+        self.ticks = ticks
+        self.began = ticks()
+
+    def count(self) -> Optional[tuple[int, int]]:
+        """``(k, n)`` for the line, or None for a run of one step."""
+        return (self.done, self.total) if self.total > 1 else None
+
+    def finished(self, steps: int = 1) -> None:
+        """``steps`` more are done (never more than n)."""
+        self.done = min(self.total, self.done + steps)
+
+    @property
+    def elapsed(self) -> float:
+        return self.ticks() - self.began
+
+
+def line_text(what: Union[str, Sequence[str]], took: str, *, count: Optional[tuple[int, int]] = None,
+              about: str = "", safe: bool = False, width: int = WIDTH) -> str:
+    """The live line's plain text (conventions §5): ``  ◌ <what>[ (k of n done)], <took>[ of about
+    <about>][ · safe to Ctrl-C]``. ``what`` may be its forms, longest first. Past ``width`` cells
+    (``output.cells``) it drops, in this order, `` · safe to Ctrl-C``, then `` of about``, then
+    takes the what's next form, and only then cuts the last form's words (decision A of
+    2026-12-20): the count and the time are never cut."""
+    head = f"  {MARK} "
+    whats = [what] if isinstance(what, str) else (list(what) or [""])
+    counted = f" ({count[0]} of {count[1]} done)" if count is not None else ""
+    estimate = f" of about {about}" if about else ""
+    tails = list(dict.fromkeys([estimate + (SAFE if safe else ""), estimate, ""]))
+    for form in whats:
+        for tail in tails:
+            line = f"{head}{form}{counted}, {took}{tail}"
+            if cells(line) <= width:
+                return line
+    kept = f"{counted}, {took}"
+    return head + fitted(whats[-1], width - cells(head) - cells(kept)) + kept
+
+
+def _cut(form: str, room: int) -> str:
+    """A form's text cut to ``room`` cells as ``line_text`` cuts (decision A of 2026-12-20): the
+    hint after its time and the time's `` of about`` go first, then the words before the count;
+    the count and the time stay whole. A form with no ticking time is cut at its end. A
+    countdown's ``· <left> left`` keeps its space before the ``·`` after cut words (``… · 3m 50s
+    left``): ``fitted`` strips the lead's end before its ``…``, so the tail brings its own."""
+    found = _TICKING.search(form)
+    if found is None:
+        return fitted(form, room)
+    took = found.group("time").split(" of about ")[0]
+    lead, tail = form[:found.start()], form[found.start():found.start("time")] + took
+    if tail.startswith("·"):
+        lead, tail = lead.rstrip(), " " + tail
+    counted = _COUNT.search(lead)
+    if counted is not None:
+        lead, tail = lead[:counted.start()], lead[counted.start():] + tail
+    return fitted(lead, room - cells(tail)) + tail
+
+
+def painted(text: str, *, color: bool) -> str:
+    """The live line's text as a terminal gets it with ``color``: the ◌ dim (R-C of the 2026-12-08
+    output batch) and its ticking time cyan, SGR 36, not bold (decision C of 2026-12-20, colors 1:
+    ``_TICKING``). Painted after the text is fitted, so that a cut never parts a color."""
+    if not color:
+        return text
+    found = _TICKING.search(text)
+    if found is not None:
+        text = (text[:found.start("time")] + paint(found.group("time"), "cyan", enabled=True)
+                + text[found.end("time"):])
+    return marked(text, color=True)
 
 
 def terminal(stream: object) -> bool:
@@ -50,11 +146,14 @@ def terminal(stream: object) -> bool:
 class LiveLine:
     """``enabled`` None: when ``stream`` is a terminal. ``ticks``: the clock of the elapsed time
     (a test gives its own). Use it as a context manager; ``say`` changes what it says. ``color``:
-    the ◌ dim as it is painted (R-C of the 2026-12-08 output batch); ``text()`` stays plain."""
+    the ◌ dim and the ticking time cyan as it is painted (``painted``); ``text()`` stays plain.
+    ``what`` may be its forms, longest first (``line_text``). ``steps``: the run's ``Steps``, whose
+    count and clock the line shows (decision A of 2026-12-20); ``elapsed`` stays this step's."""
 
-    def __init__(self, stream: TextIO, what: str = "", *, enabled: Optional[bool] = None,
+    def __init__(self, stream: TextIO, what: Union[str, Sequence[str]] = "", *, enabled: Optional[bool] = None,
                  ticks: Callable[[], float] = time.monotonic, every: float = 1.0, color: bool = False,
-                 form: Optional[Callable[[], Union[str, Sequence[str]]]] = None, safe: bool = False) -> None:
+                 form: Optional[Callable[[], Union[str, Sequence[str]]]] = None, safe: bool = False,
+                 steps: Optional[Steps] = None) -> None:
         # The terminal itself, not activity_log_verbose's copy of it: a Tee says isatty() of its
         # terminal, and each repaint it kept became a line of the activity log, one a second.
         # The live line is the terminal's only (STYLE rule 7; the review of the K6 patch).
@@ -69,6 +168,7 @@ class LiveLine:
         self.form = form
         # `` · safe to Ctrl-C`` after the elapsed time (``SAFE``; ``say(…, safe=…)`` changes it).
         self.safe = safe
+        self.steps = steps
         self.enabled = terminal(stream) if enabled is None else enabled
         self.ticks = ticks
         self.every = every
@@ -84,25 +184,28 @@ class LiveLine:
         return (self.ended if self.ended is not None else self.ticks()) - self.started
 
     def text(self) -> str:
-        """The line as it is painted: ``  ◌ <what>, <elapsed>``, ``what`` cut to fit 76 terminal
-        cells (``output.cells``: ``·``, ``→``, ``…`` take 2 on an ambiguous-wide terminal, a Hangul
-        name 2 a letter). ``form`` may give its text in several lengths, longest first: the first
-        that fits is painted, else the last one cut. ``safe``: `` · safe to Ctrl-C`` at the end,
-        never cut (the what, or the form, is cut first)."""
+        """The line as it is painted, plain: ``  ◌ <what>[ (k of n done)], <elapsed>[ · safe to
+        Ctrl-C]`` within 76 terminal cells (``output.cells``: ``·``, ``→``, ``…`` take 2 on an
+        ambiguous-wide terminal, a Hangul name 2 a letter), fitted as ``line_text`` fits it
+        (decision A of 2026-12-20: the hint goes first, the count and the time never). ``form``
+        may give its text in several lengths, longest first: the first that fits is painted (each
+        tried with the hint, then without), else the last one cut before its count and time
+        (``_cut``)."""
         head = f"  {MARK} "
-        suffix = SAFE if self.safe else ""
-        room = WIDTH - cells(head) - cells(suffix)
         if self.form is not None:
             said = self.form()
             forms = (said,) if isinstance(said, str) else tuple(said)
+            room = WIDTH - cells(head)
             for form in forms:
-                if cells(form) <= room:
-                    return head + form + suffix
-            return head + fitted(forms[-1], room) + suffix
-        tail = f", {format_duration(self.elapsed)}"
-        return head + fitted(self.what, room - cells(tail)) + tail + suffix
+                for shown in ((form + SAFE, form) if self.safe else (form,)):
+                    if cells(shown) <= room:
+                        return head + shown
+            return head + _cut(forms[-1], room)
+        seconds = self.steps.elapsed if self.steps is not None else self.elapsed
+        return line_text(self.what, format_duration(seconds), count=self.steps.count() if self.steps else None,
+                         safe=self.safe)
 
-    def say(self, what: str, *, safe: Optional[bool] = None) -> None:
+    def say(self, what: Union[str, Sequence[str]], *, safe: Optional[bool] = None) -> None:
         """Change what it says (``safe``: whether a Ctrl-C is safe now; None keeps it)."""
         self.what = what
         if safe is not None:
@@ -115,7 +218,7 @@ class LiveLine:
         with self._lock:
             if self._stop.is_set():
                 return
-            self.stream.write(CLEAR + marked(self.text(), color=self.color))
+            self.stream.write(CLEAR + painted(self.text(), color=self.color))
             self.stream.flush()
 
     def _tick(self) -> None:
@@ -169,4 +272,4 @@ def took(seconds: float, *, at_least: float = 10.0) -> str:
     return f" ({format_duration(seconds)})" if seconds >= at_least else ""
 
 
-__all__ = ["CLEAR", "LiveLine", "MARK", "SAFE", "fitted", "terminal", "took"]
+__all__ = ["CLEAR", "LiveLine", "MARK", "SAFE", "Steps", "fitted", "line_text", "painted", "terminal", "took"]

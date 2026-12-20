@@ -127,8 +127,14 @@ def test_the_first_run_previews_asks_pins_and_ends_with_the_deadline(tmp_path: P
                           "done: clone app-fallback is ready", "",
                           f"next: [host] start replication before {_deadline(cutover)}:", "    dfr start", ""])
     assert screen.index(HEAD) == 0 or not any(screen[:screen.index(HEAD)]), screen
-    assert "\x1b[2m◌\x1b[m checking app and the host, 0s" in raw and "0s · safe" not in raw.split(HEAD)[0]
-    assert "\x1b[2m◌\x1b[m creating the clone, 0s of about 15m · safe to Ctrl-C" in raw
+    # The reads before the question are not counted; from the yes on the live line counts the
+    # preview's rows and the host's setup (decision A of the 2026-12-20 retest), its ticking time
+    # and estimate cyan (decision C).
+    assert "\x1b[2m◌\x1b[m checking app and the host, \x1b[36m0s\x1b[m" in raw
+    assert "safe to Ctrl-C" not in raw.split(HEAD)[0] and " done), " not in raw.split(HEAD)[0]
+    assert "\x1b[2m◌\x1b[m creating the clone (0 of 5 done), \x1b[36m0s of about 15m\x1b[m · safe to Ctrl-C" in raw
+    for done in (2, 3, 4):
+        assert f"◌\x1b[m setting up the host ({done} of 5 done), \x1b[36m" in raw, (done, raw)
     assert "\x1b[32mdone:\x1b[m clone app-fallback is ready" in raw
     assert all(len(line) <= 76 for line in screen)
     log = _log(home)
@@ -244,9 +250,10 @@ def test_ctrl_c_during_the_wait_names_what_aws_goes_on_making_and_a_run_again_as
     """G05-clone-ctrl-c and -run-again: a Ctrl-C while AWS creates the clone's instance keeps the
     cutover_at line, then line 1, what AWS goes on doing and what is left, next: and the log. The
     run again, its clone and instance there and its pin saying so, asks nothing: its live line
-    counts from the clone's creation, and it ends as the first run would, without the ! line."""
+    counts the clone done once it finds it there (decision A of 2026-12-20), its time the run's,
+    and it ends as the first run would, without the ! line."""
     home = _home(tmp_path, [CREATING])
-    screen, status, raw = _typed(tmp_path, home, LOCAL, [(QUESTION, b"yes\n"), ("creating the clone, 0s", b"\x03")])
+    screen, status, raw = _typed(tmp_path, home, LOCAL, [(QUESTION, b"yes\n"), ("creating the clone (0 of 5 done), 0s", b"\x03")])
     assert status == 130, raw
     cutover = _pinned(home)
     milestone = f"  ! cutover_at {_clock(cutover)}: the application may write to DSQL from now on"
@@ -262,8 +269,12 @@ def test_ctrl_c_during_the_wait_names_what_aws_goes_on_making_and_a_run_again_as
     assert "Type yes" not in raw and "would create" not in raw and "cutover_at" not in "\n".join(screen)
     assert _ends(screen, ["done: clone app-fallback is ready", "",
                           f"next: [host] start replication before {_deadline(cutover)}:", "    dfr start", ""])
-    # Counted from the clone's creation (CREATED, days ago): past its estimate, no "of about".
-    assert re.search(r"◌\x1b\[m creating the clone, \d+d \d+h · safe to Ctrl-C", raw), raw
+    # A run again counts the whole job: the clone there already counts as done once it is passed.
+    # The time is the run's (one clock, conventions §5); the clone was made days ago (CREATED):
+    # past its estimate, no "of about".
+    assert re.search(r"◌\x1b\[m creating the clone \(1 of 5 done\), \x1b\[36m\d+s\x1b\[m · safe to Ctrl-C",
+                     raw), raw
+    assert "◌\x1b[m setting up the host (2 of 5 done), " in raw, raw
     log = _log(home)
     assert f"✓ cutover_at {_stamp(cutover)} (pinned by the first run): the application may" in _flat(log)
     assert "  · the clone app-fallback is there already" in log
@@ -275,7 +286,7 @@ def test_ctrl_c_during_the_create_call_ends_on_the_screen_and_in_the_log(tmp_pat
     place when the traps run): the stop's lines reach the screen and the log, not dfr-aws.err;
     nothing was created yet, and the rows say so."""
     home = _home(tmp_path, ["*restore-db-cluster-to-point-in-time*) exec sleep 30;;"])
-    screen, status, raw = _typed(tmp_path, home, LOCAL, [(QUESTION, b"yes\n"), ("creating the clone, 0s", b"\x03")])
+    screen, status, raw = _typed(tmp_path, home, LOCAL, [(QUESTION, b"yes\n"), ("creating the clone (0 of 5 done), 0s", b"\x03")])
     assert status == 130, raw
     end = ["stopped (Ctrl-C) at the clone",
            "  done   cutover_at pinned; nothing created yet",
@@ -290,8 +301,13 @@ def test_ctrl_c_during_the_create_call_ends_on_the_screen_and_in_the_log(tmp_pat
 
 def test_a_run_again_with_things_left_previews_only_those(tmp_path: Path) -> None:
     """G05-clone-run-again: the clone there and its pin, but no instance: the preview has what is
-    left, no ! rows (the first run pinned cutover_at), and asks to create them."""
-    home = _home(tmp_path)
+    left, no ! rows (the first run pinned cutover_at), and asks to create them. Its live line
+    counts the whole job (decision A of 2026-12-20): the clone, there already, is done from the
+    moment the run passes it, ``(1 of 5 done)`` for the whole instance wait; its time is the run's
+    and the clone's estimate the run's time when it should be done (asked for 5 minutes ago: about
+    10m, conventions §5)."""
+    made = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=5)
+    home = _home(tmp_path, [f"*ClusterCreateTime*) echo {made.isoformat()};;"])
     pinned = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=20)
     (home / "dfr-setup" / PIN).write_text(f"{_stamp(pinned)}\nmade\n")
     (home / "dfr-setup" / "target-made").touch()
@@ -300,6 +316,11 @@ def test_a_run_again_with_things_left_previews_only_those(tmp_path: Path) -> Non
     assert screen[:6] == [HEAD, *ROWS[1:], "", CREATE + "yes"], screen
     assert _ends(screen, [CREATE + "yes", "done: clone app-fallback is ready", "",
                           f"next: [host] start replication before {_deadline(pinned)}:", "    dfr start", ""])
+    after = raw.split("to create them (Enter cancels)", 1)[1]
+    assert re.search(r"◌\x1b\[m creating the clone \(1 of 5 done\), \x1b\[36m\d+s of about (?:10m|9m 5\ds)\x1b\[m"
+                     r" · safe to Ctrl-C", after), after
+    assert "creating the clone (0 of 5 done)" not in after.split("clone (1 of 5 done)", 1)[1], after
+    assert "◌\x1b[m setting up the host (2 of 5 done), " in after, after
 
 
 def test_a_clone_without_a_pin_shows_the_cutover_at_it_takes(tmp_path: Path) -> None:

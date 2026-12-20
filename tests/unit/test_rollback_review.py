@@ -103,7 +103,9 @@ def test_the_rollback_checks_say_each_phase_on_a_terminal_and_the_screen_is_unch
         monkeypatch: pytest.MonkeyPatch) -> None:
     """Minutes of silence in an incident looked like a hung terminal: each phase on stderr's live
     line, erased before the screen, which is the one a pipe gets (G10-04). The phases before the
-    word only read: they say they are safe to Ctrl-C; the two after it never do."""
+    word only read: they say they are safe to Ctrl-C; the two after it never do, and count
+    themselves on the one line (decision A of 2026-12-20: n fixed when the apply starts, one clock);
+    a frozen target only finishes, one step, no count."""
     err = Tty()
     code, text = run(monkeypatch, Scenario(), err=err)
     _, piped = cutback(monkeypatch, Scenario())
@@ -113,14 +115,27 @@ def test_the_rollback_checks_say_each_phase_on_a_terminal_and_the_screen_is_unch
         assert f"{CLEAR}  {MARK} {phase}, 0s · safe to Ctrl-C" in painted, phase
     for gone in ("reading the replication state", "planning", "trust report", "foreign keys"):  # none to scan
         assert gone not in painted, gone
+    assert " done)" not in painted              # the checks before the word are not counted
     assert painted.endswith(CLEAR)
     err = Tty()
     run(monkeypatch, Scenario(), "apply", err=err)
     after = err.getvalue().split("reading the sequences and triggers, 0s · safe to Ctrl-C", 1)[1]
-    for phase in ("checking replication once more, before the freeze",
-                  "freezing replication, then the sequences and triggers"):
+    for phase in ("checking replication once more, before the freeze (0 of 2 done)",
+                  "freezing replication, then the sequences and triggers (1 of 2 done)"):
         assert f"{CLEAR}  {MARK} {phase}, 0s{CLEAR}" in after, phase
     assert "safe to Ctrl-C" not in after
+    err = Tty()
+    run(monkeypatch, Scenario(frozen=True), "apply", err=err)
+    assert f"{CLEAR}  {MARK} freezing replication, then the sequences and triggers, 0s{CLEAR}" in err.getvalue()
+    assert " done)" not in err.getvalue() and "once more" not in err.getvalue()
+    # Minutes into a lock wait the long words give way to their short form, the count and the
+    # time whole.
+    now = [0.0]
+    steps = cutback_cmd.Steps(2, done=1, ticks=lambda: now[0])
+    live = LiveLine(Tty(), ("freezing replication, then the sequences and triggers",
+                            "freezing, then the sequences and triggers"), ticks=lambda: now[0], steps=steps)
+    now[0] = 760.0
+    assert live.text() == "  ◌ freezing, then the sequences and triggers (1 of 2 done), 12m 40s"
 
 
 def test_rollback_verify_s_live_line_gives_the_compare_s_time_and_its_estimate(monkeypatch: pytest.MonkeyPatch) -> None:

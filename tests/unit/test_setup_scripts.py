@@ -740,7 +740,7 @@ def test_the_preparation_ends_with_its_verdict(tmp_path: Path) -> None:
     # says too (re-test Q-27). A blank line before each (R-B).
     assert ran.out.splitlines()[-5:] == [
         "",
-        "done: the AWS resources are created",
+        "done: 5 AWS resources are created",
         "",
         "next: [admin shell] once the migration's replication has stopped:",
         "    cd ~/dfr-setup && ./dfr-run clone"]
@@ -756,7 +756,7 @@ def test_a_rehearsal_s_preparation_names_its_own_clone_and_the_runbook(tmp_path:
     stem = Path(LONG_PATH).stem
     assert ran.out.splitlines()[-8:] == [
         "",
-        "done: the AWS resources are created",
+        "done: 5 AWS resources are created",
         "",
         "next: [admin shell] create the rehearsal clone:",
         "  -- copy from here: 2 lines -----------------------------------------------",
@@ -1993,7 +1993,7 @@ in ap-northeast-2, for /etc/dsql-fallback-replicator/config.yaml
     out); set: binlog_format OFF, max_allowed_packet 64 MiB,
     log_bin_trust_function_creators 1
 
-done: the AWS resources are created
+done: 5 AWS resources are created
 
 next: [admin shell] once the migration's replication has stopped:
     cd ~/dfr-setup && ./dfr-run clone
@@ -2080,7 +2080,7 @@ def test_every_line_the_preparation_prints_pastes(tmp_path: Path, kind: str, lab
     assert printed_problems(ran.out + ran.err) == []
     assert leaked_aws_lines(ran) == [] and any(line.startswith("{") for line in ran.answers)
     assert all(line.startswith(("  ✓ ", "  · ", "    ")) for line in ran.out.splitlines() if line[:1] == " ")
-    assert "done: the AWS resources are created" in ran.out.splitlines()
+    assert any(re.fullmatch(r"done: [45] AWS resources are created", line) for line in ran.out.splitlines())
     for command in printed_commands(ran.out):
         assert problems([Command(command, "admin shell")], here="admin shell") == []
 
@@ -2240,7 +2240,10 @@ SSM_LIMIT = 24_000
 # resume's kind AWS goes on with counted as done, the question kept in the log at a Ctrl-C, and
 # dfr-run's cancel while it gets the script kept in the log too (the preparation's bootstrap
 # holds dfr-run): 41,422 at its worst with a wire of 19,413, under the ~42,000 where the wire
-# could bind first.
+# could bind first. 42,000 since decisions A and C of the 2026-12-20 retest: the live line's count
+# (STEPS_DONE of STEPS) and the cut that keeps the count and the time, the time cyan, the end
+# lines' counts, and a ! row yellow on its whole line (paint, which cmd now shares): 41,882 at its
+# worst with a wire of 19,721, at the ~42,000 and no further.
 #
 # History: the plain budgets were 23,400 each since the review of K5 (D17's 20,000, then 22,000,
 # 23,000, 22,200 ... as the scripts grew), kept by compacting the bash (one-letter locals, the
@@ -2248,7 +2251,7 @@ SSM_LIMIT = 24_000
 # v2 (V2-18), with a 23,700 ceiling for the 63-character canary schema's teardown. Retired with them;
 # the one-letter locals were made readable names in batch E (STYLE rule 45).
 WIRE_BUDGET = 23_400
-PLAIN_CAP = 41_500
+PLAIN_CAP = 42_000
 # What an older client (tools 4, an older block) may get plain through Session Manager: past it, the
 # host refuses on stderr (setup_cmd.SSM_SAFE, commands._emit).
 SSM_SAFE = 23_400

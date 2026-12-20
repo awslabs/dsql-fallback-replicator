@@ -73,7 +73,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from itertools import groupby
-from typing import Any, Literal, Optional, TextIO
+from typing import Any, Literal, NamedTuple, Optional, TextIO, Union
 
 from .. import __version__, activity, host_state, systemd
 from ..apply.replication import load_catalogs
@@ -96,7 +96,7 @@ from ..target import identity, integrity, sequences, triggers
 from ..target.db import TargetDb
 from . import prompt, status_cmd, verify_cmd
 from .admin_meta import freeze_owner, named_target, refuse_placeholder
-from .live_line import LiveLine, terminal as is_terminal
+from .live_line import LiveLine, Steps, terminal as is_terminal
 from .output import (WIDTH, Check, Checklist, apart, blocker_row, cells, command_lines, count, details_lines,
                      format_duration, look_row, next_block, plain, preview_header, preview_rows, prose_lines,
                      section_lines, skeleton, state_line, when)
@@ -199,13 +199,15 @@ Step = tuple[str, tuple[Command, ...]]
 
 
 def _add(checks: Checklist, state: Any, label: str, detail: str, action: Optional[str] = None, *,
-         short: Optional[str] = None, step: Optional[Step] = None, **options: Any) -> None:
+         short: Optional[str] = None, step: Optional[Step] = None, whole: Sequence[tuple[str, str]] = (),
+         **options: Any) -> None:
     """``Checklist.add`` with the screen-only ``short`` row and ``step`` (``Check``; the 2026-12-18
     redesign): ``short`` None keeps the item off the default screen (the log has it), ``""`` says an
-    earlier row speaks for it (tables merged into one row)."""
+    earlier row speaks for it (tables merged into one row). ``whole``: the lists ``detail`` gives
+    cut, each with every name, for the full rendering only (``_every``, ``Check.whole``)."""
     checks.add(state, label, detail, action, **options)
-    if short is not None or step is not None:
-        checks.items[-1] = dataclasses.replace(checks.items[-1], short=short, step=step)
+    if short is not None or step is not None or whole:
+        checks.items[-1] = dataclasses.replace(checks.items[-1], short=short, step=step, whole=tuple(whole))
 
 
 def _help(code: str) -> Step:
@@ -686,38 +688,39 @@ def _check_replication(cfg: ReplicatorConfig, db: TargetDb, services: Services, 
     new = sorted(k for k, m in mappings.tables.items() if m.classification is Classification.UNMAPPED_NEW)
     if new:
         n = len(new)
+        every = _every(new)
         _add(checks, "fail", "tables", f"{count(n, 'DSQL table')} {_be(n)} not replicated; {_their(n)} data stays in "
-             "DSQL: " + and_more(new, 5), f"create {_them(n)} on the target, then copy {_them(n)} from DSQL; or "
+             "DSQL: " + every.cut, f"create {_them(n)} on the target, then copy {_them(n)} from DSQL; or "
              "accept the loss with --force", commands=(dfr("admin", "mapping", "refresh"),
                                                        dfr("admin", "resync", "--tables", ",".join(new))),
              short=f"{count(n, 'DSQL table')} {_be(n)} not replicated: {_their(n)} data stays in DSQL",
-             step=_help("unmapped_new"))
+             step=_help("unmapped_new"), whole=(every,))
     dropped = columns_not_replicated(mappings)
     if dropped:
-        listed = and_more([f"{t}: {', '.join(c)}" for t, c in dropped.items()], 5, sep="; ")
+        every = _every([f"{t}: {', '.join(c)}" for t, c in dropped.items()], sep="; ")
         n = sum(len(v) for v in dropped.values())
         _add(checks, "fail", "columns", f"{count(n, 'DSQL column')} {'has' if n == 1 else 'have'} no target column; "
-                   f"{_their(n)} {'value stays' if n == 1 else 'values stay'} in DSQL: " + listed,
+                   f"{_their(n)} {'value stays' if n == 1 else 'values stay'} in DSQL: " + every.cut,
                    f"add {_them(n)} to the target and copy the {'table' if len(dropped) == 1 else 'tables'} again, "
                    f"or leave {_them(n)} out on purpose, then check again; or accept the loss with --force",
                    commands=(*(config_set(*(f"mapping.exclude_columns.{t}+={c}" for c in columns))
                                for t, columns in dropped.items()), dfr("rollback")),
              short=f"{count(n, 'DSQL column')} {'has' if n == 1 else 'have'} no target column: "
                    f"{_their(n)} {'value stays' if n == 1 else 'values stay'} in DSQL",
-             step=_help("columns_not_replicated"))
+             step=_help("columns_not_replicated"), whole=(every,))
     # Infeasible tables are left in the mapping only under mapping.on_infeasible: fail (load_catalogs).
     infeasible = [m for _, m in sorted(mappings.tables.items()) if m.classification is Classification.INFEASIBLE]
     if infeasible:
         n = len(infeasible)
+        every = _every([m.source_key + (f" ({'; '.join(m.reasons)})" if m.reasons else "") for m in infeasible],
+                        sep="; ")
         _add(checks, "fail", "tables", f"{count(n, 'table')} cannot be replicated (mapping.on_infeasible: fail): run "
-                   f"stops on {_them(n)}, and {_their(n)} changes stay in DSQL: "
-                   + and_more([m.source_key + (f" ({'; '.join(m.reasons)})" if m.reasons else "")
-                               for m in infeasible], 5, sep="; "),
+                   f"stops on {_them(n)}, and {_their(n)} changes stay in DSQL: " + every.cut,
                    f"leave {_them(n)} out, start run and check again (or fix the target "
                    f"{'table' if n == 1 else 'tables'} first); or accept the loss with --force",
                    commands=(dfr("init", "--exclude-unsupported-tables"), dfr("start"), dfr("rollback")),
              short=f"{count(n, 'table')} cannot be replicated: {_their(n)} changes stay in DSQL",
-             step=_help("infeasible"))
+             step=_help("infeasible"), whole=(every,))
     skipped = sorted(k for k, m in mappings.tables.items() if m.classification is Classification.EXCLUDED)
     if skipped:
         # Left out on purpose: a note, never a look (H28). A cut list ends with its count.
@@ -798,6 +801,28 @@ def _comparing(cfg: ReplicatorConfig, db: TargetDb, mappings: Any, live: Optiona
 def _cut(items: Sequence[str], limit: int) -> str:
     """Up to ``limit`` items, then how many more (``a, b … 12 more``): the command next to it lists them."""
     return and_more(list(items), limit)
+
+
+class _Every(NamedTuple):
+    """A list of names as an item's text gives it (``cut``: what --json has always said, up to five
+    names, then how many more) and as the full rendering gives it (``whole``: every name). A
+    ``(cut, whole)`` pair: ``Check.whole`` and ``Fact.whole`` take it as it is."""
+
+    cut: str
+    whole: str
+
+
+def _every(items: Sequence[str], sep: str = ", ", *, counted: bool = True) -> _Every:
+    """Every one of ``items`` for the full rendering (the record, --verbose), which exists to hold
+    everything: an item's list names each table there, wrapped at the row's text column (the
+    2026-12-20 retest: ``… 1 more`` there named five of six). The item's text, which --json gives,
+    keeps the cut list it always had (conventions §7 and §8: --json is unchanged): five names and
+    ``… N more`` (``and_more``), or (``counted`` False) the first five alone, as those lists were.
+    The short screen's row counts them instead. ``_cut`` stays for a list a command next to it
+    lists (the excluded tables)."""
+    items = list(items)
+    cut = and_more(items, 5, sep=sep) if counted else sep.join(items[:5])
+    return _Every(cut, sep.join(items))
 
 
 def _check_identity(cfg: ReplicatorConfig, db: TargetDb, checks: Checklist, *,
@@ -1069,8 +1094,8 @@ def _check_verified(db: TargetDb, mappings: Any, checks: Checklist, report: Any,
     since = [k for k in tables if k in unsearched and state(k) == "verified"]
     unnamed = searched_count - len(listed)
 
-    def named(keys: list[str]) -> str:
-        return "; ".join(f"{k} ({unsearched[k]})" for k in keys[:5])
+    def named(keys: list[str]) -> _Every:
+        return _every([f"{k} ({unsearched[k]})" for k in keys], sep="; ", counted=False)
 
     def tables_of(keys: list[str]) -> str:
         return count(len(keys), "table")
@@ -1103,51 +1128,59 @@ def _check_verified(db: TargetDb, mappings: Any, checks: Checklist, report: Any,
     if differing:
         n = len(differing)
         short, step = rows
+        every = _every(differing)
         _add(checks, "fail", "verified", f"{tables_of(differing)} differed from DSQL at {_their(n)} last verification: "
-             + and_more(differing, 5), "compare again, then decide which side is right",
-             commands=(_verify_tables(differing),), short=short, step=step)
+             + every.cut, "compare again, then decide which side is right",
+             commands=(_verify_tables(differing),), short=short, step=step, whole=(every,))
     if stuck:
         n = len(stuck)
+        every = named(stuck)
         _add(checks, "fail", "verified", f"{tables_of(stuck)} differed from DSQL at {_their(n)} last verification, and "
              f"verify cannot clear that: it cannot search {_them(n)} for target rows DSQL lacks, so it records "
-             "no match: " + named(stuck),
+             "no match: " + every.cut,
              "this lists the differences; repair them, then make the key map back (runbook, Verification) and "
              "verify again, or check by hand and accept with --force", commands=(_verify_tables(stuck),),
-             short=merged("cannot", cannot_row), step=MISMATCH_NEXT)
+             short=merged("cannot", cannot_row), step=MISMATCH_NEXT, whole=(every,))
     if never:
         n = len(never)
+        every = _every(never)
         _add(checks, "fail", "verified", f"{tables_of(never)} {'has' if n == 1 else 'have'} never been verified against "
-             "DSQL: " + and_more(never, 5), f"verify {_them(n)} now (or wait for continuous verification), or "
+             "DSQL: " + every.cut, f"verify {_them(n)} now (or wait for continuous verification), or "
              "accept it with --force", commands=(_verify_tables(never),),
-             short=merged("unverified", unverified[0]), step=unverified[1])
+             short=merged("unverified", unverified[0]), step=unverified[1], whole=(every,))
     if reloaded:
         n = len(reloaded)
+        every = _every(reloaded)
         _add(checks, "fail", "verified", f"{tables_of(reloaded)} {_be(n)} not verified since {_their(n)} reload: "
-             + and_more(reloaded, 5), f"verify {_them(n)}", commands=(_verify_tables(reloaded),),
-             short=merged("unverified", unverified[0]), step=unverified[1])
+             + every.cut, f"verify {_them(n)}", commands=(_verify_tables(reloaded),),
+             short=merged("unverified", unverified[0]), step=unverified[1], whole=(every,))
     if purged:
         n = len(purged)
+        every = _every(purged)
         _add(checks, "fail", "verified", f"{tables_of(purged)} {_be(n)} not verified since "
-             + _purge_named(standing) + ": "
-             + and_more(purged, 5),
+             + _purge_named(standing) + ": " + every.cut,
              f"verify {_them(n)}", commands=(_verify_tables(purged),),
-             short=merged("unverified", unverified[0]), step=unverified[1])
+             short=merged("unverified", unverified[0]), step=unverified[1], whole=(every,))
     if reset:
         n = len(reset)
+        every = _every(reset)
         _add(checks, "fail", "verified", f"{tables_of(reset)} {_be(n)} not verified since the last checkpoint reset: "
-             + and_more(reset, 5), f"verify {_them(n)}", commands=(_verify_tables(reset),),
-             short=merged("unverified", unverified[0]), step=unverified[1])
+             + every.cut, f"verify {_them(n)}", commands=(_verify_tables(reset),),
+             short=merged("unverified", unverified[0]), step=unverified[1], whole=(every,))
     if cannot:
         n = len(cannot)
+        every = named(cannot)
         _add(checks, "fail", "verified", f"{tables_of(cannot)} can never be verified: verify found no missing or "
              f"different rows but cannot search {_them(n)} for target rows DSQL lacks, so it records no match: "
-             + named(cannot), UNSEARCHABLE_ACTION, short=merged("cannot", cannot_row), step=MISMATCH_NEXT)
+             + every.cut, UNSEARCHABLE_ACTION, short=merged("cannot", cannot_row), step=MISMATCH_NEXT,
+             whole=(every,))
     if since:
         n = len(since)
+        every = named(since)
         _add(checks, "fail", "verified", f"{tables_of(since)} matched DSQL before, but later verifications could "
              f"not search {_them(n)} for target rows DSQL lacks, so that match no longer speaks for "
-             f"{_them(n)}: " + named(since), UNSEARCHABLE_ACTION, short=merged("cannot", cannot_row),
-             step=MISMATCH_NEXT)
+             f"{_them(n)}: " + every.cut, UNSEARCHABLE_ACTION, short=merged("cannot", cannot_row),
+             step=MISMATCH_NEXT, whole=(every,))
     if unnamed > 0:
         _add(checks, "fail", "verified", f"{unnamed:,} more {'table' if unnamed == 1 else 'tables'} cannot be searched "
              f"for target rows DSQL lacks; the status document names only {len(listed)}", "to name them all",
@@ -1342,7 +1375,9 @@ def _check_lag(cfg: ReplicatorConfig, db: TargetDb, report: Any,
     result.update(canary_seconds=round(bound, 3), last_canary_lag_seconds=round(last_lag, 3),
                   last_canary_age_seconds=round(age, 3))
     writer_ok = (doc.get("lag") or {}).get("canary_writer_ok")
-    shards = f", shards up to {behind:,} ms behind" if behind is not None else ""
+    # In status's seconds (``behind 0.0s``), never milliseconds (the 2026-12-20 retest): one figure
+    # read two ways next to each other made the reader convert.
+    shards = f", shards up to {status_cmd.seconds_text(behind / 1000)} behind" if behind is not None else ""
     if writer_ok is False:
         error = (doc.get("lag") or {}).get("canary_writer_error") or "unknown error"
         _add(checks, "fail", "lag", f"the canary cannot be written to DSQL ({error[:150]}): the lag is not measured"
@@ -1357,10 +1392,11 @@ def _check_lag(cfg: ReplicatorConfig, db: TargetDb, report: Any,
         return "behind", result
     if behind is not None and behind > threshold * 1000:
         # The canary travels on one shard; another can be further behind (19-8).
-        _add(checks, "fail", "lag", f"a shard is {behind / 1000:.1f}s behind the stream (threshold {threshold:g}s; "
+        far = status_cmd.seconds_text(behind / 1000)
+        _add(checks, "fail", "lag", f"a shard is {far} behind the stream (threshold {threshold:g}s; "
              f"canary {bound:.1f}s)", "wait until every shard has caught up, or accept it with --force",
              commands=(dfr("status", "--verbose"),), hint=f"passes when the lag drops under {threshold:g}s",
-             short=f"a shard is {behind / 1000:.1f}s behind the stream (threshold {threshold:g}s)",
+             short=f"a shard is {far} behind the stream (threshold {threshold:g}s)",
              step=_help("shard_behind"))
         return "behind", result
     # The canary's age as every duration is written (STYLE rule 4; the review of the K6 patch).
@@ -1604,22 +1640,26 @@ def _verify(cfg: ReplicatorConfig, services: Services, checks: Checklist) -> Opt
     failed = [t["table"] for t in tables if t.get("error")] + list(result.get("not_compared") or [])
     cannot = [t for t in tables if t["table"] not in differing and not t.get("ok") and not t.get("error")]
     if failed:
-        _add(checks, "fail", "verify", f"{count(len(failed), 'table')} could not be verified: " + and_more(failed, 5),
+        every = _every(failed)
+        _add(checks, "fail", "verify", f"{count(len(failed), 'table')} could not be verified: " + every.cut,
              f"verify {_them(len(failed))} again once DSQL and the target answer",
              commands=(_verify_tables(failed),), short=f"{count(len(failed), 'table')} could not be verified",
-             step=_one_line_verify(failed, f"verify {_them(len(failed))} again", "verify every table again"))
+             step=_one_line_verify(failed, f"verify {_them(len(failed))} again", "verify every table again"),
+             whole=(every,))
     if differing:
         differ = "differs" if len(differing) == 1 else "differ"
-        _add(checks, "fail", "verify", f"{count(len(differing), 'table')} {differ} from DSQL: " + and_more(differing, 5),
+        every = _every(differing)
+        _add(checks, "fail", "verify", f"{count(len(differing), 'table')} {differ} from DSQL: " + every.cut,
              "compare again, then decide which side is right", commands=(_verify_tables(differing),),
-             short=f"{count(len(differing), 'table')} {differ} from DSQL", step=MISMATCH_NEXT)
+             short=f"{count(len(differing), 'table')} {differ} from DSQL", step=MISMATCH_NEXT, whole=(every,))
     if cannot:
+        every = _every([f"{t['table']} ({t.get('extra_rows_not_checked')})" for t in cannot], sep="; ",
+                        counted=False)
         _add(checks, "fail", "verify", f"{count(len(cannot), 'table')} {'has' if len(cannot) == 1 else 'have'} no "
              "missing or different rows but cannot be "
-             "searched for target rows DSQL lacks: "
-             + "; ".join(f"{t['table']} ({t.get('extra_rows_not_checked')})" for t in cannot[:5]),
+             "searched for target rows DSQL lacks: " + every.cut,
              UNSEARCHABLE_ACTION, short=f"{count(len(cannot), 'table')} cannot be verified (their key does not map "
-             "back to DSQL)", step=MISMATCH_NEXT)
+             "back to DSQL)", step=MISMATCH_NEXT, whole=(every,))
     if not differing and not cannot and not failed:
         checks.add("ok", "verify", f"{count(len(tables), 'table')} {'matches' if len(tables) == 1 else 'match'} "
                    "DSQL (as of replicated)")
@@ -1775,6 +1815,12 @@ def _apply(cfg: ReplicatorConfig, db: TargetDb, services: Services, catalogs: Ca
                      text=lambda paint: _refused_text(options, found, document, config_label, script=not asked,
                                                       color=paint))
     (holder or _NO_HOLDER).phase("rolling back" if state.frozen_at is None else "finishing")
+    # The steps after the word on the one live line (decision A of the 2026-12-20 retest): the look
+    # right before the freeze, then the freeze with the sequences and triggers, n fixed here, one
+    # clock for both. A target frozen before this run only finishes: one step, no count.
+    steps = Steps(2, ticks=live.ticks) if live is not None and state.frozen_at is None else None
+    if live is not None:
+        live.steps = steps
 
     # The look right before the freeze. A target frozen before this run is neither looked at again
     # nor frozen again, so these zeros are never compared with counts after a freeze.
@@ -1786,7 +1832,7 @@ def _apply(cfg: ReplicatorConfig, db: TargetDb, services: Services, catalogs: Ca
         # not the labels --force accepted (D95): a lag accepted while DSQL was down does not
         # accept run stopping, nor 1 dead letter 250, nor the resync running then another one.
         assert found.quick is not None, "an unfrozen target was checked"
-        with _live(live, "checking replication once more, before the freeze"):
+        with _live(live, ("checking replication once more, before the freeze", "checking replication once more")):
             fresh = status_cmd.collect(cfg, db, config_label=config_label,
                                        **status_cmd.sentinel_inputs(services, cfg))
             recheck = Checklist()
@@ -1799,6 +1845,8 @@ def _apply(cfg: ReplicatorConfig, db: TargetDb, services: Services, catalogs: Ca
             return _show(out, screen, document, options=options, as_json=as_json, color=color, verbose=verbose,
                          text=lambda paint: _refused_text(options, found, document, config_label, script=not asked,
                                                           color=paint))
+        if steps is not None:
+            steps.finished()
         # What the application starts with is the lag right before the freeze, not at the first
         # look: unknown (null) once run has stopped. The report's lag block says the same.
         found.lag, found.writes = last.lag, last.application
@@ -1810,7 +1858,8 @@ def _apply(cfg: ReplicatorConfig, db: TargetDb, services: Services, catalogs: Ca
     who = f"{_user()}@{services.identity.owner_id}"
     reason = options.reason or "rollback --apply" + (f" --force ({count(len(blockers), 'check')} overridden)"
                                                      if blockers else "")
-    with _live(live, "freezing replication, then the sequences and triggers"):
+    with _live(live, ("freezing replication, then the sequences and triggers",
+                      "freezing, then the sequences and triggers")):
         state, froze = lease.freeze(db, who, reason)
         found.actions.append({"action": "freeze replication", "target": "_dfr_meta.lease", "ok": True,
                               "before": "not frozen" if froze else "already frozen",
@@ -1902,8 +1951,11 @@ def _refuse_changed(found: _Findings, changed: Sequence[Check]) -> None:
         _add_next_to_its_check(found.checks, check)
 
 
-def _live(live: Optional[LiveLine], what: str) -> Any:
-    """The live line saying ``what``, for a ``with`` block (finding F6); nothing without one."""
+def _live(live: Optional[LiveLine], what: Union[str, Sequence[str]]) -> Any:
+    """The live line saying ``what``, for a ``with`` block (finding F6); nothing without one.
+    ``what`` may be its forms, longest first: with the count after the word (``(1 of 2 done)``)
+    and a lock wait's minutes, the long one no longer fits 76 cells, and a shorter form is taken
+    before the words are cut (``live_line.line_text``, decision A of 2026-12-20)."""
     if live is None:
         return contextlib.nullcontext()
     live.what, live.safe = what, False      # after the word: no "safe to Ctrl-C" (G10-04)
@@ -2589,9 +2641,11 @@ def _trust_facts(trust_report: Mapping[str, Any], now: Optional[datetime], *, ta
         facts.append(Fact("baseline", "not checked by init (snapshot mode or an older version)"))
     elif baseline.get("accepted_mismatch"):
         accepted = baseline["accepted_mismatch"]
+        every = _every(accepted)
         facts.append(Fact("baseline", f"not verified for {count(len(accepted), 'table')} accepted with different row "
-                          f"counts: {and_more(accepted, 5)}; matched by verification since: "
-                          f"{_matched_since(accepted, trust_report['tables'], baseline)} of {len(accepted)}"))
+                          f"counts: {every.cut}; matched by verification since: "
+                          f"{_matched_since(accepted, trust_report['tables'], baseline)} of {len(accepted)}",
+                          whole=(every,)))
     else:
         tables = baseline.get("tables")
         facts.append(Fact("baseline", "row counts matched" + (f" in {count(tables, 'table')}" if isinstance(tables, int)
@@ -2616,7 +2670,7 @@ def _fact_lines(facts: Sequence[Fact], *, width: Optional[int] = None) -> list[s
         return []
     width = max(len(fact.label) for fact in facts) if width is None else width
     return [line for fact in facts
-            for line in prose_lines(fact.value, indent=0, hang=width + 4, width=WIDTH,
+            for line in prose_lines(fact.full_value, indent=0, hang=width + 4, width=WIDTH,
                                     lead=f"  {fact.label:<{width}}  ")]
 
 
@@ -3466,7 +3520,7 @@ def _refused_screen(options: CutbackOptions, found: _Findings, document: Mapping
     failures = found.checks.failures
     items = list(found.checks.items)
     if found.changed and not waited:
-        items = [Check("warn", c.label, f"{c.detail} (accepted with --force)", code=c.code)
+        items = [Check("warn", c.label, f"{c.detail} (accepted with --force)", code=c.code, whole=c.whole)
                  if c.state == "fail" and c not in found.changed else c for c in items]
     facts = _facts(found, now)
     screen = Report(command="rollback", config=config_label, checks=_one_remedy(items), facts=facts,
@@ -3510,12 +3564,13 @@ def after_freeze(check: Check) -> Check:
     if check.code == "target_unsure":
         # Accepted, but where target.host points still matters for the application's writes.
         return Check("warn", check.label, f"{check.detail} (accepted with --force)", UNSURE_TARGET_ACTION,
-                     check.commands, check.code)
+                     check.commands, check.code, whole=check.whole)
     if check.label in _RECORD_CHECKS:
         return Check("warn", check.label, f"{check.detail} (accepted with --force)", REVIEW_NOTE,
-                     (dfr("status", "--verbose"),))
+                     (dfr("status", "--verbose"),), whole=check.whole)
     note = "; changes committed in DSQL after the freeze stay there" if check.label == "writes" else ""
-    return Check("warn", check.label, f"{check.detail} (accepted with --force{note})", code=check.code)
+    return Check("warn", check.label, f"{check.detail} (accepted with --force{note})", code=check.code,
+                 whole=check.whole)
 
 
 def _accepted(check: Check) -> bool:
@@ -3574,7 +3629,7 @@ def _after_freeze_groups(found: _Findings, failed: Sequence[Mapping[str, Any]]) 
             needs.append(shown)
         elif check.state == "fail":
             note = " (changes committed in DSQL after the freeze stay there)" if check.label == "writes" else ""
-            accepted.append(Check("warn", check.label, f"{check.detail}{note}", code=check.code))
+            accepted.append(Check("warn", check.label, f"{check.detail}{note}", code=check.code, whole=check.whole))
             accepted_json.append(shown if _accepted(check) else
                                  dataclasses.replace(shown, detail=f"{check.detail} (accepted with --force)"))
         else:

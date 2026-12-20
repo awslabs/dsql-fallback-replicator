@@ -175,9 +175,12 @@ def test_the_bootstrap_previews_asks_and_ends_with_one_line_and_one_next(tmp_pat
     home = _home(tmp_path)
     screen, status, raw = _typed(tmp_path, home, BOOT, [(QUESTION, b"yes\n")])
     assert status == 0, raw
-    assert _ends(screen, [*PREVIEW, QUESTION + "yes", "done: the AWS resources are created", "", *CLONE_NEXT, ""])
-    assert "\x1b[2m◌\x1b[m creating the Kinesis stream, 0s · safe to Ctrl-C" in raw
-    assert "\x1b[32mdone:\x1b[m the AWS resources are created" in raw
+    assert _ends(screen, [*PREVIEW, QUESTION + "yes", "done: 5 AWS resources are created", "", *CLONE_NEXT, ""])
+    # One live line that counts the preview's rows (decision A of the 2026-12-20 retest), its
+    # ticking time cyan (decision C): the count and the rest plain.
+    assert "\x1b[2m◌\x1b[m creating the Kinesis stream (0 of 5 done), \x1b[36m0s\x1b[m · safe to Ctrl-C" in raw
+    assert re.search(r"◌\x1b\[m creating the parameter group \(4 of 5 done\), \x1b\[36m\d+s\x1b\[m", raw), raw
+    assert "\x1b[32mdone:\x1b[m 5 AWS resources are created" in raw
     assert all(len(line) <= 76 for line in screen)
     log = _log(home)
     assert re.fullmatch(r"dfr-fetch and dfr-run written in ~/dfr-setup \(\d\d:\d\d UTC\)", log[0]), log
@@ -190,7 +193,7 @@ def test_the_bootstrap_previews_asks_and_ends_with_one_line_and_one_next(tmp_pat
     assert log[at + 1:at + 10] == ["", *PREVIEW, QUESTION + "yes"]
     assert log[at + 11].startswith("dfr-prepare.sh: AWS preparation of DSQL cluster")
     assert sum(line.startswith("  ✓ ") for line in log) == 5
-    assert log[-5:-1] == ["done: the AWS resources are created", "", *CLONE_NEXT] and _ended(log[-1], 0), log
+    assert log[-5:-1] == ["done: 5 AWS resources are created", "", *CLONE_NEXT] and _ended(log[-1], 0), log
     assert not any("\x1b" in line or "◌" in line for line in log)
     assert "# ended" not in raw
 
@@ -304,6 +307,7 @@ def test_a_stop_is_resumed_and_a_complete_run_is_run_again(tmp_path: Path) -> No
     home = _home(tmp_path, [f"*\"--query status\"*) if [ -e {tmp_path}/ready ]; then echo ACTIVE; else echo CREATING; fi;;"])
     screen, status, raw = _typed(tmp_path, home, BOOT, [(QUESTION, b"yes\n"), ("creating the CDC stream", b"\x03")])
     assert status == 130, raw
+    assert "◌\x1b[m creating the CDC stream (2 of 5 done), \x1b[36m" in raw, raw
     assert _ends(screen, ["stopped (Ctrl-C) at the CDC stream",
                            "  done   Kinesis stream, CDC role; AWS goes on creating the CDC stream",
                            "  to do  host policy, parameter group", "",
@@ -320,7 +324,13 @@ def test_a_stop_is_resumed_and_a_complete_run_is_run_again(tmp_path: Path) -> No
     assert f"would finish the preparation started {started.group(1)} (3 of 5 done):" in screen
     rest = screen[screen.index(started.group(0)):]
     assert ROWS[0] not in rest and ROWS[2] not in rest and ROWS[3] in rest and ROWS[4] in rest
-    assert "done: the AWS resources are created" in screen
+    # The resumed run counts the whole job (decision A of the 2026-12-20 retest): its live line
+    # starts at the 3 done then, the steps it finds there again counted once, and line 1 counts 5.
+    assert "◌\x1b[m creating the Kinesis stream (3 of 5 done), " in raw, raw
+    assert "◌\x1b[m writing the host policy (3 of 5 done), " in raw, raw
+    assert "◌\x1b[m creating the parameter group (4 of 5 done), " in raw, raw
+    assert "(5 of 5 done)" not in raw and "(6 of 5 done)" not in raw, raw
+    assert "done: 5 AWS resources are created" in screen
     screen, status, raw = _typed(tmp_path, home, LOCAL, [("(Enter cancels): ", b"yes\n")])
     assert status == 0, raw
     assert "would create or update in ap-northeast-2, account 111122223333 (billed):" in screen
@@ -350,7 +360,7 @@ def test_a_run_again_that_finds_everything_ends_up_to_date(tmp_path: Path, monke
     assert status == 0, raw
     assert _ends(screen, ["would create or update in ap-northeast-2, account 111122223333 (billed):", *ROWS, "",
                           "Type yes to create or update them (Enter cancels): yes",
-                          "done: the AWS resources are up to date", "", *CLONE_NEXT, ""])
+                          "done: 5 AWS resources are up to date", "", *CLONE_NEXT, ""])
     # The clone made: the script is rendered in _home, so the host's state is set before it.
     monkeypatch.setattr(host_state, "_clone_made", lambda cfg, path: (True, path))
     made = tmp_path / "made"
@@ -358,7 +368,7 @@ def test_a_run_again_that_finds_everything_ends_up_to_date(tmp_path: Path, monke
     home = _home(made, arms)
     screen, status, raw = _typed(made, home, BOOT, [(QUESTION, b"yes\n")])
     assert status == 0, raw
-    assert _ends(screen, ["done: the AWS resources are created", "", "next: [host] see what to do next:", "    dfr", ""])
+    assert _ends(screen, ["done: 5 AWS resources are created", "", "next: [host] see what to do next:", "    dfr", ""])
 
 
 @pytest.mark.parametrize("verbose", [False, True])

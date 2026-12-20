@@ -359,9 +359,9 @@ def test_dlq_replay_with_yes_asks_nothing(monkeypatch: pytest.MonkeyPatch) -> No
 
 
 def test_the_dlq_previews_take_the_color_decision(monkeypatch: pytest.MonkeyPatch) -> None:
-    """purge and replay paint their previews as every other screen (R-A 2, R-C, R-D 2): the ! mark
-    yellow, next: bold cyan, the commands bold; the plain text is the same (the review of
-    2026-12-08, F1, F2)."""
+    """purge and replay paint their previews as every other screen (R-A 2, R-C, R-D 2): the ! item
+    yellow on each line of its row (decision C of 2026-12-20), next: bold cyan, the commands bold;
+    the plain text is the same (the review of 2026-12-08, F1, F2)."""
     from dsql_fallback_replicator.cli.output import plain
 
     screens = {}
@@ -376,7 +376,11 @@ def test_the_dlq_previews_take_the_color_decision(monkeypatch: pytest.MonkeyPatc
         assert "\x1b[1;36mnext:\x1b[0m" in colored and f"    \x1b[1m{command}\x1b[0m\n" in colored, colored
         assert plain(colored) == text
     purged = screens[True][0]
-    assert "  \x1b[33m!\x1b[0m pending" in purged and "    \x1b[1mdfr admin dlq replay --id 8\x1b[0m" in purged, purged
+    assert "  \x1b[33m! pending  1 pending (id 8)" in purged and "    \x1b[1mdfr admin dlq replay --id 8\x1b[0m" in purged, purged
+    # Its row's further lines yellow too, the remedy under it as it was.
+    row = purged.split("\n")[2:6]
+    assert all(line.lstrip(" ").startswith("\x1b[33m") and line.endswith("\x1b[0m") for line in row), row
+    assert "→ replay them first:" in purged and "\x1b[33m           →" not in purged
 
 
 # --------------------------------------------------------------------------- transactions ack

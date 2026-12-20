@@ -35,9 +35,9 @@ from ..redact import redact
 from ..runnable import HOST_CONFIG, Command, Where, shown
 # One test of "the same remedy" for both renderers (``output._remedy``, which Checklist.render uses):
 # two items whose remedies differ in any part are never merged (the review of K1).
-from .output import (_CHECK_MARKS, GLUE, TRACE_LEAD, WIDTH, Check, _remedy, apart, cells, cited, coded, command_lines,
-                     count, glued, lead, next_block, padded, paint, prose_lines, section_lines, step_note,
-                     steps, title_lines, trace_lines, unglued, wrap)
+from .output import (_CHECK_MARKS, GLUE, TRACE_LEAD, WHOLE_LINE, WIDTH, Check, _remedy, apart, cells, cited, coded,
+                     command_lines, count, glued, lead, look_line, next_block, padded, paint, prose_lines,
+                     section_lines, step_note, steps, title_lines, trace_lines, unglued, wholly, wrap)
 
 SCHEMA_VERSION = 1
 PROGRAM = "dsql-fallback-replicator"
@@ -88,6 +88,14 @@ RUNBOOK_CODES = frozenset({
 class Fact:
     label: str
     value: str
+    # As ``Check.whole``: a list ``value`` gives cut (as --json gives it) with every name of it,
+    # which the full rendering shows in its place (the 2026-12-20 retest). Never in a JSON document.
+    whole: tuple[tuple[str, str], ...] = ()
+
+    @property
+    def full_value(self) -> str:
+        """``value`` as the full rendering shows it: each cut list whole (``output.wholly``)."""
+        return wholly(self.value, self.whole)
 
 
 @dataclass
@@ -245,11 +253,13 @@ def _item_lines(check: Check, *, label_width: int, verbose: bool, color: bool, h
         # The short screen's row (conventions §2): one line, no label, no code, no remedy (next:
         # carries the command); a word too long for the line stands alone at the text column.
         row = prose_lines(check.short, indent=4, hang=4, width=width, lead=f"  {mark} ")
+        if color and mark in WHOLE_LINE:
+            return [look_line(line, color=True) for line in row]       # decision C of 2026-12-20
         if color:
             row[0] = f"  {paint(mark, tint, enabled=True)}{row[0][3:]}"
         return row
     column = 4 + label_width + 2
-    detail = check.detail.splitlines() or [""]
+    detail = check.full_detail.splitlines() or [""]
     first = detail[0] + (f" ({count(times, 'time')})" if times > 1 else "")
     alone = cells(check.label) > label_width
     lines: list[str] = [f"  {mark} {check.label}"] if alone else []
@@ -265,6 +275,7 @@ def _item_lines(check: Check, *, label_width: int, verbose: bool, color: bool, h
         code = paint(f"[{shown_code}]", "dim", enabled=color) if shown_code else ""
         lines += ([" " * column + code] if code else []) if alone else \
             [f"  {mark} {padded(check.label, label_width)}  {code}".rstrip()]
+    row = len(lines)                    # the item's own row: its label and its first line, wrapped
     for further in detail[1:]:
         # A child's crash file (``trace: <path>``, STYLE rule 32) shows without --verbose too, as
         # format_error shows it (``trace_lines``): the note under it says to attach it. A path too
@@ -277,7 +288,11 @@ def _item_lines(check: Check, *, label_width: int, verbose: bool, color: bool, h
     if check.hint:
         # When it passes by waiting (STYLE rule 33): under the text, before the remedy; screen only.
         lines += _alone(prose_lines(f"→ {check.hint}", indent=column, hang=column + 2, width=width), width=width)
-    if color:
+    if color and mark in WHOLE_LINE:
+        # A ! item's row yellow on each of its lines (decision C of 2026-12-20, colors 2), its
+        # [code] in it too; its further lines and its remedy as they were.
+        lines[:row] = [look_line(line, color=True) for line in lines[:row]]
+    elif color:
         lines[0] = f"  {paint(mark, tint, enabled=True)}{lines[0][3:]}"
     if remedy:
         # Each remedy a → block of its own (the alternatives, S13). Within one, a step on the other
@@ -479,7 +494,7 @@ def render_text(report: Report, *, verbose: bool = False, color: bool = False, h
         fact_width = max(cells(fact.label) for fact in report.facts)
         lines += ["", "facts:"] if report.headings else [""]
         for fact in report.facts:
-            lines += prose_lines(fact.value, indent=0, hang=fact_width + 4, width=width,
+            lines += prose_lines(fact.full_value, indent=0, hang=fact_width + 4, width=width,
                                  lead=f"  {padded(fact.label, fact_width)}  ")
     if not show_next:
         pass

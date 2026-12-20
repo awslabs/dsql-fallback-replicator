@@ -341,7 +341,7 @@ def test_a_ctrl_c_s_verdict_paints_its_words_too(tmp_path: Path) -> None:
     stopped it, nothing failed (conventions §1); the log is plain."""
     directory, env = _home(tmp_path, "dfr-prepare.sh", _prepare(), [CREATING, *PREPARE, *DEFAULTS])
     screen, status = _terminal(directory, env, ["prepare", "--yes", "--local"],
-                               stop_at="◌ creating the Kinesis stream, ")
+                               stop_at="◌ creating the Kinesis stream (0 of 5 done), ")
     assert status == 130, screen
     raw = screen.replace("\r\n", "\n").replace(CLEAR, "")
     assert f"{BOLD}stopped (Ctrl-C) at the Kinesis stream{OFF}\n  done   nothing yet" in raw, raw[-400:]
@@ -904,13 +904,14 @@ def test_say_paints_then_and_the_host_tag_as_the_host_s_labelled(tmp_path: Path)
 
 def test_the_canary_s_preview_row_is_painted_as_a_bang_row(tmp_path: Path) -> None:
     """G11-06's variant: a canary the host part did not drop is one ! row of the preview (and of
-    the dry run), its mark yellow as every ! step's, no "first, [host]:" block of its own before
+    the dry run), yellow on its whole line as every ! step, no "first, [host]:" block of its own before
     the question; plain without DFR_COLOR."""
     row = "the DSQL canary is not dropped: run dfr teardown on the host first"
     colored = run_form(teardown_script(canary="unchecked"), tmp_path / "colored", ACCOUNT, env={"DFR_COLOR": "1"})
     plain = run_form(teardown_script(canary="unchecked"), tmp_path / "plain", ACCOUNT)
     assert colored.code == plain.code == 2, colored.out + plain.out
-    assert f"\n  \x1b[33m!{OFF} {row}\n" in colored.out, colored.out
+    # Yellow on the whole row (decision C (colors) of the 2026-12-20 retest).
+    assert f"\n  \x1b[33m! {row}{OFF}\n" in colored.out, colored.out
     assert f"\n  ! {row}\n" in plain.out and ESCAPE not in plain.out, plain.out
     assert "first, [host]" not in plain.out + colored.out
 
