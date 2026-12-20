@@ -957,9 +957,28 @@ def test_no_live_line_without_a_terminal(host: Host) -> None:
     assert "\u25cc" not in done.stdout and "\r" not in done.stdout + done.stderr
 
 
-# The live line (STYLE's progress rule): "  ◌ <what>, <elapsed>", redrawn in place.
-LIVE = "\r\x1b[K  \u25cc installing the replicator and its dependencies, "
+# The live line (STYLE's progress rule): "  ◌ <what>, <elapsed>", redrawn in place, its ◌ dim and
+# its time cyan (the retest guide check of 2026-12-21).
+LIVE = "\r\x1b[K  \x1b[2m\u25cc\x1b[m installing the replicator and its dependencies, \x1b[36m"
 ERASE = "\r\x1b[K"
+
+
+@pytest.mark.parametrize(("no_color", "drawn"), [
+    ("", LIVE + "0s\x1b[m"),
+    ("1", "\r\x1b[K  \u25cc installing the replicator and its dependencies, 0s"),
+])
+def test_the_live_line_paints_its_mark_dim_and_its_time_cyan_but_with_no_color(host: Host, no_color: str,
+                                                                                 drawn: str) -> None:
+    """The retest guide check of 2026-12-21: install.sh's live line is painted as the host's
+    (``live_line.painted``, decision C of 2026-12-20): the ◌ dim and the ticking time cyan (SGR
+    36, not bold); NO_COLOR set (not empty) leaves it plain. The screen after it has no escape."""
+    host.env["NO_COLOR"] = no_color
+    (host.t / "pip-sleeps").write_text("1.5")
+    code, shown, closed = host.on_a_terminal()
+    assert code == 0 and closed, shown
+    assert drawn in shown or drawn.replace("0s", "1s") in shown, shown
+    assert ("\x1b[36m" in shown) is not bool(no_color), shown
+    assert "\x1b[" not in shown[shown.index("done: installed "):]
 
 
 def test_on_a_terminal_the_live_line_is_erased_before_line_1(host: Host) -> None:

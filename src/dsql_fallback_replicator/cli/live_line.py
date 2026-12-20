@@ -47,7 +47,7 @@ _DURATION = r"\d+[dhms](?: \d+[dhms])?"
 # line's last ", " with its " of about <estimate>", or a countdown's "· <left> left"; at most one
 # " · <hint>" after it to the end. A fixed wait ("up to 1m 40s") has no comma right before its
 # figure, and the count "(2 of 5 done)" none after: neither ticks.
-_TICKING = re.compile(rf"(?:, |· )(?P<time>{_DURATION}(?: of about {_DURATION}| left)?)(?=(?: · [^·]*)?$)")
+_TICKING = re.compile(rf"(?:, |· )(?P<time>(?P<took>{_DURATION})(?: of about {_DURATION}| left)?)(?=(?: · [^·]*)?$)")
 # The count right before the time (decision A of 2026-12-20): a cut keeps it whole, as the time.
 _COUNT = re.compile(r" \(\d+ of \d+ done[^()]*\)$")
 
@@ -79,25 +79,45 @@ class Steps:
         return self.ticks() - self.began
 
 
+def widest(took: str) -> str:
+    """The widest text ``took`` (``format_duration``'s) gets while its first part stays: ``59s``
+    under a minute, else that part and the widest second one (``6m 59s`` from ``6m`` on, ``1h
+    59m``, ``2d 23h``). A line is fitted with it (the retest guide check of 2026-12-21): ``6m`` is
+    shorter than ``6m 1s``, and a line near the limit got its hint back for the one second at each
+    whole minute. So it keeps one shape for the whole minute (hour, day), and a part it dropped
+    never comes back within it. An elapsed time only gets wider; a countdown may get a part back at
+    the minute its first part loses a digit (``9m 59s left``)."""
+    first = took.split(" ", 1)[0]
+    return {"s": "59s", "m": f"{first} 59s", "h": f"{first} 59m", "d": f"{first} 23h"}.get(first[-1:], took)
+
+
+def _widened(text: str) -> str:
+    """``text`` with its ticking time at its widest (``widest``): what a form is measured with."""
+    found = _TICKING.search(text)
+    if found is None:
+        return text
+    return text[:found.start("took")] + widest(found.group("took")) + text[found.end("took"):]
+
+
 def line_text(what: Union[str, Sequence[str]], took: str, *, count: Optional[tuple[int, int]] = None,
               about: str = "", safe: bool = False, width: int = WIDTH) -> str:
     """The live line's plain text (conventions §5): ``  ◌ <what>[ (k of n done)], <took>[ of about
     <about>][ · safe to Ctrl-C]``. ``what`` may be its forms, longest first. Past ``width`` cells
     (``output.cells``) it drops, in this order, `` · safe to Ctrl-C``, then `` of about``, then
     takes the what's next form, and only then cuts the last form's words (decision A of
-    2026-12-20): the count and the time are never cut."""
+    2026-12-20): the count and the time are never cut. Measured with ``took`` at its widest
+    (``widest``), so that the shape holds for the whole minute (hour, day)."""
     head = f"  {MARK} "
     whats = [what] if isinstance(what, str) else (list(what) or [""])
     counted = f" ({count[0]} of {count[1]} done)" if count is not None else ""
     estimate = f" of about {about}" if about else ""
     tails = list(dict.fromkeys([estimate + (SAFE if safe else ""), estimate, ""]))
+    wide = widest(took)
     for form in whats:
         for tail in tails:
-            line = f"{head}{form}{counted}, {took}{tail}"
-            if cells(line) <= width:
-                return line
-    kept = f"{counted}, {took}"
-    return head + fitted(whats[-1], width - cells(head) - cells(kept)) + kept
+            if cells(f"{head}{form}{counted}, {wide}{tail}") <= width:
+                return f"{head}{form}{counted}, {took}{tail}"
+    return head + fitted(whats[-1], width - cells(f"{head}{counted}, {wide}")) + f"{counted}, {took}"
 
 
 def _cut(form: str, room: int) -> str:
@@ -105,11 +125,13 @@ def _cut(form: str, room: int) -> str:
     hint after its time and the time's `` of about`` go first, then the words before the count;
     the count and the time stay whole. A form with no ticking time is cut at its end. A
     countdown's ``· <left> left`` keeps its space before the ``·`` after cut words (``… · 3m 50s
-    left``): ``fitted`` strips the lead's end before its ``…``, so the tail brings its own."""
+    left``): ``fitted`` strips the lead's end before its ``…``, so the tail brings its own. The
+    words get the room left with the time at its widest (``widest``), as ``line_text``'s."""
     found = _TICKING.search(form)
     if found is None:
         return fitted(form, room)
     took = found.group("time").split(" of about ")[0]
+    room -= cells(widest(found.group("took"))) - cells(found.group("took"))
     lead, tail = form[:found.start()], form[found.start():found.start("time")] + took
     if tail.startswith("·"):
         lead, tail = lead.rstrip(), " " + tail
@@ -188,9 +210,9 @@ class LiveLine:
         Ctrl-C]`` within 76 terminal cells (``output.cells``: ``·``, ``→``, ``…`` take 2 on an
         ambiguous-wide terminal, a Hangul name 2 a letter), fitted as ``line_text`` fits it
         (decision A of 2026-12-20: the hint goes first, the count and the time never). ``form``
-        may give its text in several lengths, longest first: the first that fits is painted (each
-        tried with the hint, then without), else the last one cut before its count and time
-        (``_cut``)."""
+        may give its text in several lengths, longest first: the first that fits with its time at
+        its widest (``widest``) is painted (each tried with the hint, then without), else the last
+        one cut before its count and time (``_cut``)."""
         head = f"  {MARK} "
         if self.form is not None:
             said = self.form()
@@ -198,7 +220,7 @@ class LiveLine:
             room = WIDTH - cells(head)
             for form in forms:
                 for shown in ((form + SAFE, form) if self.safe else (form,)):
-                    if cells(shown) <= room:
+                    if cells(_widened(shown)) <= room:
                         return head + shown
             return head + _cut(forms[-1], room)
         seconds = self.steps.elapsed if self.steps is not None else self.elapsed
@@ -272,4 +294,5 @@ def took(seconds: float, *, at_least: float = 10.0) -> str:
     return f" ({format_duration(seconds)})" if seconds >= at_least else ""
 
 
-__all__ = ["CLEAR", "LiveLine", "MARK", "SAFE", "Steps", "fitted", "line_text", "painted", "terminal", "took"]
+__all__ = ["CLEAR", "LiveLine", "MARK", "SAFE", "Steps", "fitted", "line_text", "painted", "terminal", "took",
+           "widest"]

@@ -484,6 +484,33 @@ def test_a_re_check_says_why_the_count_stands_still() -> None:
     assert render(look).splitlines()[0] == "READY  replication is current; comparing tables (1 of 7 done)"
 
 
+def test_the_live_line_near_the_limit_keeps_one_shape_for_a_whole_minute() -> None:
+    """The retest guide check of 2026-12-21: ``  ◌ re-checking a difference (2 of 7 done, 1
+    differs), 6m · safe to Ctrl-C`` is 75 cells, ``… 6m 1s`` is not, and the hint came back for the
+    one second at each whole minute. LiveLine fits --wait's forms with the time at its widest in
+    its minute: one shape a minute, the hint kept under a minute (59s leaves room for it) and gone
+    from 1m on, never back."""
+    from dsql_fallback_replicator.cli.live_line import SAFE, LiveLine
+
+    from .test_live_lines import SECONDS, one_shape_a_minute
+
+    recheck = {"table": "app.inventory", "keys": 54, "recheck_at": (NOW + timedelta(seconds=178)).isoformat()}
+    verifying = {**VERIFIED, **FIRST_ROUND, "tables": 7, "verified": 1, "unverified": 6, "mismatching": 1,
+                 "mismatching_tables": ["app.a"], "by_state": {"verified": 1, "differs": 1, "never": 5},
+                 "rechecking": recheck}
+    look = report(cfg=NOTIFIED, cache={**CACHE, "verify": verifying})
+
+    def drawn(second: float) -> str:
+        return LiveLine(Terminal(), enabled=True, form=lambda: status_cmd.live_forms(look, "", second, NOW)).text()
+
+    found = one_shape_a_minute(drawn, SECONDS)
+    words = "  ◌ re-checking a difference (2 of 7 done, 1 differs), <time>"
+    assert found[0] == words + SAFE and {found[minute] for minute in (1, 5, 6)} == {words}, found
+    assert status_cmd.live_forms(look, "", 360.0, NOW)[0] == \
+        "re-checking a difference (2 of 7 done, 1 differs), 6m · safe to Ctrl-C"
+    assert drawn(360.0) == "  ◌ re-checking a difference (2 of 7 done, 1 differs), 6m"
+
+
 def test_the_live_line_drops_the_hint_then_the_estimate_before_the_count_of_tables_that_differ() -> None:
     """Decision A of 2026-12-20 (final, over the retest's 16): past 76 cells ``--wait``'s live line
     drops `` · safe to Ctrl-C`` first, then `` of about <estimate>``, and only then the count of

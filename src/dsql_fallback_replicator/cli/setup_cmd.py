@@ -453,13 +453,14 @@ def _helper_lines(*, ask: bool = True, not_found: Sequence[str] = NOT_FOUND, rds
         # decision A, conventions §5). The step's estimate is then the run's time when the step should
         # be done (its start on that clock plus ABOUT), shown while the step is under ABOUT. The count
         # and the time are never cut (decision A): past 76 columns safe to Ctrl-C goes first, then
-        # the estimate, and only then is the text cut. doing TEXT [ABOUT]: what the live line says
-        # from now on; begin KIND [TEXT [ABOUT]]: a step starts (where a stop names), its line drawn
-        # here, in the script's own shell, so that end knows to take it away.
+        # the estimate, and only then is the text cut, measured with the time at its widest (wide).
+        # doing TEXT [ABOUT]: what the live line says from now on; begin KIND [TEXT [ABOUT]]: a step
+        # starts (where a stop names), its line drawn here, in the script's own shell, so that end
+        # knows to take it away.
         'tick() { [[ -z $LIVE_TEXT ]] || { local from=$STEP_BEGAN count=", " of=\'\' safe=\'\' took room',
         '  ((STEPS == 0)) || { from=$RUN_START; count=" ($STEPS_DONE of $STEPS done), "; }',
         '  ((SECONDS - STEP_BEGAN >= ABOUT)) || of=" of about $(dur $((STEP_BEGAN - from + ABOUT)))"',
-        '  [[ $ASKING ]] || safe=" · safe to Ctrl-C"; took=$(dur $((SECONDS - from))); room=$((72 - ${#count} - ${#took}))',
+        '  [[ $ASKING ]] || safe=" · safe to Ctrl-C"; took=$(dur $((SECONDS - from))); room=$((72 - ${#count} - $(wide "$took")))',
         '  ((${#LIVE_TEXT} + ${#of} + ${#safe} <= room)) || safe=; ((${#LIVE_TEXT} + ${#of} <= room)) || of=',
         '  live "${LIVE_TEXT:0:room - ${#of}}$count" "$took$of" "$safe"; }; }',
         'doing() { LIVE_TEXT=$1 STEP_BEGAN=$SECONDS ABOUT=${2:-0}; tick; }',
@@ -469,6 +470,11 @@ def _helper_lines(*, ask: bool = True, not_found: Sequence[str] = NOT_FOUND, rds
         # stopped run it resumes did it (DONE_BEFORE, counted when the work started: decision A).
         'kind_done() { [[ -z $KIND || ", $DONE_KINDS, " == *", $KIND, "* ]] || { DONE_KINDS+=${DONE_KINDS:+, }$KIND',
         '  [[ -z $STEP_KINDS || ", $DONE_BEFORE, " == *", $KIND, "* ]] || ((++STEPS_DONE)); }; }',
+        # wide TIME: the columns dur's TIME takes at its widest while its first part stays (59s,
+        # 6m 59s, 1h 59m), as the host's live_line.widest: a line fitted with it keeps one shape for
+        # the whole minute (6m is shorter than 6m 1s: the hint came back for the one second at each
+        # whole minute, the retest guide check of 2026-12-21).
+        'wide() { local first=${1%% *}; if [[ $first == *s ]]; then echo 3; else echo $((${#first} + 4)); fi; }',
         # format_duration's two largest units: 4s, 2m, 14m 20s, 1h 5m, 3d 2h.
         'dur() { local parts=() left=$1 unit size; for unit in 86400d 3600h 60m 1s; do size=${unit%?};'
         ' ((left < size)) ||',
@@ -625,7 +631,7 @@ def _helper_lines(*, ask: bool = True, not_found: Sequence[str] = NOT_FOUND, rds
         # its tabs as commas). While it waits, AWS goes on by itself (GOES_ON, end's done row) and
         # what it waits for is kept for the log (WAITING), which end writes after a stop.
         "wait_until() {",
-        "  local minutes=$1 wanted=$2 what=$3 raw state tries=0 began=$SECONDS text; shift 3",
+        "  local minutes=$1 wanted=$2 what=$3 raw state tries=0 began=$SECONDS text line; shift 3",
         '  [[ -z $KIND ]] || GOES_ON="AWS goes on ${GOING:-creating} the $KIND"',
         "  while :; do",
         "    raw=$(\"$@\"); state=${raw//$'\\t'/, }; text=$(dur $((SECONDS - began))); WAITING=\"$what was $state ($text)\"",
@@ -651,9 +657,11 @@ def _helper_lines(*, ask: bool = True, not_found: Sequence[str] = NOT_FOUND, rds
         "    fi",
         "    ((++tries))",
         # Without a step's live line, the state and the time waited, which ticks too: cyan, and
-        # never cut (decision C).
+        # never cut (decision C); its words (line) cut with the time at its widest (wide), as tick's,
+        # and the ", " before the time kept.
         '    if [[ -z $DFR_TTY ]]; then sleep 10; else',
-        '      for _ in {1..10}; do sleep 1; if [[ $LIVE_TEXT ]]; then tick; else live "$what: $state, " "$(dur $((SECONDS - began)))"; fi; done',
+        '      for _ in {1..10}; do sleep 1; if [[ $LIVE_TEXT ]]; then tick; else line="$what: $state"',
+        '        text=$(dur $((SECONDS - began))); live "${line:0:70 - $(wide "$text")}, " "$text"; fi; done',
         "    fi",
         "  done",
         "}",
@@ -892,6 +900,10 @@ def render_cli(cfg: ReplicatorConfig, config_label: str, role: Optional[str] = N
         'begin "host policy" "writing the host policy"',
         *_kms_lines(),
         *_policy_heredoc(cfg, n, edits="$KMS_EDIT"),
+        # The earlier preparation's policy asked about before the step writes (a refused question
+        # then changed nothing, as exists says) and so before its ✓, which counts it done: no call
+        # runs under a finished step's label (the retest guide check of 2026-12-21).
+        f'OLD=; if exists iam get-role-policy --role-name "$REPLICATOR_ROLE" --policy-name {LEGACY.host_policy}; then OLD=1; fi',
         f'aws iam put-role-policy --role-name "$REPLICATOR_ROLE" --policy-name {names.host_policy} \\',
         "  --policy-document file://dfr-replicator-policy.json",
         # The kind first, as the guide's table names it (the 2026-12-07 output review, ADM-28, X8).
@@ -899,10 +911,8 @@ def render_cli(cfg: ReplicatorConfig, config_label: str, role: Optional[str] = N
         # alone at a line's end (_CITE_GLUE, 0 bytes; re-test Q-08).
         f'step ✓ "the host\'s base policy {names.host_policy} on the role{_CITE_GLUE}$REPLICATOR_ROLE: written;'
         f' Kinesis, DSQL, CloudWatch metrics{", SNS" if cfg.observability.sns_topic_arn else ""}$KMS_NOTE"',
-        f'if exists iam get-role-policy --role-name "$REPLICATOR_ROLE" --policy-name {LEGACY.host_policy}; then',
-        f'  step · "{LEGACY.host_policy}, the policy of an earlier preparation, stays on the role (dfr teardown'
-        ' deletes both)"',
-        "fi",
+        f'[[ -z $OLD ]] || step · "{LEGACY.host_policy}, the policy of an earlier preparation, stays on the role'
+        ' (dfr teardown deletes both)"',
         *(['step · "the target exists (target.existing): no parameter group is made for it (init checks its'
            ' settings)"'] if existing else group),
         "# Dedicated accounts instead of the admin users: dfr setup sql prints their SQL.",

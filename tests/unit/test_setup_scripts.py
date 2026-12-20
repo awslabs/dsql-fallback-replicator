@@ -2243,7 +2243,11 @@ SSM_LIMIT = 24_000
 # could bind first. 42,000 since decisions A and C of the 2026-12-20 retest: the live line's count
 # (STEPS_DONE of STEPS) and the cut that keeps the count and the time, the time cyan, the end
 # lines' counts, and a ! row yellow on its whole line (paint, which cmd now shares): 41,882 at its
-# worst with a wire of 19,721, at the ~42,000 and no further.
+# worst with a wire of 19,721, at the ~42,000 and no further. 42,150 since the retest guide check
+# of 2026-12-21, the bytes it needs and no more: the live line fitted with its time at its widest
+# (wide, in tick and wait_until) and the earlier policy asked about before the host policy is
+# written: 42,149 at its worst with a wire of 19,850. The ~42,000 above was the first release's
+# bound; from these sizes, at 0.61 a byte, the wire could bind first only past about 47,900.
 #
 # History: the plain budgets were 23,400 each since the review of K5 (D17's 20,000, then 22,000,
 # 23,000, 22,200 ... as the scripts grew), kept by compacting the bash (one-letter locals, the
@@ -2251,7 +2255,7 @@ SSM_LIMIT = 24_000
 # v2 (V2-18), with a 23,700 ceiling for the 63-character canary schema's teardown. Retired with them;
 # the one-letter locals were made readable names in batch E (STYLE rule 45).
 WIRE_BUDGET = 23_400
-PLAIN_CAP = 42_000
+PLAIN_CAP = 42_150
 # What an older client (tools 4, an older block) may get plain through Session Manager: past it, the
 # host refuses on stderr (setup_cmd.SSM_SAFE, commands._emit).
 SSM_SAFE = 23_400

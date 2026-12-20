@@ -94,8 +94,9 @@ def test_the_live_line_paints_the_terminal_and_never_the_activity_log(monkeypatc
 
 def test_a_long_live_line_is_cut_to_the_screen_and_a_short_step_says_no_time() -> None:
     line = LiveLine(Tty(), "x" * 200, ticks=lambda: 0.0).text()
-    # Measured in terminal cells (batch B's review, B-UX-10): "…" takes 2 on an ambiguous-wide one.
-    assert cells(line) == 76 and line.endswith("…, 0s")
+    # Measured in terminal cells (batch B's review, B-UX-10): "…" takes 2 on an ambiguous-wide one;
+    # with room for its time at its widest in its minute (the retest guide check of 2026-12-21).
+    assert cells(line.replace(", 0s", ", 59s")) == 76 and line.endswith("…, 0s")
     assert (took(9.9), took(10.0), took(102.0)) == ("", " (10s)", " (1m 42s)")
 
 

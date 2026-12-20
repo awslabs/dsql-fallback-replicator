@@ -236,7 +236,11 @@ DETAILS="details: sudo cat $LOG"
 # error and only on a terminal (not TERM=dumb), "  ◌ <what>, <elapsed>" redrawn every second by a
 # ticker in the background, erased when the step ends. The step runs in the foreground, so that
 # Ctrl-C reaches pip and dnf (a job in the background of a non-interactive sh ignores SIGINT: the
-# ticker does). LIVE_FROM: when the line began, for one line over several steps (pip's).
+# ticker does). LIVE_FROM: when the line began, for one line over several steps (pip's). Its ◌
+# dim and its time cyan (SGR 36, not bold), but with NO_COLOR set, as the host's live lines
+# (live_line.painted, decision C of 2026-12-20; the retest guide check of 2026-12-21). sudo drops
+# an exported NO_COLOR (env_reset), so it counts here only given after sudo: sudo NO_COLOR=1 sh
+# ~/dfr/deploy/install.sh (deploy/dfr passes it on by name for the host's own lines).
 TICKER=""
 LIVE_FROM=""
 LAST_TOOK=""
@@ -245,8 +249,13 @@ ticker() {     # $1: the text, $2: when it began; until killed, or until install
   tk_sleep=""
   while kill -0 "$$" 2> /dev/null; do
     tk_now=$(date +%s) || tk_now=$2
+    tk_took=$(duration $((tk_now - $2)))
     # \342\227\214: the live line's mark (U+25CC), in UTF-8
-    printf '\r\033[K  \342\227\214 %s, %s' "$1" "$(duration $((tk_now - $2)))" >&2
+    if [ -n "${NO_COLOR:-}" ]; then
+      printf '\r\033[K  \342\227\214 %s, %s' "$1" "$tk_took" >&2
+    else
+      printf '\r\033[K  \033[2m\342\227\214\033[m %s, \033[36m%s\033[m' "$1" "$tk_took" >&2
+    fi
     sleep 1 &
     tk_sleep=$!
     wait "$tk_sleep" 2> /dev/null || true

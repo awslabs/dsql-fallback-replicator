@@ -23,7 +23,7 @@ from typing import Any, Sequence
 from dsql_fallback_replicator.cli import output, setup_cmd, setup_forms
 
 from .setup_harness import DEFAULTS, INSTANCE, bash_or_skip, not_found
-from .test_prepare_screens import _ended, _ends, _env, _typed
+from .test_prepare_screens import _ended, _ends, _env, _frames, _typed
 from .test_setup_forms import ACCOUNT, STREAM, tag_and_time, teardown_script
 
 RUN = "cd ~/dfr-setup && ./dfr-run teardown"
@@ -162,6 +162,23 @@ def test_the_first_run_previews_asks_and_ends_with_what_is_left(tmp_path: Path) 
     assert not _state(home).exists()
     # The snapshot the preview named is the one the delete asked for.
     assert any(f"--final-db-snapshot-identifier {_snapshot()} " in call for call in _calls(tmp_path))
+
+
+def test_no_live_line_shows_a_row_once_it_is_deleted(tmp_path: Path) -> None:
+    """The retest guide check of 2026-12-21: with an earlier version's shared role on the account,
+    the teardown asked AWS again whether it was there after the last row's delete, under that
+    row's live line (``deleting the parameter group (9 of 9 done)``). The plan's read of it says
+    so: each row's words show with the count it began with, never n of n, and the role's row is
+    still said."""
+    home = _home(tmp_path, ['"iam get-role --role-name dfr-dsql-cdc") echo {};;'])
+    screen, status, raw = _typed(tmp_path, home, RUN, [(QUESTION, b"teardown\n")])
+    assert status == 0, raw
+    frames = _frames(raw)
+    assert [done for _, done in frames] == list(range(9)), frames
+    assert frames[-1] == ("deleting the parameter group", 8) and "(9 of 9 done)" not in raw, frames
+    assert "  · the shared role dfr-dsql-cdc stays: other deployments may use it; to" in _log(home)
+    assert _calls(tmp_path).count("iam get-role --role-name dfr-dsql-cdc") == 1        # the plan's read
+    assert "done: the fallback is taken down (9 deleted)" in screen
 
 
 def test_another_account_s_credentials_are_refused_before_anything_is_read(tmp_path: Path) -> None:

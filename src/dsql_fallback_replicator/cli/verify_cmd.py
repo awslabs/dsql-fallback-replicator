@@ -53,7 +53,7 @@ from ..target.db import TargetDb, as_utc
 from ..target.server import estimated_rows
 from . import prompt
 from .admin_tables import _table_list, open_session
-from .live_line import SAFE, LiveLine, fitted
+from .live_line import SAFE, LiveLine, fitted, widest
 from .live_line import terminal as live_terminal
 from .output import (Check, WIDTH, after_ctrl_c, blocker_row, cells, count, format_duration, labelled_rows,
                      listed, look_row, marked_lines, next_block, padded, paint, prose_lines, say_details, state_line,
@@ -518,7 +518,9 @@ class _Progress:
         whole = base(name)
         forms = [whole + about + SAFE, whole + about] if about else [whole + SAFE]
         forms.append(whole)
-        room = WIDTH - cells("  ◌ ") - cells(base(""))
+        # The name's room with the time at its widest, as LiveLine measures (the retest guide check
+        # of 2026-12-21): the cut holds for the whole minute, and the place is never cut.
+        room = WIDTH - cells("  ◌ ") - cells(base("")) - cells(widest(took)) + cells(took)
         forms.append(base(fitted(name, max(room, 1))))
         return forms
 

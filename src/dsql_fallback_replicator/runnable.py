@@ -1066,6 +1066,9 @@ def _fetch_lines(instance_id: Optional[str], region: Optional[str], config: Opti
         # >|: a shell with noclobber would keep an earlier paste's file (dfr-fetch writes it too),
         # never run send-command, and say what that file holds.
         "  --query Command.CommandId --output text 2>| dfr-fetch.err); then",
+        # Plain, not painted as the live lines (the retest guide check of 2026-12-21): no time
+        # ticks on it, it is printed once, and a color would put NO_COLOR and TERM checks in the
+        # pasted block.
         f"  L='{BLOCK_WAIT.format('tools' if tools_only else 'prepare script')}'",
         "  [ -t 2 ] && printf '%s\\r' \"$L\" >&2",
         "  aws ssm wait command-executed --region $R --command-id $C \\",

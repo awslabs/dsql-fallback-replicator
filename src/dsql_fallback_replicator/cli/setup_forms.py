@@ -1381,11 +1381,11 @@ def render_teardown(cfg: "ReplicatorConfig", config_label: str, *, record: Optio
         *([f'for G in $GROUPS_FOUND; do at_row "parameter group" "$G"; remove "the parameter group $G" \\',
            f'  rds delete-{group_kind} --{group_kind}-name "$G" --region "$REGION"; done_row; done']
           if mysql and not shared else []),
-        # A step that is no remove says where it is, as remove does (a stop's "stopped at").
+        # The shared role the plan found (ROLE_OLD), which nothing deleted without the flag: no call
+        # asks AWS again after the last row's done_row, where it ran under that finished row's
+        # label and count (the retest guide check of 2026-12-21).
         *([] if shared else
-          [f'WHERE="at the shared role {LEGACY.cdc_role}"',
-           'if [[ -n $ROLE_OLD && ${DELETE_LEGACY_ROLE-} != yes ]] && \\',
-           f'    exists iam get-role --role-name {LEGACY.cdc_role}; then',
+          ['if [[ -n $ROLE_OLD && ${DELETE_LEGACY_ROLE-} != yes ]]; then',
            f'  step · "the shared role {LEGACY.cdc_role} stays: other deployments may use it; to delete it too:"',
            f"  {_blk(legacy_again)}",
            "fi"]),

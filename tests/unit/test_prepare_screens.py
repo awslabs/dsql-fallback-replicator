@@ -371,6 +371,74 @@ def test_a_run_again_that_finds_everything_ends_up_to_date(tmp_path: Path, monke
     assert _ends(screen, ["done: 5 AWS resources are created", "", "next: [host] see what to do next:", "    dfr", ""])
 
 
+# An earlier preparation's host policy on the role (setup_names.LEGACY's), which it keeps.
+EARLIER = '"iam get-role-policy --role-name dfr-host --policy-name dsql-fallback-replicator") echo {};;'
+STEP_LABELS = ["creating the Kinesis stream", "creating the CDC role", "creating the CDC stream",
+               "writing the host policy", "creating the parameter group"]
+
+
+def _events(raw: str) -> list[tuple[str, str]]:
+    """What a terminal got, in order: ``("◌", label)`` for each live-line frame (its words, without
+    its count and time), ``("✓", line)`` for each step's ✓ line."""
+    events: list[tuple[str, str]] = []
+    for part in re.sub(r"\x1b\[[0-9;]*m", "", raw).split("\r\x1b[K"):
+        frame = re.match(r"  ◌ (.+?)(?: \(\d+ of \d+ done\))?, \d", part)
+        if frame:
+            events.append(("◌", frame.group(1)))
+        events += [("✓", line) for line in part.splitlines() if line.startswith("  ✓ ")]
+    return events
+
+
+def _frames(raw: str) -> list[tuple[str, int]]:
+    """Each live-line frame's words and count, in order, a frame drawn again once."""
+    shown = re.findall(r"  ◌ (.+?) \((\d+) of \d+ done\), ", re.sub(r"\x1b\[[0-9;]*m", "", raw))
+    return [(what, int(done)) for at, (what, done) in enumerate(shown) if not at or shown[at - 1] != (what, done)]
+
+
+def test_no_live_line_shows_a_step_once_its_check_mark_is_printed(tmp_path: Path) -> None:
+    """The retest guide check of 2026-12-21: the earlier preparation's policy was asked about after
+    the host policy's ✓, so the live line said ``writing the host policy (4 of 5 done)`` for one
+    CLI call. Run by hand, the steps and the live line are on one terminal in order: once a step's
+    ✓ is printed, its words never show on the live line again, and the earlier policy's row
+    still follows the ✓. Under dfr-run, each step's words show with the count they began with."""
+    home = _home(tmp_path / "hand", [EARLIER])
+    _, status, raw = _typed(tmp_path / "hand", home, "cd ~/dfr-setup && bash dfr-prepare.sh")
+    assert status == 0, raw
+    events, finished, label = _events(raw), [], None
+    for kind, text in events:
+        if kind == "◌":
+            assert text not in finished, (text, events)
+            label = text
+        else:
+            finished.append(label)
+    assert finished == STEP_LABELS, events
+    flat = re.sub(r"\r?\n +", " ", re.sub(r"\x1b\[[0-9;]*m", "", raw))
+    written = flat.index("✓ the host's base policy dsql-fallback-replicator-c3611d53 on the role dfr-host: written")
+    assert flat.index("· dsql-fallback-replicator, the policy of an earlier preparation, stays on the role") > written
+    home = _home(tmp_path / "run", [EARLIER])
+    _, status, raw = _typed(tmp_path / "run", home, BOOT, [(QUESTION, b"yes\n")])
+    assert status == 0, raw
+    assert _frames(raw) == list(zip(STEP_LABELS, range(5))), _frames(raw)
+
+
+def test_a_refused_question_about_the_earlier_policy_stops_before_the_host_policy_is_written(
+        tmp_path: Path) -> None:
+    """The review of the retest guide check of 2026-12-21: the earlier preparation's policy is
+    asked about before the host policy is written, so a refused question changed nothing, as its ✗
+    says: no put-role-policy for the host's role, and the host policy is still to do."""
+    refused = EARLIER.replace("echo {}", 'echo "An error occurred (AccessDenied) when calling the'
+                                         ' GetRolePolicy operation: not authorized" >&2; exit 254')
+    home = _home(tmp_path, [refused])
+    screen, status, raw = _typed(tmp_path, home, BOOT, [(QUESTION, b"yes\n")])
+    assert status == 1, raw
+    assert _ends(screen, [QUESTION + "yes", "stopped at the host policy: AWS refused a call (AccessDenied)",
+                          "  done   Kinesis stream, CDC role, CDC stream", "  to do  host policy, parameter group", "",
+                          "next: [admin shell] fix what the log shows, then run it again:",
+                          "    cd ~/dfr-setup && ./dfr-run prepare", "", "details: ~/dfr-setup/prepare.log", ""])
+    assert not any(call.startswith("iam put-role-policy --role-name dfr-host ") for call in _calls(tmp_path))
+    assert "  ✗ could not ask AWS about dfr-host (this step changed nothing):" in _log(home)
+
+
 @pytest.mark.parametrize("verbose", [False, True])
 def test_the_log_of_a_script_that_asks_itself_ends_with_when_and_how(tmp_path: Path, verbose: bool) -> None:
     """G05-clone-ready's last log line, for every script that asks itself (``ASKS_MARK``: the

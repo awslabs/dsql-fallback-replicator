@@ -1305,6 +1305,43 @@ def test_the_live_line_counts_and_never_loses_its_count_or_time_to_the_cut(
         "  ◌ creating the CDC stream (0 of 5 done), 0s · safe to Ctrl-C", terminal
 
 
+def _seconds(took: str) -> int:
+    """``dur``'s text (``4s``, ``6m 1s``) in seconds."""
+    sizes = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+    return sum(int(part[:-1]) * sizes[part[-1]] for part in took.split())
+
+
+def test_the_scripts_live_line_near_the_limit_keeps_one_shape_for_a_whole_minute(tmp_path: Path) -> None:
+    """The retest guide check of 2026-12-21, in bash: tick fits the line with its time at its widest
+    in its minute (wide, as the host's live_line.widest), so that a line near the 76 columns keeps
+    one shape a minute: the hint under a minute (59s leaves room for it), none from 1m on, and it
+    never comes back (it did for the one second at each whole minute: 6m is shorter than 6m 1s).
+    wait_until's line without a step cuts its words with the time at its widest too, before its
+    ", "."""
+    from .test_live_lines import SECONDS
+
+    what = "writing the host policy on dfr-host"
+    loop = " ".join(f"{{{first}..{last}}}" for first, last in ((0, 119), (300, 419)))
+    body = (f'STEPS=5 STEPS_DONE=4 ABOUT=0 LIVE_TEXT="{what}"\n'
+            f"for t in {loop}; do RUN_START=$((SECONDS - t)) STEP_BEGAN=$SECONDS; tick; done; live \"\"\n"
+            'state() { if [[ -e asked ]]; then echo ACTIVE; else touch asked; echo CREATING; fi; }\n'
+            f'LIVE_TEXT=; wait_until 1 ACTIVE "{"x" * 80}" state\n')
+    done, terminal = _live(tmp_path, body)
+    assert done.returncode == 0, done.stdout
+    frames = [part for part in terminal.split("\r\x1b[K") if part]
+    assert len(frames) == len(SECONDS) + 10 and "\x1b[" not in "".join(frames), terminal
+    shapes: dict[int, set[str]] = {}
+    for frame in frames[:len(SECONDS)]:
+        # A busy machine may pass a second boundary between two ticks: each frame by its own time.
+        found = re.fullmatch(rf"  ◌ {what} \(4 of 5 done\), (\d+[dhms](?: \d+[dhms])?)(.*)", frame)
+        assert found, frame
+        shapes.setdefault(_seconds(found.group(1)) // 60, set()).add(found.group(2))
+    assert shapes[0] == {" · safe to Ctrl-C"} and all(shapes[minute] == {""} for minute in (1, 5, 6)), shapes
+    # The wait's 10 frames: 67 columns of its words, then their ", " and room for 59s (75 columns
+    # with 0s, not 76): the time is never glued to a cut word.
+    assert {re.sub(r"\d+s$", "0s", frame) for frame in frames[len(SECONDS):]} == {f"  ◌ {'x' * 67}, 0s"}, frames
+
+
 @pytest.mark.parametrize("typed", [None, "teardown\n"])
 def test_the_teardown_is_in_sections(tmp_path: Path, typed: Optional[str]) -> None:
     """The first lines with the account check, the preview with what stays (and the log's not

@@ -2292,7 +2292,8 @@ def live_forms(report: Optional[StatusReport], said: str, elapsed: float, now: d
     <elapsed>[ of about <estimate>] · safe to Ctrl-C``. Past 76 cells it drops, in this order, the
     Ctrl-C hint, then the estimate, and only then the count of tables that differ (the shorter
     words, which then keep the estimate and the hint again where they fit: each wording tried as
-    ``live_line.line_text`` tries its forms); it never cuts a word (G07). ``said``: what it does
+    ``live_line.line_text`` tries its forms, its time measured at its widest: ``live_line.widest``,
+    the retest guide check of 2026-12-21); it never cuts a word (G07). ``said``: what it does
     without a report (before the first look, a target that does not answer). While the round holds
     for a re-check it says so, with the time to it (``_doing``). Plain text: ``LiveLine`` paints
     its time and `` of about`` cyan, the ◌ dim and the count plain (``live_line.painted``,
