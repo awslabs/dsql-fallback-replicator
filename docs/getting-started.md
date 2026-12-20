@@ -9,8 +9,8 @@ A step-by-step guide for first-time operators. Follow the steps in order.
 > (`dfr rollback --dry-run`), and work with your security and legal teams to meet your
 > organization's security, regulatory and compliance requirements.
 
-- The reference is [runbook.md](runbook.md). Korean version:
-  [getting-started.ko.md](getting-started.ko.md).
+- Every command and the tables to look up: [Reference](#reference), at the end. The full reference
+  is [runbook.md](runbook.md); Korean version: [getting-started.ko.md](getting-started.ko.md).
 - Before production, go through this guide once in a development environment, the rollback (Part E)
   included.
 
@@ -31,10 +31,10 @@ application ──writes──▶ Aurora DSQL ──CDC stream──▶ Kinesis 
 ```
 
 It writes to a **copy-on-write clone** taken at the cut over. The Aurora you cut over from ("the
-original") stays as it was: a second way back. In the configuration, `source.*` is Aurora DSQL. The
-replicator is one process on the host, `run`. Every `dfr` command runs there, and `dfr` alone says
-what to do next. One host runs one replicator: for more DSQL clusters or targets, set up one host
-each ([runbook, More than one replicator](runbook.md#more-than-one-replicator)).
+original") stays as it was: a second way back. The replicator is one process on the host, `run`.
+Every `dfr` command runs there, and `dfr` alone says what to do next. One host runs one replicator:
+for more DSQL clusters or targets, set up one host each
+([runbook, More than one replicator](runbook.md#more-than-one-replicator)).
 
 ### Three things to know
 
@@ -42,8 +42,8 @@ each ([runbook, More than one replicator](runbook.md#more-than-one-replicator)).
    changes committed after it is `ACTIVE`. Stop the migration's own replication into DSQL (its
    "forward CDC") in step 4, before `dfr start`. Never stop the DSQL CDC stream.
 2. **The Kinesis retention (168 hours by default) is your downtime budget:** a longer stop of the
-   replicator or the target loses the changes in between (see "Limitations worth knowing"). If a stop
-   may last longer, raise the retention
+   replicator or the target loses the changes in between. If a stop may last longer, raise the
+   retention
    ([runbook, Downtime tolerance and Kinesis retention](runbook.md#downtime-tolerance-and-kinesis-retention)).
 3. **A rollback can lose what the replication lag holds** (the RPO): stop the application's
    writes to DSQL and let the lag drop first.
@@ -55,23 +55,11 @@ each ([runbook, More than one replicator](runbook.md#more-than-one-replicator)).
 | Original Aurora | Aurora PostgreSQL 15+ or Aurora MySQL 3.x+ (or RDS for PostgreSQL 15+ / MySQL 8.0.23+); a primary key on every replicated table; on PostgreSQL, all of them in one database |
 | Aurora DSQL | admin access; fewer than 5 CDC streams on the cluster; the same account and Region as everything below |
 | Replicator host | EC2, Amazon Linux 2023, 2 vCPUs or more (c7g.large), with an instance role and no access keys; a **Session Manager managed node** in a VPC that reaches the target; outbound HTTPS to Kinesis, Secrets Manager, CloudWatch, Systems Manager and the DSQL API, port 5432 to the DSQL endpoint, and HTTPS to github.com and PyPI (or your mirror) |
-| Admin shell | AWS CloudShell or your workstation, with an AWS CLI v2 where `aws dsql create-stream help` works, `base64 --decode` and `gunzip` (Windows: WSL or CloudShell), and the credentials below. A script cut off by an idle session continues when you run the same line again in the same Region. On the host, run a long command in tmux (`sudo dnf install -y tmux`), or raise Session Manager's idle session timeout for the account and Region (up to 60 minutes; ask its owner, and set it back after) |
+| Admin shell | AWS CloudShell or your workstation, with an AWS CLI v2 where `aws dsql create-stream help` works, `base64 --decode` and `gunzip` (Windows: WSL or CloudShell), and the IAM policy below. Long commands: [Idle sessions](#idle-sessions) |
 
-The admin shell's credentials need these actions. After step 2, `dfr setup admin-policy` on the
-host prints them as one IAM policy for this deployment, without applying it. Have your IAM team
-attach it before step 3 ([runbook, The admin shell's policy](runbook.md#the-admin-shells-policy)).
-
-| Service | Actions |
-|---|---|
-| Systems Manager | `ssm:SendCommand`, `ssm:GetCommandInvocation`, `ssm:DescribeInstanceInformation` |
-| EC2 | `ec2:DescribeSecurityGroups`, `ec2:DescribeSecurityGroupRules`, `ec2:DescribeNetworkInterfaces`, `ec2:CreateSecurityGroup`, `ec2:CreateTags`, `ec2:AuthorizeSecurityGroupIngress`, `ec2:RevokeSecurityGroupIngress`, `ec2:DeleteSecurityGroup` |
-| RDS | `rds:DescribeDBClusters`, `rds:DescribeDBInstances`, `rds:RestoreDBClusterToPointInTime`, `rds:CreateDBInstance`, `rds:ModifyDBCluster`, `rds:AddTagsToResource`, `rds:CreateDBClusterSnapshot`, `rds:DeleteDBInstance`, `rds:DeleteDBCluster`; an RDS target: `rds:RestoreDBInstanceToPointInTime`, `rds:ModifyDBInstance`, `rds:CreateDBSnapshot` |
-| RDS, MySQL only | `rds:DescribeDBClusterParameterGroups`, `rds:DescribeDBClusterParameters`, `rds:CreateDBClusterParameterGroup`, `rds:ModifyDBClusterParameterGroup`, `rds:DeleteDBClusterParameterGroup` (RDS for MySQL: on a `DBParameterGroup`) |
-| Secrets Manager, KMS | `secretsmanager:CreateSecret`, `secretsmanager:TagResource`, `secretsmanager:DescribeSecret`, `kms:DescribeKey`; an original with a customer managed key: `kms:CreateGrant`, through RDS only |
-| IAM | `iam:GetRole`, `iam:CreateRole`, `iam:UpdateAssumeRolePolicy`, `iam:GetRolePolicy`, `iam:PutRolePolicy`, `iam:ListRolePolicies`, `iam:ListAttachedRolePolicies`, `iam:DeleteRolePolicy`, `iam:DeleteRole`; `iam:PassRole` to `dsql.amazonaws.com` (the CDC role) and `monitoring.rds.amazonaws.com` (Enhanced Monitoring) |
-| Kinesis | `kinesis:DescribeStreamSummary`, `kinesis:CreateStream`, `kinesis:UpdateMaxRecordSize`, `kinesis:IncreaseStreamRetentionPeriod`, `kinesis:StartStreamEncryption`, `kinesis:DescribeStream`, `kinesis:DeleteStream` |
-| Aurora DSQL | `dsql:CreateStream`, `dsql:GetStream`, `dsql:ListStreams`, `dsql:DeleteStream` |
-| CloudFormation (`DescribeStacks` and `DeleteStack`: every teardown; the rest only for the template `dfr setup cloudformation` prints in place of step 3's script) | `cloudformation:CreateChangeSet`, `cloudformation:DescribeChangeSet`, `cloudformation:ExecuteChangeSet`, `cloudformation:DescribeStacks`, `cloudformation:DescribeStackEvents`, `cloudformation:DeleteStack` |
+The admin shell's credentials need an IAM policy. After step 2, `dfr setup admin-policy` on the
+host prints it for this deployment, without applying it: have your IAM team attach it before
+step 3. Its actions: [The admin shell's IAM actions](#the-admin-shells-iam-actions).
 
 ### Where each command runs
 
@@ -82,14 +70,7 @@ attach it before step 3 ([runbook, The admin shell's policy](runbook.md#the-admi
 
 The screens use the same marks. To read a section of this guide on the host, type
 `dfr help 'Create the clone'`. A runbook letter or code works too: `dfr help m`, `dfr help no_clone`.
-
-**A new admin shell.** The tools `dfr-fetch` and `dfr-run` live in `~/dfr-setup` on one machine
-only. In CloudShell they are in one Region only, and CloudShell deletes them after 120 days without
-a session. Never use a CloudShell VPC environment: it keeps nothing. For another PC or
-person, or another Region, run `dfr setup tools` on the host, then paste the block it prints in the
-new admin shell. `dfr setup clone`, `dfr setup stream` and `dfr setup teardown` print a block that
-writes the tools first, then runs the step (`./dfr-run clone` and the others). When such a block
-cannot run, it says what the bootstrap block of step 3 says (step 3's table).
+Another PC, person or Region gets the tools first: [A new admin shell](#a-new-admin-shell).
 
 ### Your values
 
@@ -100,7 +81,6 @@ cannot run, it says what the bootstrap block of step 3 says (step 3's table).
 | DSQL cluster id | the DSQL console, or `aws dsql list-clusters` |
 | original cluster's writer endpoint | the RDS console (Connectivity), or `aws rds describe-db-clusters --query "DBClusters[].Endpoint"` |
 | admin user secret | the original's **Master credentials ARN** (RDS console, Configuration); no such secret: [Database accounts](runbook.md#database-accounts) |
-| with a database that exists now (`target.existing`, step 3b): its writer endpoint and a secret | the master user's, for now: step 3b refuses it and prints how to make and switch to a dedicated account (`dfr setup sql`) |
 | schemas to replicate | each DSQL schema (on MySQL, database) whose tables the target has |
 | SNS topic (optional) | a topic of yours for notices; empty: nobody is told |
 
@@ -115,16 +95,11 @@ sudo dnf install -y git
 git clone https://github.com/awslabs/dsql-fallback-replicator.git ~/dfr
 ```
 
-This clones the default branch's newest commit; once the repository has release tags,
-[runbook, (j) Upgrading the replicator](runbook.md#j-upgrading-the-replicator) says how to pin
-one. Then install:
+Then install. For a MySQL target, add `--with-mysql-client` (the MariaDB client the SQL shells use).
 
 ```bash
 sudo sh ~/dfr/deploy/install.sh
 ```
-
-For a MySQL target, add `--with-mysql-client` (the MariaDB client the SQL shells use). It installs
-the replicator, the `dfr` command and the service, and starts nothing.
 
 **You see:**
 
@@ -135,22 +110,19 @@ next: [host] write the configuration:
     dfr configure
 ```
 
-**If it fails:** it says `stopped at <step>: <why>`, what is done and what is left; `next:` says
-what to do and gives the line that runs it again: do that. `details:` gives the command that
-shows the install's log (pip's output, for one). `git clone` cannot connect: give the host
-outbound HTTPS to github.com and PyPI (or a mirror), or install from a bundle built elsewhere.
-Details: [runbook, (a) Infrastructure](runbook.md#a-infrastructure).
+**If it fails:** do what its `next:` says; it gives the line that runs it again. When `git clone`
+cannot connect, give the host outbound HTTPS to github.com and PyPI (or a mirror), or install from
+a bundle built elsewhere.
+Details, and how to pin a release: [runbook, (a) Infrastructure](runbook.md#a-infrastructure).
 
 ### Step 2. Write the configuration [host]
-
-On a host whose fallback was taken down, it refuses and prints the block that moves `config.yaml`
-and `config.d` away first (Part F, 4).
 
 ```bash
 dfr configure
 ```
 
-With `target.existing`, answer 2 at `Where does the replicator write?`: no clone is made, and
+With `target.existing`, answer 2 at `Where does the replicator write?`
+([A database that exists now](#a-database-that-exists-now-targetexisting)): no clone is made, and
 step 3b follows step 3.
 
 **You see:**
@@ -187,9 +159,6 @@ next: [admin shell] create the AWS resources:
     …
   -- to here ---------------------------------------------------------------
 ```
-
-It writes `config.yaml` after the last answer and asks nothing more: the file changes nothing in
-AWS. The terminal breaks a long answer at the screen's edge, as above.
 
 The tool puts each block of two or more lines to copy between `-- copy from here: <n> lines` and
 `-- to here`: copy the lines between the two markers. A command that asks is always the last line of
@@ -251,10 +220,8 @@ else echo "${W:-stopped: no whole script came from the host}"; false; fi
 ```
 
 It writes `dfr-fetch` and `dfr-run` in `~/dfr-setup`, which get and run every later script. Then
-the preparation checks this shell's AWS account, shows what it creates, each by its kind and name,
-and asks. While it runs, one line shows the step and how many of the preview's rows are done
-(`◌ creating the CDC stream (2 of 5 done), 41s · safe to Ctrl-C`), and its end counts them all;
-`~/dfr-setup/prepare.log` keeps the values, the steps and their times.
+it shows what it creates in this shell's AWS account, and asks: anything but `yes` creates nothing.
+Run it again any time: it shows what it would create or update, and asks again.
 
 **You see:**
 
@@ -273,17 +240,15 @@ next: [admin shell] once the migration's replication has stopped:
     cd ~/dfr-setup && ./dfr-run clone
 ```
 
-Anything but `yes` creates nothing. Run it again any time: it shows what it would create or update,
-and asks again.
-
 Leave the forward CDC running until the cut over day (Part C). Before then, you can rehearse
 Part C with a second clone
 ([runbook, Rehearsal before the cut over](runbook.md#rehearsal-before-the-cut-over)).
 
 > [!IMPORTANT]
-> After a rollback the clone is your production database. MySQL: compare its parameter group `dfr-<h8>` with the
-> original's now, except its binlog and GTID settings, `max_allowed_packet` and `log_bin_trust_function_creators`.
-> PostgreSQL: it keeps the original's parameter group (`rds.logical_replication` on); init names a replication slot.
+> After a rollback the clone is your production database. MySQL: compare its parameter group
+> `dfr-<h8>` with the original's now, except its binlog and GTID settings, `max_allowed_packet`
+> and `log_bin_trust_function_creators`. PostgreSQL: it keeps the original's parameter group
+> (`rds.logical_replication` on); init names a replication slot.
 
 **If it fails:** its first line says where it stopped and why, its rows what is in place and what
 is left, and `next:` what to do and the line that runs it again: do that. For example, when this
@@ -300,32 +265,16 @@ next: [admin shell] renew this shell's AWS credentials, then run it again:
 details: ~/dfr-setup/prepare.log
 ```
 
-After a stop with some steps done, a run again shows only what is left (`would finish the
-preparation started 05:02 UTC (3 of 5 done):`). AWS's own words are in the log that `details:`
-names. Before it shows anything, it checks the account of this shell's credentials: `refused: this
-shell's AWS credentials are for account 444455556666` means that they are another account's; sign in
-to the one its `next:` names.
-
-What the block, `./dfr-run` or `./dfr-fetch` can print in place of a script:
-
-| You see | Meaning and action |
-|---|---|
-| `stopped: no whole script came from the host` | fix the error above it, if any (with none, the host did not answer in time, or this shell's `base64 --decode` failed: use CloudShell), then paste the block again |
-| `refused: this is the replicator host; paste it in the admin shell` | you pasted it on the host: paste it in the admin shell (AWS CloudShell, or a PC with AWS credentials) |
-| `refused: this AWS CLI has no aws dsql create-stream; update it` | install or update the AWS CLI v2, then paste the block again |
-| `gunzip is missing: install gzip` (from `./dfr-fetch`: `dfr-fetch needs base64 --decode and gunzip, which this shell lacks`) | install gzip, or use CloudShell, then paste the block again |
-| `error: unrecognized arguments: --packed` | the host is older than the block: copy the block from the host's own `dfr configure` output, or upgrade the host ([runbook (j)](runbook.md#j-upgrading-the-replicator)); ignore the host's `next:` line |
-| `error: the <form> script is N bytes, too long to come unpacked through Session Manager` | this shell's tools are older than the host: paste the block it prints, then the command under its `then:` if it has one |
-| `this shell's clock is off (it reads 09:41 UTC)`, with `next: [admin shell] set this shell's clock right, then run it again` | this shell's clock is more than 5 minutes off: set it (WSL2: `sudo hwclock -s`; macOS: `sudo sntp -sS time.apple.com`; Linux: `sudo chronyc makestep` or `sudo timedatectl set-ntp true`), then run it again |
-
+Run again, it shows only what is left. AWS's own words are in the log that `details:` names. When
+it prints a line in place of a script, such as `stopped: no whole script came from the host`:
+[When the admin shell runs no script](#when-the-admin-shell-runs-no-script).
 Details: [runbook, (a) Infrastructure](runbook.md#a-infrastructure).
 
 ### Step 3b. Grant access to an existing database (only with `target.existing`) [admin shell]
 
 With a clone (the default), skip this step. After step 3, run
-`cd ~/dfr-setup && ./dfr-run access`. It changes none of the database's settings: it writes the
-host's target policy, records the access on the host and adds at most one tagged ingress rule. Run
-it again after a change of `target.port` or the credentials.
+`cd ~/dfr-setup && ./dfr-run access`. It changes none of the database's settings. Run it again
+after a change of `target.port` or the credentials.
 
 **You see:**
 
@@ -347,9 +296,8 @@ access ready: app, port 3306
 **Days ahead [host]: `dfr check`.** Run it days before the cut over, not on the day. Give the list
 it prints to the database's owner, and run it again once they are done.
 
-**If it fails:** it says `access not done`, and its last lines say what to do and give the line
-that runs it again: do that. When the host cannot reach the database's port, that line has
-`INGRESS_GROUP=<security-group-id>` in front of `./dfr-run access`: it adds the rule.
+**If it fails:** it says `access not done`; its last lines say what to do and give the line that
+runs it again: do that.
 Details: [runbook, Using an existing database](runbook.md#using-an-existing-database).
 
 ---
@@ -373,19 +321,18 @@ With `target.existing`, skip step 5: 6 follows 4.
 
 ### Step 5. Create the clone [admin shell]
 
-After step 4, once the migration's replication has stopped, run it in the admin shell of step 3.
-For a first run, another one works too: paste the block that `dfr setup clone` prints on the host.
-If the host was upgraded since step 3, run `dfr` on the host first. If this shell's tools are
-older, it gives a block that writes them again.
+After step 4, once the migration's replication has stopped, run it in the admin shell of step 3
+(for a first run, another one works too: [A new admin shell](#a-new-admin-shell)). After a host
+upgrade, do step 5 of [runbook, (j) Upgrading the replicator](runbook.md#j-upgrading-the-replicator)
+before it.
 
 ```bash
 cd ~/dfr-setup && ./dfr-run clone
 ```
 
-It shows what it creates, each by its kind and name, the two facts of the cut over, and asks. Your
-`yes` pins `cutover_at` to that moment, before it creates anything. Once `! cutover_at …` shows,
-the application may move to DSQL (step 6) while the clone is created (10 to 20 minutes). The values
-it runs with and every step are in `~/dfr-setup/clone.log`.
+It shows what it creates and asks. Your `yes` pins `cutover_at` to that moment, before it creates
+anything. Once `! cutover_at …` shows, the application may move to DSQL (step 6) while the clone
+is created (10 to 20 minutes).
 
 **You see:**
 
@@ -419,23 +366,19 @@ machine it names.
 > application wrote to DSQL before the script's first run, run it again with an earlier time:
 > `cd ~/dfr-setup && CUTOVER_AT=2026-12-03T04:59:00Z ./dfr-run clone`.
 
-**If it fails:** its first line says `stopped at …` and why, its rows what is done and what is
-left, and `next:` the line that runs it again: do that. It goes on where it stopped, with the same
-`cutover_at`. After Ctrl-C or a closed session, run the same line again in the same admin shell:
-its `~/dfr-setup` keeps the pin. In another admin shell, paste the block that `dfr setup tools`
-prints on the host, then the box's line above with the first run's time. What `./dfr-run` can print
-in place of the script: see the table in step 3. A host screen that says
-`this host may not read the target's secret` sends you here: run `cd ~/dfr-setup && ./dfr-run clone`
-again, which lets the host's role read it.
+**If it fails:** its `next:` gives the line that runs it again: do that. It goes on where it
+stopped, with the same `cutover_at`. After Ctrl-C or a closed session, run the same line again in
+the same admin shell: its `~/dfr-setup` keeps the pin. In another admin shell, paste the block that
+`dfr setup tools` prints on the host, then the warning's line above with the first run's time.
+When it prints a line in place of the script:
+[When the admin shell runs no script](#when-the-admin-shell-runs-no-script).
 Details: [runbook, (b) Start order around the cut over](runbook.md#b-start-order-around-the-cut-over).
 
 ### Step 6. Move the application to DSQL
 
-Do it as planned. The application's writes to DSQL collect in the CDC stream, and `run` applies
-them from step 7.
-
-If the application can wait a few minutes, run step 7 first: with nothing written yet, `dfr start`'s
-row counts match exactly.
+Do it as planned. Its writes to DSQL wait in the CDC stream, and `run` applies them from step 7.
+If the application can wait a few minutes, run step 7 first: with nothing written yet,
+`dfr start`'s row counts match exactly.
 
 ### Step 7. Start replication [host]
 
@@ -467,17 +410,12 @@ next: [host] wait until every table is compared:
     dfr status --wait
 ```
 
-While it checks, prepares and samples the conversion, one line shows the step, and after the
-question how many steps are done (`◌ checking that recent changes convert (1 of 3 done), 41s`); the
-steps and the times are in its record (`dfr logs --activity --grep '^start\b' -n 1 --output`).
-
-**If it fails:** its first line says `refused:` or `stopped at …` and why, each blocker is a `✗`
-row, and `next:` gives the command that clears it: do that, then `dfr start` again. Once the
-application writes to DSQL (step 6), expect a `✗` row that N of M tables differ, each by a few rows
-more in DSQL: run the command under `next:`, `dfr start --accept-row-count-mismatch`. When the
-30-second sample finds records that do not convert, it stops and says how many records of which
-table: read `dfr help conversion_failed`, and run `dfr start --force` only to accept those records
-as dead letters.
+**If it fails:** each blocker is a `✗` row, and `next:` gives the command that clears it: do that,
+then `dfr start` again. Once the application writes to DSQL (step 6), expect a `✗` row that N of M
+tables differ, each by a few rows more in DSQL: run the command under `next:`,
+`dfr start --accept-row-count-mismatch`. When the 30-second sample finds records that do not
+convert, it stops: read `dfr help conversion_failed`, and run `dfr start --force` only to accept
+those records as dead letters.
 Details: [runbook, Why run does not start](runbook.md#why-run-does-not-start).
 
 ### Step 8. Wait until a rollback is possible [host]
@@ -486,11 +424,8 @@ Details: [runbook, Why run does not start](runbook.md#why-run-does-not-start).
 dfr status --wait
 ```
 
-It waits until every table has a verification result: the first verification compares every
-table row by row (hours on a large database). Meanwhile one line shows how far it is, such as
-`◌ comparing tables (3 of 12 done), 2m 10s · safe to Ctrl-C`; Ctrl-C ends only the wait. A table
-that differs is compared again about 5 minutes later, one table at a time (`re-checking a
-difference`), so a few that differ add minutes each.
+It waits until every table has been compared with DSQL row by row: hours on a large database.
+Ctrl-C ends only the wait.
 
 **You see:** `READY  replication is current; every table matches DSQL` (exit 0): a rollback is
 possible from now on.
@@ -524,15 +459,8 @@ next: [host] decide which side is right; read how:
     dfr help verify_mismatch
 ```
 
-The exit code is the verdict, for scripts and your own monitoring:
-
-| Verdict | Exit code | Meaning |
-|---|---|---|
-| READY | 0 | replication is current |
-| DEGRADED | 1 | replication runs; something needs a look before a rollback |
-| BROKEN | 2 | replication cannot be trusted right now: act |
-| UNAVAILABLE | 3 | no status (configuration error, target unreachable) |
-| FROZEN | 4 | the rollback is done: the target belongs to the application |
+For scripts and your own monitoring, the exit code is the verdict:
+[Exit codes of `status`](#exit-codes-of-status).
 
 `run` recovers by itself from an EC2 restart or a crash, a target failover or short outage, a
 rotated secret, a DSQL outage, and Kinesis throttling or resharding: these need nothing from you.
@@ -580,8 +508,7 @@ then run `dfr rollback` in a terminal.
 
 ### The dry run (every 30 days)
 
-A rollback that was never tried cannot be trusted. Run the first one within weeks of the
-cut over:
+Run the first one within weeks of the cut over:
 
 ```bash
 dfr rollback --dry-run
@@ -592,8 +519,8 @@ It runs every check of a real rollback. It asks nothing and changes nothing but 
 **You see:** `dry run: a rollback would go ahead (every table matches DSQL)` (exit 0).
 
 **If it fails:** it says `dry run: a rollback now would be refused (…)` (exit 1), with a `✗` row
-for each check that fails, and its `next:` says what to do: do that. The checks, the trust report
-and the plan are in `dfr rollback --dry-run --verbose`, and in its record.
+for each check that fails, and its `next:` says what to do: do that.
+`dfr rollback --dry-run --verbose` adds the checks, the trust report and the plan.
 Details: [runbook, (l) Rollback dry run](runbook.md#l-rollback-dry-run).
 
 ### The real rollback
@@ -713,7 +640,7 @@ next: [admin shell] delete the AWS resources:
 The saved trigger definitions go with `_dfr_meta`: a clone you keep stays without those triggers.
 
 **If it fails:** do what its `next:` says before the AWS part, even when that is `dfr teardown`
-again. Until the AWS part is done, `dfr` says `not yet: the AWS part of the teardown is not done`.
+again.
 
 **2. The AWS part** [admin shell]:
 
@@ -721,9 +648,7 @@ again. Until the AWS part is done, `dfr` says `not yet: the AWS part of the tear
 cd ~/dfr-setup && ./dfr-run teardown
 ```
 
-It shows what it deletes in AWS, which cannot be undone, and asks for `teardown`. While it deletes,
-one line shows the step and how many of the deletes are done, and its end counts them (`7 deleted`,
-the preview's `would delete 7`).
+It shows what it deletes in AWS, which cannot be undone, and asks for `teardown`.
 
 **You see:**
 
@@ -749,19 +674,10 @@ done: the fallback is taken down (7 deleted, 14m 47s)
 Each `left` row is yours now; 3 below says what to do with each. A clone you kept is one too:
 `left  the clone app-fallback (running, deletion protection on)`.
 
-**If it fails:** its first line says `stopped at …` and why, its `done` and `to do` rows what is
-deleted and what is left, and `next:` gives the line that runs it again: do that. AWS goes on
-deleting what it had started to delete. Run again, it shows
-`would finish the teardown started 05:02 UTC (5 of 7 done):` with only the rows left, and asks
-again; its end still counts the whole job, `7 deleted`. `~/dfr-setup/teardown.log` keeps the steps.
-
-`refused: another preparation uses these names`, with a `! kept:` row and no `next:`: this script
-is an older copy, and it deleted nothing. Nothing is left to do for it. To take the later
-deployment down too, run its own host part first, then a fresh
-`cd ~/dfr-setup && ./dfr-run teardown`. Never run an older copy with
-`./dfr-run teardown --local`. `may use these names` means it could not read when one of them was
-made. Either an RDS instance is still being created (run it again once it is available), or
-`~/.aws/config` sets a `cli_timestamp_format` other than `iso8601` or `wire` (set it to one of them).
+**If it fails:** its first line says `stopped at …` and why, and `next:` gives the line that runs
+it again: do that. AWS goes on deleting what it had started to delete; run again, it shows only
+what is left and asks again. When it says `refused: another preparation uses these names` (or
+`may use these names`): [When the teardown script refuses](#when-the-teardown-script-refuses).
 Details: [runbook, (m) Taking the fallback down](runbook.md#m-taking-the-fallback-down).
 
 **3. What is yours to remove, when you no longer need it:**
@@ -829,7 +745,9 @@ The full list: [runbook, Known limitations](runbook.md#known-limitations).
 
 ---
 
-## Commands at a glance
+## Reference
+
+### Commands at a glance
 
 The rows down to the mapping only read. A command that cannot be undone shows what it changes and
 asks first.
@@ -855,3 +773,85 @@ asks first.
 | make a table equal to DSQL (**overwrites the target**) | `dfr admin resync --tables schema.table` |
 | take the fallback down | `dfr teardown`, then `cd ~/dfr-setup && ./dfr-run teardown` |
 | all commands; a section of this guide on the host | `dfr --help`, `dfr admin --help`; `dfr help 'Create the clone'` |
+
+### The admin shell's IAM actions
+
+The admin shell's credentials need these actions; `dfr setup admin-policy` on the host prints them
+as one IAM policy for this deployment
+([runbook, The admin shell's policy](runbook.md#the-admin-shells-policy)).
+
+| Service | Actions |
+|---|---|
+| Systems Manager | `ssm:SendCommand`, `ssm:GetCommandInvocation`, `ssm:DescribeInstanceInformation` |
+| EC2 | `ec2:DescribeSecurityGroups`, `ec2:DescribeSecurityGroupRules`, `ec2:DescribeNetworkInterfaces`, `ec2:CreateSecurityGroup`, `ec2:CreateTags`, `ec2:AuthorizeSecurityGroupIngress`, `ec2:RevokeSecurityGroupIngress`, `ec2:DeleteSecurityGroup` |
+| RDS | `rds:DescribeDBClusters`, `rds:DescribeDBInstances`, `rds:RestoreDBClusterToPointInTime`, `rds:CreateDBInstance`, `rds:ModifyDBCluster`, `rds:AddTagsToResource`, `rds:CreateDBClusterSnapshot`, `rds:DeleteDBInstance`, `rds:DeleteDBCluster`; an RDS target: `rds:RestoreDBInstanceToPointInTime`, `rds:ModifyDBInstance`, `rds:CreateDBSnapshot` |
+| RDS, MySQL only | `rds:DescribeDBClusterParameterGroups`, `rds:DescribeDBClusterParameters`, `rds:CreateDBClusterParameterGroup`, `rds:ModifyDBClusterParameterGroup`, `rds:DeleteDBClusterParameterGroup` (RDS for MySQL: on a `DBParameterGroup`) |
+| Secrets Manager, KMS | `secretsmanager:CreateSecret`, `secretsmanager:TagResource`, `secretsmanager:DescribeSecret`, `kms:DescribeKey`; an original with a customer managed key: `kms:CreateGrant`, through RDS only |
+| IAM | `iam:GetRole`, `iam:CreateRole`, `iam:UpdateAssumeRolePolicy`, `iam:GetRolePolicy`, `iam:PutRolePolicy`, `iam:ListRolePolicies`, `iam:ListAttachedRolePolicies`, `iam:DeleteRolePolicy`, `iam:DeleteRole`; `iam:PassRole` to `dsql.amazonaws.com` (the CDC role) and `monitoring.rds.amazonaws.com` (Enhanced Monitoring) |
+| Kinesis | `kinesis:DescribeStreamSummary`, `kinesis:CreateStream`, `kinesis:UpdateMaxRecordSize`, `kinesis:IncreaseStreamRetentionPeriod`, `kinesis:StartStreamEncryption`, `kinesis:DescribeStream`, `kinesis:DeleteStream` |
+| Aurora DSQL | `dsql:CreateStream`, `dsql:GetStream`, `dsql:ListStreams`, `dsql:DeleteStream` |
+| CloudFormation (`DescribeStacks` and `DeleteStack`: every teardown; the rest only for the template `dfr setup cloudformation` prints in place of step 3's script) | `cloudformation:CreateChangeSet`, `cloudformation:DescribeChangeSet`, `cloudformation:ExecuteChangeSet`, `cloudformation:DescribeStacks`, `cloudformation:DescribeStackEvents`, `cloudformation:DeleteStack` |
+
+### Idle sessions
+
+A script in the admin shell cut off by an idle session continues when you run the same line again
+in the same Region. On the host, run a long command in tmux (`sudo dnf install -y tmux`), or raise
+Session Manager's idle session timeout for the account and Region (up to 60 minutes; ask its
+owner, and set it back after).
+Details: [runbook, (a) Infrastructure](runbook.md#a-infrastructure).
+
+### A new admin shell
+
+The tools `dfr-fetch` and `dfr-run` live in `~/dfr-setup` on one machine only. In CloudShell they
+are in one Region only, and CloudShell deletes them after 120 days without a session. Never use a
+CloudShell VPC environment: it keeps nothing. For another PC or person, or another Region, run
+`dfr setup tools` on the host, then paste the block it prints in the new admin shell.
+`dfr setup clone`, `dfr setup stream` and `dfr setup teardown` print a block that writes the tools
+first, then runs the step (`./dfr-run clone` and the others). When such a block cannot run, it says
+what the bootstrap block of step 3 says
+([When the admin shell runs no script](#when-the-admin-shell-runs-no-script)).
+
+### When the admin shell runs no script
+
+What the block, `./dfr-run` or `./dfr-fetch` can print in place of a script:
+
+| You see | Meaning and action |
+|---|---|
+| `stopped: no whole script came from the host` | fix the error above it, if any (with none, the host did not answer in time, or this shell's `base64 --decode` failed: use CloudShell), then paste the block again |
+| `refused: this is the replicator host; paste it in the admin shell` | you pasted it on the host: paste it in the admin shell (AWS CloudShell, or a PC with AWS credentials) |
+| `refused: this AWS CLI has no aws dsql create-stream; update it` | install or update the AWS CLI v2, then paste the block again |
+| `gunzip is missing: install gzip` (from `./dfr-fetch`: `dfr-fetch needs base64 --decode and gunzip, which this shell lacks`) | install gzip, or use CloudShell, then paste the block again |
+| `error: unrecognized arguments: --packed` | the host is older than the block: copy the block from the host's own `dfr configure` output, or upgrade the host ([runbook (j)](runbook.md#j-upgrading-the-replicator)); ignore the host's `next:` line |
+| `error: the <form> script is N bytes, too long to come unpacked through Session Manager` | this shell's tools are older than the host: paste the block it prints, then the command under its `then:` if it has one |
+| `this shell's clock is off (it reads 09:41 UTC)`, with `next: [admin shell] set this shell's clock right, then run it again` | this shell's clock is more than 5 minutes off: set it (WSL2: `sudo hwclock -s`; macOS: `sudo sntp -sS time.apple.com`; Linux: `sudo chronyc makestep` or `sudo timedatectl set-ntp true`), then run it again |
+
+### A database that exists now (`target.existing`)
+
+After you answer 2 at `Where does the replicator write?`, `dfr configure` asks for the database's
+writer endpoint and a secret: give the master user's secret for now. Step 3b refuses it and prints
+how to make a dedicated account and switch to it (`dfr setup sql`).
+Details: [runbook, Using an existing database](runbook.md#using-an-existing-database).
+
+### Exit codes of `status`
+
+The exit code of `dfr status` is its verdict, for scripts and your own monitoring:
+
+| Verdict | Exit code | Meaning |
+|---|---|---|
+| READY | 0 | replication is current |
+| DEGRADED | 1 | replication runs; something needs a look before a rollback |
+| BROKEN | 2 | replication cannot be trusted right now: act |
+| UNAVAILABLE | 3 | no status (configuration error, target unreachable) |
+| FROZEN | 4 | the rollback is done: the target belongs to the application |
+
+### When the teardown script refuses
+
+`refused: another preparation uses these names`, with a `! kept:` row and no `next:`: this script
+is an older copy, and it deleted nothing. Nothing is left to do for it. To take the later
+deployment down too, run its own host part first, then a fresh
+`cd ~/dfr-setup && ./dfr-run teardown`. Never run an older copy with
+`./dfr-run teardown --local`.
+
+`may use these names` means it could not read when one of them was made. Either an RDS instance is
+still being created (run it again once it is available), or `~/.aws/config` sets a
+`cli_timestamp_format` other than `iso8601` or `wire` (set it to one of them).

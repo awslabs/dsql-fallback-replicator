@@ -591,16 +591,19 @@ def test_the_step_of_the_other_mode_is_refused() -> None:
 _DOCS = Path(__file__).resolve().parents[2] / "docs"
 
 
-@pytest.mark.parametrize(("name", "start", "end"), (
-    ("getting-started.md", "The admin shell's credentials need these actions", "### Where each command runs"),
-    ("getting-started.ko.md", "관리용 셸의 자격 증명에는", "### 명령을 실행하는 곳"),
+@pytest.mark.parametrize(("name", "heading"), (
+    ("getting-started.md", "### The admin shell's IAM actions"),
+    ("getting-started.ko.md", "### 관리용 셸의 IAM 작업"),
 ), ids=("guide", "korean"))
-def test_the_guides_list_every_action_the_policy_grants(name: str, start: str, end: str) -> None:
-    """Re-test D-07: the guides' list is the one the runbook points at. Every action of every
-    configuration's policy is in it (an RDS for MySQL DBParameterGroup action as the list says it,
-    the same actions on a DBParameterGroup), and every service a role is passed to."""
+def test_the_guides_list_every_action_the_policy_grants(name: str, heading: str) -> None:
+    """Re-test D-07: the guides' list is the one the runbook points at, a section of their Reference
+    part since the trim of 2026-12-21 (to the next heading). Every action of every configuration's
+    policy is in it (an RDS for MySQL DBParameterGroup action as the list says it, the same actions
+    on a DBParameterGroup), and every service a role is passed to."""
     text = (_DOCS / name).read_text()
-    said = text[text.index(start):text.index(end, text.index(start))]
+    start = text.index(heading + "\n")
+    end = text.find("\n#", start + len(heading))
+    said = text[start:end if end >= 0 else len(text)]
     actions: set[str] = set()
     services: set[str] = set()
     for cfg in [cfg for _, cfg in CONFIGS] + [cfg for _, cfg, _ in EXISTING_CONFIGS]:

@@ -172,8 +172,8 @@ This table names the section that explains each reason code of `dfr status`, by 
 The host is an EC2 instance with an instance role, and a Session Manager managed node: the SSM
 agent runs, and its role has `AmazonSSMManagedInstanceCore` or the same permissions. The admin
 shell gets every script from it through Session Manager. The admin shell's IAM actions are in
-[getting started, Part A. Before you begin](getting-started.md#part-a-before-you-begin), and
-`dfr setup admin-policy` on the host prints them as one policy
+[getting started, The admin shell's IAM actions](getting-started.md#the-admin-shells-iam-actions),
+and `dfr setup admin-policy` on the host prints them as one policy
 ([the admin shell's policy](#the-admin-shells-policy)).
 
 **Long commands and idle sessions.** CloudShell and Session Manager end a session after about 20
@@ -246,10 +246,10 @@ session, `tmux attach`.
    credentials: the host has no permission to create them. The first time, paste the block
    `dfr configure` printed (getting started, Create the AWS resources); `dfr setup` on the host
    prints it again. The script prepares the AWS side only; the clone comes on the cut over day.
-   What the block or `./dfr-run` can print in place of a script, and what to do: the guide's
-   [step 3](getting-started.md#step-3-create-the-aws-resources-admin-shell).
+   What the block or `./dfr-run` can print in place of a script, and what to do:
+   [getting started, When the admin shell runs no script](getting-started.md#when-the-admin-shell-runs-no-script).
    A new admin shell gets the tools from `dfr setup tools` on the host
-   ([getting started, Where each command runs](getting-started.md#where-each-command-runs)).
+   ([getting started, A new admin shell](getting-started.md#a-new-admin-shell)).
 
    **dfr-run and dfr-fetch.** Each later script comes from the host and runs in `~/dfr-setup`:
 
@@ -1886,7 +1886,7 @@ clone, the same two parts undo the preparation.
    cannot be read, stops every delete before the question:
    `refused: another preparation uses these names`, each under a `! kept: …` row with its creation
    time, exit 1. See
-   [getting started, Taking the fallback down](getting-started.md#part-f-taking-the-fallback-down-runbook-m), 2.
+   [getting started, When the teardown script refuses](getting-started.md#when-the-teardown-script-refuses).
 
    **If it stops:** line 1 says where and why, with what is done and what is left to do:
 
@@ -2495,8 +2495,8 @@ The host's role gets two inline policies, filled in from the configuration (`<h8
 
 `dfr setup admin-policy` on the host prints the IAM policy the admin shell's credentials need
 for this deployment
-([getting started, Part A. Before you begin](getting-started.md#part-a-before-you-begin) lists its
-actions). It is printed, never applied, and makes no AWS call. Hand it to your IAM
+([getting started, The admin shell's IAM actions](getting-started.md#the-admin-shells-iam-actions)
+lists its actions). It is printed, never applied, and makes no AWS call. Hand it to your IAM
 team to attach to the admin shell's role:
 
 ```bash

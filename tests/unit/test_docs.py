@@ -313,23 +313,32 @@ def test_the_guides_say_what_the_read_only_shell_is(path: Path) -> None:
         assert words in text, words
 
 
+# The Reference part's sections Part A points at (the guide's trim of 2026-12-21): the idle session
+# tips of the Admin shell row, and the new admin shell of "Where each command runs".
+IDLE_SESSIONS = {GUIDE: "### Idle sessions", KOREAN: "### 유휴 세션"}
+NEW_ADMIN_SHELL = {GUIDE: "### A new admin shell", KOREAN: "### 새 관리용 셸"}
+WHERE_COMMANDS_RUN = {GUIDE: "### Where each command runs", KOREAN: "### 명령을 실행하는 곳 (Where each command runs)"}
+
+
 @pytest.mark.parametrize("path", (GUIDE, KOREAN), ids=lambda p: p.name)
-def test_a_new_admin_shell_is_said_where_the_tool_cites_it(path: Path) -> None:
-    """Benchmark rank 7 (d), batch C (STYLE rule 36): the guides' "Where each command runs", which
-    dfr setup tools cites, says how a new admin shell gets the tools (dfr setup tools, and the
-    blocks of clone, stream and teardown that write them first), CloudShell's Region and its 120
-    days, and no VPC environment (the More: line is gone since the screen redesign of 2026-12-18);
-    the Admin shell row of the guides the same Region and, on the host, Session Manager's idle
-    timeout (up to 60 minutes) or tmux (README's row has only what the admin shell needs and its
-    policy command since re-test batch 11, STYLE rule 36)."""
+def test_the_reference_says_how_a_new_admin_shell_gets_the_tools(path: Path) -> None:
+    """Benchmark rank 7 (d), batch C (STYLE rule 36): the guides say how a new admin shell gets the
+    tools (dfr setup tools, and the blocks of clone, stream and teardown that write them first),
+    CloudShell's Region and its 120 days, and no VPC environment (the More: line is gone since the
+    screen redesign of 2026-12-18); and, for idle sessions, the same Region and, on the host,
+    Session Manager's idle timeout (up to 60 minutes) or tmux (README's row has only what the admin
+    shell needs and its policy command since re-test batch 11, STYLE rule 36). Since the trim of
+    2026-12-21 both are sections of the Reference part, which the Admin shell row and "Where each
+    command runs" link to."""
     text = read(path)
-    row = next(line for line in text.splitlines() if line.startswith(("| Admin shell |", "| 관리용 셸 |")))
-    assert ("same Region" in row or "같은 리전" in row) and "tmux" in row and "60" in row, row
-    heading = "### Where each command runs" if path == GUIDE else "### 명령을 실행하는 곳 (Where each command runs)"
-    said = flat(section(text, heading))
+    said = flat(section(text, IDLE_SESSIONS[path]))
+    assert ("same Region" in said or "같은 리전" in said) and "tmux" in said and "60" in said, said
+    assert f"(#{_slug(IDLE_SESSIONS[path][4:])})" in _admin_shell_row(text)
+    said = flat(section(text, NEW_ADMIN_SHELL[path]))
     for words in ("`dfr setup tools`", "`dfr setup clone`", "`dfr setup stream`", "`dfr setup teardown`",
                   "120", "VPC", "`./dfr-run clone`"):
         assert words in said, words
+    assert f"(#{_slug(NEW_ADMIN_SHELL[path][4:])})" in section(text, WHERE_COMMANDS_RUN[path])
 
 
 def test_the_admin_shell_scripts_are_the_ones_dfr_fetch_gets() -> None:
@@ -810,8 +819,11 @@ def test_dfr_run_s_screens_are_quoted_in_their_sections(path: Path) -> None:
 # Step 3 of each guide, to the heading of step 4 (its quoted scripts hold lines that start with #).
 STEP_3 = {GUIDE: ("### Step 3. Create the AWS resources [admin shell]", "### Step 4. "),
           KOREAN: ("### 3단계. AWS 리소스 만들기 (Create the AWS resources) [admin shell]", "### 4단계. ")}
+# Step 3's table of what the admin shell prints in place of a script, in the Reference part since
+# the trim of 2026-12-21; step 3 links to it.
+NO_SCRIPT = {GUIDE: "### When the admin shell runs no script", KOREAN: "### 관리용 셸이 스크립트를 실행하지 않을 때"}
 # What the admin shell can print in place of a script since the packed transport (STYLE rule 24),
-# each in the first cell of a row of step 3's table, as the tool prints it.
+# each in the first cell of a row of that table, as the tool prints it.
 IN_PLACE_OF_A_SCRIPT = ("`stopped: no whole script came from the host`", "`gunzip is missing: install gzip`",
                         "`error: unrecognized arguments: --packed`",
                         "`error: the <form> script is N bytes, too long to come unpacked through Session Manager`")
@@ -825,14 +837,17 @@ def _admin_shell_row(text: str) -> str:
 @pytest.mark.parametrize("path", (GUIDE, KOREAN), ids=lambda p: p.name)
 def test_the_guides_say_what_the_packed_transport_can_print(path: Path) -> None:
     """Rule 24: the admin shell needs ``base64 --decode`` and ``gunzip`` (the prerequisites, and
-    README's), and step 3 has a row for each thing printed in place of a script, with dfr-fetch's
-    decoder message; no text keeps the plain refusal's old "24,000 bytes"."""
+    README's), and step 3's table (in the Reference part, which step 3 links to) has a row for each
+    thing printed in place of a script, with dfr-fetch's decoder message; no text keeps the plain
+    refusal's old "24,000 bytes"."""
     text = read(path)
     for row in (_admin_shell_row(text), _admin_shell_row(read(README))):
         assert "`base64 --decode`" in row and "`gunzip`" in row, row
     heading, after = STEP_3[path]
     step = text[text.index(heading + "\n"):text.index("\n" + after)]
-    cells = [line.split(" | ")[0] for line in step.splitlines() if line.startswith("| ")]
+    assert f"(#{_slug(NO_SCRIPT[path][4:])})" in step, path.name
+    table = section(text, NO_SCRIPT[path])
+    cells = [line.split(" | ")[0] for line in table.splitlines() if line.startswith("| ")]
     for said in IN_PLACE_OF_A_SCRIPT:
         assert [cell for cell in cells if said in cell], (path.name, said)
     assert "dfr-fetch needs base64 --decode and gunzip, which this shell lacks" in flat(text)
