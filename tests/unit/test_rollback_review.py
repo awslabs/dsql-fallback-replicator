@@ -140,9 +140,10 @@ def test_the_rollback_checks_say_each_phase_on_a_terminal_and_the_screen_is_unch
 
 
 def test_rollback_verify_s_live_line_gives_the_compare_s_time_and_its_estimate(monkeypatch: pytest.MonkeyPatch) -> None:
-    """G10-04 (F10): ``comparing every table with DSQL, 2m 10s of about 6m · safe to Ctrl-C`` when
-    the target's statistics give an estimate, within 76 cells; the time is the compare's; past
-    the estimate, the time alone. Without a terminal the statistics are not read."""
+    """G10-04 (F10): ``comparing every table with DSQL, 2m 10s of about 7m · safe to Ctrl-C`` when
+    the target's statistics give an estimate (6m 12s, rounded up to whole minutes: the retest guide
+    check of 2026-12-21), within 76 cells; the time is the compare's; past the estimate (6m 12s,
+    not the 7m it says), the time alone. Without a terminal the statistics are not read."""
     from dsql_fallback_replicator.cli import verify_cmd
     from dsql_fallback_replicator.mapping.model import Classification
 
@@ -159,16 +160,16 @@ def test_rollback_verify_s_live_line_gives_the_compare_s_time_and_its_estimate(m
     code, _ = run(monkeypatch, Scenario(), err=err, verify=True)
     assert code == 0
     painted = err.getvalue()
-    assert f"{CLEAR}  {MARK} comparing every table with DSQL, 0s of about 6m · safe to Ctrl-C" in painted
+    assert f"{CLEAR}  {MARK} comparing every table with DSQL, 0s of about 7m · safe to Ctrl-C" in painted
     # The phase after it says itself again, without the compare's estimate.
-    after = painted.split("of about 6m · safe to Ctrl-C", 1)[1]
+    after = painted.split("of about 7m · safe to Ctrl-C", 1)[1]
     assert f"{CLEAR}  {MARK} reading the sequences and triggers, " in after and "of about" not in after
     now = [0.0]
     live = LiveLine(Tty(), ticks=lambda: now[0], enabled=True)
     mappings = SimpleNamespace(tables={"app.orders": mapping("app.orders", Classification.OK)})
     cutback_cmd._comparing(config(), FakeDb(True), mappings, live)
     now[0] = 130.0
-    assert live.text() == "  ◌ comparing every table with DSQL, 2m 10s of about 6m · safe to Ctrl-C"
+    assert live.text() == "  ◌ comparing every table with DSQL, 2m 10s of about 7m · safe to Ctrl-C"
     assert cells(live.text()) <= 76
     now[0] = 400.0
     assert live.text() == "  ◌ comparing every table with DSQL, 6m 40s · safe to Ctrl-C"

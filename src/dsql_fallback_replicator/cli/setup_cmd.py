@@ -342,8 +342,10 @@ def _helper_lines(*, ask: bool = True, not_found: Sequence[str] = NOT_FOUND, rds
       resumed preparation starts at what its stopped run did (``DONE_BEFORE``, the kinds the
       preview counted as done). A counted line's time is the run's since the answer
       (``RUN_START``), one clock as on the host (``live_line.Steps``), and a step's estimate is
-      rebased to it. ``tick`` never lets the 76-column cut take the count or the time:
-      `` · safe to Ctrl-C`` goes first, then `` of about <estimate>``, before the text is cut.
+      rebased to it, said rounded up to whole minutes from a minute on (``of about 10m``, as the
+      host's verify: the retest guide check of 2026-12-21). ``tick`` never lets the 76-column cut
+      take the count or the time: `` · safe to Ctrl-C`` goes first, then `` of about <estimate>``,
+      before the text is cut.
     - ``end``: the EXIT trap's screen of a run that stopped (the 2026-12-18 redesign, G04 and
       conventions §6; it replaces the verdict as the last line, V2-12, and the "(it continues from
       there)" note): line 1 first, ``stopped (Ctrl-C) <WHERE>`` (bold), ``stopped <WHERE>:
@@ -454,12 +456,18 @@ def _helper_lines(*, ask: bool = True, not_found: Sequence[str] = NOT_FOUND, rds
         # be done (its start on that clock plus ABOUT), shown while the step is under ABOUT. The count
         # and the time are never cut (decision A): past 76 columns safe to Ctrl-C goes first, then
         # the estimate, and only then is the text cut, measured with the time at its widest (wide).
+        # The estimate is said rounded up to whole minutes from a minute on, as the host's verify
+        # (verify_cmd._shown_total; the of its arithmetic assigns is the subshell's), and still goes
+        # at ABOUT itself: a resumed clone's "of about 9m 41s" put the line over 76 columns from 1m
+        # on, and safe to Ctrl-C was gone for the rest of it; "of about 10m" keeps it, as a first
+        # run's "of about 15m" (the retest guide check of 2026-12-21, resumed clone).
         # doing TEXT [ABOUT]: what the live line says from now on; begin KIND [TEXT [ABOUT]]: a step
         # starts (where a stop names), its line drawn here, in the script's own shell, so that end
         # knows to take it away.
         'tick() { [[ -z $LIVE_TEXT ]] || { local from=$STEP_BEGAN count=", " of=\'\' safe=\'\' took room',
         '  ((STEPS == 0)) || { from=$RUN_START; count=" ($STEPS_DONE of $STEPS done), "; }',
-        '  ((SECONDS - STEP_BEGAN >= ABOUT)) || of=" of about $(dur $((STEP_BEGAN - from + ABOUT)))"',
+        '  ((SECONDS - STEP_BEGAN >= ABOUT)) ||'
+        ' of=" of about $(dur $(((of = STEP_BEGAN - from + ABOUT) < 60 ? of : (of + 59) / 60 * 60)))"',
         '  [[ $ASKING ]] || safe=" · safe to Ctrl-C"; took=$(dur $((SECONDS - from))); room=$((72 - ${#count} - $(wide "$took")))',
         '  ((${#LIVE_TEXT} + ${#of} + ${#safe} <= room)) || safe=; ((${#LIVE_TEXT} + ${#of} <= room)) || of=',
         '  live "${LIVE_TEXT:0:room - ${#of}}$count" "$took$of" "$safe"; }; }',

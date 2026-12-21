@@ -1305,6 +1305,25 @@ def test_the_live_line_counts_and_never_loses_its_count_or_time_to_the_cut(
         "  ◌ creating the CDC stream (0 of 5 done), 0s · safe to Ctrl-C", terminal
 
 
+def test_the_scripts_live_line_says_its_estimate_in_whole_minutes_as_the_host(tmp_path: Path) -> None:
+    """The retest guide check of 2026-12-21, resumed clone: tick says a step's estimate rounded up
+    to whole minutes from a minute on, under a minute as it is, as the host's verify
+    (test_live_lines.ESTIMATES: 59s, 1m, 2m for 61s, 10m for 9m 41s, 15m, 1h 5m for 1h 4m 10s), on
+    the step's clock and on the run's (STEPS); and a resumed clone's, its step begun 319s before
+    the run with its 15 minutes: 9m 41s on the run's clock, said 10m."""
+    from .test_live_lines import ESTIMATES
+
+    body = "".join(f'STEPS={steps} ABOUT={seconds} STEP_BEGAN=$SECONDS RUN_START=$SECONDS LIVE_TEXT="x"; tick\n'
+                   for steps in (0, 5) for seconds, _ in ESTIMATES)
+    body += 'STEPS=5 ABOUT=900 STEP_BEGAN=$((SECONDS - 319)) RUN_START=$SECONDS; tick; live ""\n'
+    done, terminal = _live(tmp_path, body)
+    assert done.returncode == 0, done.stdout
+    frames = [ANSI.sub("", part) for part in terminal.split("\r\x1b[K") if part]
+    said = [re.fullmatch(r"  ◌ x(?: \(0 of 5 done\))?, \d+s of about (.+) · safe to Ctrl-C", frame) for frame in frames]
+    assert all(said) and len(said) == 2 * len(ESTIMATES) + 1, frames
+    assert [found.group(1) for found in said if found] == [text for _, text in ESTIMATES] * 2 + ["10m"], frames
+
+
 def _seconds(took: str) -> int:
     """``dur``'s text (``4s``, ``6m 1s``) in seconds."""
     sizes = {"d": 86400, "h": 3600, "m": 60, "s": 1}

@@ -36,7 +36,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional, TextIO
 
-from .. import activity
+from .. import activity, eta
 from ..apply.errors import classify
 from ..config.model import ReplicatorConfig
 from ..errors import ReplicatorError
@@ -437,13 +437,14 @@ def long_verify_line(found: Optional[tuple[int, float]]) -> Optional[str]:
 
 
 def _shown_total(seconds: float) -> tuple[str, float]:
-    """The live line's ``of about`` and the seconds it says: past ``LONG_VERIFY_SECONDS`` to the
-    nearest 5 minutes (as the ! row says it), else to the nearest minute."""
+    """The live line's ``of about`` and the seconds it stays for: past ``LONG_VERIFY_SECONDS`` to
+    the nearest 5 minutes (as the ! row says it), until the time passes that; else rounded up to
+    whole minutes (it was to the nearest minute), until the time passes the estimate itself, as in
+    the setup scripts' tick (the retest guide check of 2026-12-21, resumed clone)."""
     if seconds > LONG_VERIFY_SECONDS:
         text = _about(seconds)
         return text, float(max(LONG_VERIFY_SECONDS, round(seconds / 300) * 300))
-    minutes = max(1, round(seconds / 60))
-    return format_duration(minutes * 60), float(minutes * 60)
+    return format_duration(eta.rounded(seconds, 60)), seconds
 
 
 class _Progress:

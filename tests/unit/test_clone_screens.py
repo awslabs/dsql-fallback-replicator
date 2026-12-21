@@ -317,10 +317,51 @@ def test_a_run_again_with_things_left_previews_only_those(tmp_path: Path) -> Non
     assert _ends(screen, [CREATE + "yes", "done: clone app-fallback is ready", "",
                           f"next: [host] start replication before {_deadline(pinned)}:", "    dfr start", ""])
     after = raw.split("to create them (Enter cancels)", 1)[1]
-    assert re.search(r"◌\x1b\[m creating the clone \(1 of 5 done\), \x1b\[36m\d+s of about (?:10m|9m 5\ds)\x1b\[m"
+    # 9m 5Xs on the run's clock, said in whole minutes (the retest guide check of 2026-12-21).
+    assert re.search(r"◌\x1b\[m creating the clone \(1 of 5 done\), \x1b\[36m\d+s of about 10m\x1b\[m"
                      r" · safe to Ctrl-C", after), after
     assert "creating the clone (0 of 5 done)" not in after.split("clone (1 of 5 done)", 1)[1], after
     assert "◌\x1b[m setting up the host (2 of 5 done), " in after, after
+
+
+def test_a_resumed_clone_s_line_keeps_safe_to_ctrl_c_for_its_whole_estimate(tmp_path: Path) -> None:
+    """The retest guide check of 2026-12-21, resumed clone: a clone asked for 317 s before the run
+    should be done at 9m 43s on the run's clock, and the line says it in whole minutes, ``of about
+    10m``, as a first run's ``of about 15m`` (conventions §5). With its seconds (``of about 9m
+    41s``) the line was over 76 columns from 1m on, so `` · safe to Ctrl-C`` was gone for the rest
+    of the estimate. Every frame from 0s to past the estimate keeps the hint; past it the estimate
+    goes, as before."""
+    from .test_admin_shell_sections import _seconds
+
+    made = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(seconds=317)
+    # The instance is creating for 64 of the wait's looks, each 10 of its ticks: past 10m on the
+    # run's clock, bash's SECONDS, set a second on at each tick in place of its sleep 1 (the real
+    # clock plus a second a tick, so the last frame's time depends on how long the run took).
+    polls = 'echo >> polls; if [ "$(wc -l < polls)" -gt 64 ]; then echo available; else echo creating; fi;;'
+    home = _home(tmp_path, [f"*ClusterCreateTime*) echo {made.isoformat()};;",
+                            f'*"--db-instance-identifier app-fallback-1 "*DBInstanceStatus*) {polls}'])
+    script = home / "dfr-setup" / "dfr-clone.sh"
+    wait = "do sleep 0; if [[ $LIVE_TEXT ]]"
+    assert script.read_text().count(wait) == 1
+    script.write_text(script.read_text().replace(wait, "do SECONDS=$((SECONDS + 1)); if [[ $LIVE_TEXT ]]"))
+    pinned = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=20)
+    (home / "dfr-setup" / PIN).write_text(f"{_stamp(pinned)}\nmade\n")
+    (home / "dfr-setup" / "target-made").touch()
+    screen, status, raw = _typed(tmp_path, home, LOCAL, [(CREATE, b"yes\n")])
+    assert status == 0, raw
+    after = re.sub(r"\x1b\[[0-9;]*m", "", raw.split("to create them (Enter cancels)", 1)[1])
+    frames = [found.groups() for found in re.finditer(
+        r"\r\x1b\[K(  ◌ creating the clone \(1 of 5 done\), (\d+[dhms](?: \d+[dhms])?)([^\r\n\x1b]*))", after)]
+    shown = [(_seconds(took), tail) for _, took, tail in frames]
+    assert shown[0][0] <= 5 and shown[-1][0] >= 620, shown
+    assert all(len(line) <= 76 for line, _, _ in frames)
+    # The estimate (9m 43s, less the seconds the script took to read the clone) until the step's 15
+    # minutes are up; then the line keeps its hint without it, and the estimate never comes back.
+    tails = [tail for _, tail in shown]
+    assert set(tails) == {" of about 10m · safe to Ctrl-C", " · safe to Ctrl-C"}, shown
+    cut = tails.index(" · safe to Ctrl-C")
+    assert " of about 10m · safe to Ctrl-C" not in tails[cut:] and 540 < shown[cut][0] <= 600, shown
+    assert re.fullmatch(r"  ◌ creating the clone \(1 of 5 done\), \d+m(?: \d+s)? · safe to Ctrl-C", frames[-1][0])
 
 
 def test_a_clone_without_a_pin_shows_the_cutover_at_it_takes(tmp_path: Path) -> None:

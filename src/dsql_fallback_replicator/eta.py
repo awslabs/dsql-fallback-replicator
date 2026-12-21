@@ -31,9 +31,9 @@ def seconds_left(done: int, active: float, left: int) -> Optional[int]:
     return int(math.ceil(left * active / done))
 
 
-def rounded(seconds: float) -> int:
-    """``seconds`` rounded up to ``ROUND_TO`` (5 minutes at least)."""
-    return max(ROUND_TO, int(math.ceil(seconds / ROUND_TO)) * ROUND_TO)
+def rounded(seconds: float, to: int = ROUND_TO) -> int:
+    """``seconds`` rounded up to ``to`` seconds (``ROUND_TO``, 5 minutes), ``to`` at least."""
+    return max(to, int(math.ceil(seconds / to)) * to)
 
 
 def around(now: datetime, seconds: float) -> datetime:

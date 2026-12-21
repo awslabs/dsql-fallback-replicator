@@ -18,6 +18,7 @@ from collections.abc import Callable, Iterable
 
 import pytest
 
+from dsql_fallback_replicator.cli import verify_cmd
 from dsql_fallback_replicator.cli.live import CLEAR, Live
 from dsql_fallback_replicator.cli.live_line import SAFE, LiveLine, Steps, line_text, painted, widest
 from dsql_fallback_replicator.cli.output import WIDTH, cells, format_duration, plain
@@ -203,6 +204,22 @@ def test_a_time_is_measured_at_its_widest_until_its_first_unit_changes(took: str
     check of 2026-12-21): seconds under a minute as 59s, then the first unit with the widest
     second one."""
     assert widest(took) == wide
+
+
+# Estimates and what a live line says of them: under a minute as they are, from a minute on rounded
+# up to whole minutes, hours in format_duration's two units (the retest guide check of 2026-12-21,
+# resumed clone). The setup scripts' tick says each (test_admin_shell_sections); verify's live line
+# those from its minute to LONG_VERIFY_SECONDS, past which it rounds to 5 minutes.
+ESTIMATES = [(59, "59s"), (60, "1m"), (61, "2m"), (581, "10m"), (600, "10m"), (900, "15m"), (3850, "1h 5m")]
+
+
+@pytest.mark.parametrize(("seconds", "said"), [found for found in ESTIMATES
+                                               if 60 <= found[0] <= verify_cmd.LONG_VERIFY_SECONDS])
+def test_verify_s_estimate_is_said_in_whole_minutes_rounded_up_and_goes_at_itself(seconds: int, said: str) -> None:
+    """``_shown_total``: 9m 41s is said 10m, as a first clone's 15m, and the estimate goes once the
+    run passes 9m 41s, not 10m, as in the setup scripts' tick (the retest guide check of 2026-12-21,
+    resumed clone)."""
+    assert verify_cmd._shown_total(seconds) == (said, seconds)
 
 
 # The time a line shows, wherever it is (after its last ", " or a countdown's "· "), and the line's
