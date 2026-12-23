@@ -359,7 +359,9 @@ def _teardown_helpers(*, clone: bool = True) -> list[str]:
         '      LEAD="waiting: AWS is still deleting the $KIND ($(dur $((SECONDS - STEP_BEGAN))))"; }',
         '    exit "$code"',
         "  fi",
-        '  GOING_KEY="" GOES_ON="" NEXT=""',
+        # The done row without it too: a stop before the next delete (the clone's, after its
+        # instance's wait) said AWS went on deleting what was gone (the retest of 2026-12-23).
+        '  GOING_KEY="" GOES_ON="" NEXT=""; progress',
         "}",
         "remove() {   # WHAT AWS-ARGS [-- WAIT-ARGS]",
         # deleted one word with the name (V2-03), never alone on a line, unless the name alone

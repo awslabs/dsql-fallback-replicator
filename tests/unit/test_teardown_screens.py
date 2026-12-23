@@ -287,6 +287,18 @@ def test_a_stop_after_the_protection_went_and_before_the_delete_says_so(tmp_path
     assert not any(line.startswith("SNAPSHOT=") for line in _state(home).read_text().splitlines())
 
 
+def test_a_stop_after_the_instance_s_wait_says_nothing_goes_on(tmp_path: Path) -> None:
+    """The retest of 2026-12-23 (R-06): Ctrl-C a second after the instance was deleted, before the
+    clone's delete, said "AWS goes on deleting the clone's instance" of an instance gone. A wait
+    that ended clears what goes on from the done row too; the clone is still to do."""
+    home = _home(tmp_path, ['*"rds delete-db-cluster --db-cluster-identifier"*) '
+                            'echo "An error occurred (ExpiredToken): expired" >&2; exit 255;;'])
+    screen, status, raw = _typed(tmp_path, home, RUN, [(QUESTION, b"teardown\n")])
+    assert status != 0, raw
+    assert "  done   5 of 8 deleted" in screen and "goes on" not in "\n".join(screen), raw
+    assert "  to do  clone app-fallback" in screen
+
+
 def test_a_canary_left_ends_done_with_its_row_and_one_next_on_the_host(tmp_path: Path) -> None:
     """A canary the host part did not drop: one ! row, the preview's last, says where to run it
     first (conventions §4: nothing else above the question). Run anyway, everything else goes, and
