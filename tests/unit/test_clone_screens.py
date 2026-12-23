@@ -112,6 +112,24 @@ def _stamp(moment: datetime) -> str:
     return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _counted(raw: str) -> list[str]:
+    """The live line's frames that count the run's steps (from the yes on), in order, plain."""
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", raw)
+    return [frame for frame in re.findall(r"\r\x1b\[K(  ◌ [^\r\n\x1b]*)", plain) if " done), " in frame]
+
+
+def _resumed(tmp_path: Path, made: datetime, status: str = "available", arms: Sequence[str] = ()) -> Path:
+    """~/dfr-setup after a first run that pinned cutover_at 20 minutes ago and asked for the clone
+    at ``made``, but not its instance: the read before the preview answers the clone's creation
+    time and ``status``, as AWS does; ``arms`` go first."""
+    read = f"*\"[ClusterCreateTime,Status] \"*) printf '%s\\t{status}\\n' {made.isoformat()};;"
+    home = _home(tmp_path, [*arms, read])
+    pinned = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=20)
+    (home / "dfr-setup" / PIN).write_text(f"{_stamp(pinned)}\nmade\n")
+    (home / "dfr-setup" / "target-made").touch()
+    return home
+
+
 def test_the_first_run_previews_asks_pins_and_ends_with_the_deadline(tmp_path: Path) -> None:
     """G05-clone-preview, -progress and -ready (walkthrough 9 to 11): the preview with its exact
     names and the two ! rows, the precondition in the question, then the cutover_at line the
@@ -132,7 +150,9 @@ def test_the_first_run_previews_asks_pins_and_ends_with_the_deadline(tmp_path: P
     # and estimate cyan (decision C).
     assert "\x1b[2m◌\x1b[m checking app and the host, \x1b[36m0s\x1b[m" in raw
     assert "safe to Ctrl-C" not in raw.split(HEAD)[0] and " done), " not in raw.split(HEAD)[0]
-    assert "\x1b[2m◌\x1b[m creating the clone (0 of 5 done), \x1b[36m0s of about 15m\x1b[m · safe to Ctrl-C" in raw
+    # The first frame's time may already read 1s on a busy machine (bash's second ticks over).
+    assert re.search(r"\x1b\[2m◌\x1b\[m creating the clone \(0 of 5 done\), \x1b\[36m\d+s of about 15m\x1b\[m"
+                     r" · safe to Ctrl-C", raw), raw
     # The clone's step is done once AWS says it is available, then its instance's (the retest of
     # 2026-12-23), on the clone's estimate.
     assert re.search(r"◌\x1b\[m making the instance \(1 of 5 done\), \x1b\[36m\d+s of about 15m\x1b\[m"
@@ -250,13 +270,26 @@ def test_yes_on_the_run_line_previews_and_goes_on(tmp_path: Path) -> None:
     assert QUESTION + "yes (--yes)" in _log(home)
 
 
+def test_a_status_left_in_the_shell_never_counts_a_first_run_s_clone(tmp_path: Path) -> None:
+    """TARGET_STATUS is the script's own (the review of the 2026-12-23 fix): a value exported in
+    the person's shell never counts a clone a first run has still to ask for. Its live line starts
+    at the clone, on a first run's estimate, and the host's setup is the step that makes it 2."""
+    home = _home(tmp_path)
+    screen, status, raw = _typed(tmp_path, home, "export TARGET_STATUS=available; " + LOCAL, [(QUESTION, b"yes\n")])
+    assert status == 0, raw
+    counted = _counted(raw)
+    assert re.fullmatch(r"  ◌ creating the clone \(0 of 5 done\), \d+s of about 15m · safe to Ctrl-C", counted[0]), raw
+    assert next(frame for frame in counted if "(2 of 5 done)" in frame).startswith("  ◌ setting up the host"), counted
+
+
 def test_ctrl_c_during_the_wait_names_what_aws_goes_on_making_and_a_run_again_asks_nothing(tmp_path: Path) -> None:
     """G05-clone-ctrl-c and -run-again: a Ctrl-C while AWS creates the clone's instance, the clone
     available, keeps the cutover_at line, then line 1, what AWS goes on doing and what is left,
     next: and the log. The run again, its clone and instance there and its pin saying so, asks
-    nothing: its live line counts the clone done once AWS says it is available, then its instance
-    (the retest of 2026-12-23), its time the run's, and it ends as the first run would, without
-    the ! line."""
+    nothing: its live line counts the clone done from its first frame, the read before it having
+    found it available, then its instance (the retest of 2026-12-23: it read ``creating the
+    clone (0 of 5 done), 0s of about 15m`` first), its time the run's, and it ends as the first
+    run would, without the ! line."""
     home = _home(tmp_path, [CREATING])
     screen, status, raw = _typed(tmp_path, home, LOCAL, [(QUESTION, b"yes\n"), ("making the instance (1 of 5 done), ", b"\x03")])
     assert status == 130, raw
@@ -274,11 +307,11 @@ def test_ctrl_c_during_the_wait_names_what_aws_goes_on_making_and_a_run_again_as
     assert "Type yes" not in raw and "would create" not in raw and "cutover_at" not in "\n".join(screen)
     assert _ends(screen, ["done: clone app-fallback is ready", "",
                           f"next: [host] start replication before {_deadline(cutover)}:", "    dfr start", ""])
-    # A run again counts the whole job: the clone there already is done once AWS says it is
-    # available. The time is the run's (one clock, conventions §5); the clone was made days ago
-    # (CREATED): past its estimate, no "of about".
-    assert re.search(r"◌\x1b\[m making the instance \(1 of 5 done\), \x1b\[36m\d+s\x1b\[m · safe to Ctrl-C",
-                     raw), raw
+    # A run again counts the whole job: the clone there already, available at the read, is done
+    # from the first frame. The time is the run's (one clock, conventions §5); the clone was made
+    # days ago (CREATED): past its estimate, no "of about", not even a first run's.
+    assert re.fullmatch(r"  ◌ making the instance \(1 of 5 done\), \d+s · safe to Ctrl-C", _counted(raw)[0]), raw
+    assert "creating the clone" not in raw and "of about 15m" not in raw, raw
     assert "◌\x1b[m setting up the host (2 of 5 done), " in raw, raw
     log = _log(home)
     assert f"✓ cutover_at {_stamp(cutover)} (pinned by the first run): the application may" in _flat(log)
@@ -325,26 +358,74 @@ def test_ctrl_c_during_the_create_call_ends_on_the_screen_and_in_the_log(tmp_pat
 def test_a_run_again_with_things_left_previews_only_those(tmp_path: Path) -> None:
     """G05-clone-run-again: the clone there and its pin, but no instance: the preview has what is
     left, no ! rows (the first run pinned cutover_at), and asks to create them. Its live line
-    counts the whole job (decision A of 2026-12-20): the clone, there already, is done once AWS
-    says it is available (the retest of 2026-12-23), ``(1 of 5 done)`` for the whole instance
-    wait; its time is the run's and the clone's estimate the run's time when it should be done
-    (asked for 5 minutes ago: about 10m, conventions §5)."""
+    counts the whole job (decision A of 2026-12-20): the clone, there already and available at the
+    read before the preview, is done from the first frame, ``(1 of 5 done)`` for the whole
+    instance wait (the retest of 2026-12-23: ``creating the clone (0 of 5 done), 0s of about
+    15m``, then ``12m``, until the instance was asked for); its time is the run's and the clone's
+    estimate the run's time when it should be done (asked for 5 minutes ago: about 10m,
+    conventions §5), from its first frame."""
     made = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=5)
-    home = _home(tmp_path, [f"*ClusterCreateTime*) echo {made.isoformat()};;"])
-    pinned = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=20)
-    (home / "dfr-setup" / PIN).write_text(f"{_stamp(pinned)}\nmade\n")
-    (home / "dfr-setup" / "target-made").touch()
+    home = _resumed(tmp_path, made)
+    pinned = _pinned(home)
     screen, status, raw = _typed(tmp_path, home, LOCAL, [(CREATE, b"yes\n")])
     assert status == 0, raw
     assert screen[:6] == [HEAD, *ROWS[1:], "", CREATE + "yes"], screen
     assert _ends(screen, [CREATE + "yes", "done: clone app-fallback is ready", "",
                           f"next: [host] start replication before {_deadline(pinned)}:", "    dfr start", ""])
     after = raw.split("to create them (Enter cancels)", 1)[1]
-    # 9m 5Xs on the run's clock, said in whole minutes (the retest guide check of 2026-12-21).
-    assert re.search(r"◌\x1b\[m making the instance \(1 of 5 done\), \x1b\[36m\d+s of about 10m\x1b\[m"
-                     r" · safe to Ctrl-C", after), after
-    assert "(0 of 5 done)" not in after.split("making the instance (1 of 5 done)", 1)[1], after
+    # 9m 5Xs on the run's clock, said in whole minutes (the retest guide check of 2026-12-21);
+    # the time \d+s: the script's date calls can cross a second.
+    counted = _counted(after)
+    assert re.fullmatch(r"  ◌ making the instance \(1 of 5 done\), \d+s of about 10m · safe to Ctrl-C",
+                        counted[0]), counted
+    assert "creating the clone" not in after and "of about 15m" not in after and "(0 of 5 done)" not in after, after
     assert "◌\x1b[m setting up the host (2 of 5 done), " in after, after
+
+
+def test_a_resumed_clone_still_creating_counts_once_aws_says_it_is_available(tmp_path: Path) -> None:
+    """The retest of 2026-12-23's resumed clone, the clone still creating: the read before the
+    preview says so, so the first frame after the yes is the clone's, ``(0 of 5 done)``, on its
+    estimate from its creation (asked for 3 minutes ago: about 12m), never a first run's 15m.
+    It counts once its wait says available, then the instance's wait, and only once: the host's
+    steps go from ``(2 of 5 done)``."""
+    made = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=3)
+    looks = 'echo >> looks; if [ "$(wc -l < looks)" -gt 2 ]; then echo available; else echo creating; fi;;'
+    home = _resumed(tmp_path, made, "creating", [f'*"--db-cluster-identifier app-fallback "*"[0].Status "*) {looks}'])
+    screen, status, raw = _typed(tmp_path, home, LOCAL, [(CREATE, b"yes\n")])
+    assert status == 0, raw
+    assert _ends(screen, [CREATE + "yes", "done: clone app-fallback is ready", "",
+                          f"next: [host] start replication before {_deadline(_pinned(home))}:", "    dfr start", ""])
+    counted = _counted(raw.split("to create them (Enter cancels)", 1)[1])
+    assert re.fullmatch(r"  ◌ creating the clone \(0 of 5 done\), \d+s of about 12m · safe to Ctrl-C",
+                        counted[0]), counted
+    assert not any("of about 15m" in frame for frame in counted), counted
+    labels = [re.match(r"  ◌ (.+?) \((\d) of 5 done\)", frame).groups() for frame in counted]
+    steps = [label for at, label in enumerate(labels) if not at or labels[at - 1] != label]
+    assert steps[:3] == [("creating the clone", "0"), ("making the instance", "1"), ("setting up the host", "2")], steps
+    assert all(what == "setting up the host" for what, _ in steps[2:]), steps
+    assert [int(done) for _, done in steps] == sorted(int(done) for _, done in steps), steps
+    assert all(int(done) < 5 for _, done in steps), steps
+
+
+def test_ctrl_c_while_a_resumed_clone_s_instance_is_asked_for_says_the_clone_is_available(tmp_path: Path) -> None:
+    """The review of the 2026-12-23 retest's resumed clone: the clone available at the read, the
+    live line counts it done (``making the instance (1 of 5 done)``) while AWS answers its
+    instance's create call. A Ctrl-C there says the same in its rows: the clone is available, its
+    instance and the host are left, not ``clone asked for; AWS goes on creating it``."""
+    made = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=3)
+    home = _resumed(tmp_path, made, arms=['"rds create-db-instance"*) exec sleep 30;;'])
+    screen, status, raw = _typed(tmp_path, home, LOCAL, [(CREATE, b"yes\n"),
+                                                         ("making the instance (1 of 5 done), ", b"\x03")])
+    assert status == 130, raw
+    end = ["stopped (Ctrl-C) at the clone",
+           "  done   clone available",
+           "  to do  its instance, then set up the host", "",
+           "next: [admin shell] to go on from there, run it again:",
+           "    cd ~/dfr-setup && ./dfr-run clone", "", "details: ~/dfr-setup/clone.log"]
+    assert _ends(screen, [*end, ""]), "\n".join(screen)
+    assert "creating the clone" not in raw.split("to create them (Enter cancels)", 1)[1], raw
+    log = _log(home)
+    assert log[-len(end) - 1:-1] == end and _ended(log[-1], 130), log
 
 
 def test_a_resumed_clone_s_line_keeps_safe_to_ctrl_c_for_its_whole_estimate(tmp_path: Path) -> None:
@@ -361,7 +442,7 @@ def test_a_resumed_clone_s_line_keeps_safe_to_ctrl_c_for_its_whole_estimate(tmp_
     # run's clock, bash's SECONDS, set a second on at each tick in place of its sleep 1 (the real
     # clock plus a second a tick, so the last frame's time depends on how long the run took).
     polls = 'echo >> polls; if [ "$(wc -l < polls)" -gt 64 ]; then echo available; else echo creating; fi;;'
-    home = _home(tmp_path, [f"*ClusterCreateTime*) echo {made.isoformat()};;",
+    home = _home(tmp_path, [f"*ClusterCreateTime*) printf '%s\\tavailable\\n' {made.isoformat()};;",
                             f'*"--db-instance-identifier app-fallback-1 "*DBInstanceStatus*) {polls}'])
     script = home / "dfr-setup" / "dfr-clone.sh"
     wait = "do sleep 0; if [[ $LIVE_TEXT ]]"
@@ -392,7 +473,7 @@ def test_a_clone_without_a_pin_shows_the_cutover_at_it_takes(tmp_path: Path) -> 
     the one change is the cutover_at it takes, 15 minutes before the clone was made, one way, with
     the first ! row and the precondition's question; the ! line after the yes says "since then"."""
     made = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=10)
-    home = _home(tmp_path, [f"*ClusterCreateTime*) echo {made.isoformat()};;"])
+    home = _home(tmp_path, [f"*ClusterCreateTime*) printf '%s\\tavailable\\n' {made.isoformat()};;"])
     for name in ("target-made", "instance-made"):
         (home / "dfr-setup" / name).touch()
     screen, status, raw = _typed(tmp_path, home, LOCAL, [(QUESTION, b"yes\n")])

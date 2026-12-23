@@ -2325,11 +2325,23 @@ def _aurora_clone_lines(cfg: ReplicatorConfig, n: Names, names: SetupNames) -> l
     ``TODO``: G05-clone-ctrl-c). The clone and its instance are one step each, as the preview's
     rows, each done once AWS says it is available, on a first run and on a run again alike (the
     retest of 2026-12-23: the line read ``(0 of 5 done)`` for the whole wait, then counted both at
-    once). The instance is asked for before the clone is available, so the run takes no longer."""
+    once). A clone there already is done from the first frame when the read before the preview
+    found it available (``TARGET_STATUS``), else once its wait ends; its line is drawn only once
+    its start is the clone's creation, so the first frame has the estimate the line keeps (the
+    2026-12-23 retest's resumed clone, available for minutes: ``creating the clone (0 of 5
+    done), 0s of about 15m``, then ``of about 12m``). The instance is asked for before the clone
+    is available, so the run takes no longer."""
     mysql = cfg.target.engine == "aurora-mysql"
     policy = _iam_auth(cfg) or bool(_secret_arns(cfg))
     return [
-        'begin clone "creating the clone" 900',
+        # begin clone, its line drawn only once its start is the clone's creation (a resumed one's:
+        # G05-clone-run-again; a first run's CREATE_TIME is empty) and a clone found available is
+        # counted (TARGET_STATUS): no first frames of 15m, then 12m, at (0 of 5 done). KIND stays
+        # the clone's until its wait ends: a wait that runs out names it.
+        'KIND=clone WHERE="at the clone" LIVE_TEXT="creating the clone" ABOUT=900 STEP_BEGAN=$SECONDS',
+        '[[ $CREATE_TIME =~ ^(.{19})(\\.[0-9]+)?(Z|\\+00:00)$ ]] && MADE_EPOCH=$(epoch "${BASH_REMATCH[1]}Z") &&'
+        ' STEP_BEGAN=$((SECONDS + MADE_EPOCH - $(date -u +%s))) || :',
+        '[[ $TARGET_STATUS != available ]] || STEPS_DONE=$((STEPS_DONE + 1)) LIVE_TEXT="making the instance"; tick',
         'if [[ $TARGET_EXISTS == no ]]; then',
         "  SUBNET_GROUP=$(rds_get cluster \"$SOURCE_CLUSTER\" 'DBClusters[0].DBSubnetGroup')",
         "  SECURITY_GROUPS=$(rds_get cluster \"$SOURCE_CLUSTER\" \\",
@@ -2349,10 +2361,11 @@ def _aurora_clone_lines(cfg: ReplicatorConfig, n: Names, names: SetupNames) -> l
         '  step ✓ "clone $FALLBACK_CLUSTER asked for: a copy-on-write clone of $SOURCE_CLUSTER"',
         "else",
         '  step · "the clone $FALLBACK_CLUSTER is there already"',
-        '  [[ $CREATE_TIME =~ ^(.{19})(\\.[0-9]+)?(Z|\\+00:00)$ ]] && MADE_EPOCH=$(epoch "${BASH_REMATCH[1]}Z") &&'
-        ' STEP_BEGAN=$((SECONDS + MADE_EPOCH - $(date -u +%s))) || :',
         "fi",
         'DONE="clone asked for; AWS goes on creating it (billed)" TODO="its instance, then set up the host"',
+        # A clone the first frame counted is done in a stop's rows too, not still being created
+        # next to (1 of 5 done) (the review of the 2026-12-23 retest's resumed clone).
+        '[[ $TARGET_STATUS != available ]] || DONE="clone available"',
         'if [[ $INSTANCE_EXISTS == no ]]; then',
         '  aws rds create-db-instance --db-instance-identifier "$FALLBACK_CLUSTER-1" \\',
         f'    --db-cluster-identifier "$FALLBACK_CLUSTER" --engine {cfg.target.engine} "${{OPTIONS[@]}}" \\',
@@ -2367,10 +2380,14 @@ def _aurora_clone_lines(cfg: ReplicatorConfig, n: Names, names: SetupNames) -> l
         "wait_until 45 available \"$FALLBACK_CLUSTER\" rds_get cluster \"$FALLBACK_CLUSTER\" 'DBClusters[0].Status'",
         'DONE="clone available; AWS goes on creating its instance (billed)"'
         ' TODO="wait until it is available, then set up the host"',
-        # The clone's step is done. A new label only, not doing: the clone's estimate and start stay
-        # (a resumed clone's too). 19 characters, the most that keeps " · safe to Ctrl-C" at 14m 59s
-        # of about 15m in a UTF-8 locale (without one, bash counts the · as 2: the hint goes from 10m). KIND: a wait that runs out from here names the instance, as the done row.
-        'STEPS_DONE=$((STEPS_DONE + 1)) LIVE_TEXT="making the instance" KIND="clone\'s instance"',
+        # The clone's step is done: here, unless the read before the preview found it available and
+        # the first frame counted it (once either way). A new label only, not doing: the clone's
+        # estimate and start stay (a resumed clone's too). 19 characters, the most that keeps
+        # " · safe to Ctrl-C" at 14m 59s of about 15m in a UTF-8 locale (without one, bash counts
+        # the · as 2: the hint goes from 10m). KIND: a wait that runs out from here names the
+        # instance, as the done row.
+        '[[ $TARGET_STATUS == available ]] || STEPS_DONE=$((STEPS_DONE + 1));'
+        ' LIVE_TEXT="making the instance" KIND="clone\'s instance"',
         "wait_until 45 available \"$FALLBACK_CLUSTER-1\" rds_get instance \"$FALLBACK_CLUSTER-1\" \\",
         "  'DBInstances[0].DBInstanceStatus'",
         *_ready_lines("clone and instance available", policy),
@@ -2704,11 +2721,19 @@ def _target_exists_lines(cfg: ReplicatorConfig) -> list[str]:
     (``<original>-test``) may be someone else's. dfr's carries ``FALLBACK_TAG`` with the original's
     name from its creation (``--tags`` on the restore), which the teardown reads too. ``CREATE_TIME``:
     a target there already's creation time (a cutover_at without a pin, the live line of a run
-    again: G05-clone-run-again), else empty."""
+    again: G05-clone-run-again), else empty. ``TARGET_STATUS``, Aurora only: a clone there
+    already's status, in the call that reads its creation time (no new call, no new IAM action), so
+    that a resumed clone AWS says is available counts from the live line's first frame (the
+    retest of 2026-12-23: ``creating the clone (0 of 5 done), 0s of about 15m``, then ``12m``,
+    for a clone available for minutes). Emptied with the others: one exported in the person's
+    shell (dfr-run passes it on) never counts a first run's clone."""
     kind, plural, name, field = _target_kind(cfg)
     source = "$SOURCE_INSTANCE" if cfg.target.platform == "rds" else "$SOURCE_CLUSTER"
+    aurora = kind == "cluster"
+    # '' but for the last: an empty one followed by another is SC1007.
+    init = "CREATE_TIME='' TARGET_STATUS=" if aurora else "CREATE_TIME="
     return [
-        f'TARGET_EXISTS=no CREATE_TIME=; if exists rds describe-db-{kind}s --db-{kind}-identifier "{name}" \\',
+        f'TARGET_EXISTS=no {init}; if exists rds describe-db-{kind}s --db-{kind}-identifier "{name}" \\',
         f"    --region \"$REGION\" --query '{plural}[0].{'DBInstanceIdentifier' if kind == 'instance' else 'DBClusterIdentifier'}'; then",
         "  TARGET_EXISTS=yes",
         f"  OWNER=$(rds_get {kind} \"{name}\" \"{plural}[0].TagList[?Key=='{FALLBACK_TAG}'].Value|[0]\")",
@@ -2724,7 +2749,10 @@ def _target_exists_lines(cfg: ReplicatorConfig) -> list[str]:
         f'    NEXT="give {name.lstrip("$")} a new name, then run it again"'
         f' KEEP=("{name.lstrip("$")}=\'<new-name>\'"); exit 1',
         "  fi",
-        f"  CREATE_TIME=$(rds_get {kind} \"{name}\" '{plural}[0].{field}')",
+        # Two steps, as _made_lines' read: a failed call still stops the script (set -e).
+        *([f"  MADE=$(rds_get {kind} \"{name}\" '{plural}[0].[{field},Status]')",
+           '  read -r CREATE_TIME TARGET_STATUS <<< "$MADE" || true'] if aurora
+          else [f"  CREATE_TIME=$(rds_get {kind} \"{name}\" '{plural}[0].{field}')"]),
         "fi",
     ]
 
@@ -2969,7 +2997,8 @@ def _clone_steps_lines(cfg: ReplicatorConfig) -> list[str]:
     instance; the admin secret when the configuration's is replaced, ``OLD_SECRETS``; the host's
     target policy; the security group, if needed), and the host's setup, which is no AWS resource.
     A run again counts the whole job: the clone, its instance and the restored instance once AWS
-    says they are available (``_aurora_clone_lines``, ``_ready_lines``), what else is there
+    says they are available (``_aurora_clone_lines``, ``_ready_lines``; a clone the read before
+    the preview found available, from the first frame: ``TARGET_STATUS``), what else is there
     already once the run passes it (``_secret_swap_lines``, ``_reach_lines``, ``_host_lines``)."""
     steps = (1 if cfg.target.platform == "rds" else 2) + (1 if _iam_auth(cfg) or _secret_arns(cfg) else 0) + 2
     return [f"STEPS={steps}" + (f"; [[ -z $OLD_SECRETS ]] || STEPS={steps + 1}" if _secret_arns(cfg) else "")]

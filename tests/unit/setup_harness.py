@@ -103,6 +103,9 @@ DEFAULTS = (
     f"*PubliclyAccessible*) printf '{WRITER_SETTINGS}\\n';;",
     "*KeyId*) echo alias/aws/kinesis;;",
     "*describe-key*) printf 'AWS\\tarn:aws:kms:ap-northeast-2:111122223333:key/aws-managed\\n';;",
+    # The clone script's read of a clone there already: its creation time and status, as AWS
+    # answers (the teardown's longer [ClusterCreateTime,Status,...] query is not this one).
+    f'*"[ClusterCreateTime,Status] "*) printf \'%s\\tavailable\\n\' {CREATED};;',
     f"*CreateTime*) echo {CREATED};;",
     # The Kinesis stream's, as the teardown asks it (rank 1 B): in UTC only under TZ=UTC.
     f'*CreationTimestamp*) {created_in_tz()}; echo "$t";;',
