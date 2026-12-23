@@ -22,7 +22,7 @@ from typing import Any, Sequence
 
 from dsql_fallback_replicator.cli import output, setup_cmd, setup_forms
 
-from .setup_harness import DEFAULTS, INSTANCE, bash_or_skip, not_found
+from .setup_harness import DEFAULTS, INSTANCE, bash_or_skip, denied, not_found
 from .test_prepare_screens import _ended, _ends, _env, _frames, _typed
 from .test_setup_forms import ACCOUNT, STREAM, tag_and_time, teardown_script
 
@@ -245,6 +245,27 @@ def test_expired_credentials_in_the_clone_s_wait_stop_with_what_is_done_and_left
                          "ROW=host policy|dsql-fallback-replicator-target-c3611d53", "ROW=clone|app-fallback",
                          "ROW=security group|dfr-fallback-db-app-fallback", "ROW=parameter group|dfr-c3611d53",
                          f"SNAPSHOT={_snapshot()}"]
+
+
+def test_a_denied_wait_names_its_action_and_the_credentials_not_the_delete(tmp_path: Path) -> None:
+    """The retest of 2026-12-23: the wait for a stream's delete sets its own next:, "once AWS has
+    deleted it, run it again", but a denied wait is denied again however long one waits. Line 1
+    names the action AWS denied, and next: is the credentials', as for expired ones."""
+    home = _home(tmp_path, [f'*"kinesis wait stream-not-exists"*) '
+                            f'{denied("kinesis:DescribeStream", waiter="StreamNotExists")};;'])
+    screen, status, raw = _typed(tmp_path, home, RUN, [(QUESTION, b"teardown\n")])
+    assert status != 0, raw
+    assert _ends(screen, [QUESTION + "teardown", "stopped at the Kinesis stream: kinesis:DescribeStream denied",
+                          "  done   1 of 8 deleted; AWS goes on deleting the Kinesis stream",
+                          "  to do  CDC role dfr-dsql-cdc-c3611d53",
+                          "  to do  host policy dsql-fallback-replicator-c3611d53",
+                          "  to do  host policy dsql-fallback-replicator-target-c3611d53",
+                          "  to do  clone app-fallback",
+                          "  to do  security group dfr-fallback-db-app-fallback",
+                          "  to do  parameter group dfr-c3611d53", "",
+                          "next: [admin shell] once this shell's credentials allow it, run it again:",
+                          "    cd ~/dfr-setup && ./dfr-run teardown", "", "details: ~/dfr-setup/teardown.log", ""])
+    assert "once AWS has deleted it" not in raw
 
 
 def test_a_stop_after_the_protection_went_and_before_the_delete_says_so(tmp_path: Path) -> None:

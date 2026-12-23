@@ -1324,6 +1324,23 @@ def test_the_scripts_live_line_says_its_estimate_in_whole_minutes_as_the_host(tm
     assert [found.group(1) for found in said if found] == [text for _, text in ESTIMATES] * 2 + ["10m"], frames
 
 
+def test_the_clone_s_instance_line_keeps_its_hint_to_a_first_run_s_estimate(tmp_path: Path) -> None:
+    """The retest of 2026-12-23: once the clone is available its instance's wait says ``making the
+    instance`` on the clone's estimate. 19 characters are the most that keep `` · safe to
+    Ctrl-C`` up to a first run's 15 minutes: at 14m 5Xs the line is 76 columns. In a UTF-8 locale
+    only: without one bash counts the · as 2, and the hint goes from 10m on."""
+    locale = _utf8_locale()
+    if locale is None:
+        pytest.skip("no UTF-8 locale here")
+    body = ('STEPS=5 STEPS_DONE=1 ABOUT=900 STEP_BEGAN=$((SECONDS - 890)) RUN_START=$STEP_BEGAN'
+            ' LIVE_TEXT="making the instance"; tick; live ""\n')
+    done, terminal = _live(tmp_path, body, {"LC_ALL": locale, "LANG": locale})
+    assert done.returncode == 0, done.stdout
+    frame = next(ANSI.sub("", part) for part in terminal.split("\r\x1b[K") if part)
+    assert re.fullmatch(r"  ◌ making the instance \(1 of 5 done\), 14m 5\ds of about 15m · safe to Ctrl-C", frame)
+    assert len(frame) == 76, frame
+
+
 def _seconds(took: str) -> int:
     """``dur``'s text (``4s``, ``6m 1s``) in seconds."""
     sizes = {"d": 86400, "h": 3600, "m": 60, "s": 1}

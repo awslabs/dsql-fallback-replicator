@@ -18,7 +18,7 @@ log keeps the screen and never a repaint.
     live.elapsed            # seconds the step took, terminal or not
 
 A run that walks through several steps after its question counts them on its one line (decision
-A of 2026-12-20, ``Steps``): ``  ◌ stopping and disabling run (2 of 4 done), 41s``, n fixed when
+A of 2026-12-20, ``Steps``): ``  ◌ stopping replication (2 of 4 done), 41s``, n fixed when
 the work starts, the time the run's. With color, the ticking time (the elapsed value and its `` of
 about <estimate>``, or a countdown's ``<left> left``) is cyan and the ◌ dim (decision C of
 2026-12-20, ``painted``); a fixed wait (``up to 1m 40s``) and the count stay plain.
@@ -26,6 +26,7 @@ about <estimate>``, or a countdown's ``<left> left``) is cyan and the ◌ dim (d
 
 from __future__ import annotations
 
+import errno
 import re
 import threading
 import time
@@ -154,6 +155,17 @@ def painted(text: str, *, color: bool) -> str:
     return marked(text, color=True)
 
 
+def gone(exc: BaseException) -> Optional[KeyboardInterrupt]:
+    """The Hangup a write's error means when it is EIO: the terminal went away while no SIGHUP
+    ended the command (``main.terminal_gone``: its descriptors at /dev/null, exit 129, never a bug
+    in dfr). None for any other error, which stays the caller's."""
+    if not (isinstance(exc, OSError) and exc.errno == errno.EIO):
+        return None
+    from .main import terminal_gone      # main imports the commands that import this module
+
+    return terminal_gone()
+
+
 def terminal(stream: object) -> bool:
     """Whether ``stream`` is a terminal that takes the live line (False for a closed or odd one,
     and under ``TERM=dumb``, which prints ``ESC[K`` as text: ``output.cursor_ok``, V2-17; and while
@@ -170,7 +182,11 @@ class LiveLine:
     (a test gives its own). Use it as a context manager; ``say`` changes what it says. ``color``:
     the ◌ dim and the ticking time cyan as it is painted (``painted``); ``text()`` stays plain.
     ``what`` may be its forms, longest first (``line_text``). ``steps``: the run's ``Steps``, whose
-    count and clock the line shows (decision A of 2026-12-20); ``elapsed`` stays this step's."""
+    count and clock the line shows (decision A of 2026-12-20); ``elapsed`` stays this step's.
+
+    A terminal gone (a write fails with EIO: ``gone``) ends the command as a SIGHUP does: the
+    write raises the Hangup, or the next ``say`` does when the second's tick found it, or the
+    step's end when nothing said more. Nothing is written after it, so ``clear`` stays safe."""
 
     def __init__(self, stream: TextIO, what: Union[str, Sequence[str]] = "", *, enabled: Optional[bool] = None,
                  ticks: Callable[[], float] = time.monotonic, every: float = 1.0, color: bool = False,
@@ -196,6 +212,7 @@ class LiveLine:
         self.every = every
         self.started = ticks()
         self.ended: Optional[float] = None
+        self.hung: Optional[KeyboardInterrupt] = None       # the terminal gone (``gone``)
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
@@ -235,17 +252,31 @@ class LiveLine:
         self._paint()
 
     def _paint(self) -> None:
+        if self.hung is not None:
+            raise self.hung
         if not self.enabled or not (self.what or self.form is not None):
             return
         with self._lock:
             if self._stop.is_set():
                 return
-            self.stream.write(CLEAR + painted(self.text(), color=self.color))
+            self._write(CLEAR + painted(self.text(), color=self.color))
+
+    def _write(self, text: str) -> None:
+        try:
+            self.stream.write(text)
             self.stream.flush()
+        except OSError as exc:
+            self.hung = gone(exc)
+            if self.hung is None:
+                raise
+            raise self.hung from exc
 
     def _tick(self) -> None:
-        while not self._stop.wait(self.every):
-            self._paint()
+        try:
+            while not self._stop.wait(self.every):
+                self._paint()
+        except KeyboardInterrupt:
+            pass                            # the terminal gone (``hung``): the command's thread ends it
 
     def __enter__(self) -> LiveLine:
         self.started, self.ended = self.ticks(), None
@@ -264,14 +295,15 @@ class LiveLine:
         if self._thread is not None:
             self._thread.join()
             self._thread = None
-        if self.enabled:
+        if self.enabled and self.hung is None:
             with self._lock:
-                self.stream.write(CLEAR)
-                self.stream.flush()
+                self._write(CLEAR)
 
     def __exit__(self, kind: Optional[type[BaseException]], value: Optional[BaseException],
                  trace: Optional[TracebackType]) -> None:
         self.clear()
+        if kind is None and self.hung is not None:
+            raise self.hung                 # the tick found the terminal gone and nothing said more
 
 
 def fitted(text: str, room: int) -> str:
@@ -294,5 +326,5 @@ def took(seconds: float, *, at_least: float = 10.0) -> str:
     return f" ({format_duration(seconds)})" if seconds >= at_least else ""
 
 
-__all__ = ["CLEAR", "LiveLine", "MARK", "SAFE", "Steps", "fitted", "line_text", "painted", "terminal", "took",
-           "widest"]
+__all__ = ["CLEAR", "LiveLine", "MARK", "SAFE", "Steps", "fitted", "gone", "line_text", "painted", "terminal",
+           "took", "widest"]

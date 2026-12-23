@@ -346,9 +346,9 @@ dfr status --wait
 
 모든 테이블을 DSQL과 행 단위로 비교할 때까지 기다린다. 큰 데이터베이스는 몇 시간 걸린다. Ctrl-C는 기다림만 끝낸다.
 
-**이렇게 보이면 된다:** `READY  replication is current; every table matches DSQL`(종료 코드 0). 이제부터 롤백할 수 있다.
+**이렇게 보이면 된다:** `READY  replication is current; every table matches DSQL (34m 10s)`(종료 코드 0). 이제부터 롤백할 수 있다. 끝의 시간은 기다린 시간이며, 1분 이상일 때 나온다.
 
-**실패하면:** 다른 판정으로 끝나고, 그 `next:`가 할 일을 알려 준다. 시작 직후의 `DEGRADED  N tables differ from DSQL, only in rows replication never wrote`(종료 코드 1)는 대개 DSQL과 Aurora가 cut over 때 이미 달랐다는 뜻이다. "고치기" 전에 [검증이 차이를 보고할 때](#검증이-차이를-보고할-때-when-verification-reports-differences)를 읽는다.
+**실패하면:** 다른 판정으로 끝나고, 그 `next:`가 할 일을 알려 준다. 시작 직후의 `DEGRADED  N tables differ, only in rows replication never wrote (34m 10s)`(종료 코드 1)는 대개 DSQL과 Aurora가 cut over 때 이미 달랐다는 뜻이다. "고치기" 전에 [검증이 차이를 보고할 때](#검증이-차이를-보고할-때-when-verification-reports-differences)를 읽는다.
 자세히: [runbook, Reading status](runbook.md#reading-status).
 
 ---

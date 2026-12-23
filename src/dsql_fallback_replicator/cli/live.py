@@ -28,7 +28,7 @@ from types import TracebackType
 from typing import Any, Callable, Optional, TextIO
 
 from .. import activity, calltrace
-from .live_line import Steps, line_text, painted
+from .live_line import Steps, gone, line_text, painted
 from .output import WIDTH, cursor_ok, format_duration
 
 CLEAR = "\r\033[K"
@@ -64,7 +64,8 @@ class Live:
     runs in a daemon thread, which ``clear`` stops. ``color``: the ◌ dim (R-C of the 2026-12-08
     output batch) and the ticking time cyan (decision C of 2026-12-20), painted after the line is
     fitted to ``width`` so that a cut never parts a color. ``steps``: the run's ``Steps`` once it
-    counts them (``counting``)."""
+    counts them (``counting``). A terminal gone (EIO: ``live_line.gone``) ends the command as a
+    SIGHUP does, at the next ``show``; ``clear`` never raises."""
 
     def __init__(self, stream: TextIO, *, width: int = WIDTH, interval: float = INTERVAL,
                  clock: Callable[[], float] = time.monotonic, color: bool = False) -> None:
@@ -83,6 +84,7 @@ class Live:
         self.since = 0.0
         self.steps: Optional[Steps] = None
         self.shown = False
+        self.hung: Optional[KeyboardInterrupt] = None       # the terminal gone (``live_line.gone``)
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -121,13 +123,15 @@ class Live:
             if not kept:
                 self.since = self.clock()
             self._draw()
+        if self.hung is not None:
+            raise self.hung
         if self._thread is None:
             self._stop.clear()
             self._thread = threading.Thread(target=self._tick, name="dfr-live-line", daemon=True)
             self._thread.start()
 
     def _draw(self) -> None:
-        if self.what is None:
+        if self.what is None or self.hung is not None:
             return
         steps = self.steps
         took = format_duration(self.clock() - (steps.began if steps is not None else self.since))
@@ -135,7 +139,8 @@ class Live:
         try:
             self.stream.write(CLEAR + painted(text, color=self.color))
             self.stream.flush()
-        except (OSError, ValueError):       # the terminal went away: the screen says what happened
+        except (OSError, ValueError) as exc:    # the terminal went away: the screen says what happened
+            self.hung = gone(exc)               # EIO: as a SIGHUP, at the next show
             return
         self.shown = True
 
@@ -152,12 +157,12 @@ class Live:
         if thread is not None:
             thread.join(timeout=2 * self.interval)
         with self._lock:
-            if self.shown:
+            if self.shown and self.hung is None:
                 try:
                     self.stream.write(CLEAR)
                     self.stream.flush()
-                except (OSError, ValueError):
-                    pass
+                except (OSError, ValueError) as exc:
+                    self.hung = gone(exc)
             self.shown = False
             self.what = None
 

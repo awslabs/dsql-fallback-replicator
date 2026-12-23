@@ -551,12 +551,12 @@ def test_a_host_part_run_again_counts_the_reports_it_saved_before(tmp_path: Path
     code, _, _ = teardown(state, Host(drop_code=1), yes=True, monkeypatch=monkeypatch)
     assert code == 1
     assert shown[1:] == [("saving the final status", (0, 4)), (teardown_cmd.TRUST_REPORT_LIVE, (1, 4)),
-                         ("stopping and disabling run", (2, 4)), (teardown_cmd.DROPPING_LIVE, (3, 4))]
+                         ("stopping replication", (2, 4)), (teardown_cmd.DROPPING_LIVE, (3, 4))]
     shown.clear()
     code, _, _ = teardown(state, Host(facts=HostFacts(meta=False), active=False, ordered=False), yes=True,
                           monkeypatch=monkeypatch)
     assert code == 0
-    assert [entry for entry in shown if entry[1] is not None] == [("stopping and disabling run", (2, 4)),
+    assert [entry for entry in shown if entry[1] is not None] == [("stopping replication", (2, 4)),
                                                                   (teardown_cmd.DROPPING_LIVE, (3, 4))]
 
 
@@ -1085,7 +1085,7 @@ def test_a_live_line_shows_each_child_on_a_terminal_and_nothing_without_one(tmp_
     (terminal_out, live), (plain_out, quiet) = outputs
     assert quiet == "" and "◌" not in plain_out
     for what in ("reading the state store", "saving the final status", "saving the final trust report",
-                 "stopping and disabling run", "dropping _dfr_meta and the DSQL canary"):
+                 "stopping replication", "dropping _dfr_meta and the DSQL canary"):
         assert f"\r\033[K  ◌ {what}" in live, what
     assert live.endswith("\r\033[K")                    # erased: the screen's lines are the last left
     # The steps that took 10 seconds or more keep their time on their ✓ line in the record,
@@ -1097,7 +1097,7 @@ def test_a_live_line_shows_each_child_on_a_terminal_and_nothing_without_one(tmp_
     # One count and one clock for the host part's steps after the word (decision A of 2026-12-20):
     # n fixed at the start (the two reports, run's disable, the drop), the time the run's.
     assert f"\r\033[K  ◌ {teardown_cmd.TRUST_REPORT_LIVE} (1 of 4 done), 3s\r" in live
-    assert "\r\033[K  ◌ stopping and disabling run (2 of 4 done), 1m 45s\r" in live
+    assert "\r\033[K  ◌ stopping replication (2 of 4 done), 1m 45s\r" in live
     assert "\r\033[K  ◌ dropping _dfr_meta and the DSQL canary (3 of 4 done), 1m 48s\r" in live
     assert "reading the state store, 0s" in live and "reading the state store (" not in live    # before the word
 

@@ -425,8 +425,9 @@ directions would undo each other's changes, and nothing would tell you.
    dfr status --wait
    ```
 
-   **You see:** at the end, `READY  replication is current; every table matches DSQL`, or DEGRADED
-   with the tables that differ and `next:` with what to do. Until then `dfr status` says
+   **You see:** at the end, `READY  replication is current; every table matches DSQL (34m 10s)`
+   (how long it waited, from a minute on), or DEGRADED with the tables that differ and `next:` with
+   what to do. Until then `dfr status` says
    `READY  replication is current; comparing tables (1 of 7 done)`, and `rollback --apply` refuses
    the tables not verified yet. The first round compares every table row by row: hours on a large
    database ([verification](#verification)).
@@ -2307,7 +2308,7 @@ The `--help` of `status`, `check`, `verify`, `rollback` and `start` ends with it
 | 2 | configuration or usage error; the preview of a write that asks, without a terminal and without `--yes` (never `verify`, which asks nothing); `--set` on a command that does not take it; for `run`, a stop every start would meet again | `failed`, `status=2`: not restarted |
 | 3 | `run`: the restart stop, or a sentinel it cannot read. The others: cannot tell (`check: run cannot tell: …`): the target, Kinesis or DSQL out of reach; `status` unavailable or a usage error | `failed`, `status=3`: not restarted |
 | 4 | replication frozen by `rollback --apply` ([k](#k-rolling-back-to-aurora)) | `inactive (dead)`, `status=4`: not restarted |
-| 129 | hung up (SIGHUP): the terminal went away, such as a closed Session Manager tab | - |
+| 129 | hung up (SIGHUP): the terminal went away, such as a closed Session Manager tab; `hung up (terminal gone)` when no SIGHUP came | - |
 | 130 | interrupted (Ctrl-C): the screen says whether anything changed | - |
 | 143 | terminated (SIGTERM, a `kill`): the screen says so | - |
 
@@ -2363,8 +2364,8 @@ next: [host] did you mean:
 ```
 
 When a signal may have left a change half made, run `dfr`: it says where things stand. After a
-lost session, its activity line and `sudo journalctl -t dfr` name the signal. A second SIGTERM ends
-a stopping command at once.
+lost session, its activity line and `sudo journalctl -t dfr` name the signal (`terminal gone` when
+none came). A second SIGTERM ends a stopping command at once.
 
 ### How to read a screen
 

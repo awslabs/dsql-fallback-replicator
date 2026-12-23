@@ -73,8 +73,6 @@ def test_past_76_cells_the_count_and_the_time_are_never_cut() -> None:
     the words, and only then are the words cut."""
     full = line_text("checking that recent changes convert", "41s", count=(1, 3), about="5m", safe=True)
     assert full == "  ◌ checking that recent changes convert (1 of 3 done), 41s of about 5m"
-    assert line_text("saving the final trust report (it takes minutes)", "59m 59s", count=(2, 4)) == \
-        "  ◌ saving the final trust report (it takes minutes) (2 of 4 done), 59m 59s"
     forms = ("creating the saved triggers again, then dropping _dfr_meta",
              "creating the triggers again, dropping _dfr_meta")
     assert line_text(forms, "12m 40s", count=(4, 5)) == \

@@ -55,6 +55,16 @@ def refused(code: str = "AccessDenied") -> str:
     return f'echo "An error occurred ({code}) when calling the Describe operation: no" >&2; exit 254'
 
 
+def denied(action: str, code: str = "AccessDeniedException", waiter: str = "") -> str:
+    """What the AWS CLI says when IAM denies a call: AWS's answer names the action (``is not
+    authorized to perform``). ``waiter``: a waiter's name (``aws … wait``), whose answer names no
+    operation."""
+    call = (f"Waiter {waiter} failed: An error occurred ({code})" if waiter
+            else f"An error occurred ({code}) when calling the {action.split(':', 1)[1]} operation")
+    return (f'echo "{call}: User: arn:aws:sts::111122223333:assumed-role/Admin/me is not authorized to perform:'
+            f' {action} on resource: x because no identity-based policy allows the {action} action" >&2; exit 254')
+
+
 def clone_config(engine: str = "aurora-mysql", **target: object) -> ReplicatorConfig:
     data: dict = {"engine": engine, "host": HOST, "clone_of": "app", "credentials": {"secret_arn": ORIGINAL_SECRET}}
     if engine == "aurora-postgresql":

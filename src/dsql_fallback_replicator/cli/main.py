@@ -25,7 +25,8 @@ the helps' exit codes one to a line; a Kinesis outage names the network path, no
 bug names the command to run again and the GitHub issue; Ctrl-C says whether anything changed
 (STYLE rule 8). Notes are lowercase fragments (STYLE rule 2). SIGHUP and SIGTERM end a person's
 command the way Ctrl-C does (``Hangups``), exit 129 and 143, with the activity line and a journal
-record (``journalctl -t dfr``; qw15 of the 2026-12-09 CLI benchmark).
+record (``journalctl -t dfr``; qw15 of the 2026-12-09 CLI benchmark); so does a terminal that went
+away with no SIGHUP, found by a live line's write (``terminal_gone``).
 
 The benchmark review of 2026-12-09 (items 11 and 13): ``--set`` is taken only where it holds for
 the one command (``surface.takes_set``): a command that refuses it neither accepts nor lists it,
@@ -61,7 +62,7 @@ import threading
 import time
 import traceback
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, NoReturn, Optional
+from typing import TYPE_CHECKING, Any, ClassVar, NoReturn, Optional
 
 from .. import activity, calltrace, crash, readonly, runnable, timeinput
 from ..errors import ConfigError, ReplicatorError, with_restarts
@@ -2017,15 +2018,20 @@ class Hangup(KeyboardInterrupt):
     question, ``dfr`` alone's re-raise, an admin table's ``stopped: interrupted``, verify's
     report, the watch's end, D8); ``main`` then exits 128 + the signal's number, as a shell
     reports a command a signal ended (129, 143), and writes the activity line and one journal
-    record (``journalctl -t dfr``)."""
+    record (``journalctl -t dfr``). ``gone``: the terminal went away and no SIGHUP came
+    (``terminal_gone``); it ends as a SIGHUP does."""
 
-    def __init__(self, signum: int) -> None:
+    def __init__(self, signum: int, *, gone: bool = False) -> None:
         super().__init__(signum)
         self.signum = signum
+        self.gone = gone
 
     @property
     def what(self) -> str:
-        """The activity line's and the screen's words: ``hung up (SIGHUP)``, ``terminated (SIGTERM)``."""
+        """The activity line's and the screen's words: ``hung up (SIGHUP)``, ``hung up (terminal
+        gone)``, ``terminated (SIGTERM)``."""
+        if self.gone:
+            return "hung up (terminal gone)"
         name = signal.Signals(self.signum).name
         return f"hung up ({name})" if self.signum == signal.SIGHUP else f"terminated ({name})"
 
@@ -2057,12 +2063,16 @@ class Hangups:
     at once, so that a second ``kill`` ends a command whose Ctrl-C path hangs (a target that no
     longer answers; A-S5), except while ``hold`` (main's finally) writes the line. On SIGHUP the
     descriptors that were the terminal are pointed at /dev/null first: the terminal is gone, and
-    a write there would fail (EIO) before the line is written. ``caught`` is the one that came,
-    also when the command took it as a Ctrl-C and ended on its own (the watch ends so);
-    ``restore`` puts the previous handlers back."""
+    a write there would fail (EIO) before the line is written. A terminal that went away with no
+    SIGHUP (``lost``: ignored when it started) ends the command the same way. ``caught`` is the
+    one that came, also when the command took it as a Ctrl-C and ended on its own (the watch ends
+    so); ``restore`` puts the previous handlers back."""
+
+    current: ClassVar[Optional[Hangups]] = None       # the person's command's, while it runs
 
     def __init__(self) -> None:
         self.fired: list[int] = []
+        self.gone = False
         self._previous: dict[int, Any] = {}
         self._terminals: list[int] = []
 
@@ -2074,29 +2084,44 @@ class Hangups:
                 or os.environ.get(activity.OFF_ENV) == "off" or os.environ.get(NO_PROMPT_ENV) == "1"):
             return
         self._terminals = [fd for fd in (1, 2) if _terminal_fd(fd)]    # known now: a hung-up tty is no tty
+        Hangups.current = self
         for sig in HANGUPS:
             if signal.getsignal(sig) is signal.SIG_IGN:
                 continue                    # ignored on purpose by whoever started it: kept so
             self._previous[sig] = signal.signal(sig, self._handler)
 
     def _handler(self, signum: int, frame: Any) -> None:
-        if self.fired:
+        if self.fired and signum == signal.SIGHUP:
             return                          # a second SIGHUP; a second SIGTERM has its default back
-        self.fired.append(signum)
-        if signal.SIGTERM in self._previous:
-            signal.signal(signal.SIGTERM, signal.SIG_DFL)
-        if signum == signal.SIGHUP and self._terminals:
-            try:
-                null = os.open(os.devnull, os.O_WRONLY)
-                for fd in self._terminals:
-                    os.dup2(null, fd)
-                os.close(null)
-            except OSError:
-                pass
+        self._end(signum)
         raise Hangup(signum)
 
+    def lost(self) -> Hangup:
+        """The terminal went away and no SIGHUP came (``terminal_gone``): the end a SIGHUP's is."""
+        self._end(signal.SIGHUP, gone=True)
+        return Hangup(self.fired[0], gone=self.gone)
+
+    def _end(self, signum: int, *, gone: bool = False) -> None:
+        first = not self.fired
+        if first:
+            self.fired.append(signum)
+            self.gone = gone
+            if signum == signal.SIGHUP and self._terminals:
+                try:
+                    null = os.open(os.devnull, os.O_WRONLY)
+                    for fd in self._terminals:
+                        os.dup2(null, fd)
+                    os.close(null)
+                except OSError:
+                    pass
+        # Only the main thread may set a handler: after a live line's tick found the terminal gone,
+        # a SIGTERM still reaches _handler, which ends the command with it.
+        if ((first or signum == signal.SIGTERM) and signal.SIGTERM in self._previous
+                and threading.current_thread() is threading.main_thread()):
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
     def caught(self) -> Optional[Hangup]:
-        return Hangup(self.fired[0]) if self.fired else None
+        return Hangup(self.fired[0], gone=self.gone) if self.fired else None
 
     def hold(self) -> None:
         """After a signal, while main's finally writes the activity line and the journal record: a
@@ -2108,6 +2133,18 @@ class Hangups:
         for sig, old in self._previous.items():
             signal.signal(sig, old)
         self._previous.clear()
+        if Hangups.current is self:
+            Hangups.current = None
+
+
+def terminal_gone() -> Hangup:
+    """The Hangup to raise when a write to the terminal failed with EIO: the terminal went away (a
+    Session Manager command that timed out) and no SIGHUP ended the command (it was ignored when
+    the command started). Not a bug in dfr: it ends as a SIGHUP ends it (``Hangups.lost``), exit
+    129, ``hung up (terminal gone)``. Without the person's command's handlers (dfr's own children)
+    the Hangup alone."""
+    hangups = Hangups.current
+    return hangups.lost() if hangups is not None else Hangup(signal.SIGHUP, gone=True)
 
 
 def journal_hangup(args: argparse.Namespace, hung: Hangup, seconds: float) -> None:

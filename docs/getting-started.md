@@ -427,11 +427,11 @@ dfr status --wait
 It waits until every table has been compared with DSQL row by row: hours on a large database.
 Ctrl-C ends only the wait.
 
-**You see:** `READY  replication is current; every table matches DSQL` (exit 0): a rollback is
-possible from now on.
+**You see:** `READY  replication is current; every table matches DSQL (34m 10s)` (exit 0): a
+rollback is possible from now on. The time at the end is how long it waited, from a minute on.
 
 **If it fails:** it ends with another verdict, and its `next:` says what to do.
-`DEGRADED  N tables differ from DSQL, only in rows replication never wrote` (exit 1) right after
+`DEGRADED  N tables differ, only in rows replication never wrote (34m 10s)` (exit 1) right after
 the start usually means DSQL and Aurora already differed at the cut over: read
 [When verification reports differences](#when-verification-reports-differences) before you "fix"
 it.

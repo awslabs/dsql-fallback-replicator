@@ -125,18 +125,29 @@ def test_the_first_run_pins_cutover_at_before_it_creates_the_clone(tmp_path: Pat
     assert "pinned in" not in ran.out
 
 
-def test_a_run_again_after_a_timeout_keeps_the_pinned_cutover_at(tmp_path: Path) -> None:
+@pytest.mark.parametrize("arm, rows", [
+    # The clone's own wait: its arm matches the clone's status only (the source's, the instance's
+    # and the secret's are other calls).
+    ('*"--db-cluster-identifier app-fallback "*"[0].Status "*) echo creating;;',
+     r"app-fallback is still creating after \d+s: nothing failed\n\n"
+     r"waiting: AWS is still creating the clone \(\d+s\)\n"
+     r"  done   clone and instance asked for; AWS goes on creating them \(billed\)\n"
+     r"  to do  wait until they are available, then set up the host\n\n"),
+    # The clone available, its instance's wait (KIND, the clone's instance).
+    ("*DBInstanceStatus*) echo creating;;",
+     r"app-fallback-1 is still creating after \d+s: nothing failed\n\n"
+     r"waiting: AWS is still creating the clone's instance \(\d+s\)\n"
+     r"  done   clone available; AWS goes on creating its instance \(billed\)\n"
+     r"  to do  wait until it is available, then set up the host\n\n"),
+])
+def test_a_run_again_after_a_timeout_keeps_the_pinned_cutover_at(tmp_path: Path, arm: str, rows: str) -> None:
     script = clone_script().replace("wait_until 45 ", "wait_until 1 ")
-    first = run_script(script, tmp_path, ["*DBInstanceStatus*) echo creating;;"])
+    first = run_script(script, tmp_path, [arm])
     assert first.code == 1
-    # Nothing failed: line 1 says AWS goes on (G04's wording, the clone's KIND), the rows what is
-    # asked for and what is left, and the next step is the same run, each a section of its own,
-    # one blank line apart (R-B).
-    assert re.search(r"app-fallback-1 is still creating after \d+s: nothing failed\n\n"
-                     r"waiting: AWS is still creating the clone \(\d+s\)\n"
-                     r"  done   clone and instance asked for; AWS goes on creating them \(billed\)\n"
-                     r"  to do  wait until they are available, then set up the host\n\n"
-                     r"next: \[admin shell\] run it again to go on waiting:\n"
+    # Nothing failed: line 1 says AWS goes on (G04's wording, the KIND it waits for), the rows
+    # what is done and what is left, and the next step is the same run, each a section of its
+    # own, one blank line apart (R-B).
+    assert re.search(rows + r"next: \[admin shell\] run it again to go on waiting:\n"
                      r"    cd ~/dfr-setup && \./dfr-run clone\n$", first.err), first.err
     assert "is ready" not in first.out
     # An hour later (the operator renewed the credentials): the clone exists, the pin stays.
@@ -2248,8 +2259,10 @@ SSM_LIMIT = 24_000
 # (wide, in tick and wait_until) and the earlier policy asked about before the host policy is
 # written: 42,149 at its worst with a wire of 19,850. 42,190 since that check's resumed clone, the
 # same day and the same way: the live line's estimate in whole minutes, rounded up (tick): 42,188 at
-# its worst with a wire of 19,883. The ~42,000 above was the first release's bound; from these
-# sizes, at 0.61 a byte, the wire could bind first only past about 47,900.
+# its worst with a wire of 19,883. 42,390 since the retest of 2026-12-23: end's cause names the
+# action AWS denied ("<action> denied", with its own next:), in every script: 42,380 at its worst
+# with a wire of 19,972. The ~42,000 above was the first release's bound; from these sizes, at 0.61
+# a byte, the wire could bind first only past about 48,000.
 #
 # History: the plain budgets were 23,400 each since the review of K5 (D17's 20,000, then 22,000,
 # 23,000, 22,200 ... as the scripts grew), kept by compacting the bash (one-letter locals, the
@@ -2257,7 +2270,7 @@ SSM_LIMIT = 24_000
 # v2 (V2-18), with a 23,700 ceiling for the 63-character canary schema's teardown. Retired with them;
 # the one-letter locals were made readable names in batch E (STYLE rule 45).
 WIRE_BUDGET = 23_400
-PLAIN_CAP = 42_190
+PLAIN_CAP = 42_390
 # What an older client (tools 4, an older block) may get plain through Session Manager: past it, the
 # host refuses on stderr (setup_cmd.SSM_SAFE, commands._emit).
 SSM_SAFE = 23_400

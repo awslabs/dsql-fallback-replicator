@@ -456,59 +456,64 @@ def test_the_live_line_says_what_it_waits_for_in_line_1_s_counts() -> None:
 def test_a_re_check_says_why_the_count_stands_still() -> None:
     """The 2026-12-19 retest, 36 and 47: continuous verification records a difference only after a
     re-check minutes after it found it (5 minutes, one table at a time), and the round's count
-    stands still meanwhile. The live line says so in place of ``comparing tables``, with one clock
-    (the wait's). Past 76 cells the Ctrl-C hint goes before the count of tables that differ
-    (decision A of 2026-12-20, over the retest's 16)."""
+    stands still meanwhile. The live line says ``re-checking`` in place of ``comparing tables``,
+    with one clock (the wait's). One word (the retest of 2026-12-23): with the count of tables that
+    differ the line keeps its Ctrl-C hint, up to 999 tables and 59m 59s (``re-checking a
+    difference`` lost it once a table differed)."""
     recheck = {"table": "app.inventory", "keys": 54, "recheck_at": (NOW + timedelta(seconds=178)).isoformat()}
     verifying = {**VERIFIED, **FIRST_ROUND, "tables": 7, "verified": 1, "unverified": 6, "rechecking": recheck}
     look = report(cfg=NOTIFIED, cache={**CACHE, "verify": verifying})
     assert status_cmd.live_forms(look, "reading the status", 10.0, NOW)[0] == \
-        "re-checking a difference (1 of 7 done), 10s · safe to Ctrl-C"
+        "re-checking (1 of 7 done), 10s · safe to Ctrl-C"
     from dsql_fallback_replicator.cli.live_line import LiveLine
+    from dsql_fallback_replicator.cli.output import cells
 
-    err = Terminal()
-    with LiveLine(err, enabled=True, form=lambda: status_cmd.live_forms(look, "", 370.0, NOW)) as live:
-        drawn = live.text()
-    assert drawn == "  ◌ re-checking a difference (1 of 7 done), 6m 10s · safe to Ctrl-C", drawn
-    # With tables that differ and minutes gone, the hint goes and the count of tables that differ
-    # stays (decision A: the hint first).
+    def drawn(found: Any, second: float) -> str:
+        return LiveLine(Terminal(), enabled=True, form=lambda: status_cmd.live_forms(found, "", second, NOW)).text()
+
+    assert drawn(look, 370.0) == "  ◌ re-checking (1 of 7 done), 6m 10s · safe to Ctrl-C"
+    # With tables that differ and minutes gone, the count of tables that differ and the hint stay.
     differing = {**verifying, "verified": 1, "unverified": 6, "mismatching": 3,
                  "mismatching_tables": ["app.a", "app.b", "app.c"],
                  "by_state": {"verified": 1, "differs": 3, "never": 3}}
-    forms = status_cmd.live_forms(report(cfg=NOTIFIED, cache={**CACHE, "verify": differing}), "", 1510.0, NOW)
-    assert forms[0] == "re-checking a difference (4 of 7 done, 3 differ), 25m 10s · safe to Ctrl-C", forms
-    with LiveLine(err, enabled=True, form=lambda: forms) as live:
-        drawn = live.text()
-    assert drawn == "  ◌ re-checking a difference (4 of 7 done, 3 differ), 25m 10s", drawn
+    assert drawn(report(cfg=NOTIFIED, cache={**CACHE, "verify": differing}), 1510.0) == \
+        "  ◌ re-checking (4 of 7 done, 3 differ), 25m 10s · safe to Ctrl-C"
+    widest = {**verifying, "tables": 999, "verified": 1, "unverified": 998, "mismatching": 997,
+              "by_state": {"verified": 1, "differs": 997, "never": 1}}
+    line = drawn(report(cfg=NOTIFIED, cache={**CACHE, "verify": widest}), 3599.0)
+    assert line == "  ◌ re-checking (998 of 999 done, 997 differ), 59m 59s · safe to Ctrl-C" and cells(line) == 72
     # Line 1 keeps the round's count; the re-check is --verbose's row.
     assert render(look).splitlines()[0] == "READY  replication is current; comparing tables (1 of 7 done)"
 
 
 def test_the_live_line_near_the_limit_keeps_one_shape_for_a_whole_minute() -> None:
-    """The retest guide check of 2026-12-21: ``  ◌ re-checking a difference (2 of 7 done, 1
-    differs), 6m · safe to Ctrl-C`` is 75 cells, ``… 6m 1s`` is not, and the hint came back for the
-    one second at each whole minute. LiveLine fits --wait's forms with the time at its widest in
-    its minute: one shape a minute, the hint kept under a minute (59s leaves room for it) and gone
-    from 1m on, never back."""
+    """The retest guide check of 2026-12-21: a line near 76 cells got its hint back for the one
+    second at each whole minute (``6m`` is shorter than ``6m 1s``). LiveLine fits --wait's forms
+    with the time at its widest in its minute: one shape a minute. A re-check with an estimate,
+    ``  ◌ re-checking (2 of 7 done, 1 differs), 59s of about 50m · safe to Ctrl-C``, is 76 cells:
+    the hint is kept under a minute and gone from 1m on, never back, at 6m too (75 cells with it);
+    the estimate and the count stay (decision A of 2026-12-20: the hint first)."""
     from dsql_fallback_replicator.cli.live_line import SAFE, LiveLine
 
     from .test_live_lines import SECONDS, one_shape_a_minute
 
     recheck = {"table": "app.inventory", "keys": 54, "recheck_at": (NOW + timedelta(seconds=178)).isoformat()}
+    # 2,800 s left in the round at NOW (the document is 12 s old): about 50m under 2 minutes, 55m at 5 and 6.
     verifying = {**VERIFIED, **FIRST_ROUND, "tables": 7, "verified": 1, "unverified": 6, "mismatching": 1,
                  "mismatching_tables": ["app.a"], "by_state": {"verified": 1, "differs": 1, "never": 5},
-                 "rechecking": recheck}
+                 "rechecking": recheck, "round_eta_seconds": 2812}
     look = report(cfg=NOTIFIED, cache={**CACHE, "verify": verifying})
 
     def drawn(second: float) -> str:
         return LiveLine(Terminal(), enabled=True, form=lambda: status_cmd.live_forms(look, "", second, NOW)).text()
 
     found = one_shape_a_minute(drawn, SECONDS)
-    words = "  ◌ re-checking a difference (2 of 7 done, 1 differs), <time>"
-    assert found[0] == words + SAFE and {found[minute] for minute in (1, 5, 6)} == {words}, found
+    words = "  ◌ re-checking (2 of 7 done, 1 differs), <time> of about "
+    assert found[0] == words + "50m" + SAFE and found[1] == words + "50m", found
+    assert found[5] == found[6] == words + "55m", found
     assert status_cmd.live_forms(look, "", 360.0, NOW)[0] == \
-        "re-checking a difference (2 of 7 done, 1 differs), 6m · safe to Ctrl-C"
-    assert drawn(360.0) == "  ◌ re-checking a difference (2 of 7 done, 1 differs), 6m"
+        "re-checking (2 of 7 done, 1 differs), 6m of about 55m · safe to Ctrl-C"
+    assert drawn(360.0) == "  ◌ re-checking (2 of 7 done, 1 differs), 6m of about 55m"
 
 
 def test_the_live_line_drops_the_hint_then_the_estimate_before_the_count_of_tables_that_differ() -> None:
@@ -560,3 +565,37 @@ def test_the_wait_s_label_live_line_and_end_say_the_round_in_one_wording(monkeyp
     assert "1 of 7 tables verified" in " ".join(render(look, verbose=True).split())
     assert "verified" not in status_cmd.WAIT_LABEL and status_cmd.WAIT_LABEL.endswith("compared")
     assert rendered_problems(out, strict_width=True, tolerate=()) == []
+
+
+def test_a_wait_of_a_minute_or_more_ends_line_1_with_its_total(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The retest of 2026-12-23: a wait that ended on its own after a minute or more says how long
+    it took at line 1's end, as other commands do (conventions §1, ``output.total``), where line 1
+    still fits 76 cells with it. The never-wrote line takes dfr verify's own shorter words for it;
+    any other line keeps its words and goes without the total. At the limit, under a minute, and
+    for --json, line 1 is as before."""
+    from .test_status import _first_init, _never_wrote_cache
+
+    comparing = report(cfg=NOTIFIED, cache={**CACHE, "verify": {**VERIFIED, **FIRST_ROUND}})
+    never_wrote = _first_init(_never_wrote_cache(verified=2, unverified=5), NOW - timedelta(hours=1))
+    old = _never_wrote_cache(verified=2, unverified=5)
+    del old["verify"]["mismatching_unwritten"]
+    stopped = report(sentinel=True, alive=False, holds=3, cfg=NOTIFIED)
+    for end, first in [
+            (ready(), "READY  replication is current; every table matches DSQL (1m 10s)"),
+            (never_wrote, "DEGRADED  5 tables differ, only in rows replication never wrote (1m 10s)"),
+            (_first_init(old, NOW - timedelta(hours=1)), "DEGRADED  5 of 7 tables differ from DSQL (1m 10s)"),
+            # 77 cells with the total: the words stay, the total goes.
+            (stopped, "BROKEN  replication is not running: it stopped after repeated errors")]:
+        code, out, err, ticks = wait(monkeypatch, [comparing] * 7 + [end])
+        assert sum(ticks.slept) == 70.0 and code == end.exit_code and err == "", out
+        assert out.splitlines()[0] == first and out.splitlines()[1:] == render(end).splitlines()[1:], out
+        assert rendered_problems(out, strict_width=True) == [], out
+    # Under a minute: as status says it.
+    code, out, _, _ = wait(monkeypatch, [comparing] * 5 + [never_wrote])
+    assert out == render(never_wrote) + "\n"
+    assert out.splitlines()[0] == "DEGRADED  5 tables differ from DSQL, only in rows replication never wrote"
+    # At the limit the total would only repeat --timeout: none.
+    code, out, _, _ = wait(monkeypatch, [comparing], timeout=90.0)
+    assert out.splitlines()[0] == "READY  replication is current; comparing tables (40 of 45 done)", out
+    code, out, _, _ = wait(monkeypatch, [comparing] * 7 + [ready()], as_json=True)
+    assert json.loads(out) == json.loads(json.dumps(to_json(ready()), default=str))

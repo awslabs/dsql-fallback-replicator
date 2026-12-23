@@ -102,6 +102,7 @@ from .output import (
     quiet,
     status_line,
     title_lines,
+    total as total_text,
     unglued,
     when,
     wrap,
@@ -1125,7 +1126,7 @@ def round_left(doc: Mapping[str, Any], now: datetime) -> Optional[float]:
 
 
 def render(report: StatusReport, *, verbose: bool = False, color: bool = False, watch: bool = False,
-           room: Optional[tuple[int, int]] = None, waited_out: bool = False) -> str:
+           room: Optional[tuple[int, int]] = None, waited_out: bool = False, took: Optional[float] = None) -> str:
     """The screen (the 2026-12-18 redesign, G07): line 1 (the verdict word and one state), a ``✗``
     row for each problem it does not say (``MAX_REASONS`` at most) and a ``!`` row for each command
     in progress, then one next: (``_step``). Status is a view: line 1 is its activity record's (no
@@ -1134,10 +1135,11 @@ def render(report: StatusReport, *, verbose: bool = False, color: bool = False, 
     ``verbose``: every ✗ row, the figure rows (``Reasons`` first) and the lists, next: last.
     ``watch`` (``--watch``): no next: for a wait (the frame is one); ``room``: the terminal's (rows,
     columns), which a frame fits by losing ✗ rows from its end. ``waited_out``: ``--wait`` reached
-    its limit first (``wait again until every table is compared``)."""
+    its limit first (``wait again until every table is compared``). ``took``: the seconds of a
+    ``--wait`` that ended on its own, said at line 1's end from a minute on (``_with_total``)."""
     title = _title(report.config_label, color=color) if report.config_label != HOST_CONFIG else []
     said, facts = screen_state(report, verbose=verbose)
-    first = _line_one(report, color=color, said=said)
+    first = _line_one(report, color=color, said=_with_total(report, said, took))
     marks = [blocker_row(fact, color=color) for fact in (facts if verbose else facts[:MAX_REASONS])]
     from .next_cmd import in_progress_text   # G02's one-line left-over row; lazy: no import cycle
 
@@ -1166,6 +1168,23 @@ def render(report: StatusReport, *, verbose: bool = False, color: bool = False, 
         marks.pop()
         lines = screen()
     return "\n".join(lines)
+
+
+def _with_total(report: StatusReport, said: str, took: Optional[float]) -> str:
+    """Line 1's state with a wait's total at its end (`` (34m 10s)`` from a minute on: conventions
+    §1, ``output.total``) when line 1 still fits 76 cells with it. The never-wrote line tries dfr
+    verify's own shorter words first (``5 tables differ, only in rows replication never wrote``).
+    Otherwise ``said`` as it is, with no total: no other word is cut for it."""
+    end = total_text(took)
+    if not end:
+        return said
+    from .verify_cmd import NEVER_WROTE      # lazy: no import cycle
+
+    forms, long = [said], f" from DSQL, {NEVER_WROTE}"
+    if said.endswith(long):
+        forms.append(said[:-len(long)] + f", {NEVER_WROTE}")
+    word = report.assessment.verdict.value
+    return next((form + end for form in forms if cells(f"{word}  {form}{end}") <= WIDTH), said)
 
 
 def _left_at_freeze(report: StatusReport) -> Optional[str]:
@@ -2295,9 +2314,10 @@ def live_forms(report: Optional[StatusReport], said: str, elapsed: float, now: d
     ``live_line.line_text`` tries its forms, its time measured at its widest: ``live_line.widest``,
     the retest guide check of 2026-12-21); it never cuts a word (G07). ``said``: what it does
     without a report (before the first look, a target that does not answer). While the round holds
-    for a re-check it says so, with the time to it (``_doing``). Plain text: ``LiveLine`` paints
-    its time and `` of about`` cyan, the ◌ dim and the count plain (``live_line.painted``,
-    decision C of 2026-12-20)."""
+    for a re-check it says ``re-checking`` in place of ``comparing tables`` (``_rechecking``), with
+    the one clock, the wait's: ``re-checking (3 of 7 done, 2 differ), 10m 19s · safe to Ctrl-C``.
+    Plain text: ``LiveLine`` paints its time and `` of about`` cyan, the ◌ dim and the count plain
+    (``live_line.painted``, decision C of 2026-12-20)."""
     from .live_line import SAFE
 
     took = format_duration(max(elapsed, 0.0))
@@ -2315,20 +2335,22 @@ def _rechecking(verify: Mapping[str, Any], now: datetime) -> Optional[str]:
     """What the round waits for while it holds for a re-check (the 2026-12-19 retest, 36 and 47):
     continuous verification looks at a table's differences again only minutes after it found them
     (``ContinuousVerifier.RECHECK_DELAY_SECONDS``), one table at a time, so the count stands still
-    meanwhile. ``re-checking a difference``, with no countdown: one clock on the line, the wait's
-    (a second one that ran down and started again for each table read as a restart: the retest of
-    2026-12-20, 15); None when no re-check waits."""
+    meanwhile. ``re-checking``, with no countdown: one clock on the line, the wait's (a second one
+    that ran down and started again for each table read as a restart: the retest of 2026-12-20,
+    15). One word: ``re-checking a difference`` left no room for the Ctrl-C hint once a table
+    differed (the retest of 2026-12-23); --verbose's row names the table. None when no re-check
+    waits."""
     rechecking = verify.get("rechecking")
     if not isinstance(rechecking, dict) or not rechecking.get("table"):
         return None
-    return "re-checking a difference"
+    return "re-checking"
 
 
 def _doing(report: StatusReport, elapsed: float, now: datetime) -> tuple[str, str, str]:
     """What the wait is doing, in line 1's counts and words (``comparing tables (4 of 7 done, 3
-    differ)``; a re-check the round holds for in place of ``comparing tables``: ``_rechecking``):
-    the phrase, its form without the tables that differ, and `` of about <estimate>`` (the whole
-    wait, rounded up: ``eta``) while it compares."""
+    differ)``, or ``re-checking (4 of 7 done, 3 differ)`` while the round holds for a re-check:
+    ``_rechecking``): the phrase, its form without the tables that differ, and `` of about
+    <estimate>`` (the whole wait, rounded up: ``eta``) while it compares."""
     verify = _verify(report)
     problems = _problems(report)
     first = problems[0].code if problems else None
@@ -2365,13 +2387,16 @@ def _wait_ready(cfg: ReplicatorConfig, services: Services, *, config_label: str,
     """``status --wait``: the verdict every ``WAIT_EVERY`` seconds until every table has a
     verification result (``wait_ended``: READY 0 when a rollback is possible, DEGRADED 1 when a
     table differs) or ``timeout``, then the screen of that moment or the JSON document once; at the
-    limit its next: says to wait again. A terminal's stderr shows the live line meanwhile
-    (``live_forms``: ``comparing tables (3 of 7 done), 2m 10s · safe to Ctrl-C``), erased before
-    the screen; nothing else goes to stderr. A target that does not answer is waited for too; a
-    state no wait heals (no clone, the store not made yet) ends it on its own screen, as status
-    without --wait shows it, and so does a verdict whose every reason needs an action first
-    (``needs_action``). Each look sets what a Ctrl-C says (``prompt.replication_on``), which main()
-    prints. It reads only, and judges no application write: the rollback's writes check does."""
+    limit its next: says to wait again. A wait that ended on its own gives ``render`` its seconds:
+    line 1 ends with its total from a minute on, where it fits (``(34m 10s)``: ``_with_total``);
+    at the limit the total would only repeat --timeout. A terminal's stderr shows the live line
+    meanwhile (``live_forms``: ``comparing tables (3 of 7 done), 2m 10s · safe to Ctrl-C``),
+    erased before the screen; nothing else goes to stderr. A target that does not answer is
+    waited for too; a state no wait heals (no clone, the store not made yet) ends it on its own
+    screen, as status without --wait shows it, and so does a verdict whose every reason needs an
+    action first (``needs_action``). Each look sets what a Ctrl-C says (``prompt.replication_on``),
+    which main() prints. It reads only, and judges no application write: the rollback's writes
+    check does."""
     from .live_line import LiveLine, terminal
 
     began = ticks()
@@ -2412,7 +2437,8 @@ def _wait_ready(cfg: ReplicatorConfig, services: Services, *, config_label: str,
         if as_json:
             _record_line_one(report)
         out.write((json.dumps(to_json(report), default=str, indent=2) if as_json
-                   else render(report, verbose=verbose, color=color, waited_out=not ended)) + "\n")
+                   else render(report, verbose=verbose, color=color, waited_out=not ended,
+                               took=ticks() - began if ended else None)) + "\n")
         code = report.exit_code
     out.flush()
     return code

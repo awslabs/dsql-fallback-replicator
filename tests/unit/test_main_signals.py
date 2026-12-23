@@ -7,10 +7,13 @@ no word in the journal before. Now the command's own Ctrl-C path runs (``main.Ha
 KeyboardInterrupt), the activity line says ``hung up (SIGHUP)`` or ``terminated (SIGTERM)``, one
 journal record goes to syslog (``journalctl -t dfr``), and the exit is 128 + the signal's number
 (129, 143), as a shell reports it. ``run`` keeps its own handler, and a command without a
-terminal (the resync's unit, a script) keeps the default."""
+terminal (the resync's unit, a script) keeps the default. A terminal that went away with no
+SIGHUP (ignored when the command started), found by a live line's write (EIO), ends it as a
+SIGHUP does: ``hung up (terminal gone)``, exit 129, never a bug in dfr."""
 
 from __future__ import annotations
 
+import errno
 import io
 import os
 import pty
@@ -20,7 +23,9 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Optional
 
 import pytest
@@ -28,6 +33,8 @@ import pytest
 from dsql_fallback_replicator import activity
 from dsql_fallback_replicator.cli import commands, prompt
 from dsql_fallback_replicator.cli import main as main_module
+from dsql_fallback_replicator.cli.live import Live
+from dsql_fallback_replicator.cli.live_line import LiveLine
 from dsql_fallback_replicator.cli.main import Hangup, Hangups, interrupted_text, main, parse_args
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -36,14 +43,16 @@ CONFIG = "/etc/dsql-fallback-replicator/config.yaml"
 LINE = re.compile(r"  → exit (\d+) · [0-9.]+s(?: · said: .*?)? · error: (.+)$")
 
 # The child: a command whose handler says "waiting" and waits, so that a signal reaches it there,
-# with the activity log in the test's directory. Handlers are module attributes the parser reads
-# when it is built (as the in-process tests patch them).
+# with the activity log in the test's directory (and its crash files: CHILD_CRASH). Handlers are
+# module attributes the parser reads when it is built (as the in-process tests patch them).
 CHILD = """\
-import os, sys, time
-from dsql_fallback_replicator import activity
+import os, pathlib, sys, time
+from dsql_fallback_replicator import activity, crash
 from dsql_fallback_replicator.cli import commands, main
 
 activity.current.path = sys.argv[1]
+if os.environ.get("CHILD_CRASH"):
+    crash.DIRECTORY = pathlib.Path(os.environ["CHILD_CRASH"])
 SLEEP = float(os.environ.get("CHILD_SLEEP", "30"))
 
 
@@ -64,7 +73,20 @@ def stubborn(args):
     return 0
 
 
-setattr(commands, sys.argv[2], stubborn if os.environ.get("CHILD_STUBBORN") else wait)
+# Says on its live line every 50 ms (CHILD_LIVE), as status --wait says what each look found.
+def live(args):
+    from dsql_fallback_replicator.cli.live_line import LiveLine
+
+    with LiveLine(sys.stderr, "waiting for the target to answer") as line:
+        print("waiting", flush=True)
+        for _ in range(int(SLEEP / 0.05)):
+            time.sleep(0.05)
+            line.say("waiting for the target to answer")
+    return 0
+
+
+setattr(commands, sys.argv[2], stubborn if os.environ.get("CHILD_STUBBORN") else
+        live if os.environ.get("CHILD_LIVE") else wait)
 sys.exit(main.main(sys.argv[3:]))
 """
 
@@ -369,6 +391,171 @@ def test_a_cancel_without_main_s_words_offers_the_parsed_command(monkeypatch: py
     prompt.reset()
 
 
+# --------------------------------------------------------------------------- a terminal gone, no SIGHUP
+
+
+class _GoneTerminal(io.StringIO):
+    """A terminal that goes away (a Session Manager command that timed out closed it) while SIGHUP
+    is ignored: from ``gone`` on, each write fails as a hung-up tty's does, EIO (or ``err``)."""
+
+    def __init__(self, err: int = errno.EIO) -> None:
+        super().__init__()
+        self.gone = False
+        self.err = err
+
+    def isatty(self) -> bool:
+        return True
+
+    def write(self, text: str) -> int:
+        if self.gone:
+            raise OSError(self.err, os.strerror(self.err))
+        return super().write(text)
+
+
+@pytest.fixture
+def person_s_hangups(monkeypatch: pytest.MonkeyPatch) -> Iterator[Hangups]:
+    """The handlers of a person's command (``Hangups.catch``), the test run's descriptors kept."""
+    monkeypatch.setattr(main_module, "_isatty", lambda stream: True)
+    monkeypatch.setattr(main_module, "_terminal_fd", lambda fd: False)
+    monkeypatch.delenv(activity.OFF_ENV, raising=False)
+    monkeypatch.delenv(prompt.NO_PROMPT_ENV, raising=False)
+    before = {sig: signal.getsignal(sig) for sig in main_module.HANGUPS}
+    hangups = Hangups()
+    hangups.catch(parse_args([CONFIG, "status", "--wait"]))
+    yield hangups
+    hangups.restore()
+    assert main_module.Hangups.current is None
+    assert {sig: signal.getsignal(sig) for sig in main_module.HANGUPS} == before
+
+
+def test_a_live_line_whose_terminal_went_away_ends_as_a_hangup(person_s_hangups: Hangups) -> None:
+    """The e2e of 2026-12-23: status --wait's next say met EIO (the session's pty closed, SIGHUP
+    ignored), and the OSError became ``a bug in dfr`` with a crash report. Now the write raises
+    the Hangup a SIGHUP would (its handlers' end: SIGTERM's default back), and the clear after it
+    writes nothing."""
+    stream = _GoneTerminal()
+    line = LiveLine(stream, "reading the status", enabled=True, every=3600)
+    with pytest.raises(Hangup) as caught:
+        with line:
+            stream.gone = True
+            line.say("waiting for the target to answer")
+    assert caught.value.signum == signal.SIGHUP and caught.value.what == "hung up (terminal gone)"
+    cause = caught.value.__cause__
+    assert isinstance(cause, OSError) and cause.errno == errno.EIO
+    line.clear()                                        # nothing more is written: no OSError
+    with pytest.raises(Hangup):
+        line.say("waiting for the target to answer")
+    found = person_s_hangups.caught()
+    assert found is not None and found.what == "hung up (terminal gone)"
+    assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL       # a second kill ends it at once (A-S5)
+    # dfr start's, init's and check's live line (live.Live) the same, at its next show.
+    start = _GoneTerminal()
+    live = Live(start, interval=3600)
+    live.show("checking the clone and DSQL…")
+    start.gone = True
+    with pytest.raises(Hangup):
+        live.show("starting replication…")
+    live.clear()
+
+
+def test_the_tick_that_finds_the_terminal_gone_ends_it_at_the_next_say_or_the_step_s_end(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """The second's tick runs in a thread of its own: it keeps the Hangup for the command's thread,
+    which raises it at its next say, or at the step's end when nothing said more."""
+    monkeypatch.setattr(main_module.Hangups, "current", None)
+
+    def found_gone(line: LiveLine) -> None:
+        deadline = time.monotonic() + 10
+        while line.hung is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert line.hung is not None
+
+    for says in (True, False):
+        stream = _GoneTerminal()
+        with pytest.raises(Hangup) as caught:
+            with LiveLine(stream, "comparing app.orders", enabled=True, every=0.01) as line:
+                stream.gone = True
+                found_gone(line)
+                if says:
+                    line.say("comparing app.orders")
+        assert caught.value.what == "hung up (terminal gone)", says
+
+
+def test_after_a_tick_found_the_terminal_gone_a_sigterm_still_ends_it(person_s_hangups: Hangups) -> None:
+    """Only the main thread sets a handler: the tick's end leaves SIGTERM's in place, and a SIGTERM
+    then ends the command with it and gives SIGTERM its default back (A-S5); a SIGHUP after the
+    terminal went away is swallowed, as a second one is."""
+    import threading
+
+    found: list[Hangup] = []
+    tick = threading.Thread(target=lambda: found.append(main_module.terminal_gone()))
+    tick.start()
+    tick.join()
+    assert found[0].what == "hung up (terminal gone)"
+    assert signal.getsignal(signal.SIGTERM) == person_s_hangups._handler
+    assert person_s_hangups._handler(signal.SIGHUP, None) is None
+    with pytest.raises(Hangup) as caught:
+        person_s_hangups._handler(signal.SIGTERM, None)
+    assert caught.value.what == "terminated (SIGTERM)" and signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
+
+
+def test_another_write_error_and_a_line_off_a_terminal_stay_as_they_were() -> None:
+    """Only EIO on the terminal the line paints is a terminal gone: a full disk stays its error,
+    and a line off a terminal writes nothing at all; start's line still says nothing of another."""
+    stream = _GoneTerminal(errno.ENOSPC)
+    with pytest.raises(OSError) as caught:
+        with LiveLine(stream, "reading the status", enabled=True, every=3600) as line:
+            stream.gone = True
+            line.say("waiting for the target to answer")
+    assert caught.value.errno == errno.ENOSPC
+    quiet = _GoneTerminal()
+    quiet.gone = True
+    with LiveLine(quiet, "reading the status", enabled=False) as line:
+        line.say("waiting for the target to answer")
+    other = _GoneTerminal(errno.ENOSPC)
+    other.gone = True
+    live = Live(other, interval=3600)
+    live.show("checking the clone and DSQL…")
+    live.clear()
+    assert live.hung is None
+
+
+def test_status_wait_whose_terminal_went_away_exits_129_and_writes_no_crash_report(
+        in_a_terminal: Path, journal: list[tuple[Any, ...]], monkeypatch: pytest.MonkeyPatch,
+        crash_directory: Path) -> None:
+    """status --wait through main and its own handler (cmd_status, whose last resort made the
+    OSError ``status could not be determined: a bug in dfr``): exit 129, the activity line's
+    ``hung up (terminal gone)``, read as stopped by ``dfr logs --activity``, one journal record,
+    and no crash file."""
+    import syslog
+
+    from dsql_fallback_replicator import services
+    from dsql_fallback_replicator.cli import status_cmd
+    from dsql_fallback_replicator.errors import TargetUnavailable
+
+    terminal = _GoneTerminal()
+    monkeypatch.setattr(sys, "stderr", terminal)
+    monkeypatch.setenv("TERM", "xterm")
+    cfg = SimpleNamespace(target=SimpleNamespace(credentials=SimpleNamespace(username="admin")))
+    monkeypatch.setattr(commands, "load_config_from_args", lambda args: cfg)
+    monkeypatch.setattr(services, "default_services", lambda found: SimpleNamespace())
+
+    def look(*args: Any, **kwargs: Any) -> Any:
+        terminal.gone = True                # the session's pty closed during the look
+        raise TargetUnavailable("the target does not answer")
+
+    monkeypatch.setattr(status_cmd, "_once", look)
+    assert main([CONFIG, "status", "--wait"]) == 129
+    assert "◌ reading the status" in terminal.getvalue()           # the line painted before it went
+    assert _activity(in_a_terminal) == [(129, "hung up (terminal gone)")]
+    [entry] = [found for found in map(activity.parse_line, in_a_terminal.read_text().splitlines()) if found]
+    assert activity.outcome(entry) == "stopped"
+    assert journal[0] == ("dfr", syslog.LOG_USER)
+    assert re.fullmatch(r"dfr status: hung up \(terminal gone\) after [0-9.]+s", journal[1][1]), journal
+    assert not crash_directory.exists() or not any(crash_directory.iterdir())
+    assert main_module.Hangups.current is None
+
+
 # --------------------------------------------------------------------------- a real process
 
 
@@ -482,3 +669,50 @@ def test_run_keeps_the_default_for_sighup_and_its_own_stop_for_sigterm(tmp_path:
     code, _, log = _child(tmp_path, "cmd_run", ["run"], signal.SIGHUP, terminal=True)
     assert code == -signal.SIGHUP
     assert _activity(log) == []
+
+
+def test_a_terminal_gone_while_sighup_is_ignored_exits_129_with_its_line_and_no_crash_report(
+        tmp_path: Path) -> None:
+    """The e2e of 2026-12-23 in a real pseudo-terminal: SIGHUP ignored when it started, the live
+    line saying every 50 ms, and the terminal closed on its far side (as the Session Manager agent
+    closes a command's that timed out). The next write fails with EIO, and the command ends as a
+    SIGHUP ends it: its descriptors at /dev/null, so that neither main's words nor the exit's
+    flush fail, exit 129, its line ``hung up (terminal gone)``, no crash file."""
+    script = tmp_path / "child.py"
+    script.write_text(CHILD)
+    log, crashes = tmp_path / "activity.log", tmp_path / "crash"
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "PYTHONPATH": str(ROOT / "src"), "HOME": str(tmp_path),
+           "NO_COLOR": "1", "TERM": "xterm", "CHILD_LIVE": "1", "CHILD_CRASH": str(crashes)}
+    argv = [sys.executable, str(script), str(log), "cmd_status", CONFIG, "status", "--wait"]
+    pid, fd = pty.fork()
+    if pid == 0:                                            # the child: never returns
+        try:
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)    # kept across exec, as a shell's trap ''
+            os.execve(sys.executable, argv, env)
+        finally:
+            os._exit(127)
+    screen = b""
+    try:
+        deadline = time.monotonic() + 30
+        while b"waiting" not in screen and time.monotonic() < deadline:
+            if select.select([fd], [], [], 0.1)[0]:
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    break
+                screen += chunk
+    finally:
+        os.close(fd)                                        # the terminal goes away
+    deadline = time.monotonic() + 20
+    while True:
+        ended, status = os.waitpid(pid, os.WNOHANG)
+        if ended:
+            break
+        if time.monotonic() > deadline:
+            os.kill(pid, signal.SIGKILL)
+            _, status = os.waitpid(pid, 0)
+            break
+        time.sleep(0.05)
+    assert b"waiting" in screen, screen
+    assert os.waitstatus_to_exitcode(status) == 129
+    assert _activity(log) == [(129, "hung up (terminal gone)")]
+    assert not crashes.exists() or not any(crashes.iterdir())

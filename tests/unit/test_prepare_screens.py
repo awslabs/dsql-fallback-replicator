@@ -25,7 +25,7 @@ from dsql_fallback_replicator.cli import setup_cmd
 from dsql_fallback_replicator.config.model import ReplicatorConfig
 from dsql_fallback_replicator.runnable import admin_shell_setup
 
-from .setup_harness import DEFAULTS, INSTANCE, PREPARE, SERVICE_CONFIG, bash_or_skip, clone_config
+from .setup_harness import DEFAULTS, INSTANCE, PREPARE, SERVICE_CONFIG, bash_or_skip, clone_config, denied
 
 BOOT = "cd ~/dfr-setup && DFR_TOOLS_ONLY=yes bash dfr-prepare.sh && ./dfr-run prepare --local"
 LOCAL = "cd ~/dfr-setup && ./dfr-run prepare --local"
@@ -421,19 +421,25 @@ def test_no_live_line_shows_a_step_once_its_check_mark_is_printed(tmp_path: Path
     assert _frames(raw) == list(zip(STEP_LABELS, range(5))), _frames(raw)
 
 
+@pytest.mark.parametrize("answer, cause, then", [
+    ('echo "An error occurred (AccessDenied) when calling the GetRolePolicy operation: not authorized" >&2; exit 254',
+     "AWS refused a call (AccessDenied)", "fix what the log shows, then run it again"),
+    (denied("iam:GetRolePolicy", "AccessDenied"), "iam:GetRolePolicy denied",
+     "once this shell's credentials allow it, run it again"),
+])
 def test_a_refused_question_about_the_earlier_policy_stops_before_the_host_policy_is_written(
-        tmp_path: Path) -> None:
+        tmp_path: Path, answer: str, cause: str, then: str) -> None:
     """The review of the retest guide check of 2026-12-21: the earlier preparation's policy is
     asked about before the host policy is written, so a refused question changed nothing, as its ✗
-    says: no put-role-policy for the host's role, and the host policy is still to do."""
-    refused = EARLIER.replace("echo {}", 'echo "An error occurred (AccessDenied) when calling the'
-                                         ' GetRolePolicy operation: not authorized" >&2; exit 254')
-    home = _home(tmp_path, [refused])
+    says: no put-role-policy for the host's role, and the host policy is still to do. When AWS's
+    answer names the action it denied, line 1 names it, and next: says to run it again once the
+    shell's credentials allow it (the retest of 2026-12-23); else AWS's code and the log."""
+    home = _home(tmp_path, [EARLIER.replace("echo {}", answer)])
     screen, status, raw = _typed(tmp_path, home, BOOT, [(QUESTION, b"yes\n")])
     assert status == 1, raw
-    assert _ends(screen, [QUESTION + "yes", "stopped at the host policy: AWS refused a call (AccessDenied)",
+    assert _ends(screen, [QUESTION + "yes", f"stopped at the host policy: {cause}",
                           "  done   Kinesis stream, CDC role, CDC stream", "  to do  host policy, parameter group", "",
-                          "next: [admin shell] fix what the log shows, then run it again:",
+                          f"next: [admin shell] {then}:",
                           "    cd ~/dfr-setup && ./dfr-run prepare", "", "details: ~/dfr-setup/prepare.log", ""])
     assert not any(call.startswith("iam put-role-policy --role-name dfr-host ") for call in _calls(tmp_path))
     assert "  ✗ could not ask AWS about dfr-host (this step changed nothing):" in _log(home)

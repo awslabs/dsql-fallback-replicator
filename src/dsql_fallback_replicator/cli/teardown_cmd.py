@@ -136,10 +136,9 @@ SECONDS = {"facts": 120.0, "status": 300.0, "rollback": 1800.0, "drop": 600.0, "
 # slow target that answers the facts in time answers the holder too), and each phase's "ok".
 HOLD_SECONDS = {"start": SECONDS["facts"], "phase": 10.0, "end": 10.0}
 # The live lines whose step takes long (conventions §5): never cut at 76 cells, whatever the
-# elapsed time (the trust report's longer label lost its "minutes" from 3s on: retest P64), with
-# the host part's count too (decision A of 2026-12-20: 75 cells at "(2 of 4 done), 59m 59s").
+# elapsed time (retest P64), with the host part's count too (decision A of 2026-12-20).
 READING_LIVE = "reading the state store"
-TRUST_REPORT_LIVE = "saving the final trust report (it takes minutes)"
+TRUST_REPORT_LIVE = "saving the final trust report"
 # The drop on a database dfr did not make, its saved triggers first (NC-45), and a shorter form
 # that keeps its words whole beside the count (decision A of 2026-12-20: never cut while a shorter
 # wording fits).
@@ -2346,7 +2345,7 @@ def _host_part(plan: _Plan, *, delete_clone: bool, out: TextIO, err: TextIO, run
     lock's holder, told each phase (``saving the final reports``, ``stopping run``, ``dropping
     _dfr_meta``). ``begun``: ``ticks()`` at the word (the end's total); ``rows``: ``!`` rows for
     the end (the lock not taken under --yes). The steps count on their one live line (decision A
-    of 2026-12-20): ``  ◌ stopping and disabling run (2 of 4 done), 1m 5s``, n fixed here from
+    of 2026-12-20): ``  ◌ stopping replication (2 of 4 done), 1m 5s``, n fixed here from
     what the preview listed (the resync's stop, the final status and the trust report, run's
     disable, the drop), the reports an earlier run saved counted done, one clock from here."""
     holding = holding if holding is not None else _NoHold()
@@ -2405,7 +2404,7 @@ def _host_part(plan: _Plan, *, delete_clone: bool, out: TextIO, err: TextIO, run
         _step(out, "·", f"the service's unit is not touched: it runs only {_service_path()}")
     elif unit is not None and unit.load != "not-found":
         holding.phase("stopping run")
-        with LiveLine(err, "stopping and disabling run", ticks=ticks, color=color, steps=counted) as live:
+        with LiveLine(err, "stopping replication", ticks=ticks, color=color, steps=counted) as live:
             code, _, error = _run(runner, ["systemctl", "disable", "--now", UNIT], SECONDS["systemctl"])
         after = read_unit()
         if code != 0 or after is None or after.active in _RUNNING:
