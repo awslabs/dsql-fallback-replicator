@@ -194,21 +194,22 @@ def test_an_unfreeze_after_a_rollback_needs_a_full_resync() -> None:
 
 
 def test_ready_says_safe_to_roll_back_only_when_every_table_is_verified_since_its_reload() -> None:
-    """S6, then the 2026-12-18 redesign: the verdict and exit code stay READY (H20, D39); line 1
+    """S6, then the 2026-12-18 redesign and the live test of 2026-12-25: a table without a result
+    since its reload is not ready to roll back (DEGRADED, exit 1, as the rollback refuses it); line 1
     is the round's progress until every table matches, and next: waits for it (decision 2)."""
     since_reload = report(reloads={"trust": trust(unverified=19), "resync": resync(finished=True)})
-    assert since_reload.assessment.verdict is Verdict.READY
+    assert since_reload.assessment.verdict is Verdict.DEGRADED and since_reload.assessment.codes == ("not_verified",)
     assert render(since_reload).splitlines() == [
-        "READY  replication is current; comparing tables (0 of 19 done)",
+        "DEGRADED  not ready to roll back yet: comparing tables (0 of 19 done)",
         "",
         "next: [host] wait until every table is compared:",
         "    dfr status --wait"]
     mixed = copy.deepcopy(trust(unverified=3, state="never"))
     assert render(report(reloads={"trust": mixed, "resync": resync(finished=True)})).splitlines()[0] == (
-        "READY  replication is current; comparing tables (16 of 19 done)")
+        "DEGRADED  not ready to roll back yet: comparing tables (16 of 19 done)")
     one = copy.deepcopy(trust(unverified=1))
     assert render(report(reloads={"trust": one, "resync": resync(finished=True)})).splitlines()[0] == (
-        "READY  replication is current; comparing tables (18 of 19 done)")
+        "DEGRADED  not ready to roll back yet: comparing tables (18 of 19 done)")
     verified = report(reloads={"trust": trust(), "resync": resync(finished=True)})
     assert render(verified).splitlines() == ["READY  replication is current; every table matches DSQL"]
     # Without an SNS topic too: no notices line (conventions §2).

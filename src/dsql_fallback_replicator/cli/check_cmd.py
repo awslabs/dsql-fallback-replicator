@@ -606,9 +606,18 @@ def not_yet_sections(missing: host_state.NotYet) -> list[tuple[str, list[str]]]:
 
 def _before_access(cfg: ReplicatorConfig, config_label: str, services: Services,
                    err: BaseException) -> Optional[host_state.NotYet]:
-    """``host_state.before_access`` with the command's AWS client and state directory."""
-    return host_state.before_access(cfg, err, config_label, aws=getattr(services, "aws", None),
+    """Why the target did not open, when it is no failure: what is left of a teardown recorded on
+    this host (``host_state.taken_down``), else ``host_state.before_access``, with the command's AWS
+    client and state directory."""
+    return _taken_down(cfg, config_label, services, err) or host_state.before_access(cfg, err, config_label, aws=getattr(services, "aws", None),
                                     state_dir=getattr(services, "state_dir", None))
+
+
+def _taken_down(cfg: ReplicatorConfig, config_label: str, services: Services,
+                err: Optional[BaseException]) -> Optional[host_state.TakenDown]:
+    """``host_state.taken_down`` with the command's AWS client and state directory."""
+    return host_state.taken_down(cfg, err, config_label, aws=getattr(services, "aws", None),
+                                 state_dir=getattr(services, "state_dir", None))
 
 
 def _no_clone_report(cfg: ReplicatorConfig, config_label: str, missing: host_state.NotYet, *,
@@ -630,6 +639,13 @@ def _no_clone_report(cfg: ReplicatorConfig, config_label: str, missing: host_sta
                    verdict=f"check: {missing.would_not(SUBJECT, 'start')}",
                    exit_code=1, data={"prepared": False, "needs_init": True, "first_init": True, "started": False,
                                       "frozen": False, "migration_needed": True, **_waits_for(missing)})
+    if isinstance(missing, host_state.TakenDown):
+        # What dfr alone says of the teardown: a step left under its own "not yet"; both parts done,
+        # the verdict's "replication would not start" with nothing to run.
+        if missing.commands:
+            report.state = missing.state
+            report.checks = [dataclasses.replace(check, short=missing.rows[0] if missing.rows else None)]
+        return report
     if check.detail.startswith(host_state.TEARDOWN_STATE):
         # A teardown's record, not a plan (host_state.see_next_step): its own verdict, no "not yet".
         return report
@@ -686,7 +702,9 @@ def _not_yet_pair(item: Check, existing: Optional[str], rehearsal: bool = False)
 
 def _waits_for(missing: host_state.NotYet) -> dict[str, bool]:
     """The document's flag of what the target's checks wait for: ``no_clone``, or ``no_access`` for a
-    database that exists now (batch F)."""
+    database that exists now (batch F), or ``taken_down`` after a teardown."""
+    if isinstance(missing, host_state.TakenDown):
+        return {"taken_down": True}
     return {"no_access": True} if isinstance(missing, host_state.NoAccess) else {"no_clone": True}
 
 
@@ -808,6 +826,12 @@ def full_check_report(cfg: ReplicatorConfig, services: Services, *, config_label
     ready = plan is not None and prepared(plan)
     if marker is not None and not ready:
         return _dropped_report(marker, config_label, plan, now)
+    if plan is not None and not ready and not for_start:
+        # No _dfr_meta because a teardown dropped it: no first start. dfr start's own check child
+        # (for_start) reads on: start judges the record itself (start_cmd.taken_down).
+        down = _taken_down(cfg, config_label, services, None)
+        if down is not None:
+            return _no_clone_report(cfg, config_label, down)
 
     counts = not (ready or for_start)
     seen: dict[str, Any] = {}

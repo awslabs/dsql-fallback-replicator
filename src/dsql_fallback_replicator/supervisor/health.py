@@ -24,6 +24,12 @@ The target's identity (D5) is ``status``'s own block (``target``: the state, cod
 two reasons. The rollback decides on the same comparison: another cluster is refused even with
 ``--force`` (``target_changed``, BROKEN), one the server cannot name until ``--force``
 (``target_unsure``, DEGRADED), so neither is READY's "safe to roll back".
+
+Nor is a table with no verification result yet (``not_verified``, DEGRADED): the first round, or a
+reload, a checkpoint reset or a purge since its match. The rollback refuses each one, so status says
+so too (the live test of 2026-12-25: READY, and two seconds later ``6 tables are not verified yet``).
+A later round over tables that matched is no reason. It is the plan, not a fault, so it is not told:
+``Assessment.told`` is the assessment run's notices, log level and ``VerdictLevel`` go by.
 """
 
 from __future__ import annotations
@@ -102,6 +108,20 @@ class Assessment:
     def codes(self) -> tuple[str, ...]:
         return tuple(r.code for r in self.reasons)
 
+    @property
+    def told(self) -> "Assessment":
+        """This assessment without the reasons that are part of the plan (``PLANNED``): what run
+        tells people of (SNS, a log level, the ``VerdictLevel`` metric an alarm watches). The first
+        round of verification is hours of ``not_verified`` on a large database, and no news."""
+        reasons = tuple(r for r in self.reasons if r.code not in PLANNED)
+        if len(reasons) == len(self.reasons):
+            return self
+        return Assessment(max((r.verdict for r in reasons), key=lambda v: v.rank, default=Verdict.READY), reasons)
+
+
+# The reasons no one is told of (``Assessment.told``): they end by themselves, as planned.
+PLANNED = frozenset({"not_verified"})
+
 
 # What to do about each reason: status --json's ``action`` (and ``note``) of each reason, with the
 # commands of ``COMMANDS``, and run's SNS notices, which print the note, then each command on a
@@ -160,6 +180,8 @@ ACTIONS: dict[str, str] = {
     # Its command compares the tables again (verify asks nothing): "see the differences" named
     # differences nothing on the screen had shown (re-test P-13).
     "verify_mismatch": "compare again",
+    # Continuous verification compares them; with it off, commands_for and action_for say verify.
+    "not_verified": "wait until every table is compared",
     # With continuous verification off this is the only way to verify.
     "verify_stale": "verify them while DSQL is up",
     # What to do with what the command shows (the 2026-12-07 output review, finding S17).
@@ -219,6 +241,7 @@ COMMANDS: dict[str, tuple[Command, ...]] = {
     "unmapped_new": (dfr("admin", "mapping", "refresh"), dfr("admin", "resync", "--tables", "<table>")),
     "stream_impaired": (),
     "verify_mismatch": (dfr("verify", "--tables", "<table>"),),
+    "not_verified": (dfr("status", "--wait"),),
     "verify_stale": (dfr("verify"),),
     "verify_failing": (dfr("verify", "--tables", "<table>"),),
     "verify_incomplete": (),
@@ -311,6 +334,8 @@ def action_for(code: str, doc: Mapping[str, Any], *, existing: Optional[str] = N
         return _process_down(doc)[0]
     if code == "config_not_applied":
         return _config_change(doc)[0]
+    if code == "not_verified" and _get(doc, "verify.enabled") is False:
+        return "verify them while DSQL is up"
     if code in ("headroom_critical", "headroom_low") and _get(doc, "process.alive"):
         return "replication is behind: see what slows it"
     if code in _COUNTED:
@@ -333,6 +358,8 @@ def commands_for(code: str, doc: Mapping[str, Any], *, existing: Optional[str] =
         return _process_down(doc)[1]
     if code == "config_not_applied":
         return _config_change(doc)[1]
+    if code == "not_verified" and _get(doc, "verify.enabled") is False:
+        return (dfr("verify"),)
     commands = COMMANDS.get(code, ())
     if code in ("headroom_critical", "headroom_low"):
         if _get(doc, "process.alive"):
@@ -388,6 +415,45 @@ _WORDS = {dfr(*words).text: words for words in (("verify", "--tables", "<table>"
 # How process_down's note opens after a stop systemd does not restart (exit 2): status lifts the
 # stop and its cause from it into a row of its own (status_cmd), so both use this one text.
 STOPPED_WITH_EXIT = "the replicator stopped with exit "
+
+
+# The exits systemd does not restart (deploy/dsql-fallback-replicator.service:
+# RestartPreventExitStatus=2 3 4; any other failure is restarted, a clean stop never).
+_NOT_RESTARTED = (2, 3, 4)
+
+
+def stopped_at(doc: Mapping[str, Any]) -> Optional[datetime]:
+    """When the service was stopped on purpose (``dfr stop``: its unit is inactive after a clean
+    end, by the time systemd gives it, as bare dfr's ``stopped: replication is off (since …)``);
+    None for a crash, a failure, a unit systemd restarts, one systemd keeps no time of (since the
+    host's start) and a host without systemd. The ``service`` block is the service's unit: a
+    rehearsal's status has none that is its own (``status_cmd.assemble``)."""
+    unit = _own_unit(doc)
+    if unit is None or unit.get("active") != "inactive" or unit.get("result") not in (None, "", "success"):
+        return None
+    return None if unit.get("exit_code") in _NOT_RESTARTED else _parse_time(unit.get("since"))
+
+
+def stays_stopped(doc: Mapping[str, Any]) -> bool:
+    """Whether nothing starts replication again by itself, so that no wait helps: stopped on purpose
+    (``stopped_at``), off at boot too, or ended with an exit systemd does not restart. False while
+    systemd restarts it, and when it cannot be told (no systemd, a unit of which systemd has no time
+    yet and which starts at boot)."""
+    unit = _own_unit(doc)
+    if unit is None or _get(doc, "process.alive"):
+        return False
+    if unit.get("active") == "failed":
+        return unit.get("exit_code") in _NOT_RESTARTED
+    return unit.get("active") == "inactive" and (stopped_at(doc) is not None or unit.get("enabled") == "disabled"
+                                                 or unit.get("exit_code") in _NOT_RESTARTED)
+
+
+def _own_unit(doc: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
+    """The ``service`` block when it is this configuration's unit and systemd has it."""
+    unit = _get(doc, "service")
+    if not isinstance(unit, Mapping) or unit.get("load") != "loaded" or unit.get("other_config"):
+        return None
+    return unit
 
 
 def _process_down(doc: Mapping[str, Any]) -> tuple[str, tuple[Command, ...]]:
@@ -583,7 +649,9 @@ def evaluate(doc: Mapping[str, Any], *, now: datetime, thresholds: Thresholds = 
     if not _get(doc, "process.alive", False):
         age = _get(doc, "process.heartbeat_age_seconds")
         when = f", last heartbeat {_ago(age)} ago" if age is not None else ""
-        add(broken, "process_down", f"replication is not running{when}")
+        stopped = stopped_at(doc)
+        add(broken, "process_down", (f"replication is stopped (since {_clock(stopped, now)})" if stopped is not None
+                                     else "replication is not running") + when)
     stream_status = _get(doc, "stream.status")
     if stream_status in TERMINAL_STREAM_STATES:
         add(broken, "stream_failed",
@@ -721,12 +789,14 @@ def evaluate(doc: Mapping[str, Any], *, now: datetime, thresholds: Thresholds = 
         if moment is not None and (since is None or moment > since):
             since, start = moment, what
     off = "; continuous verification is off" if _get(doc, "verify.enabled") is False else ""
+    waits = tables_waiting(_get(doc, "verify"))
     if oldest is not None and now - oldest > stale:
         # A moment a person reads (today's at the minute, another day's with its date), never
         # isoformat() (STYLE rule 4); the same words go to SNS and the log, without an age.
         add(degraded, "verify_stale", f"{_get(doc, 'verify.oldest_table')} was last verified {_clock(oldest, now)}"
                                       f"{off}")
     elif unverified and since is not None and now - since > stale:
+        waits = 0                       # said here, with how long
         # The age of the anchor, not of the tables: one added last week waits for the round.
         add(degraded, "verify_stale",
             f"{_count(unverified, 'table')} not verified yet ({start} {_hours(now - since)} ago){off}")
@@ -765,11 +835,20 @@ def evaluate(doc: Mapping[str, Any], *, now: datetime, thresholds: Thresholds = 
         add(note, "config_not_applied", f"the configuration changed since the replicator started "
                                         f"({', '.join(changed)}); it still uses the old one")
 
+    # What the rollback refuses as "not verified yet". Not while something is broken or a resync runs:
+    # clearing that comes first, and it says so; nor in the first minute (``starting``).
+    unknown = _get(doc, "cache.present") is True and not isinstance(tables_count, int)     # no figures at all (H20)
+    if ((waits or unknown) and alive and _get(doc, "cache.present") is not False
+            and not any(r.verdict is broken or r.code == "resync_running" for r in reasons)):
+        add(degraded, "not_verified", "no table verified yet" if unknown else
+            f"{waits} of {_count(int(tables_count), 'table')} not verified yet")
+
     order = {Verdict.FROZEN: 0, Verdict.BROKEN: 1, Verdict.DEGRADED: 2, Verdict.READY: 3}
     first = {code: rank for rank, code in enumerate(DEGRADED_FIRST)}
+    first["not_verified"] = len(first) + 1      # last: a wait, after what needs a look
     # Stable: rule order otherwise, within a verdict.
-    reasons.sort(key=lambda r: (order[r.verdict], first.get(r.code, len(first)) if r.verdict is degraded
-                                else len(first)))
+    reasons.sort(key=lambda r: (order[r.verdict], first.get(r.code, len(DEGRADED_FIRST)) if r.verdict is degraded
+                                else len(DEGRADED_FIRST)))
     verdict = reasons[0].verdict if reasons else Verdict.READY
     return Assessment(verdict, tuple(reasons))
 
@@ -781,6 +860,45 @@ def evaluate(doc: Mapping[str, Any], *, now: datetime, thresholds: Thresholds = 
 # run); these change what a rollback brings back.
 DEGRADED_FIRST = ("target_unsure", "resync_running", "verify_mismatch", "verify_failing", "columns_not_replicated",
                   "unmapped_new")
+
+
+def tables_left(verify: Any) -> int:
+    """The tables still to compare: the unverified ones less those that differ (they have their
+    result) and those no pass can record a match for (``failing_tables``, ``extra_rows_not_checked``:
+    a wait would never end on them). ``verify``: the document's block."""
+    if not isinstance(verify, Mapping):
+        return 0
+    unverified = _number(verify.get("unverified"))
+    if not unverified:
+        return 0
+    by_state = verify.get("by_state") if isinstance(verify.get("by_state"), Mapping) else None
+    differ = _number(by_state.get("differs")) if by_state else min(_number(verify.get("mismatching")), unverified)
+    mismatching = {str(t) for t in verify.get("mismatching_tables") or []}
+    failing = verify.get("failing_tables") if isinstance(verify.get("failing_tables"), Mapping) else {}
+    unsearched = verify.get("extra_rows_not_checked")
+    unsearched = unsearched if isinstance(unsearched, Mapping) else {}
+    stuck = {str(t) for t in (*failing, *unsearched)} - mismatching      # type: ignore[misc]
+    names = {str(t) for t in verify.get("unverified_tables") or []}
+    if len(names) >= unverified:
+        stuck_count = len(stuck & names)
+    else:           # the list is cut: the tables named, and those it counts without a name
+        stuck_count = len(stuck) + max(0, _number(verify.get("extra_rows_not_checked_count")) - len(unsearched))
+    return max(0, unverified - differ - stuck_count)
+
+
+def tables_waiting(verify: Any) -> int:
+    """The tables ``rollback`` refuses as ``not verified yet`` (``cutback_cmd._check_verified``):
+    ``tables_left`` without those a resync holds or left half-reloaded, which are the resync's.
+    0 without the number of tables (a document that does not say)."""
+    if not isinstance(verify, Mapping) or not _number(verify.get("tables")):
+        return 0
+    by_state = verify.get("by_state") if isinstance(verify.get("by_state"), Mapping) else {}
+    held = _number(by_state.get("reloading")) + _number(by_state.get("reload_unfinished"))  # type: ignore[union-attr]
+    return max(0, tables_left(verify) - held)
+
+
+def _number(value: Any) -> int:
+    return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
 
 
 def _are(n: int) -> str:

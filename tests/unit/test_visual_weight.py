@@ -51,7 +51,7 @@ from dsql_fallback_replicator.meta.lease import LeaseState
 from dsql_fallback_replicator.runnable import HOST_CONFIG, Command, dfr
 from dsql_fallback_replicator.supervisor.health import Verdict
 
-from .test_status import CACHE, CFG, LABEL, NOTIFIED, NOW, VERIFIED, inputs, report
+from .test_status import CACHE, CFG, LABEL, NOTIFIED, NOW, ROUND, VERIFIED, inputs, report
 
 _TAGS = {"1": "bold", "2": "dim", "31": "red", "32": "green", "33": "yellow", "36": "cyan", "1;31": "bold-red",
          "1;34": "bold-blue", "1;35": "bold-magenta", "1;36": "bold-cyan"}
@@ -199,8 +199,10 @@ def _verified() -> dict[str, Any]:
 def test_status_paints_its_verdict_word_by_the_state() -> None:
     ready = report(cache=_verified(), cfg=NOTIFIED)
     assert _first(ready) == "<green>READY</green>  replication is current; every table matches DSQL"
-    unverified = report(cfg=NOTIFIED)             # no verify block yet: not verified, a first round
-    assert _first(unverified) == "<bold>READY</bold>  replication is current; comparing tables"
+    unverified = report(cfg=NOTIFIED, cache={**CACHE, "verify": ROUND})      # a first round: planned, no hue
+    assert _first(unverified) == "<bold>DEGRADED</bold>  not ready to roll back yet: comparing tables (3 of 46 done)"
+    off = report(cfg=NOTIFIED, cache={**CACHE, "verify": {**ROUND, "enabled": False}})      # nothing compares them
+    assert _first(off) == "<yellow>DEGRADED</yellow>  43 of 46 tables not verified yet"
     broken = report(cache=_verified(), cfg=NOTIFIED, alive=False)
     assert broken.assessment.verdict is Verdict.BROKEN
     assert _first(broken).startswith("<bold-red>BROKEN</bold-red>  ")
@@ -208,7 +210,7 @@ def test_status_paints_its_verdict_word_by_the_state() -> None:
     assert _first(completed).startswith("<bold>FROZEN</bold>  rollback completed at ")
     unfinished = report(frozen=True, applied=(NOW - timedelta(minutes=1), None))
     assert _first(unfinished).startswith("<bold-red>FROZEN</bold-red>  rollback not finished")
-    for result in (ready, unverified, broken, completed, unfinished):
+    for result in (ready, unverified, off, broken, completed, unfinished):
         assert plain(status_cmd.render(result, color=True)) == status_cmd.render(result)
 
 

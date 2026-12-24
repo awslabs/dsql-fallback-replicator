@@ -344,7 +344,7 @@ next: [host] wait until every table is compared:
 dfr status --wait
 ```
 
-모든 테이블을 DSQL과 행 단위로 비교할 때까지 기다린다. 큰 데이터베이스는 몇 시간 걸린다. Ctrl-C는 기다림만 끝낸다.
+모든 테이블을 DSQL과 행 단위로 비교할 때까지 기다린다. 큰 데이터베이스는 몇 시간 걸린다. Ctrl-C는 기다림만 끝낸다. 그때까지 `dfr status`는 `DEGRADED  not ready to roll back yet: comparing tables (1 of 7 done)`라고 나온다. 문제가 있는 것이 아니라, 롤백만 아직 기다려야 한다는 뜻이다.
 
 **이렇게 보이면 된다:** `READY  replication is current; every table matches DSQL (34m 10s)`(종료 코드 0). 이제부터 롤백할 수 있다. 끝의 시간은 기다린 시간이며, 1분 이상일 때 나온다.
 
@@ -382,6 +382,7 @@ next: [host] decide which side is right; read how:
 |---|---|---|
 | `process_down` | BROKEN | `dfr start`, 그다음 `dfr logs`. `dfr check`가 무엇이 막는지 알려 준다 |
 | `starting` | DEGRADED | `replication is starting`: 복제기가 막 시작했다. `dfr status --wait`는 모든 테이블이 비교될 때까지 기다린다 |
+| `not_verified` | DEGRADED | `not ready to roll back yet`: 아직 비교하지 않은 테이블이 있다. `dfr status --wait`가 끝날 때까지 기다려 준다 |
 | `verify_mismatch` | DEGRADED | 아래 "검증이 차이를 보고할 때"를 본다 |
 | `dry_run_overdue` | 참고(READY) | 30일 동안 롤백 시험 실행이 없었다. `dfr rollback --dry-run` |
 
@@ -677,10 +678,10 @@ next: [host] for a new fallback, move its files away and configure again:
 
 | 판정 | 종료 코드 | 뜻 |
 |---|---|---|
-| READY | 0 | 복제가 따라와 있다 |
-| DEGRADED | 1 | 복제는 되고 있다. 롤백 전에 확인할 것이 있다 |
+| READY | 0 | 복제가 따라와 있고 모든 테이블이 DSQL과 일치한다 |
+| DEGRADED | 1 | 복제는 되고 있다. 롤백은 아직 기다려야 한다(확인할 것이 있거나, 아직 비교하지 않은 테이블이 있다) |
 | BROKEN | 2 | 지금은 복제를 믿을 수 없다. 조치한다 |
-| UNAVAILABLE | 3 | status가 없다(설정 오류, 타깃 접속 불가) |
+| UNAVAILABLE | 3 | status가 없다(설정 오류, 타깃 접속 불가), 복제를 아직 시작하지 않았다, 또는 fallback이 해체됐다 |
 | FROZEN | 4 | 롤백이 끝났다. 타깃은 애플리케이션의 것이다 |
 
 ### 해체 스크립트가 거부할 때

@@ -17,7 +17,7 @@ from __future__ import annotations
 import copy
 import io
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
@@ -185,7 +185,9 @@ def test_line_1_says_re_checking_while_the_wait_s_line_does(differ: int, monkeyp
         record(db, table, extra=2, written_differ=0)
     counts = "(3 of 7 done, 2 differ)" if differ else "(1 of 7 done)"
     waiting = look(db, document(db, RECHECKING, age=5.0), age=5.0)
-    assert f"re-checking {counts}" in render(waiting).splitlines()[0]
-    assert status_cmd._doing(waiting, 60.0, NOW)[0] == f"re-checking {counts}"
+    due = datetime.fromisoformat(waiting.doc["verify"]["rechecking"]["recheck_at"])
+    at = f"re-checking at {due:%H:%M} UTC {counts}" if due > NOW else f"re-checking {counts}"
+    assert at in render(waiting).splitlines()[0]
+    assert status_cmd._doing(waiting, 60.0, NOW)[:2] == (at, f"re-checking {counts}")
     comparing = look(db, document(db, COMPARING, age=5.0), age=5.0)
     assert f"comparing tables {counts}" in render(comparing).splitlines()[0]

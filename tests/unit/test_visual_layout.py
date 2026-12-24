@@ -116,13 +116,13 @@ def test_no_word_is_left_alone_on_the_last_line() -> None:
 
 
 def test_a_headline_of_two_lines_breaks_at_its_last_clause_that_fits() -> None:
-    """The mockup's READY with tables not verified yet took two lines; line 1 is one state within
+    """The mockup's headline with tables not verified yet took two lines; line 1 is one state within
     76 cells now (the 2026-12-18 redesign). prose_lines still breaks other headlines at their last
     clause that fits."""
     cache = copy.deepcopy(CACHE)
     cache["verify"] = copy.deepcopy(ROUND)
     lines = status_cmd.render(_installed(2, cache=cache)).splitlines()
-    assert lines[0] == "READY  replication is current; comparing tables (3 of 46 done)" and lines[1] == ""
+    assert lines[0] == "DEGRADED  not ready to roll back yet: comparing tables (3 of 46 done)" and lines[1] == ""
     # Not when a clause would leave fewer than 3 words on a line: then by words.
     assert prose_lines("start: " + "x" * 60 + "; one two three", indent=0, hang=0, width=76, clauses=True) == \
         ["start: " + "x" * 60 + "; one", "two three"]
@@ -511,7 +511,7 @@ def test_the_first_frame_scrolls_the_screen_up_before_it_goes_home(monkeypatch: 
 
 
 def test_a_watch_ends_with_the_verification_sentence_not_a_command_to_watch() -> None:
-    """The hands-on re-test, Q-57: a watch at READY with tables not verified said ``next: …; to
+    """The hands-on re-test, Q-57: a watch with tables not verified said ``next: …; to
     follow it:`` / ``dfr status --watch``, the watch it is in. The watch is the wait: line 1 says
     the round's progress and no next: follows (G07-status-watch-ready-unverified). Not in a watch,
     the wait is next:; with verification off, verify."""
@@ -519,7 +519,7 @@ def test_a_watch_ends_with_the_verification_sentence_not_a_command_to_watch() ->
     cache["verify"] = {**copy.deepcopy(ROUND), "round_eta_seconds": 7_512}
     result = _installed(2, cache=cache)
     framed = status_cmd.render(result, watch=True)
-    assert framed.splitlines() == ["READY  replication is current; comparing tables (3 of 46 done)"]
+    assert framed.splitlines() == ["DEGRADED  not ready to roll back yet: comparing tables (3 of 46 done)"]
     verbose = status_cmd.render(result, watch=True, verbose=True)
     assert "next:" not in verbose and "dfr status --watch" not in verbose
     assert status_cmd.render(result).splitlines()[-1] == "    dfr status --wait"         # not a watch

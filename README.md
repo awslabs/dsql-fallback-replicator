@@ -138,7 +138,7 @@ cannot be undone shows what it changes and asks for a word first:
 
 ```text
 dfr                       # what to do next on this host; changes nothing
-dfr status                # is replication current, does every table match DSQL?
+dfr status                # is it safe to roll back now?
 dfr check                 # would replication start now, and what would stop it
 dfr start                 # prepare the target if needed, check, then start replication
 dfr rollback --dry-run    # the rollback dry run: would it go ahead now? recorded

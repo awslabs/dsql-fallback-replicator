@@ -471,7 +471,9 @@ def _run(cfg: ReplicatorConfig, services: Services, *, stop: threading.Event, lo
             # Never refused before the open (S15: run is not stopped by a file test). A refused open
             # before the clone is no clone yet (exit 2, not restarted, no crash), not a secret error
             # counted as a crash until the crash-loop limit.
-            missing = host_state.explained(err, cfg)
+            missing = host_state.taken_down(cfg, err, aws=getattr(services, "aws", None),
+                                            state_dir=getattr(services, "state_dir", None)
+                                            ) or host_state.explained(err, cfg)
             if missing is None:
                 raise
             raise missing from err

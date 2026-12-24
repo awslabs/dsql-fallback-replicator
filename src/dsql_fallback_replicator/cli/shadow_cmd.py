@@ -65,7 +65,7 @@ from ..source.kinesis import IteratorPosition, KinesisRecord, KinesisThrottled, 
 from ..source.retention import initial_position
 from ..startup import StartupPlan, startup_plan
 from ..target.db import TargetDb
-from .check_cmd import login_report, margin_facts, no_clone_check, not_yet_sections
+from .check_cmd import _waits_for, login_report, margin_facts, no_clone_check, not_yet_sections
 from .output import Check, cells, count, format_duration, listed, printable, prose_lines
 from .report import Report, cannot_tell, print_report, render_json, verdict_text
 from .startup_report import plan_checks, plan_report
@@ -173,10 +173,15 @@ def run_shadow(cfg: ReplicatorConfig, services: Services, *, seconds: float, rec
         db = services.open_target(cfg)
     except host_state.NoClone as err:
         stop = _no_clone(err, config_label=config_label)
-    except TargetUnavailable as err:
-        stop = _unreachable(err, config_label=config_label, target=True)
     except ReplicatorError as err:
-        stop = _login(cfg, err, config_label=config_label)
+        down = host_state.taken_down(cfg, err, config_label or None, aws=getattr(services, "aws", None),
+                                     state_dir=getattr(services, "state_dir", None))
+        if down is not None:
+            stop = _no_clone(down, config_label=config_label)
+        elif isinstance(err, TargetUnavailable):
+            stop = _unreachable(err, config_label=config_label, target=True)
+        else:
+            stop = _login(cfg, err, config_label=config_label)
     else:
         try:
             plan = startup_plan(cfg, services, db, now=now)
@@ -570,14 +575,15 @@ def _login(cfg: ReplicatorConfig, err: ReplicatorError, *, config_label: str) ->
                   exit_code=1, data={"plan": None})
 
 
-def _no_clone(err: host_state.NoClone, *, config_label: str) -> Report:
+def _no_clone(err: host_state.NotYet, *, config_label: str) -> Report:
     """Before the clone (S15): ``dfr run --check``'s ``[no_clone]`` item, exit 1, no connection made
     and nothing read (dfr start's sample never gets here: its check refuses first). Its verdict says
     not yet, not failed (STYLE rule 1; the 2026-12-07 output review, finding F6). Before the AWS
-    preparation the item is dfr's (NS1), its admin shell block a section after it."""
+    preparation the item is dfr's (NS1), its admin shell block a section after it. After a teardown
+    (``host_state.TakenDown``) the item is the teardown's."""
     return Report(command=COMMAND, config=config_label, checks=[no_clone_check(err)],
                   verdict=f"{err.cannot_run(SUBJECT)}; nothing was read or written", subject=SUBJECT, exit_code=1,
-                  sections=not_yet_sections(err), data={"plan": None, "no_clone": True})
+                  sections=not_yet_sections(err), data={"plan": None, **_waits_for(err)})
 
 
 __all__ = ["AGAIN", "COMMAND", "STOPS", "Shadow", "conversion_checks", "dry_run_report", "mask", "run_shadow",

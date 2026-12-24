@@ -79,6 +79,10 @@ from ..supervisor.health import (
     canary_waits_in_backlog,
     current_shard_lags,
     evaluate,
+    stays_stopped,
+    stopped_at,
+    tables_left,
+    tables_waiting,
 )
 from ..supervisor.jobs import STATUS_KEY, reloads, status_copy_path
 from ..target import identity as target_identity
@@ -131,13 +135,13 @@ RUN_DOWN = "not measured (replication down)"
 
 # The verdict word's role (V2-02 of the 2026-12-09 visual style v2; output.ROLE_COLORS): READY ok
 # (green), DEGRADED look (yellow), BROKEN fail (bold red), FROZEN fail while the rollback is not
-# finished. A planned state is bold with no hue (_verdict_role): READY with tables not verified yet,
-# DEGRADED while replication is starting, FROZEN after the rollback completed; UNAVAILABLE is fail
+# finished. A planned state is bold with no hue (_verdict_role): DEGRADED while tables are not
+# verified yet and nothing else is wrong, or while replication is starting, FROZEN after the rollback completed; UNAVAILABLE is fail
 # when the target does not answer and planned before the clone (render_not_yet).
 _TINT: dict[Verdict, Role] = {Verdict.READY: "ok", Verdict.DEGRADED: "look", Verdict.BROKEN: "fail",
                               Verdict.FROZEN: "fail"}
 # Said by line 1 itself when it is the only reason (``replication is starting``).
-_LIFTED = ("starting",)
+_LIFTED = ("starting", "not_verified")
 
 # The screen's next: of each reason (the 2026-12-18 redesign, G07; conventions §3): the imperative
 # phrase for the reason's first command (``health.commands_for``'s first), one line with ``next:
@@ -169,6 +173,7 @@ STEPS: dict[str, str] = {
     "unmapped_new": "once the table is on the target, read both catalogs again",
     "stream_impaired": "read what to do",
     "verify_mismatch": "read what to do",
+    "not_verified": "wait until every table is compared",
     "verify_stale": "verify the tables while DSQL is up",
     "verify_failing": "compare it again to see the whole error",
     "verify_incomplete": "read what to do",
@@ -214,7 +219,7 @@ _SHORT: dict[str, str] = {
 # --verbose's Notices row without a topic (D48): the row alone, a choice made at configure (G07);
 # configure and init keep the note and the command that set one.
 NO_TOPIC = "no SNS topic: nobody is told when the verdict changes"
-# --json's headline of READY with tables not verified since their reload, or yet (``headline``, the
+# --json's headline with only tables not verified since their reload, or yet (``headline``, the
 # 2026-12-07 output review's S6): kept word for word, as the JSON is (the screen's line 1 is G07's).
 REFUSED = "a rollback refuses them until they match"
 REFUSED_ONE = "a rollback refuses it until it matches"
@@ -232,7 +237,7 @@ class StatusReport:
     headroom: list[ShardHeadroom]
     details: dict[str, Any] = field(default_factory=dict)
     # The configuration's verify.enabled, for a document of the replicator's without its verify
-    # block (its first): READY's next: then still says whether continuous verification compares the
+    # block (its first): next: then still says whether continuous verification compares the
     # tables (S6).
     verify_enabled: bool = True
     # target.existing: the notes addressed to the database's owner (the screen only; NC-33).
@@ -245,6 +250,8 @@ class StatusReport:
     # within verify's WATERMARK_HORIZON of it, so status says "only in rows replication never
     # wrote" only then (G07, canonical 4).
     first_init_at: Optional[datetime] = None
+    # Replication was never started on this target (``_never_started``): not yet, not broken.
+    never_started: bool = False
 
     @property
     def exit_code(self) -> int:
@@ -433,7 +440,7 @@ def assemble(cfg: ReplicatorConfig, inputs: Inputs, *, config_label: str, now: d
         if found.get("trust") is not None:
             # Its unverified counts a match only after the last reload and reset (D44), and its
             # tables that differ are those of the records now: the verdict (verify_mismatch) and
-            # --wait's end (``_left``) judge the same ones, not the document's, up to a minute old.
+            # --wait's end (``tables_left``) judge the same ones, not the document's, up to a minute old.
             doc["verify"] = {**(doc.get("verify") or {}), **found["trust"]}
         doc["resync"] = found.get("resync")
         doc["return_to_dsql"] = found.get("return_to_dsql")
@@ -449,6 +456,10 @@ def assemble(cfg: ReplicatorConfig, inputs: Inputs, *, config_label: str, now: d
     doc["config"] = {**loaded, "changed": changed_sections(recorded, all_digests(cfg)) if alive and recorded else []}
     doc["notifications"] = {"sns_topic_arn": cfg.observability.sns_topic_arn}
     doc["service"] = _unit_doc(inputs.unit, now)
+    if doc["service"] is not None and os.path.abspath(config_label) != HOST_CONFIG:
+        # The unit runs only the service's configuration: how it stopped says nothing of a
+        # rehearsal's replication (health.stopped_at, stays_stopped; _never_started).
+        doc["service"]["other_config"] = True
     entry = inputs.last_run
     doc["last_run"] = ({"at": entry.at.isoformat(), "exit_code": entry.exit_code, "error": entry.error}
                        if entry is not None else None)
@@ -475,7 +486,29 @@ def assemble(cfg: ReplicatorConfig, inputs: Inputs, *, config_label: str, now: d
     return StatusReport(config_label, now, doc, assessment, retention, dict(progress), headroom, inputs.details,
                         verify_enabled=cfg.verify.enabled, existing=getattr(cfg.target, "existing", None),
                         exclude_tables=tuple(cfg.mapping.exclude_tables),
-                        include_schemas=tuple(cfg.mapping.include_schemas), first_init_at=inputs.installed_at)
+                        include_schemas=tuple(cfg.mapping.include_schemas), first_init_at=inputs.installed_at,
+                        never_started=_never_started(doc, inputs, assessment))
+
+
+def _never_started(doc: Mapping[str, Any], inputs: Inputs, assessment: Assessment) -> bool:
+    """Whether replication was certainly never started: init has passed, and nothing else happened
+    (the live test of 2026-12-25: a first ``dfr start`` refused after init said ``BROKEN  replication
+    is not running``, and ``--wait`` waited for it ``to run again``). Certain only when every record
+    says so: systemd's unit of this configuration never ran, no line of a run in the activity log,
+    no document of the replicator's, no shard consumed, and the lease was never taken or given back
+    (each take, heartbeat, release and freeze counts ``heartbeat_seq``, on whichever host). Without
+    systemd it is not claimed. A problem of another kind (another cluster, the restart stop) or a
+    command in progress keeps its own screen."""
+    unit, state = inputs.unit, inputs.lease
+    if (unit is None or unit.load != "loaded" or (doc.get("service") or {}).get("other_config")
+            or unit.active != "inactive" or unit.since is not None or unit.exited_at is not None):
+        return False
+    if (inputs.last_run is not None or inputs.cache is not None or state.heartbeat_seq
+            or state.owner_id is not None or state.heartbeat_at is not None or inputs.in_progress
+            or any(p.consumed for p in inputs.progress.values())):
+        return False
+    codes = {r.code for r in assessment.reasons if r.verdict is not Verdict.READY}
+    return "process_down" in codes and codes <= {"process_down", "baseline_not_loaded"}
 
 
 def _unit_doc(unit: Optional[systemd.UnitState], now: datetime) -> Optional[dict[str, Any]]:
@@ -620,7 +653,7 @@ def _lag_text(doc: dict[str, Any]) -> Optional[str]:
 
 def headline(report: StatusReport) -> str:
     """What follows the verdict word: the first reason decides it when it says more than a count (a
-    resync, a baseline not loaded, replication starting), and READY says ``safe to roll back`` only
+    resync, a baseline not loaded, replication starting), and it says ``safe to roll back`` only
     when every replicated table is verified since its last reload (D44, H20)."""
     verdict, reasons = report.assessment.verdict, report.assessment.reasons
     first = reasons[0].code if reasons else None
@@ -634,7 +667,7 @@ def headline(report: StatusReport) -> str:
     if verdict is Verdict.BROKEN:
         codes = report.assessment.codes
         if first == "process_down":
-            return "replication is not running"
+            return _down_forms(report)[0]
         if first == "sentinel" and "process_down" in codes:
             return "replication is not running; restarts are suppressed"
         if first == "baseline_not_loaded":
@@ -651,53 +684,45 @@ def headline(report: StatusReport) -> str:
         if first == "resync_running":
             return "a resync is reloading tables: not safe to roll back until it ends"
         if first in _LIFTED and len([r for r in reasons if r.verdict is not Verdict.READY]) == 1:
-            return reasons[0].message
+            return _refused_headline(report) if first == "not_verified" else reasons[0].message
         items = sum(1 for r in reasons if r.verdict is not Verdict.READY)
         return f"replication running; check {_count(items, 'item')} before a rollback"
-    # Not "safe to roll back" while tables wait for a verification after their last reload or
-    # the last checkpoint reset: rollback refuses them, and READY comes minutes after the start
-    # (an empty clone said "safe to roll back", H20).
-    # What that means, said with it (the 2026-12-07 output review, finding S6): READY and exit 0
-    # stay (H20, D39), and next: says what verifies them (_next_lines).
-    verify = report.doc.get("verify") or {}
-    total = verify.get("tables")
-    unverified = int(verify.get("unverified") or 0)
-    if not isinstance(total, int):
-        return f"replication is current; no table verified yet: {REFUSED_ALL}"
-    if unverified:
-        by_state = verify.get("by_state") or {}
-        # One table is "it" ("1 of 1 tables ... refuses them": the review of 2026-12-08, R5-screens).
-        one = unverified == 1
-        why = ((("since its reload" if one else "since their reload")
-                if by_state.get("not_verified_since_reload") == unverified else "yet"))
-        refused = REFUSED_ONE if one else REFUSED
-        return f"replication is current; {unverified} of {count(total, 'table')} not verified {why}: {refused}"
     lag = _lag_text(report.doc)
     return f"replication is current ({lag}): safe to roll back" if lag else "replication is current: safe to roll back"
+
+
+def _refused_headline(report: StatusReport) -> str:
+    """--json's headline while tables wait for a verification after their last reload or the last
+    checkpoint reset and nothing else is wrong: rollback refuses them (H20), and what that means is
+    said with it (the 2026-12-07 output review, finding S6). Its words are READY's of before
+    ``not_verified``, kept as the JSON is."""
+    verify = _verify(report)
+    total = verify.get("tables")
+    if not isinstance(total, int):
+        return f"replication is current; no table verified yet: {REFUSED_ALL}"
+    unverified = tables_waiting(verify)
+    by_state = verify.get("by_state") or {}
+    # One table is "it" ("1 of 1 tables ... refuses them": the review of 2026-12-08, R5-screens).
+    one = unverified == 1
+    why = ((("since its reload" if one else "since their reload")
+            if by_state.get("not_verified_since_reload") == unverified else "yet"))
+    refused = REFUSED_ONE if one else REFUSED
+    return f"replication is current; {unverified} of {count(total, 'table')} not verified {why}: {refused}"
 
 
 def _verdict_role(report: StatusReport) -> Role:
     """The verdict word's role (V2-02): a planned state bold with no hue, else ``_TINT``'s."""
     verdict = report.assessment.verdict
-    if verdict is Verdict.READY and _unverified(report):
-        return "planned"            # tables not verified yet: a first round, as planned
-    if verdict is Verdict.DEGRADED and _lifted(report) is not None:
-        return "planned"            # replication is starting
+    if verdict is Verdict.DEGRADED and (lifted := _lifted(report)) is not None and (
+            lifted.code != "not_verified" or _verification_on(report)):
+        return "planned"            # replication is starting, or a round compares the tables, as planned
     if verdict is Verdict.FROZEN and (report.doc.get("cutback") or {}).get("finished_at"):
         return "planned"            # the rollback completed
     return _TINT[verdict]
 
 
-def _unverified(report: StatusReport) -> bool:
-    """READY with tables a rollback refuses (not verified since their reload, or yet)."""
-    if report.assessment.verdict is not Verdict.READY:
-        return False
-    verify = _verify(report)
-    return not isinstance(verify.get("tables"), int) or bool(_number(verify.get("unverified")))
-
-
 def _lifted(report: StatusReport) -> Optional[Reason]:
-    """The reason line 1 says by itself (``starting``) when it is the only one."""
+    """The reason line 1 says by itself (``starting``, ``not_verified``) when it is the only one."""
     reasons = _problems(report)
     if len(reasons) == 1 and reasons[0].code in _LIFTED and report.assessment.reasons[0] is reasons[0]:
         return reasons[0]
@@ -739,27 +764,6 @@ def _differing(verify: Mapping[str, Any]) -> int:
     counts agree), else ``mismatching``."""
     by_state = verify.get("by_state") if isinstance(verify.get("by_state"), dict) else {}
     return _number(by_state.get("differs")) or _number(verify.get("mismatching"))
-
-
-def _left(verify: Mapping[str, Any]) -> int:
-    """The tables still to compare: the unverified ones less those that differ (they have their
-    result) and those no pass can record a match for (``failing_tables``, ``extra_rows_not_checked``:
-    the wait would never end on them)."""
-    unverified = _number(verify.get("unverified"))
-    if not unverified:
-        return 0
-    by_state = verify.get("by_state") if isinstance(verify.get("by_state"), dict) else None
-    differ = _number(by_state.get("differs")) if by_state else min(_number(verify.get("mismatching")), unverified)
-    mismatching = {str(t) for t in verify.get("mismatching_tables") or []}
-    failing = verify.get("failing_tables") if isinstance(verify.get("failing_tables"), dict) else {}
-    unsearched = verify.get("extra_rows_not_checked") if isinstance(verify.get("extra_rows_not_checked"), dict) else {}
-    stuck = {str(t) for t in (*failing, *unsearched)} - mismatching
-    names = {str(t) for t in verify.get("unverified_tables") or []}
-    if len(names) >= unverified:
-        stuck_count = len(stuck & names)
-    else:           # the list is cut: the tables named, and those it counts without a name
-        stuck_count = len(stuck) + max(0, _number(verify.get("extra_rows_not_checked_count")) - len(unsearched))
-    return max(0, unverified - differ - stuck_count)
 
 
 def _never_wrote(report: StatusReport) -> bool:
@@ -824,25 +828,26 @@ def _reason_forms(reason: Reason) -> list[str]:
     return forms
 
 
-def _ready_forms(report: StatusReport) -> list[str]:
-    """READY's line 1: every table matches DSQL once each has matched since its last reload (D44,
-    H20); before, the first round's progress (``comparing tables (1 of 7 done)``, the time left in it
-    when the line has room), or with verification off how many are not verified."""
+READY_STATE = "replication is current; every table matches DSQL"
+NOT_READY_YET = "not ready to roll back yet"
+
+
+def _unverified_forms(report: StatusReport) -> list[str]:
+    """Line 1 while tables have no verification result (``not_verified``: the rollback refuses them,
+    and status answers whether a rollback is safe now): ``not ready to roll back yet: comparing
+    tables (1 of 7 done)``, with the live line's words (``_doing``), the re-check's time and the
+    time left in the round where the line has room; with verification off, how many are not
+    verified."""
     verify = _verify(report)
     total = verify.get("tables")
     if not isinstance(total, int):
-        return ["replication is current; " + ("comparing tables" if _verification_on(report) else
-                                              "no table verified yet")]
-    unverified = _number(verify.get("unverified"))
-    if not unverified:
-        return ["replication is current; every table matches DSQL"]
+        return [f"{NOT_READY_YET}: comparing tables" if _verification_on(report) else "no table verified yet"]
     if not _verification_on(report):
-        return [f"replication is current; {unverified} of {count(total, 'table')} not verified yet"]
-    what = _rechecking(verify, report.now) or "comparing tables"      # the live line's word (_doing)
-    base = f"replication is current; {what} ({total - _left(verify)} of {total} done"
+        return [f"{tables_waiting(verify)} of {count(total, 'table')} not verified yet"]
+    done = f"({total - tables_left(verify)} of {total} done"
     left = round_left(report.doc, report.now)
-    timed = [f"{base}, about {format_duration(eta.rounded(left))} left)"] if left is not None else []
-    return [*timed, f"{base})"]
+    ends = [*([f", about {format_duration(eta.rounded(left))} left)"] if left is not None else []), ")"]
+    return [f"{NOT_READY_YET}: {what} {done}{end}" for what in _round_words(verify, report.now) for end in ends]
 
 
 def _mismatch_forms(report: StatusReport) -> tuple[list[str], list[str]]:
@@ -853,13 +858,13 @@ def _mismatch_forms(report: StatusReport) -> tuple[list[str], list[str]]:
     verify = _verify(report)
     k = _differing(verify) or 1
     total = verify.get("tables")
-    left = _left(verify)
+    left = tables_left(verify)
     if left and _verification_on(report) and isinstance(total, int):
-        what = _rechecking(verify, report.now) or "comparing tables"
-        base = f"{what} ({total - left} of {total} done, {k} {_differ_word(k)}"
+        words, done = _round_words(verify, report.now), f"({total - left} of {total} done"
+        differ = f"{done}, {k} {_differ_word(k)}"
         eta_left = round_left(report.doc, report.now)
-        timed = [f"{base}, about {format_duration(eta.rounded(eta_left))} left)"] if eta_left is not None else []
-        return [*timed, f"{base})", f"{what} ({total - left} of {total} done)"], []
+        ends = [*([f", about {format_duration(eta.rounded(eta_left))} left)"] if eta_left is not None else []), ")"]
+        return [*(f"{what} {differ}{end}" for what in words for end in ends), f"{words[-1]} {done})"], []
     from .verify_cmd import NEVER_WROTE      # verify's own words (canonical 4); lazy: no import cycle
 
     forms = [f"{count(k, 'table')} {_differ_word(k)} from DSQL, {NEVER_WROTE}"] if _never_wrote(report) else []
@@ -879,6 +884,15 @@ def _resync_forms(report: StatusReport) -> list[str]:
              f"{format_duration(eta.rounded(left))} left)"] if tables and timed else []) + \
         ([f"a resync is reloading tables ({done} of {len(tables)} done)"] if tables else []) + \
         ["a resync is reloading tables"]
+
+
+def _down_forms(report: StatusReport) -> list[str]:
+    """process_down's line 1: ``replication is stopped (since 22:05 UTC)`` after a stop on purpose
+    (``health.stopped_at``, as bare dfr says it), else ``replication is not running``."""
+    stopped = stopped_at(report.doc)
+    if stopped is None:
+        return ["replication is not running"]
+    return [f"replication is stopped (since {when(stopped, report.now, ago=False)})", "replication is stopped"]
 
 
 def _fixed_forms(report: StatusReport, code: str) -> Optional[list[str]]:
@@ -915,21 +929,25 @@ def screen_state(report: StatusReport, *, verbose: bool = True) -> tuple[str, li
     if verdict is Verdict.FROZEN:
         return _pick(word, [headline(report)]), [r.message for r in problems if r.code == "cutback_unfinished"]
     if verdict is Verdict.READY or not problems:
-        return _pick(word, _ready_forms(report)), []
+        return _pick(word, [READY_STATE]), []
     first, rest = problems[0], problems[1:]
+    if first.code == "verify_mismatch" and tables_left(_verify(report)) and _verification_on(report):
+        rest = [r for r in rest if r.code != "not_verified"]        # line 1 counts them (_mismatch_forms)
     facts: list[str] = []
     if first.code == "sentinel" and "process_down" in report.assessment.codes:
         # One cause, one row: the error that stopped it (its start clears the stop).
         forms, facts = ["replication is not running: it stopped after repeated errors"], [first.message]
         rest = [r for r in rest if r.code != "process_down"]
     elif first.code == "process_down":
-        forms = ["replication is not running"]
+        forms = _down_forms(report)
         # The cause of a stop systemd does not restart (exit 2): its row, as the sentinel's.
         note = action_for("process_down", report.doc) or ""
         if note.startswith(STOPPED_WITH_EXIT):
             facts = [note.split("; see what stops it", 1)[0]]
     elif first.code == "starting":
         forms = ["replication is starting"]
+    elif first.code == "not_verified":
+        forms = _unverified_forms(report)
     elif first.code == "resync_running":
         forms = _resync_forms(report)
     elif first.code == "verify_mismatch":
@@ -949,8 +967,8 @@ def screen_state(report: StatusReport, *, verbose: bool = True) -> tuple[str, li
     else:
         forms = _reason_forms(first)
     said = _pick(word, forms)
-    if not facts and first.code not in ("process_down", "starting", "resync_running", "verify_mismatch",
-                                        "verify_failing", "verify_incomplete") and said != first.message:
+    if not facts and first.code not in ("process_down", "starting", "not_verified", "resync_running",
+                                        "verify_mismatch", "verify_failing", "verify_incomplete") and said != first.message:
         facts = [_rest_of(first.message, said)]
     return said, facts + [r.message if verbose else _one_line(r.message) for r in rest]
 
@@ -1019,8 +1037,8 @@ def in_progress_items(doc: Mapping[str, Any], now: datetime) -> list[tuple[str, 
 
 def _step(report: StatusReport, *, watch: bool = False, waited_out: bool = False) -> Optional[tuple[str, Command]]:
     """The one next: (conventions §3): its label and its command, for the first problem (decision
-    4); a wait is ``dfr status --wait`` (none in a watch, which is one: G07); READY's only when
-    tables wait for a verification, or a note asks for an action and nothing else does (G07)."""
+    4); a wait is ``dfr status --wait`` (none in a watch, which is one: G07); READY's only when a
+    note asks for an action (G07)."""
     from .next_cmd import LET_IT_FINISH     # lazy: next_cmd imports this module
 
     if _taking_down(report) is not None:
@@ -1061,7 +1079,7 @@ def _own_step(report: StatusReport, *, watch: bool = False, waited_out: bool = F
     if problems:
         first = problems[0].code
         if first == "verify_mismatch":
-            if _left(_verify(report)) and _verification_on(report):
+            if tables_left(_verify(report)) and _verification_on(report):
                 return waiting()
             if _never_wrote(report):
                 # verify's own step (canonical 4); lazy: no import cycle.
@@ -1069,15 +1087,14 @@ def _own_step(report: StatusReport, *, watch: bool = False, waited_out: bool = F
 
                 return DECIDE, DECIDE_HELP
             return STEPS["verify_mismatch"], dfr("help", "verify_mismatch")
+        if first == "not_verified":
+            if _verification_on(report):
+                return waiting()
+            one = tables_waiting(_verify(report)) == 1
+            return f"verify {'it' if one else 'them'} while DSQL is up (verification is off)", dfr("verify")
         if first in _WAITS:
             return waiting(WAIT_LABEL if first in ("starting", "resync_running") else STEPS[first])
         return _reason_step(report, first)
-    verify = _verify(report)
-    unverified = _number(verify.get("unverified"))
-    if not isinstance(verify.get("tables"), int) or unverified:
-        if _verification_on(report):
-            return waiting()
-        return f"verify {'it' if unverified == 1 else 'them'} while DSQL is up (verification is off)", dfr("verify")
     for note in report.assessment.reasons:
         if note.code in ("dry_run_overdue", "config_not_applied"):
             return _reason_step(report, note.code)
@@ -1265,7 +1282,7 @@ def _figures(report: StatusReport, *, color: bool = False) -> list[str]:
         # In start's and init's words (G07): "1 ok" beside "1 of 7 tables verified" read as one count.
         lines += _row("Tables", tables_text(tables))
     if not frozen:      # nothing is verified any more: the JSON keeps the last figures
-        lines += _packed("Last verified", _verified_parts(doc.get("verify") or {}, now))
+        lines += _packed("Last verified", _verified_parts(doc, now))
         resync = _resync_row(doc.get("resync") or {}, now)
         if resync:
             lines += _row("Resync", resync)
@@ -1384,16 +1401,17 @@ _STATE_WORDS = {"not_verified_since_reload": "not verified since their reload",
 PURGE_WORDS = "not verified since the dead-letter purge"
 
 
-def _verified_parts(verify: dict[str, Any], now: datetime) -> list[str]:
+def _verified_parts(doc: Mapping[str, Any], now: datetime) -> list[str]:
     """The ``Last verified`` row's parts: first what rollback's check of verified tables rests on
     (the count, the oldest match, the tables that differ, by name), then progress (the table being
     compared, a verification process that is down, the round when it is not the count of the tables
-    not verified, a re-check), then the unverified tables by name (H25). Each table is said once (the
+    not verified, a re-check, the time the round has left), then the unverified tables by name (H25). Each table is said once (the
     hands-on re-test, P-12 (1), (3)): a table re-checked alone is named by its re-check, not also
     "verifying" nor among the never-verified names; tables re-checked together are counted
     (``re-checking 6 tables in 2m 18s``: the round sets them aside, the retest of 2026-12-23) and
     named in their list. The tables that differ, when the document lists them all, are not also
     among the unverified names."""
+    verify: dict[str, Any] = doc.get("verify") or {}
     total = verify.get("tables")
     unverified = int(verify.get("unverified") or 0)
     parts = [f"{(total - unverified) if isinstance(total, int) else '?'} of {_count(total, 'table')} verified"
@@ -1425,8 +1443,11 @@ def _verified_parts(verify: dict[str, Any], now: datetime) -> list[str]:
     if child and not child.get("alive"):
         parts.append(f"verify process down ({_count(int(child.get('restarts') or 0), 'restart')}, exit "
                      f"{child.get('last_exit_code')})")
+    remaining = round_left(doc, now)
+    if remaining is not None:       # line 1 has no room for it before the first round's end
+        parts.append(f"about {format_duration(eta.rounded(remaining))} left in the round")
     left = verify.get("round_tables_left")
-    if left and left not in (unverified, _left(verify)):     # the count of the tables not verified yet: said
+    if left and left not in (unverified, tables_left(verify)):     # the count of the tables not verified yet: said
         parts.append(f"round: {left} of {verify.get('tables')} left")
     if rechecking:      # a table with differences waits minutes before they are looked at again
         due = _parse_moment(rechecking.get("recheck_at"))
@@ -2148,7 +2169,9 @@ def run_status(cfg: ReplicatorConfig, services: Services, *, config_label: str, 
     loaded, so that no refresh waits on AWS (run it again). Ctrl-C during that read ends the
     command as anywhere else (main(): ``interrupted``). ``_dfr_meta`` missing or older after the
     clone (CRIT-03, ``host_state.not_started``) is read with this command's state directory; its
-    schema numbers go to ``--verbose`` and to the JSON document.
+    schema numbers go to ``--verbose`` and to the JSON document. A target that does not open, or
+    has no ``_dfr_meta``, on a host with a teardown recorded says what is left of the teardown, as
+    dfr alone (``host_state.taken_down``).
 
     ``--watch`` on a real terminal (``clear_screen``: ``output.cursor_ok``) redraws each frame in
     place (``redraw``; V2-14), its footer last, the default screen fitted to the terminal's rows
@@ -2180,6 +2203,7 @@ def run_status(cfg: ReplicatorConfig, services: Services, *, config_label: str, 
     changed: Optional[str] = None
     first: Optional[host_state.NoClone] = None
     access_first: Optional[host_state.NotYet] = None    # the access's step, its AWS read once a watch (F-8 e)
+    down: Optional[host_state.TakenDown] = None         # a teardown's state, kept once nothing is left of it
     deadline: list[Optional[datetime]] = []    # before the first start: the Kinesis deadline, read once
     state_dir = getattr(services, "state_dir", None)
     last: Optional[datetime] = None          # the moment of the frame on the screen
@@ -2209,14 +2233,19 @@ def run_status(cfg: ReplicatorConfig, services: Services, *, config_label: str, 
                         report = _once(cfg, services, config_label=config_label, verbose=verbose, now=moment)
                     except host_state.NotYet as err:     # the target's own guard said it (S15)
                         not_yet = err
-                    except schema.StateStoreVersionError as err:
-                        not_yet = host_state.not_started(err, verbose=verbose or as_json, state_dir=state_dir)
-                        if not_yet is None:
-                            raise
                     except ReplicatorError as err:
+                        # After a teardown (its host part drops _dfr_meta, its AWS part the access and
+                        # the clone): what dfr alone says of it, never the failure's own remedy.
+                        if down is None or down.commands:
+                            down = host_state.taken_down(cfg, err, config_label, aws=getattr(services, "aws", None),
+                                                         state_dir=state_dir)
+                        if down is not None:
+                            not_yet = down
+                        elif isinstance(err, schema.StateStoreVersionError):
+                            not_yet = host_state.not_started(err, verbose=verbose or as_json, state_dir=state_dir)
                         # A database that exists now, its access not granted yet (batch F, NC-31). A
                         # watch reads the AWS preparation once, as for the clone: then only the files.
-                        if access_first is not None and host_state.access_step(
+                        elif access_first is not None and host_state.access_step(
                                 cfg, err, config_path=config_label, state_dir=state_dir) is not None:
                             not_yet = access_first
                         else:
@@ -2296,20 +2325,30 @@ WAIT_EVERY = 10.0
 # verdict whose every reason (notes aside) is one of them ends the wait at once, with its screen and
 # its next:; so does the sentinel with any other: the replicator stopped after a fatal error and
 # does not start again by itself, and nothing else heals without it. Replication down without the
-# sentinel stays waited for (systemd may start it again). A reason missing here keeps the wait
-# going, as before: waiting is never a wrong answer, only a slow one.
+# sentinel stays waited for while systemd may start it again. A reason missing here keeps the wait
+# going, as before: waiting is never a wrong answer, only a slow one. Replication stopped on purpose
+# waited for up to 24 hours (the live test of 2026-12-25): ``needs_action`` ends it.
 WAIT_NEEDS_ACTION = frozenset({"sentinel", "resync_unfinished", "resync_required", "baseline_not_loaded",
                                "target_changed", "infeasible", "stream_failed", "headroom_expired",
                                "dlq_threshold", "columns_not_replicated", "inactive_slots"})
 
 
 def needs_action(report: StatusReport) -> tuple[str, ...]:
-    """The reasons that end ``status --wait`` at once (``WAIT_NEEDS_ACTION``), or () when one of
-    the verdict's reasons may still heal by waiting."""
-    codes = [r.code for r in report.assessment.reasons if r.verdict is not Verdict.READY]
+    """The reasons that end ``status --wait`` at once (``WAIT_NEEDS_ACTION``, and replication down
+    when nothing starts it again: ``health.stays_stopped``), or () when one of the verdict's reasons
+    may still heal by waiting. Tables not compared yet (``not_verified``) keep no other reason
+    waiting."""
+    codes = [r.code for r in report.assessment.reasons if r.verdict is not Verdict.READY and r.code != "not_verified"]
     if "sentinel" in codes:
         return ("sentinel",)
+    if "process_down" in codes and stays_stopped(report.doc):
+        return ("process_down",)            # dfr stop, or an exit systemd does not restart: nothing starts it
     return tuple(codes) if codes and all(code in WAIT_NEEDS_ACTION for code in codes) else ()
+
+
+def _only_unverified(report: StatusReport) -> bool:
+    """Nothing is wrong but tables without a verification result (``not_verified``), if any."""
+    return all(r.code == "not_verified" for r in _problems(report))
 
 
 def wait_ended(report: StatusReport) -> bool:
@@ -2317,7 +2356,7 @@ def wait_ended(report: StatusReport) -> bool:
     verification result) or can wait no more: FROZEN; a verdict no wait heals (``needs_action``);
     READY with every table verified; tables unverified with verification off (nothing compares
     them); or nothing left to compare (every unverified table differs, or no pass can record a match
-    for it: ``_left``). Any other verdict is waited for, as before: a lag, a hold, replication
+    for it: ``tables_left``). Any other verdict is waited for, as before: a lag, a hold, replication
     restarting."""
     verdict = report.assessment.verdict
     if verdict is Verdict.FROZEN or needs_action(report):
@@ -2326,11 +2365,11 @@ def wait_ended(report: StatusReport) -> bool:
     if not isinstance(verify.get("tables"), int):
         # No figures yet: the replicator's first document, or none with verification off (nothing
         # will).
-        return verdict is Verdict.READY and not _verification_on(report)
+        return _only_unverified(report) and not _verification_on(report)
     unverified = _number(verify.get("unverified"))
     if not unverified:
         return verdict is Verdict.READY
-    return not _verification_on(report) or not _left(verify)
+    return not _verification_on(report) or not tables_left(verify)
 
 
 def live_forms(report: Optional[StatusReport], said: str, elapsed: float, now: datetime) -> list[str]:
@@ -2341,8 +2380,9 @@ def live_forms(report: Optional[StatusReport], said: str, elapsed: float, now: d
     ``live_line.line_text`` tries its forms, its time measured at its widest: ``live_line.widest``,
     the retest guide check of 2026-12-21); it never cuts a word (G07). ``said``: what it does
     without a report (before the first look, a target that does not answer). While the round holds
-    for a re-check it says ``re-checking`` in place of ``comparing tables`` (``_rechecking``), with
-    the one clock, the wait's: ``re-checking (3 of 7 done, 2 differ), 10m 19s · safe to Ctrl-C``.
+    for a re-check it says ``re-checking`` in place of ``comparing tables`` (``_round_words``), with
+    the one clock, the wait's: ``re-checking (3 of 7 done, 2 differ), 10m 19s · safe to Ctrl-C``, and
+    ``re-checking at 22:03 UTC`` when the line has room for that beside everything else.
     Plain text: ``LiveLine`` paints its time and `` of about`` cyan, the ◌ dim and the count plain
     (``live_line.painted``, decision C of 2026-12-20)."""
     from .live_line import SAFE
@@ -2350,51 +2390,59 @@ def live_forms(report: Optional[StatusReport], said: str, elapsed: float, now: d
     took = format_duration(max(elapsed, 0.0))
     if report is None:
         return [f"{said}, {took}{SAFE}", f"{said}, {took}"]
-    full, short, est = _doing(report, elapsed, now)
+    timed, full, short, est = _doing(report, elapsed, now)
     # Decision A of 2026-12-20, final, over the retest's 16 (which kept the hint and dropped the
     # estimate and the count of tables that differ first): the hint goes first, then the estimate,
     # and only then are the words made shorter. Line 1 has the count of tables that differ too.
     forms = [f"{what}, {took}{tail}" for what in (full, short) for tail in (f"{est}{SAFE}", est, "")]
-    return list(dict.fromkeys(forms))
+    # The re-check's time only where it costs nothing else (A5 of 2026-12-25).
+    return list(dict.fromkeys([f"{timed}, {took}{est}{SAFE}", *forms]))
 
 
-def _rechecking(verify: Mapping[str, Any], now: datetime) -> Optional[str]:
-    """What the round waits for while it holds for a re-check (the 2026-12-19 retest, 36 and 47):
+def _round_words(verify: Mapping[str, Any], now: datetime) -> list[str]:
+    """What the verification round does, longest first: ``comparing tables``, or ``re-checking at
+    22:03 UTC`` and ``re-checking`` while it holds for a re-check (the 2026-12-19 retest, 36 and 47):
     continuous verification looks at a table's differences again only minutes after it found them
     (``ContinuousVerifier.RECHECK_DELAY_SECONDS``), and once no table is left to compare the round
-    waits for the last of them, so the count stands still meanwhile. ``re-checking``, with no
-    countdown: one clock on the line, the wait's (a second one that ran down and started again
-    for each table read as a restart: the retest of 2026-12-20, 15). One word: ``re-checking a
-    difference`` left no room for the Ctrl-C hint once a table differed (the retest of
-    2026-12-23); --verbose's row names the table, or counts the tables. None when no re-check
-    waits."""
+    waits for the last of them, so the count stands still meanwhile. The time says until when (the
+    live test of 2026-12-25: five minutes of the same words), while it is known and still to come;
+    never a countdown: one clock on the live line, the wait's (a second one that ran down and
+    started again for each table read as a restart: the retest of 2026-12-20, 15). A line without
+    room for the time takes the short form. --verbose's row names the table, or counts the
+    tables."""
     rechecking = verify.get("rechecking")
     if not isinstance(rechecking, dict) or not rechecking.get("table"):
-        return None
-    return "re-checking"
+        return ["comparing tables"]
+    due = _parse_moment(rechecking.get("recheck_at"))
+    if due is not None and due.tzinfo is None:
+        due = due.replace(tzinfo=timezone.utc)
+    if due is None or due <= now:
+        return ["re-checking"]
+    return [f"re-checking at {when(due, now, ago=False)}", "re-checking"]
 
 
-def _doing(report: StatusReport, elapsed: float, now: datetime) -> tuple[str, str, str]:
+def _doing(report: StatusReport, elapsed: float, now: datetime) -> tuple[str, str, str, str]:
     """What the wait is doing, in line 1's counts and words (``comparing tables (4 of 7 done, 3
     differ)``, or ``re-checking (4 of 7 done, 3 differ)`` while the round holds for a re-check:
-    ``_rechecking``): the phrase, its form without the tables that differ, and `` of about
-    <estimate>`` (the whole wait, rounded up: ``eta``) while it compares."""
+    ``_round_words``): the phrase with the re-check's time, without it, without the tables that
+    differ, and `` of about <estimate>`` (the whole wait, rounded up: ``eta``) while it compares."""
     verify = _verify(report)
     problems = _problems(report)
     first = problems[0].code if problems else None
-    total, left = verify.get("tables"), _left(verify)
+    total, left = verify.get("tables"), tables_left(verify)
     verifying = (isinstance(total, int) and left and _verification_on(report)
-                 and (first is None or first == "verify_mismatch"))
+                 and first in (None, "verify_mismatch", "not_verified"))
     if verifying:
         assert isinstance(total, int)
         k = _differing(verify) if first == "verify_mismatch" else 0
-        what = _rechecking(verify, now) or "comparing tables"
-        short = f"{what} ({total - left} of {total} done)"
-        full = f"{what} ({total - left} of {total} done, {k} {_differ_word(k)})" if k else short
+        words, done = _round_words(verify, now), f"({total - left} of {total} done"
+        short = f"{words[-1]} {done})"
+        counted = f"{done}, {k} {_differ_word(k)})" if k else f"{done})"
+        timed, full = f"{words[0]} {counted}", f"{words[-1]} {counted}"
         rest = round_left(report.doc, now)
         est = f" of about {format_duration(eta.rounded(elapsed + rest))}" if rest is not None else ""
-        return full, short, est
-    if first is None and not isinstance(total, int):
+        return timed, full, short, est
+    if first in (None, "not_verified") and not isinstance(total, int):
         doing = "comparing tables"
     elif first == "starting":
         doing = "waiting for replication to start"
@@ -2406,7 +2454,7 @@ def _doing(report: StatusReport, elapsed: float, now: datetime) -> tuple[str, st
         doing = "waiting for replication to run again"
     else:
         doing = screen_state(report)[0]
-    return doing, doing, ""
+    return doing, doing, doing, ""
 
 
 def _wait_ready(cfg: ReplicatorConfig, services: Services, *, config_label: str, out: TextIO, verbose: bool,
@@ -2420,7 +2468,8 @@ def _wait_ready(cfg: ReplicatorConfig, services: Services, *, config_label: str,
     at the limit the total would only repeat --timeout. A terminal's stderr shows the live line
     meanwhile (``live_forms``: ``comparing tables (3 of 7 done), 2m 10s · safe to Ctrl-C``),
     erased before the screen; nothing else goes to stderr. A target that does not answer is
-    waited for too; a state no wait heals (no clone, the store not made yet) ends it on its own
+    waited for too; a state no wait heals (no clone, the store not made yet, never started, a
+    fallback taken down) ends it on its own
     screen, as status without --wait shows it, and so does a verdict whose every reason needs an
     action first (``needs_action``). Each look sets what a Ctrl-C says (``prompt.replication_on``),
     which main() prints. It reads only, and judges no application write: the rollback's writes
@@ -2440,8 +2489,12 @@ def _wait_ready(cfg: ReplicatorConfig, services: Services, *, config_label: str,
         while True:
             try:
                 report = _once(cfg, services, config_label=config_label, verbose=verbose, now=now())
-            except TargetUnavailable:
+            except TargetUnavailable as lost:
                 report, seen[0], said[0] = None, None, "waiting for the target to answer"
+                if host_state.taken_down(cfg, lost, config_label, aws=getattr(services, "aws", None),
+                                         state_dir=getattr(services, "state_dir", None)) is not None:
+                    ended = True            # taken down: it never answers again
+                    break
             except Exception:  # noqa: BLE001 - not a verdict: its own screen, below, says what it is
                 report = None
                 ended = True
@@ -2487,12 +2540,17 @@ def _less(room: Callable[[], Optional[tuple[int, int]]], changed: Optional[str]
 
 def _once(cfg: ReplicatorConfig, services: Services, *, config_label: str, verbose: bool,
           now: datetime) -> StatusReport:
+    """One look. ``host_state.NotStarted`` once init has passed and replication was never started:
+    not yet, as before the init, with the same next step."""
     db = services.open_target(cfg)
     try:
-        return collect(cfg, db, config_label=config_label, now=now, verbose=verbose, **sentinel_inputs(services, cfg),
-                       **host_inputs(), check_target=True)
+        report = collect(cfg, db, config_label=config_label, now=now, verbose=verbose, **sentinel_inputs(services, cfg),
+                         **host_inputs(), check_target=True)
     finally:
         db.close()
+    if report.never_started:
+        raise host_state.never_started(config_label)
+    return report
 
 
 __all__ = ["ACTIONS", "STATUS_SCHEMA_VERSION", "STEPS", "StatusReport", "clone_running", "collect", "headline",

@@ -536,7 +536,8 @@ class RunJobs:
             "InfeasibleTables": float(tables["infeasible"]),
             "StreamImpaired": 1.0 if run.health.cdc_status == "IMPAIRED" else 0.0,
             "RetentionHeadroomHours": headroom.total_seconds() / 3600 if headroom is not None else None,
-            "VerdictLevel": float(assessment.verdict.rank),
+            # Like the notices, not raised by a first round of verification alone (Assessment.told).
+            "VerdictLevel": float(assessment.told.verdict.rank),
             "VerifyMismatchTables": float(verify_doc["mismatching"]),
             "VerifyProcessUp": _process_up(verify_doc) if self.cfg.verify.enabled else None,
         }
@@ -553,16 +554,23 @@ class RunJobs:
           a hold or a lag that clears within the minute is not news;
         - a better verdict only after a notice of a worse one was sent;
         - a reason that means a rollback would lose data when it appears under the verdict the
-          subscribers were told."""
+          subscribers were told.
+
+        Tables not compared yet (``not_verified``) are the plan, not news: they change the line in
+        the log, at INFO, and send nothing (``Assessment.told``). A notice sent for another change
+        still lists them, so that a recovery's READY does not promise a rollback."""
         moment = now or _now()
+        whole, assessment = assessment, assessment.told
         before = self.assessment
-        self.assessment = assessment
-        if before is None or before.verdict is not assessment.verdict or before.codes != assessment.codes:
+        self.assessment = whole
+        if before is None or before.verdict is not whole.verdict or before.codes != whole.codes:
             level = {Verdict.READY: logging.INFO, Verdict.DEGRADED: logging.WARNING}.get(assessment.verdict,
                                                                                          logging.ERROR)
-            event(self.log, level, "verdict", verdict=assessment.verdict.value,
-                  before=before.verdict.value if before else None, codes=list(assessment.codes),
-                  reasons=[r.message for r in assessment.reasons])
+            if before is not None and before.told.codes == assessment.codes:
+                level = logging.INFO                # only the tables not compared yet changed
+            event(self.log, level, "verdict", verdict=whole.verdict.value,
+                  before=before.verdict.value if before else None, codes=list(whole.codes),
+                  reasons=[r.message for r in whole.reasons])
         if before is None or self._heard is None:
             self._heard = assessment.verdict
             return
@@ -575,21 +583,21 @@ class RunJobs:
                 if moment - self._worse_since < self._notice_after:
                     return
             self._send(f"replication {verdict.value}", f"Verdict changed from {heard.value} to {verdict.value}.",
-                       assessment, doc)
+                       whole, doc)
             self._heard, self._told, self._worse_since = verdict, True, None
             return
         self._worse_since = None
         if verdict.rank < heard.rank:
             if self._told:
                 self._send(f"replication {verdict.value}", f"Verdict changed from {heard.value} to {verdict.value}.",
-                           assessment, doc)
+                           whole, doc)
             self._heard = verdict
             return
         appeared = [code for code in DATA_AT_RISK if code in assessment.codes and code not in before.codes]
         if appeared:
             self._send(f"replication {verdict.value}: {', '.join(appeared)}",
                        f"A rollback now would lose data ({', '.join(appeared)}); the verdict stays {verdict.value}.",
-                       assessment, doc)
+                       whole, doc)
             self._told = True
 
     def _send(self, subject: str, first: str, assessment: Assessment, doc: Optional[dict[str, Any]]) -> None:

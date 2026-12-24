@@ -78,10 +78,10 @@ dsql-fallback-replicator, and taking it down at the end. New to the tool? Read
 
 | Verdict | Exit code | Meaning |
 |---|---|---|
-| READY | 0 | replication is current; it says `every table matches DSQL` once every table has matched DSQL since its last reload ([verification](#verification)) |
-| DEGRADED | 1 | replication runs, but something needs attention before a rollback |
+| READY | 0 | replication is current, and every table has matched DSQL since its last reload ([verification](#verification)) |
+| DEGRADED | 1 | replication runs, but a rollback has to wait: something needs attention, or tables are not verified yet |
 | BROKEN | 2 | replication cannot be trusted right now; act now: what its `next:` says |
-| UNAVAILABLE | 3 | no status: a configuration error, the target out of reach ([e](#e-long-target-outage)), or a planned `not yet: …` ([why replication does not start](#why-replication-does-not-start)) |
+| UNAVAILABLE | 3 | no status: a configuration error, the target out of reach ([e](#e-long-target-outage)), a planned `not yet: …` ([why replication does not start](#why-replication-does-not-start)), or `the fallback is taken down` ([m](#m-taking-the-fallback-down)) |
 | FROZEN | 4 | `rollback --apply` has run: the target belongs to the application ([k](#k-rolling-back-to-aurora)) |
 
 Line 1 is the verdict and the first reason, each other reason a `✗` row under it, and `next:` the
@@ -100,11 +100,14 @@ next: [host] see the holds:
 ```
 
 Right after a start, the reason is `starting` (`DEGRADED  replication is starting`) until the
-replicator judges replication, within a minute.
+replicator judges replication, within a minute. Then it is `not_verified` until the first round has
+compared every table ([verification](#verification)).
 
 `dfr status --help` lists `--wait`, `--watch` and `--json`. `--wait` waits until every table has a
 verification result: READY (exit 0) when a rollback could go ahead, DEGRADED (1) when a table
-differs, or FROZEN; at most 24 hours (`--timeout`). `--verbose` adds these rows:
+differs, or FROZEN; at most 24 hours (`--timeout`). It ends at once when waiting cannot help:
+replication never started or is stopped, or the fallback is taken down. `--verbose` adds these
+rows:
 
 | Row | Meaning |
 |---|---|
@@ -115,9 +118,9 @@ differs, or FROZEN; at most 24 hours (`--timeout`). `--verbose` adds these rows:
 | Safety margin | how long the replicator can stay stopped before unapplied changes expire from Kinesis ([retention](#downtime-tolerance-and-kinesis-retention)) |
 
 **Time left.** The first round of verification and a running resync say how long they have left
-(`about 40m left`), only after a minute and 10,000 rows of that work. `dfr verify`'s live line
-gives the whole run's from its start (`1m 5s of about 11m`). Each is an estimate: a table with
-wide rows takes longer than its count says.
+(`about 40m left`, in the live line of `--wait` and in `--verbose`), only after a minute and 10,000
+rows of that work. `dfr verify`'s live line gives the whole run's from its start
+(`1m 5s of about 11m`). Each is an estimate: a table with wide rows takes longer than its count says.
 
 ## Status reasons
 
@@ -158,6 +161,7 @@ This table names the section that explains each reason code of `dfr status`, by 
 | `verify_failing` | DEGRADED | [verification](#verification) |
 | `verify_incomplete` | DEGRADED | [verification](#verification) |
 | `verify_stale` | DEGRADED | [verification](#verification) |
+| `not_verified` | DEGRADED | [verification](#verification) |
 | `verify_down` | DEGRADED | [verification](#verification) |
 | `lww_anomaly` | DEGRADED | [LWW skip ratio](#lww-skip-ratio) |
 | `inactive_slots` | DEGRADED | [inactive replication slots](#inactive-replication-slots) |
@@ -431,7 +435,7 @@ directions would undo each other's changes, and nothing would tell you.
    **You see:** at the end, `READY  replication is current; every table matches DSQL (34m 10s)`
    (how long it waited, from a minute on), or DEGRADED with the tables that differ and `next:` with
    what to do. Until then `dfr status` says
-   `READY  replication is current; comparing tables (1 of 7 done)`, and `rollback --apply` refuses
+   `DEGRADED  not ready to roll back yet: comparing tables (1 of 7 done)`, and a rollback refuses
    the tables not verified yet. The first round compares every table row by row: hours on a large
    database ([verification](#verification)).
 8. Within the first weeks, run the rollback dry run ([l](#l-rollback-dry-run)).
@@ -828,7 +832,7 @@ check with its code, and what the first start's init would change.
 | `aws_missing` | ✗ | before the clone: the AWS preparation is not done | the preparation ([a](#a-infrastructure), step 3) |
 | `cdc_not_active` | ✗ | before the clone: the CDC streams into the Kinesis stream are FAILED or deleted | a new CDC stream ([f](#f-cdc-stream-failed), step 2) |
 | `no_clone` | ✗ | `target.clone_of` is set, and the clone is not made yet | on the cut over day, once the migration's replication has stopped: the clone's script; after a teardown, `dfr` |
-| `taken_down` | ✗ | a teardown is recorded on this host | `dfr` says what is left ([m](#m-taking-the-fallback-down)) |
+| `taken_down` | ✗ | a teardown is recorded on this host: the fallback is taken down, or a part of the teardown is left | nothing once both parts are done; else its `next:`, as `dfr` gives it ([m](#m-taking-the-fallback-down)) |
 | `no_access` | ✗ | `target.existing` is set, and the host's access is not done yet | the access script ([using an existing database](#using-an-existing-database)) |
 | `not_prepared` | ✗ | init has not prepared this target | `dfr start` prepares it after it asks; `dfr init` prepares it alone |
 | `migration_not_confirmed` | ✗ | the migration was not confirmed finished | finish it ([b](#b-start-order-around-the-cut-over), steps 2 and 3) |
@@ -916,6 +920,10 @@ next: [host] start replication before 2026-12-25 02:47 UTC:
 `process_down` (BROKEN): the lease heartbeat is older than `lease.ttl_seconds` (60 s by default).
 The lease is a row in `_dfr_meta` that the running replicator renews, so that only one replicator
 writes to the target.
+
+`status` says `replication is stopped (since 22:05 UTC)` after `dfr stop`, and
+`replication is not running` after a crash or when it cannot tell. Before the first start it is no
+failure: `not yet: replication has not started` (exit 3).
 
 Nothing is lost while replication is down for less than the Kinesis retention
 ([retention](#downtime-tolerance-and-kinesis-retention)). Do what `status`'s `next:` says for how
@@ -1381,6 +1389,13 @@ with the rollback. When the screen says `including N rows replication wrote` or
 no writes for five minutes and `dfr status --verbose` shows every open shard `behind 0.0s`, compare
 it again with `dfr verify --tables schema.table --wait-for-replication`; one that `still differs`
 is real, and the same decision follows.
+
+**`not_verified`** (DEGRADED): tables have no verification result yet, in the first round or after a
+reload, so a rollback refuses them. Nothing is wrong: `dfr status --wait` waits until every table is
+compared. Line 1 counts them, and says until when the round waits for a re-check
+(`re-checking at 22:03 UTC (1 of 7 done)`). It sends no notice and does not raise the
+`VerdictLevel` metric. A later round of tables that matched stays READY. With `verify.enabled: false`
+nothing compares them: run `dfr verify` while DSQL is up.
 
 **`verify_stale`** (DEGRADED): a table was not verified for 24 hours, or tables are still not
 verified 24 hours after the first round started. A later reload or checkpoint reset starts the 24

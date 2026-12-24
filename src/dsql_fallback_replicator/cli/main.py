@@ -1083,7 +1083,7 @@ def _status_arguments(cmd: argparse.ArgumentParser, name: str) -> None:
     # D13 of batch B: ends by itself, at READY (or FROZEN), or at --timeout.
     cmd.add_argument("--wait", action="store_true",
                      help="Wait until every table is compared (READY: they match; DEGRADED: one differs) or "
-                     "FROZEN, then show it once; it does not judge the application's writes (dfr rollback does).")
+                     "FROZEN, then show it once; at once when replication is off or not started; it does not judge the application's writes (dfr rollback does).")
     cmd.add_argument("--timeout", type=_between(10, 24 * 3600, "10s to 24h"), default=None, metavar="TIME",
                      help="With --wait: how long at most (30s, 10m, 2h; default and most 24h); then the "
                      "verdict's exit code.")
@@ -1818,6 +1818,23 @@ def _lift_shell_options(args: argparse.Namespace) -> None:
     args.rest = rest
 
 
+def _taken_down(err: ReplicatorError, args: argparse.Namespace) -> Optional[ReplicatorError]:
+    """``host_state.taken_down`` for a command that raised a failed open (verify, the shells, the admin
+    verbs, rollback, resync), with its exit code kept; the AWS client is made only when a teardown is
+    recorded. Never for dfr teardown, whose own error is what the person has to clear."""
+    from .. import host_state, services
+    from ..config.layers import last_loaded
+
+    loaded = last_loaded()
+    if loaded is None or args.command in ("teardown", "setup"):
+        return None
+    cfg = loaded.config
+    found = host_state.taken_down(cfg, err, client=lambda: services.default_services(cfg).aws)
+    if found is not None:
+        found.exit_code = err.exit_code
+    return found
+
+
 def _report(err: ReplicatorError, *, debug: bool, no_color: bool, args: Optional[argparse.Namespace] = None) -> None:
     """The error block on stderr (each line with priority err, ``<3>``, when stderr is the journal:
     ``dfr logs --errors`` finds it); with ``--json``, also the error as a document on stdout. A
@@ -2290,9 +2307,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         # the --json document, the journal and the record hold it (the 2026-12-07 output review,
         # CRIT-03; G08-verify-not-started). A drop or a teardown recorded in the host's state
         # directory sends to dfr instead: it is no first start.
+        # Before both, a target that does not open or has no _dfr_meta after a teardown: what dfr
+        # alone says of the teardown (host_state.taken_down), for every command but teardown itself.
         from ..host_state import not_started
 
-        err = not_started(err, verbose=True) or err
+        err = _taken_down(err, args) or not_started(err, verbose=True) or err
         if err.kind == "internal" and err.trace is None:
             # A bug raised as an error of its own (a read-only command that reached a write): its
             # crash file too, and the same steps (STYLE rule 32).

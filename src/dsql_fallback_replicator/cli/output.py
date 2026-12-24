@@ -1362,7 +1362,7 @@ def format_error(err: ReplicatorError, *, color: bool = False, here: Optional[Wh
     state = sys.modules.get("dsql_fallback_replicator.host_state")
     layers = sys.modules.get("dsql_fallback_replicator.config.layers")
     fresh = layers is not None and isinstance(err, layers.ConfigMissing) and err.host
-    planned = bool(fresh or state is not None and isinstance(err, state.NotYet))
+    planned = bool(fresh or state is not None and isinstance(err, state.NotYet) and err.planned)
     keep = mask or str
     what = keep(err.what)
     # A refusal says so once (the phrases: ``refused: <why>``, never ``(nothing changed)``, never

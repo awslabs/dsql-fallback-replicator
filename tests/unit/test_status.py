@@ -61,7 +61,7 @@ CACHE: dict[str, Any] = {
     "tables": {"ok": 45, "warnings": 0, "infeasible": 0, "excluded": 1, "unmapped_new": 0, "unmapped_new_tables": [],
                "listed": [{"table": "app.audit", "classification": "excluded", "target": None, "reasons": [],
                            "warnings": []}]},
-    "verify": None,
+    "verify": VERIFIED,          # the replicator's document always has the block
     "stream": {"status": "ACTIVE", "error": None},
     "retention": {"hours": 168},
     "ledger": {"untracked_records": 0},
@@ -613,7 +613,9 @@ def test_the_dry_run_reminder_counts_from_the_first_init_when_there_was_none() -
                                  "",
                                  "next: [host] rehearse the rollback (none for 31 days):",
                                  "    dfr rollback --dry-run"]
-    assert render(old).splitlines()[-1] == "    dfr status --wait" and "drill" not in text
+    unverified = {**CACHE, "verify": copy.deepcopy(ROUND)}
+    waiting = render(report(cache=unverified, last_dry_run_at=NOW - timedelta(days=31)))
+    assert waiting.splitlines()[-1] == "    dfr status --wait" and "drill" not in text
     # The configuration's days decide (rollback.dry_run_reminder_days).
     strict = CFG.model_copy(update={"rollback": CFG.rollback.model_copy(update={"dry_run_reminder_days": 7})})
     eight = assemble(strict, inputs(last_dry_run_at=NOW - timedelta(days=8)), config_label=LABEL, now=NOW)
@@ -1003,32 +1005,38 @@ def _installed(hours: float, **kwargs: Any) -> Any:
 
 
 def test_ready_with_tables_never_verified_does_not_say_safe_to_roll_back() -> None:
-    """Two hours into the first round, 43 of 46 tables unverified: status said "READY replication
-    is current: safe to roll back" while rollback --apply refuses every one of them. The verdict,
-    the exit code and the JSON stay those of READY (decision 2 of the 2026-12-18 redesign: line 1
-    is the round's progress, and waiting for it is the next step)."""
+    """Two hours into the first round, 43 of 46 tables unverified: rollback refuses every one of
+    them, so status is not READY (the live test of 2026-12-25: READY, exit 0, two seconds before
+    the dry run's ``6 tables are not verified yet``). Line 1 is the round's progress, and waiting for
+    it is the next step (decision 2 of the 2026-12-18 redesign)."""
     cache = copy.deepcopy(CACHE)
     cache["verify"] = copy.deepcopy(ROUND)
     result = _installed(2, cache=cache)
-    assert result.assessment.verdict is Verdict.READY and result.exit_code == StatusExitCode.READY
-    assert render(result).splitlines() == ["READY  replication is current; comparing tables (3 of 46 done)",
+    assert result.assessment.verdict is Verdict.DEGRADED and result.exit_code == StatusExitCode.DEGRADED
+    assert render(result).splitlines() == ["DEGRADED  not ready to roll back yet: comparing tables (3 of 46 done)",
                                            "",
                                            "next: [host] wait until every table is compared:",
                                            "    dfr status --wait"]
     document = to_json(result)
-    assert document["verdict"] == "READY" and document["reasons"] == []
+    assert document["verdict"] == "DEGRADED" and document["exit_code"] == 1
+    [reason] = document["reasons"]
+    assert (reason["code"], reason["message"]) == ("not_verified", "43 of 46 tables not verified yet")
+    assert [c["text"] for c in reason["commands"]] == ["dfr status --wait"]
+    assert document["headline"] == ("replication is current; 43 of 46 tables not verified yet: a rollback refuses "
+                                    "them until they match")
     cache["verify"].update(verified=46, unverified=0, round_tables_left=None)
     assert render(_installed(2, cache=cache)).splitlines() == [
         "READY  replication is current; every table matches DSQL"]
-    # Without a verification figure at all (run's first document), not safe either (H20).
-    assert render(report()).splitlines() == ["READY  replication is current; comparing tables",
+    # Without a verification figure at all, not safe either (H20).
+    bare = {**CACHE, "verify": None}
+    assert render(report(cache=bare)).splitlines() == ["DEGRADED  not ready to roll back yet: comparing tables",
                                              "",
                                              "next: [host] wait until every table is compared:",
                                              "    dfr status --wait"]
     # That document has no verify block: whether verification is on is the configuration's word.
     no_verify = CFG.model_copy(update={"verify": CFG.verify.model_copy(update={"enabled": False})})
-    assert render(report(cfg=no_verify)).splitlines() == [
-        "READY  replication is current; no table verified yet",
+    assert render(report(cache=bare, cfg=no_verify)).splitlines() == [
+        "DEGRADED  no table verified yet",
         "",
         "next: [host] verify them while DSQL is up (verification is off):",
         "    dfr verify"]
@@ -1036,7 +1044,7 @@ def test_ready_with_tables_never_verified_does_not_say_safe_to_roll_back() -> No
     off = copy.deepcopy(cache)
     off["verify"].update(enabled=False, verified=3, unverified=43)
     assert render(_installed(2, cache=off)).splitlines() == [
-        "READY  replication is current; 43 of 46 tables not verified yet",
+        "DEGRADED  43 of 46 tables not verified yet",
         "",
         "next: [host] verify them while DSQL is up (verification is off):",
         "    dfr verify"]
@@ -1045,22 +1053,23 @@ def test_ready_with_tables_never_verified_does_not_say_safe_to_roll_back() -> No
 def test_the_first_round_s_next_line_says_how_long_it_has_left() -> None:
     """other6 (batch D's D22): run writes ``round_eta_seconds`` once the round has 60 active seconds
     and 10,000 rows; status takes off the time since the document was written (12 seconds here)
-    and rounds up to 5 minutes. Line 1 says it when it fits 76 cells (G07); no figure, or one
-    that ran out: the progress alone."""
+    and rounds up to 5 minutes. Line 1 says it when it fits 76 cells (G07), --verbose's Last
+    verified row always; no figure, or one that ran out: the progress alone."""
     cache = copy.deepcopy(CACHE)
     cache["verify"] = {**copy.deepcopy(ROUND), "tables": 7, "verified": 1, "unverified": 6, "round_tables_left": 6,
                        "round_eta_seconds": 300}
     result = _installed(2, cache=cache)
+    # No room for it beside "not ready to roll back yet": the verbose row and the wait's line have it.
     assert render(result).splitlines()[0] == (
-        "READY  replication is current; comparing tables (1 of 7 done, about 5m left)")
+        "DEGRADED  not ready to roll back yet: comparing tables (1 of 7 done)")
+    assert "about 5m left in the round" in " ".join(render(result, verbose=True).split())
     assert to_json(result)["verify"]["round_eta_seconds"] == 300
-    many = copy.deepcopy(CACHE)
-    many["verify"] = {**copy.deepcopy(ROUND), "round_eta_seconds": 7_512}     # 46 tables: no room
-    assert render(_installed(2, cache=many)).splitlines()[0] == (
-        "READY  replication is current; comparing tables (3 of 46 done)")
+    cache["verify"].update(mismatching=1, mismatching_tables=["app.a"], by_state={"verified": 1, "differs": 1, "never": 5})
+    assert render(_installed(2, cache=cache)).splitlines()[0] == (
+        "DEGRADED  comparing tables (2 of 7 done, 1 differs, about 5m left)")
     cache["verify"]["round_eta_seconds"] = 10                        # written 12 seconds ago: run out
     assert render(_installed(2, cache=cache)).splitlines()[0] == (
-        "READY  replication is current; comparing tables (1 of 7 done)")
+        "DEGRADED  comparing tables (2 of 7 done, 1 differs)")
     del cache["verify"]["round_eta_seconds"]
     ran = _installed(2, cache=cache)
     assert "left" not in render(ran) and "round_eta_seconds" not in to_json(ran)["verify"]
@@ -1072,7 +1081,7 @@ def test_tables_not_verified_yet_stay_stale_with_verification_off_and_wait_for_t
     from that round, which run carries across restarts: init can pass days before the first run."""
     started = copy.deepcopy(CACHE)
     started["verify"] = dict(ROUND)                     # the first round started 2 hours ago
-    assert _installed(72, cache=started).assessment.verdict is Verdict.READY
+    assert _installed(72, cache=started).assessment.codes == ("not_verified",)
     started["verify"]["first_round_started_at"] = (NOW - timedelta(hours=26)).isoformat()
     [reason] = _installed(72, cache=started).assessment.reasons
     assert reason.code == "verify_stale" and reason.message == ("43 tables not verified yet (verification started "
@@ -1085,8 +1094,11 @@ def test_tables_not_verified_yet_stay_stale_with_verification_off_and_wait_for_t
         "46 tables not verified yet (first init 1d 6h ago); continuous verification is off"]
     assert [c.text for c in COMMANDS["verify_stale"]] == ["dfr verify"] and "while DSQL is up" in ACTIONS[
         "verify_stale"]
-    # Not from the first minute: within a day of the first init it is READY, said as unverified.
-    assert _installed(2, cache=off).assessment.verdict is Verdict.READY
+    # Not stale from the first minute: within a day of the first init it is only not verified yet.
+    young = _installed(2, cache=off)
+    assert young.assessment.codes == ("not_verified",)
+    assert [c.text for c in commands_for("not_verified", young.doc)] == ["dfr verify"]      # nothing to wait for
+    assert action_for("not_verified", young.doc) == "verify them while DSQL is up"
     # Every table matched by verify two days ago, verification off: stale, and says why.
     off["verify"].update(verified=46, unverified=0, oldest_last_match_at=(NOW - timedelta(days=2)).isoformat(),
                          oldest_table="app.orders")

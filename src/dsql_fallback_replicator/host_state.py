@@ -82,6 +82,11 @@ the other commands use:
   record is absent or says the host did not reach it. ``access_step(cfg, error, ...)`` is its
   test, after the error (no read, the activity log never); ``before_access`` adds the AWS step
   of ``dfr`` alone, as ``before_clone`` does: before the AWS preparation, the preparation.
+- ``TakenDown`` (code ``taken_down``): the target did not open, or has no ``_dfr_meta``, on a host
+  with a teardown recorded. ``taken_down(cfg, error, ...)`` asks dfr's own teardown answer
+  (``next_cmd.teardown_answer``), before ``not_started``, ``before_access`` and the failure's own
+  remedy, which would make a new clone; None on a host configured again since.
+- ``never_started``: init passed and replication never ran (status alone can tell).
 - ``alone(config_path)``: ``dfr`` alone, or the program with a rehearsal's file.
 - ``preparation_missing``, ``with_tools`` and ``see_next_step`` build ``before_clone``'s errors
   from dfr's answer (``next_cmd`` calls them; another command uses ``before_clone``).
@@ -106,13 +111,14 @@ the other commands use:
 
 from __future__ import annotations
 
+import dataclasses
 import errno
 import grp
 import json
 import os
 import pwd
 import stat
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -120,7 +126,7 @@ from typing import TYPE_CHECKING, Any, Optional, Union
 
 from . import activity
 from .config.layers import ACCESS_DROP_IN, CLONE_DROP_IN, drop_in_dir, last_loaded
-from .errors import ReplicatorError
+from .errors import ReplicatorError, TargetUnavailable
 from .exit_codes import ExitCode
 from .runnable import (BINARY, ENV_FILE, HOST_CONFIG, STATE_DIR, Command, dfr, in_context, program_command, quote,
                        run_command, run_commands)
@@ -481,6 +487,8 @@ TEARDOWN_REASON = "a teardown is recorded on this host"
 TEARDOWN_STATE = f"no clone: {TEARDOWN_REASON}"
 TEARDOWN_WHY = "its record is in the state directory; dfr reads it"
 TEARDOWN_NOTE = "see what is left of the teardown"
+# After both parts of a teardown: the item of a check's report (``TakenDown``).
+TAKEN_DOWN_ITEM = "both parts of the teardown are done"
 # After the clone, before dfr start (CRIT-03, G07): _dfr_meta missing; one text with the clone or
 # without it (a target of your own).
 NOT_STARTED_REASON = "replication has not started"
@@ -574,6 +582,8 @@ class NotYet(ReplicatorError):
     default screen's, its further lines ``--verbose``'s."""
 
     code = "not_yet"
+    # The error form's line 1 is the ``what`` alone; False: ``refused: <what>`` (``TakenDown``).
+    planned = True
     reason = NOT_YET
     state = NOT_YET
     item = NOT_YET
@@ -649,6 +659,21 @@ class NotStarted(NotYet):
 
     code = "state_store"
     reason = NOT_STARTED_REASON
+
+
+class TakenDown(NotYet):
+    """A teardown is recorded on this host, and opening the target failed or ``_dfr_meta`` is gone
+    (``taken_down``): what ``dfr`` alone says of the teardown, never the remedy of the failure (the
+    clone's script would make a new clone). No plan (``yet`` False), so the error form reads
+    ``refused: the fallback is taken down`` unless the state has a lead of its own (``not yet: the
+    AWS part of the teardown is not done``)."""
+
+    default_exit_code = ExitCode.CONFIG_ERROR
+    default_kind = "refused"
+    counts_as_crash = False
+    planned = False
+    code = "taken_down"
+    yet = False
 
 
 def _clone_made(cfg: "ReplicatorConfig", config_path: Union[Path, str, None]) -> Optional[tuple[bool, Path]]:
@@ -954,6 +979,85 @@ def not_started(err: BaseException, *, verbose: bool = False,
     return explained
 
 
+def never_started(config_path: Union[Path, str, None] = None) -> NotStarted:
+    """The same "not yet" once init has passed and replication was never started (status, which
+    alone can tell: ``status_cmd._never_started``)."""
+    found = NotStarted(NOT_STARTED, action=START_ACTION, commands=(dfr("start"),))
+    found.state = found.item = NOT_STARTED
+    found.config_path = Path(config_path) if config_path is not None else None
+    return found
+
+
+def _target_lost(error: BaseException) -> bool:
+    """Whether ``error`` is one a teardown leaves behind: the target or its secret does not answer,
+    or the host may not read the secret or log in any more; or ``_dfr_meta`` is not there."""
+    from .meta.schema import StateStoreVersionError
+    from .target.connect import TARGET_LOGIN, TARGET_UNREACHABLE
+    from .target.credentials import SECRET_CODE, SECRET_UNREACHABLE
+
+    if isinstance(error, StateStoreVersionError):
+        return error.what == "_dfr_meta does not exist on the target"
+    return isinstance(error, ReplicatorError) and not isinstance(error, NotYet) and (
+        isinstance(error, TargetUnavailable)
+        or error.code in (TARGET_LOGIN, TARGET_UNREACHABLE, SECRET_CODE, SECRET_UNREACHABLE)
+        or error.what.startswith("cannot connect to the target "))
+
+
+def taken_down(cfg: "ReplicatorConfig", error: Optional[BaseException],
+               config_path: Union[Path, str, None] = None, *, aws: Any = None,
+               client: Optional[Callable[[], Any]] = None, state_dir: Optional[Path] = None,
+               timeout: Optional[float] = None) -> Optional[TakenDown]:
+    """What ``dfr`` alone says of the teardown recorded on this host (``next_cmd.teardown_answer``,
+    the same record and the same read of its Kinesis stream), for a command that could not open the
+    target (``error``: ``_target_lost``) or found no ``_dfr_meta`` (``error`` None: the caller did).
+    None, so the command's own error stands: no teardown is recorded, the host was configured again
+    after both parts (a new fallback), the record is another configuration's, or it cannot be read.
+
+    Both parts done: ``the fallback is taken down``, with no next step (``dfr`` says how a new
+    fallback begins); a part left: ``dfr``'s words and its step. AWS is read only when a record
+    stands: with ``aws`` (the command's ``Services.aws``) or the one ``client`` makes then, capped
+    at ``timeout`` (default ``AWS_READ_SECONDS``). Never raises an error of its own."""
+    if error is not None and not _target_lost(error):
+        return None
+    loaded = last_loaded()
+    if loaded is not None and loaded.config is cfg:
+        config_path = loaded.inputs.path if loaded.inputs is not None else loaded.path
+    path = os.path.abspath(str(config_path)) if config_path is not None else HOST_CONFIG
+    from .cli import next_cmd
+
+    try:
+        directory = Path(state_dir) if state_dir is not None else next_cmd._state_dir()
+        if not kept_facts_stand(directory, config_path=path) and current_teardown(
+                directory, config_path=path, settings=activity.current) is None:
+            return None
+        if aws is None and client is not None:
+            aws = client()
+        probes = dataclasses.replace(
+            next_cmd._command_probes(aws, AWS_READ_SECONDS if timeout is None else timeout), state_dir=lambda: directory)
+        answer = next_cmd.teardown_answer(next_cmd._Context(
+            config_path=path, service=path == HOST_CONFIG, now=datetime.now(timezone.utc), probes=probes,
+            reads={"configuration": path}, cfg=cfg, settings=activity.current))
+    except Exception:  # noqa: BLE001 - it only explains an error: that one stands
+        return None
+    if answer is None or answer.exit_code != ExitCode.OK:
+        return None
+    done = answer.state == "taken_down"
+    state = answer.headline.removeprefix("done: ") if done else answer.headline
+    lead = f"{NOT_YET}: "
+    # Both parts done and nothing left over: no step (dfr's is for a new fallback).
+    step = not done or answer.look is not None
+    found = TakenDown(state, why=f"opening the target said: {error.what}" if isinstance(error, ReplicatorError)
+                      else None, action=(answer.note if step else None),
+                      commands=((answer.runs or answer.commands) if step else ()))
+    found.state, found.reason = state, state.removeprefix(lead)
+    found.item = (TAKEN_DOWN_ITEM if done else TEARDOWN_REASON)
+    found.rows = (*answer.blocks, *((answer.look,) if done and answer.look else ()))
+    if answer.block:
+        found.block, found.block_note = answer.block, answer.note
+    found.config_path = Path(path)
+    return found
+
+
 def explained(err: ReplicatorError, cfg: "ReplicatorConfig",
               config_path: Union[Path, str, None] = None) -> Optional[NoClone]:
     """For the commands never refused before the clone, rollback (every mode) and run: an
@@ -1117,7 +1221,7 @@ def current_teardown(state_dir: Path, *, config_path: Union[Path, str],
 
 __all__ = ["ACCESS_DROP_IN", "EXISTING_INIT", "LOCKED_KEYS", "LOCK_NOTE", "access_record", "drop_in_at",
            "NO_ACCESS", "NO_ACCESS_ACTION", "NO_ACCESS_ALONE", "NO_ACCESS_ITEM", "NO_ACCESS_STATE", "NO_ACCESS_WHY",
-           "NoAccess", "access_step", "before_access",
+           "NoAccess", "TAKEN_DOWN_ITEM", "TakenDown", "access_step", "before_access", "taken_down",
            "config_file", "config_stem", "existing_init_path", "read_existing_init", "remove_existing_init", "target_lock", "write_existing_init",
            "AWS_AGAIN_NOTE", "AWS_BLOCK_NOTE", "AWS_NOT_COMPLETE", "AWS_NOT_DONE", "AWS_NOT_DONE_WHY", "AWS_READ_SECONDS",
            "AWS_PART_NOTE",
@@ -1130,6 +1234,6 @@ __all__ = ["ACCESS_DROP_IN", "EXISTING_INIT", "LOCKED_KEYS", "LOCK_NOTE", "acces
            "RECORDED_NOTE", "RECORDED_STATE", "REHEARSAL_ACTION", "REHEARSAL_OLDER_ACTION", "SETUP_AGAIN_FORMS",
            "START_ACTION", "TEARDOWN_NOTE", "TEARDOWN_REASON", "TEARDOWN_STATE", "TEARDOWN_WHY", "alone",
            "before_clone", "cannot_run_yet", "clone_drop_in_at", "configured_again", "current_teardown", "explained",
-           "kept_facts_stand",
+           "kept_facts_stand", "never_started",
            "marker_from_json", "marker_json", "no_clone", "not_started", "preparation_missing", "read_drop_marker",
            "see_next_step", "with_tools", "would_not_yet", "write_drop_marker"]

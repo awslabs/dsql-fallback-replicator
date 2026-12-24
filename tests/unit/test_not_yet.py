@@ -625,7 +625,12 @@ def test_a_teardown_after_the_clone_is_no_first_start(tmp_path: Path, monkeypatc
     world.teardown(datetime.now(timezone.utc) + timedelta(minutes=1))
     out = io.StringIO()
     status_cmd.run_status(cfg, Unprepared(world.state_dir, MISSING), config_label=str(path), out=out)
-    assert out.getvalue() == RECORDED_SCREEN, out.getvalue()
+    # What dfr alone says of the teardown (host_state.taken_down): this record names no original.
+    assert out.getvalue() == ("UNAVAILABLE  not yet: the AWS part of the teardown is not done\n"
+                              "  ✗ the original is not the host part's (it had none)\n"
+                              "\n"
+                              "next: [admin shell] once it is set back, delete the AWS resources:\n"
+                              "    cd ~/dfr-setup && ./dfr-run teardown\n"), out.getvalue()
     _, rehearsal = _cloned(tmp_path / "rehearsal", monkeypatch, "rehearsal.yaml")
     monkeypatch.setattr(host_state, "HOST_CONFIG", str(path))
     explained = host_state.not_started(schema.StateStoreVersionError(MISSING), state_dir=world.state_dir)

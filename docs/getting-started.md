@@ -425,7 +425,9 @@ dfr status --wait
 ```
 
 It waits until every table has been compared with DSQL row by row: hours on a large database.
-Ctrl-C ends only the wait.
+Ctrl-C ends only the wait. Until then `dfr status` says
+`DEGRADED  not ready to roll back yet: comparing tables (1 of 7 done)`: nothing is wrong, a rollback
+only has to wait.
 
 **You see:** `READY  replication is current; every table matches DSQL (34m 10s)` (exit 0): a
 rollback is possible from now on. The time at the end is how long it waited, from a minute on.
@@ -474,6 +476,7 @@ reasons:
 |---|---|---|
 | `process_down` | BROKEN | `dfr start`, then `dfr logs`; `dfr check` says what stops it |
 | `starting` | DEGRADED | `replication is starting`: the replicator has just started; `dfr status --wait` waits until every table is compared |
+| `not_verified` | DEGRADED | `not ready to roll back yet`: tables are not compared yet; `dfr status --wait` waits for them |
 | `verify_mismatch` | DEGRADED | see "When verification reports differences" below |
 | `dry_run_overdue` | note (READY) | no rollback dry run for 30 days: `dfr rollback --dry-run` |
 
@@ -841,10 +844,10 @@ The exit code of `dfr status` is its verdict, for scripts and your own monitorin
 
 | Verdict | Exit code | Meaning |
 |---|---|---|
-| READY | 0 | replication is current |
-| DEGRADED | 1 | replication runs; something needs a look before a rollback |
+| READY | 0 | replication is current and every table matches DSQL |
+| DEGRADED | 1 | replication runs; a rollback has to wait: something needs a look, or tables are not compared yet |
 | BROKEN | 2 | replication cannot be trusted right now: act |
-| UNAVAILABLE | 3 | no status (configuration error, target unreachable) |
+| UNAVAILABLE | 3 | no status (configuration error, target unreachable), replication has not started yet, or the fallback is taken down |
 | FROZEN | 4 | the rollback is done: the target belongs to the application |
 
 ### When the teardown script refuses

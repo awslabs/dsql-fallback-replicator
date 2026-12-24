@@ -533,7 +533,7 @@ class _Start:
         if source is not None and source.report is not None and source.report.checks and not self.items_kept:
             found = source.report.data.get("not_prepared") or ()
             # A teardown's record stands: the not-yet items' steps are not the way on (taken_down).
-            also = NOT_YET_CODES if self.teardown is not None else ()
+            also = (*NOT_YET_CODES, "taken_down") if self.teardown is not None else ()
             rendered = render_text(Report(command="check", config=None, verdict="-",
                                           checks=_planned(source.report.checks, found, self.noun, also=also)),
                                    verbose=True, title=False, facts=False, show_next=False, width=WIDTH)
@@ -717,7 +717,12 @@ class _Start:
             raise _Refused(self.frozen(run))
         # A teardown before the clone (D38) leaves no _dfr_meta either: its record comes before the
         # check's no clone yet, which would offer to create a clone for a fallback taken down.
-        if self.teardown is not None and (_has(run, "state_store") or any(_has(run, code) for code in NOT_YET_CODES)):
+        if self.teardown is None and _has(run, "taken_down"):
+            # A host part that stopped before its record: bare dfr has its step.
+            raise _Refused(self.refuse(f"refused: {host_state.TEARDOWN_REASON}", [], ExitCode.CONFIG_ERROR,
+                                       label="see what is left of it", commands=(Command("dfr"),),
+                                       activity_note="refused: taken down", details=False))
+        if self.teardown is not None and any(_has(run, code) for code in ("state_store", "taken_down", *NOT_YET_CODES)):
             raise _Refused(self.taken_down(run))
         if self.drop is not None and not self.prepared_after_drop(run):
             raise _Refused(self.dropped())
@@ -785,10 +790,11 @@ class _Start:
         host_part = f"\nthe teardown's host part: {_utc(record.host_done_at)} ({record.by})"
         if _has(run, "aws_missing") or _has(run, "cdc_not_active"):
             return self.not_yet(run, code=ExitCode.CONFIG_ERROR, activity_note=refused)
-        if _has(run, "no_clone") or _has(run, "no_access"):
+        if any(_has(run, code) for code in ("no_clone", "no_access", "taken_down")):
             from .next_cmd import AWS_PART_STATE
 
-            # Before the clone (D38) run --check reads no stream: bare dfr's teardown judgement does
+            # Before the clone (D38), or with a target that does not open any more (the AWS part took
+            # its secret and the clone), run --check reads no stream: bare dfr's teardown judgement does
             # (next_cmd.teardown_answer), so line 1 and next: are dfr's (G06-start-taken-down).
             answer, reads = self.teardown_judgement()
             read = reads.get("Kinesis stream")

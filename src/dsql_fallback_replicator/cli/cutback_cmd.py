@@ -429,7 +429,10 @@ def run_cutback(cfg: ReplicatorConfig, services: Services, *, config_label: str,
     except ReplicatorError as exc:
         # Never refused before the open (S15: a rollback is not stopped by a file test); a failed
         # open before the clone says so, rather than a secret this host cannot read yet.
-        missing = host_state.explained(exc, cfg, config_label)
+        # After a teardown there is nothing left to roll back to: what dfr alone says of it.
+        missing = host_state.taken_down(cfg, exc, config_label, aws=getattr(services, "aws", None),
+                                        state_dir=getattr(services, "state_dir", None)
+                                        ) or host_state.explained(exc, cfg, config_label)
         if missing is None:
             raise
         raise missing from exc

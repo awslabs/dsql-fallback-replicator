@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any, Optional
 
 import pytest
@@ -203,7 +204,7 @@ def test_status_compares_the_target_and_rollback_s_look_does_not(monkeypatch: py
 
     def collect(*args: Any, check_target: bool = False, **kwargs: Any) -> Any:
         seen.append(check_target)
-        return "report"
+        return SimpleNamespace(never_started=False)
 
     class Db:
         def close(self) -> None:
@@ -214,7 +215,7 @@ def test_status_compares_the_target_and_rollback_s_look_does_not(monkeypatch: py
     monkeypatch.setattr(status_cmd, "sentinel_inputs", lambda services, cfg: {})
     monkeypatch.setattr(status_cmd, "host_inputs", lambda: {})
     once = status_cmd._once(CFG, services, config_label=LABEL, verbose=False, now=NOW)  # type: ignore[arg-type]
-    assert once == "report"
+    assert once.never_started is False
     assert seen == [True]
     monkeypatch.undo()
     read: list[bool] = []

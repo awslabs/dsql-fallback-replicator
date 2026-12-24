@@ -299,12 +299,14 @@ def test_rule_order_puts_the_sentinel_before_process_down() -> None:
 def test_tables_not_verified_yet_count_from_the_first_round_or_else_the_first_init() -> None:
     """The first round's start, which run carries across restarts (``RunJobs.restore_counters``);
     the first init, which _dfr_meta keeps, while no round has started (verification off, or held
-    back by lag): those tables stayed READY although rollback refuses them."""
+    back by lag). Until those 24 hours are over they are ``not_verified``: the rollback refuses
+    them, and run tells no one (``Assessment.told``)."""
     unverified = {"verify__unverified": 3, "verify__tables": 5}
     # Init passed three days before the first run (failed items fixed meanwhile): the round's
-    # grace, not DEGRADED from run's first minute for the hours the round takes.
+    # grace, not told from run's first minute for the hours the round takes.
     started = healthy(**unverified, verify__first_round_started_at=(NOW - timedelta(hours=2)).isoformat())
-    assert evaluate(started, now=NOW, first_run_at=NOW - timedelta(days=3)).codes == ()
+    young = evaluate(started, now=NOW, first_run_at=NOW - timedelta(days=3))
+    assert young.codes == ("not_verified",) and young.told.codes == () and young.told.verdict is Verdict.READY
     old_round = healthy(**unverified, verify__first_round_started_at=(NOW - timedelta(hours=25)).isoformat())
     [reason] = evaluate(old_round, now=NOW, first_run_at=NOW - timedelta(days=40)).reasons
     # The anchor's age, not the tables': one added last week is not "40 days" unverified.
@@ -313,7 +315,7 @@ def test_tables_not_verified_yet_count_from_the_first_round_or_else_the_first_in
     no_round = healthy(**unverified)
     assert [r.message for r in evaluate(no_round, now=NOW, first_run_at=NOW - timedelta(hours=30)).reasons] == [
         "3 tables not verified yet (first init 1d 6h ago)"]
-    assert evaluate(no_round, now=NOW, first_run_at=NOW - timedelta(hours=3)).codes == ()
+    assert evaluate(no_round, now=NOW, first_run_at=NOW - timedelta(hours=3)).codes == ("not_verified",)
     off = healthy(**unverified, verify__enabled=False)
     # Durations as format_duration writes them: "2d", not "2d 0h" (STYLE rule 4).
     assert [r.message for r in evaluate(off, now=NOW, first_run_at=NOW - timedelta(days=2)).reasons] == [

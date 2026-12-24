@@ -64,7 +64,7 @@ CANNOT_TELL = "cannot tell"
 REPLICATION = "replication"
 # The "not yet" items (STYLE rule 1): when one is the only item that blocks, its step is the
 # screen's next:, as status lifts its own (V2-10 b). The document keeps the item's commands.
-LIFTED = frozenset({"no_clone", "no_access", "aws_missing", "cdc_not_active", "state_store"})
+LIFTED = frozenset({"no_clone", "no_access", "aws_missing", "cdc_not_active", "state_store", "taken_down"})
 # The codes a runbook table explains (the first column of "Status reasons", "Why replication does
 # not start", and the code tables of the configuration files, Access and sudo, and Reloading tables;
 # test_docs reads them there): the only codes an error document carries, as its optional
@@ -80,7 +80,7 @@ RUNBOOK_CODES = frozenset({
     "headroom_low", "hold", "inactive_slots", "incomplete_tx", "infeasible", "init_not_passed", "init_timeout",
     "kinesis_denied", "kinesis_error", "kinesis_missing", "kinesis_unreachable", "lww_anomaly", "mapping",
     "migration_not_confirmed", "never_read_expired", "new_tables", "no_access", "no_clone", "no_records",
-    "not_prepared", "other_setup", "other_setup_existing", "out_of_retention", "password_unused", "process_down",
+    "not_prepared", "not_verified", "other_setup", "other_setup_existing", "out_of_retention", "password_unused", "process_down",
     "record_balance", "resync_incomplete", "resync_required", "resync_running", "resync_unfinished", "return_to_dsql",
     "running", "sentinel", "shard_behind", "start_soon", "starting", "state_dropped", "state_store", "status_stale",
     "stream_failed", "stream_identity", "stream_impaired", "stream_replaced", "sudo_refused", "table_warnings",
