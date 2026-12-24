@@ -10,6 +10,8 @@ numbers by value, JSON by value with sorted keys, times in UTC, ``CHAR`` without
 blanks, ``SET`` labels as a set, ``REAL``/``FLOAT`` at single precision. ``read_by_key`` reads a
 MySQL ``FLOAT`` value column as a ``DOUBLE``, because its text form drops digits the comparison
 needs (key columns are read as they are: the mapping refuses a MySQL ``FLOAT`` primary key).
+It also gives a MySQL zero date in a NOT NULL column as the text replication writes for it: the
+driver returns None for it, as for every date Python cannot hold.
 
 ``decoded_key`` turns a primary key read from the target back into the DSQL-side values that
 the watermark key is built from. It is checked by encoding the result again: when that does not
@@ -504,13 +506,33 @@ KEYS_PER_STATEMENT = 5_000     # at most; fewer when PostgreSQL's parameter limi
 
 def read_by_key(db: TargetDb, mapping: TableMapping, keys: Sequence[Sequence[Any]],
                 columns: Sequence[ColumnMapping]) -> dict[tuple[Any, ...], tuple[Any, ...]]:
-    """Target rows by encoded primary key. Result keys are canonical PK tuples."""
+    """Target rows by encoded primary key. Result keys are canonical PK tuples.
+
+    A zero date in a NOT NULL MySQL column is its text (``encode_mysql.zero_date``), which
+    ``policy.zero_date: zero-date`` writes for DSQL's NULL. MySQL says which values are zero dates:
+    the driver's None may also be another date Python cannot hold (2024-00-00), and that stays None,
+    which differs from everything replication writes to the column. A nullable column's is None."""
     if not keys:
         return {}
     pk = mapping.pk_columns
     one = "(" + ", ".join(_placeholder(db, c) for c in pk) + ")"
-    select = ", ".join([_ident(db, c.name) for c in pk] + [_select(db, c) for c in columns])
+    zeros = [(i, text) for i, c in enumerate(columns) if (text := encode_mysql.zero_date(c)) is not None] \
+        if db.dialect.is_mysql else []
+    # + 0 makes the date a number: sql_mode's NO_ZERO_DATE does not refuse the comparison
+    select = ", ".join([_ident(db, c.name) for c in pk] + [_select(db, c) for c in columns]
+                       + [f"{_ident(db, columns[i].name)} + 0 = 0" for i, _ in zeros])
     width = len(pk)
+    end = width + len(columns)
+
+    def values_of(row: Sequence[Any]) -> tuple[Any, ...]:
+        if not any(row[end:]):
+            return tuple(row[width:end])
+        values = list(row[width:end])
+        for (i, text), is_zero in zip(zeros, row[end:]):
+            if is_zero:
+                values[i] = text
+        return tuple(values)
+
     key_of = key_canonicalizer(pk)          # the leading ``width`` values: zip stops there
     found: dict[tuple[Any, ...], tuple[Any, ...]] = {}
     # verify.chunk_rows (up to 1,000,000) keys at a time: split for PostgreSQL's parameter limit
@@ -518,7 +540,7 @@ def read_by_key(db: TargetDb, mapping: TableMapping, keys: Sequence[Sequence[Any
         rows = db.fetchall(
             f"SELECT {select} FROM {_table(db, mapping)} WHERE ({', '.join(_ident(db, c.name) for c in pk)}) "
             f"IN ({', '.join([one] * len(chunk))})", [v for key in chunk for v in key])
-        found.update({key_of(row): tuple(row[width:]) for row in rows})
+        found.update({key_of(row): values_of(row) for row in rows})
     return found
 
 

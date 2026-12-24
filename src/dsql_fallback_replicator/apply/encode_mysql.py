@@ -18,7 +18,7 @@ import struct
 import uuid
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import ROUND_HALF_UP, Context, Decimal, localcontext
-from typing import Any
+from typing import Any, Optional
 
 from ..mapping.conversions import MYSQL_INT_RANGES, mysql_bit_width
 from ..mapping.model import ColumnMapping
@@ -103,13 +103,21 @@ def _keeps_null(column: ColumnMapping) -> bool:
     return target.nullable or target.type not in _TEMPORAL_NOT_NULL or column.is_pk
 
 
+def zero_date(column: ColumnMapping) -> Optional[str]:
+    """MySQL's zero date as written to ``column`` (a NOT NULL date or time stamp, not a key) for
+    DSQL's NULL under ``policy.zero_date: zero-date``; None for a column that gets NULL as NULL."""
+    if _keeps_null(column):
+        return None
+    return "0000-00-00" if column.target.type == "date" else "0000-00-00 00:00:00"
+
+
 def _null(column: ColumnMapping, policy: EncodePolicy) -> Any:
     target = column.target
     if _keeps_null(column):
         return None  # a NOT NULL violation is reported by MySQL and dead-lettered (20-12)
     # A zero date that the migration turned into NULL (requirement 11-7, policy.zero_date).
     if policy.zero_date == "zero-date":
-        return "0000-00-00" if target.type == "date" else "0000-00-00 00:00:00"
+        return zero_date(column)
     if policy.zero_date == "default":
         return USE_DEFAULT
     raise LossyConversionError(column.name, f"NULL for NOT NULL {target.full_type} (policy.zero_date: fail)")
