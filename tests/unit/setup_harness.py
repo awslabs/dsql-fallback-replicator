@@ -132,6 +132,9 @@ DEFAULTS = (
     "*VpcId*) echo vpc-1;;",
     "*group-name,Values*) echo None;;",
     "*create-security-group*) echo sg-new;;",
+    # The clone script's last wait (setup_cmd._permission_lines): AWS has applied the host's policy.
+    '"ssm send-command"*dfr-secret.json*) echo command-secret;;',
+    '*"--command-id command-secret"*"--query StandardOutputContent"*) echo steady;;',
     '"ssm send-command"*) echo command-1;;',
     '*"--query Status "*) echo Success;;',
     '*"--query StandardOutputContent"*) echo reachable;;',

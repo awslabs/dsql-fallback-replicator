@@ -398,6 +398,14 @@ directions would undo each other's changes, and nothing would tell you.
 
    **You see:** `done: clone <clone> is ready`, then `next: [host] start replication before
    <deadline> UTC:` with `dfr start`. Its steps are in `~/dfr-setup/clone.log`.
+
+   AWS applies the host's target policy over minutes: until then the same read of the secret is
+   allowed and denied by turns. So the script's last step reads the secret from the host, through
+   Session Manager and without showing it, until 25 reads in a row pass: about 30 seconds when the
+   policy is applied already, 10 minutes at most. After that it says `done` with a `!` row; a
+   refused `dfr start` then needs only a few minutes more. A denial for another reason (an
+   explicit deny, the KMS key) is a `!` row at once. With IAM database authentication the delay is
+   the same and the script does not wait: if the login is refused, wait a few minutes.
 5. Cut the application over to DSQL. If it can wait for the clone and for step 6, start first:
    with nothing written yet, the row counts match exactly.
 6. [host] Start replication on the clone:
@@ -756,6 +764,8 @@ lacks.
 
 **The access script** writes the host's target policy, `dsql-fallback-replicator-target-<h8>`, on
 the host's role: the database's secrets and their customer managed KMS keys, or `rds-db:connect`.
+As its last step it waits until AWS has applied it, as the clone's script does
+([b](#b-start-order-around-the-cut-over), step 4).
 The script refuses the master user's secret unless `MASTER_SECRET=yes`; a dedicated account is
 better ([database accounts](#database-accounts)).
 
@@ -844,7 +854,7 @@ check with its code, and what the first start's init would change.
 | `target_unreachable` | ✗ | the target does not answer; the item says why | before the first start, this host's path to the target's port; after it, the replicator retries ([e](#e-long-target-outage)) |
 | `target_credentials` | ✗ | no IAM token or password variable for the replicator's account | for a password variable, `dfr config set-password <NAME>` |
 | `target_login` | ✗ | the target refused the replicator's account: credentials, TLS or database | with `password_env`, `dfr config set-password <NAME>` |
-| `target_secret` | ✗ | the host cannot read the target's secret; the item says why | a refused KMS key may need its owner or your AWS administrator |
+| `target_secret` | ✗ | the host cannot read the target's secret; the item says why | soon after the clone's or access script, wait a few minutes; later, that script again; a refused KMS key may need its owner or your AWS administrator |
 | `sentinel` | ✗ | restarts are stopped after repeated crashes | [i](#i-restart-stop-after-repeated-crashes-sentinel) |
 | `state_store` | ✗ | `_dfr_meta` is missing, or at another schema version | missing or older: `dfr start` prepares or migrates it, one way; newer: install the build that wrote it ([j](#j-upgrading-the-replicator), step 2) |
 | `frozen` | ✗ | a rollback froze replication | nothing to start ([returning to DSQL](#returning-to-dsql-after-a-rollback)) |

@@ -16,7 +16,8 @@ of what they create come from the deployment (``setup_names``, D12):
   of its own and a admin user secret of its own; the host's target policy (that secret, or
   rds-db:connect on the new target); a security group of its own only when the host cannot reach
   it; and the host's configuration through Session Manager, as one ``dfr config set --by
-  setup-clone`` (the endpoint, the secret, ``baseline.cutover_at``).
+  setup-clone`` (the endpoint, the secret, ``baseline.cutover_at``). Last, it waits until AWS has
+  applied the target policy: until the host reads the secret steadily (``_permission_lines``).
 - ``cloudformation``: the preparation's stream, CDC role and base policy as a template.
   The CDC stream stays out of it on purpose (``AWS::DSQL::Stream`` replaces the stream on any
   change): its ``create-stream`` command is in the template's outputs, to run once. The target
@@ -2660,7 +2661,9 @@ def _host_lines(cfg: ReplicatorConfig, path: str) -> list[str]:
         f'    "[host] {"start replication" if path == SERVICE_CONFIG else "then see what to do next for it"}:"'
         f' "$({_blk(start)})"',
         'elif ssm_run dfr-host-config.json "dsql-fallback-replicator: the clone in the configuration"; then',
-        '  step ✓ "written to the host\'s config.d/50-clone.yaml: $WRITTEN"; ((++STEPS_DONE))',
+        # The host's setup is the live line's last step, done with the permission's wait after it: not
+        # counted here (4 of 5 done while it waits), nor there (no live line comes after).
+        '  step ✓ "written to the host\'s config.d/50-clone.yaml: $WRITTEN"',
         "else",
         # The command that takes the value out: dfr config set KEY= (S17), or the older dfr config unset KEY.
         "  UNSET=$(printf '%s\\n%s\\n' \"$SSM_OUT\" \"$SSM_ERR\" | sed -n"
@@ -2675,6 +2678,55 @@ def _host_lines(cfg: ReplicatorConfig, path: str) -> list[str]:
         '    need "the host\'s configuration: not written (Session Manager: $SSM_STATUS; the host\'s error is'
         ' above): fix it, then run this script again"',
         "  fi",
+        "fi",
+    ]
+
+
+# The permission's wait: how many commands of secret_probe.LIMIT seconds each, ten minutes in all. In
+# the test of 2026-12-24 AWS took nearly seven to apply the policy everywhere.
+PERMISSION_TRIES = 6
+
+
+def _permission_lines(cfg: ReplicatorConfig, *, start: str, kms: str = "") -> list[str]:
+    """The script's last step, once everything else is set up, so that the time it took counts: wait
+    until AWS has applied the host's target policy. AWS does it over minutes, and until then the same
+    read of the secret is allowed and denied by turns, so ``done`` said right after put-role-policy
+    sent the person to a dfr start that was refused. The host reads the secret itself
+    (``target.secret_probe``, through Session Manager, by its full ARN, its value never printed), in
+    ``PERMISSION_TRIES`` commands at most; a policy applied already costs one, about 30 seconds.
+
+    It never fails the script: ``PERMISSION`` is a ``!`` row's text for the end, empty once steady. It says
+    that AWS is not done, that the host is refused for another reason (said at once: no wait changes
+    it), or that nothing answered (an older host has no probe). Skipped when something is left to the
+    operator (``need``: Session Manager offline, too), who has more to do first; nothing at all
+    without a secret (an IAM token needs a login to try: its delay is not waited for).
+    ``start``: what may be refused meanwhile, as the row names it; ``kms``: a bash word that adds
+    ``--kms`` (the access script's, whose policy grants kms:Decrypt too)."""
+    variables = [f"${variable}" for _, variable, _ in _credential_secrets(cfg)]
+    if not variables:
+        return []
+    python = PurePosixPath(BINARY).with_name("python")
+    return [
+        "PERMISSION=''; if [[ $NEED_COUNT == 0 ]]; then",
+        '  WHERE="at the wait for the host\'s permission"; doing "waiting for AWS to apply the permission"',
+        # The secrets of the policy, as its document has them (EDITS). Each is an ARN of
+        # SECRET_ARN_PATTERN's characters (the configuration's model, valid): no quote, no \.
+        f'  read -r -a ARNS <<<"$(sed -e "$EDITS" <<<"{" ".join(variables)}")"',
+        "  printf '{\"commands\": [\"%s\"]}\\n' \\",
+        f'    "{python} -I -m dsql_fallback_replicator.target.secret_probe{kms}$(printf " \'%s\'" "${{ARNS[@]}}")"'
+        " > dfr-secret.json",
+        f"  for _ in {{1..{PERMISSION_TRIES}}}; do",
+        '    ssm_run dfr-secret.json "dsql-fallback-replicator: read the target\'s secret" || SSM_OUT=',
+        '    [[ $SSM_OUT == "not yet"* ]] || break',
+        "  done",
+        '  case $SSM_OUT in',
+        '    steady*) step ✓ "the host reads the target\'s secret: AWS has applied its permission";;',
+        '    refused:*) PERMISSION="this host may not read the target\'s secret:${SSM_OUT#refused:}";;',
+        '    *) PERMISSION="AWS has not applied the host\'s permission yet"',
+        '      [[ $SSM_OUT ]] || SSM_OUT=": Session Manager: $SSM_STATUS"',
+        '      [[ $SSM_OUT == not* ]] || PERMISSION="the host\'s permission was not checked (${SSM_OUT#*: })"',
+        f'      PERMISSION+="; {start} may be refused for some minutes: wait, then run it again";;',
+        "  esac",
         "fi",
     ]
 
@@ -3047,6 +3099,8 @@ def _clone_end_lines(cfg: ReplicatorConfig, path: str) -> list[str]:
         "fi",
         'TOTAL=; ((SECONDS - RUN_START < 60)) || TOTAL=" ($(dur $((SECONDS - RUN_START))))"',
         f'show lead "done: {what} {target} is ready$TOTAL"',
+        # What the permission's wait left to say (_permission_lines): nothing once AWS has applied it.
+        *(['[[ -z $PERMISSION ]] || show step ! "$PERMISSION"'] if _secret_arns(cfg) else []),
         *(['DEADLINE=; if [[ $RETENTION =~ ^[0-9]+$ && $CREATED =~ ^(.{19})(\\.[0-9]+)?(Z|\\+00:00)$ ]] &&'
            ' MADE_EPOCH=$(epoch "${BASH_REMATCH[1]}Z"); then',
            f'  DEADLINE_EPOCH=$(($(epoch "$CUTOVER_AT") - {margin})); ((DEADLINE_EPOCH > MADE_EPOCH)) ||'
@@ -3177,6 +3231,9 @@ def render_clone(cfg: ReplicatorConfig, config_label: str, role: Optional[str] =
         "",
         "WHERE=\"at the host's configuration\"",
         *_host_lines(cfg, path),
+        *([f'DONE="{"restored instance" if rds else "clone and instance"} available, the host set up"'
+           ' TODO="wait until AWS has applied the host\'s permission"'] if _secret_arns(cfg) else []),
+        *_permission_lines(cfg, start="dfr start" if path == SERVICE_CONFIG else "its start"),
         "",
         *_clone_end_lines(cfg, path),
     ]

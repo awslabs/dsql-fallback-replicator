@@ -243,6 +243,8 @@ then: [host] once nothing replicates from app into DSQL, start replication:
 access ready: app, port 3306
 ```
 
+끝에서 스크립트는 5단계처럼, 호스트가 시크릿을 읽는 권한을 AWS가 적용할 때까지 기다린다(길어야 10분).
+
 **며칠 전 [host]: `dfr check`.** cut over 당일이 아니라 며칠 전에 실행한다. 출력된 목록을 데이터베이스 소유자에게 준다. 소유자가 끝내면 다시 실행한다.
 
 **실패하면:** `access not done`이 나오고, 마지막 줄들이 할 일과 다시 실행하는 줄을 알려 준다. 그대로 한다.
@@ -297,6 +299,8 @@ next: [host] start replication before 2026-12-10 04:53 UTC:
 ```
 
 `next:`가 말하는 시각 전에 복제를 시작한다. 그 뒤에는 복제기가 읽어야 할 첫 변경이 Kinesis에서 만료된다. `clone created; 1 item needs you:`가 나오면 각 항목을 그 항목이 말하는 머신에서 한다.
+
+스크립트는 `done` 전에, 호스트가 클론의 시크릿을 읽는 권한을 AWS가 적용할 때까지 기다린다(30초 이상, 길어야 10분). AWS가 아직 적용하지 않았다는 `!` 줄이 나오고 `dfr start`가 거부되면, 몇 분 기다린 뒤 `dfr start`를 다시 실행한다.
 
 > [!WARNING]
 > `cutover_at`은 애플리케이션이 DSQL에 처음 쓰기 전이어야 한다(더 이른 시각은 안전하다). 애플리케이션이 스크립트의 첫 실행보다 먼저 DSQL에 썼다면 더 이른 시각으로 다시 실행한다: `cd ~/dfr-setup && CUTOVER_AT=2026-12-03T04:59:00Z ./dfr-run clone`.

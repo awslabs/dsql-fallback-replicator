@@ -12,6 +12,7 @@ and compared line by line."""
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 from datetime import datetime, timedelta, timezone
@@ -23,8 +24,9 @@ import pytest
 from dsql_fallback_replicator.cli import setup_cmd
 from dsql_fallback_replicator.config.model import ReplicatorConfig
 from dsql_fallback_replicator.source.retention import CLOCK_MARGIN, Retention, stream_floor
+from dsql_fallback_replicator.target.secret_probe import LIMIT
 
-from .setup_harness import (CREATED, DEDICATED_SECRET, DEFAULTS, INSTANCE, SERVICE_CONFIG, bash_or_skip,
+from .setup_harness import (CLONE_SECRET, CREATED, DEDICATED_SECRET, DEFAULTS, INSTANCE, SERVICE_CONFIG, bash_or_skip,
                             clone_config, denied, run_script)
 from .test_prepare_screens import _ended, _ends, _env, _typed
 
@@ -402,7 +404,9 @@ def test_a_resumed_clone_still_creating_counts_once_aws_says_it_is_available(tmp
     labels = [re.match(r"  ◌ (.+?) \((\d) of 5 done\)", frame).groups() for frame in counted]
     steps = [label for at, label in enumerate(labels) if not at or labels[at - 1] != label]
     assert steps[:3] == [("creating the clone", "0"), ("making the instance", "1"), ("setting up the host", "2")], steps
-    assert all(what == "setting up the host" for what, _ in steps[2:]), steps
+    # Its last step, still counted out of 5: the wait for the host's permission (2026-12-24).
+    assert all(what == "setting up the host" for what, _ in steps[2:-1]), steps
+    assert steps[-1] == ("waiting for AWS to apply the permission", "4"), steps
     assert [int(done) for _, done in steps] == sorted(int(done) for _, done in steps), steps
     assert all(int(done) < 5 for _, done in steps), steps
 
@@ -586,3 +590,115 @@ def test_an_older_dfr_run_runs_it_without_a_second_question(tmp_path: Path) -> N
     assert not any(call.startswith("sts ") for call in ran.calls)
     assert "  ! cutover_at" not in ran.out and "  ✓ clone app-fallback asked for" in ran.out
     assert ran.out.splitlines()[-4:-2] == ["done: clone app-fallback is ready", ""]
+
+
+# --------------------------------------------------------------------------- AWS applies the host's permission (2026-12-24)
+#
+# The host's target policy written, AWS allowed and denied the same read of the secret by turns for
+# more than five minutes, and the script had said done: the wait after everything else
+# (setup_cmd._permission_lines), which the host's probe answers (target.secret_probe).
+
+WAITING = "waiting for AWS to apply the permission (4 of 5 done), "
+_ANSWER = '*"--command-id command-secret"*"--query StandardOutputContent"*)'
+_NOT_YET = [
+    "  ! AWS has not applied the host's permission yet; dfr start may be refused",
+    "    for some minutes: wait, then run it again"]
+
+
+def _asked(tmp_path: Path) -> int:
+    return len([call for call in _calls(tmp_path) if "send-command" in call and "dfr-secret.json" in call])
+
+
+def test_the_clone_is_done_once_the_host_reads_its_secret_steadily(tmp_path: Path) -> None:
+    """Denied now and then in the first two looks, steady in the third: one live line meanwhile, after
+    everything else is set up, then done without a word more; the log has its ✓ line."""
+    home = _home(tmp_path, [f"{_ANSWER} echo x >> looks; if [ $(wc -l < looks) -gt 2 ]; then echo steady; "
+                            "else echo 'not yet'; fi;;"])
+    screen, status, raw = _typed(tmp_path, home, LOCAL, [(QUESTION, b"yes\n")])
+    assert status == 0, raw
+    assert _asked(tmp_path) == 3
+    assert _ends(screen, ["done: clone app-fallback is ready", "",
+                          f"next: [host] start replication before {_deadline(_pinned(home))}:", "    dfr start", ""])
+    waits = [frame for frame in _counted(raw) if "permission" in frame]
+    assert waits and all(re.fullmatch(rf"  ◌ {re.escape(WAITING)}\d+s", frame.removesuffix(" · safe to Ctrl-C"))
+                         and len(frame) <= 76 for frame in waits), waits
+    assert _counted(raw)[-1] == waits[-1]
+    log = _log(home)
+    ready = log.index("  ✓ the host reads the target's secret: AWS has applied its permission")
+    assert log[ready - 2].startswith("  ✓ written to the host's config.d/50-clone.yaml"), log
+    [command] = json.loads((home / "dfr-setup" / "dfr-secret.json").read_text())["commands"]
+    assert command == ("/opt/dsql-fallback-replicator/bin/python -I -m dsql_fallback_replicator.target.secret_probe "
+                       f"'{DEDICATED_SECRET}'")
+
+
+def test_the_probe_reads_the_secrets_the_policy_has(tmp_path: Path) -> None:
+    """The clone's own secret in place of the original's, and a dedicated admin account's as it is."""
+    cfg = clone_config(admin_credentials={"secret_arn": DEDICATED_SECRET})
+    ran = run_script(setup_cmd.render_clone(cfg, SERVICE_CONFIG, role="dfr-host", instance_id=INSTANCE), tmp_path)
+    assert ran.code == 0, ran.err
+    [command] = json.loads(ran.file("dfr-secret.json"))["commands"]
+    assert command.endswith(f"secret_probe '{CLONE_SECRET}' '{DEDICATED_SECRET}'")
+
+
+def test_a_permission_that_never_settles_ends_done_with_a_row_that_says_so(tmp_path: Path) -> None:
+    """Ten minutes of looks at most (secret_probe.LIMIT each), then never a failure: done, and one !
+    row, as the clone is ready and only the host's read is not yet sure."""
+    home = _home(tmp_path, [f"{_ANSWER} echo 'not yet';;"])
+    screen, status, raw = _typed(tmp_path, home, LOCAL, [(QUESTION, b"yes\n")])
+    assert status == 0, raw
+    assert _asked(tmp_path) == setup_cmd.PERMISSION_TRIES
+    assert setup_cmd.PERMISSION_TRIES * LIMIT <= 600
+    assert _ends(screen, ["done: clone app-fallback is ready", *_NOT_YET, "",
+                          f"next: [host] start replication before {_deadline(_pinned(home))}:", "    dfr start", ""])
+    assert _log(home).count(_NOT_YET[0]) == 1
+
+
+@pytest.mark.parametrize("arms, row", [
+    ([f"{_ANSWER} echo 'refused: a service control policy denies it';;"],
+     "! this host may not read the target's secret: a service control policy denies it"),
+    ([f"{_ANSWER} echo 'unknown: EndpointConnectionError';;"],
+     "! the host's permission was not checked (EndpointConnectionError); dfr start may be refused for some minutes: "
+     "wait, then run it again"),
+    (['*"--command-id command-secret"*"--query Status "*) echo Failed;;', f"{_ANSWER} ;;"],     # an older host
+     "! the host's permission was not checked (Session Manager: Failed); dfr start may be refused for some minutes: "
+     "wait, then run it again")])
+def test_a_refusal_no_wait_changes_and_no_answer_end_at_once(tmp_path: Path, arms: list[str], row: str) -> None:
+    home = _home(tmp_path, arms)
+    screen, status, raw = _typed(tmp_path, home, LOCAL, [(QUESTION, b"yes\n")])
+    assert status == 0 and _asked(tmp_path) == 1, raw
+    at = screen.index("done: clone app-fallback is ready")
+    assert _flat(screen[at + 1:screen.index("", at)]) == row, screen
+    assert all(len(line) <= 76 for line in screen)
+
+
+def test_ctrl_c_while_aws_applies_the_permission_says_what_is_done(tmp_path: Path) -> None:
+    """The clone and the host are set up: the stop's rows say so, and the run again only waits on."""
+    home = _home(tmp_path, ['*"--command-id command-secret"*"--query Status "*) if [ -e ready ]; then echo Success; '
+                            "else echo InProgress; fi;;"])
+    script = home / "dfr-setup" / "dfr-clone.sh"
+    script.write_text(script.read_text().replace("{1..60}", "{1..6000}"))
+    screen, status, raw = _typed(tmp_path, home, LOCAL, [(QUESTION, b"yes\n"), (WAITING, b"\x03")])
+    assert status == 130, raw
+    assert _ends(screen, ["", "stopped (Ctrl-C) at the wait for the host's permission",
+                          "  done   clone and instance available, the host set up",
+                          "  to do  wait until AWS has applied the host's permission", "",
+                          "next: [admin shell] to go on from there, run it again:",
+                          "    cd ~/dfr-setup && ./dfr-run clone", "", "details: ~/dfr-setup/clone.log", ""])
+    (home / "dfr-setup" / "ready").touch()
+    made = len(_made(tmp_path))
+    screen, status, raw = _typed(tmp_path, home, LOCAL)
+    assert status == 0 and "done: clone app-fallback is ready" in screen, raw
+    assert not [call for call in _made(tmp_path)[made:] if " restore-" in call or " create-" in call]
+
+
+@pytest.mark.parametrize("cfg, arms, code", [
+    (clone_config(credentials={"username": "dfr_run", "password_env": "DFR_TARGET_PASSWORD"}), [], 0),
+    (clone_config("aurora-postgresql", credentials={"username": "dfr_run", "iam_auth": True}),
+     ["*DbClusterResourceId*) echo cluster-ABC123;;"], 0),
+    (_dedicated(), ["*describe-instance-information*) echo ConnectionLost;;"], 1)],
+    ids=["password_env", "iam", "offline"])
+def test_nothing_is_waited_for_without_a_secret_or_with_the_host_offline(
+        tmp_path: Path, cfg: ReplicatorConfig, arms: list[str], code: int) -> None:
+    ran = run_script(setup_cmd.render_clone(cfg, SERVICE_CONFIG, role="dfr-host", instance_id=INSTANCE), tmp_path, arms)
+    assert ran.code == code, ran.err
+    assert not any("dfr-secret.json" in call for call in ran.calls) and "permission" not in ran.out + ran.err

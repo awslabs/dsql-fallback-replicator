@@ -9,8 +9,11 @@ in its parts (``role dfr-example-host lacks secretsmanager:GetSecretValue on sec
 dsql-migrator/app-original-AbCdEf: no policy of the role allows it``), and a note chosen by the
 code. AccessDenied is the clone's script's to grant when ``target.clone_of`` says it made the
 target (its target policy holds the secret, ``setup_cmd.target_policy``): ``./dfr-run clone`` again
-(it is safe to run again). Without it the role's policy needs the action, which no dfr script
-writes; an explicit deny or a boundary is the AWS administrator's. A KMS
+(it is safe to run again). AWS applies what the script wrote over minutes, the same read allowed and
+denied by turns (the test of 2026-12-24), so such a denial is read again a few times first
+(``DENIED_TRIES``), and one that stands within ``APPLYING`` of the script's end says to wait, not to
+run the script again (``_still_applying``). Without a script the role's policy needs the action,
+which no dfr script writes; an explicit deny or a boundary is the AWS administrator's. A KMS
 refusal, a secret that is not there, refused credentials and an outage have their own words.
 AWS's whole answer is the error's ``detail`` (``--verbose``, the JSON document's ``error.detail``);
 the code is ``target_secret`` (``secret_unreachable`` for an outage, still ``TargetUnavailable``),
@@ -24,8 +27,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -37,12 +42,20 @@ from ..config.model import CredentialsConfig
 from ..envfile import ENV_FILE_ENV, SERVICE
 from ..errors import RUN_RETRIES, ConfigError, ReplicatorError, TargetUnavailable
 from ..redact import remember
-from ..runnable import HOST_CONFIG, Command, config_show, run_commands, set_password_command, start_commands
+from ..runnable import HOST_CONFIG, Command, config_show, file_command, run_commands, set_password_command, start_commands
 from ..source.aws import (DENIED_CODES, SERVER_ACTION, answer, credentials_refused, CREDENTIALS_REFUSED, denial,
                           first_sentence, server_error, short_name, throttled_aws_error, transient_aws_error)
 
 SECRET_CODE = "target_secret"               # ReplicatorError.code: the target's secret could not be read
 SECRET_UNREACHABLE = "secret_unreachable"   # the same for an outage (TargetUnavailable)
+
+# A denial that a dfr script's policy lifts, which AWS may still be applying: this many reads in all,
+# this many seconds apart, before it stands. BRIEF_TRIES: for a caller that waits a few seconds in all
+# (dfr alone's timed read of the target, next_cmd.TIMEOUT).
+DENIED_TRIES, BRIEF_TRIES, DENIED_PAUSE = 5, 3, 1.0
+# How long after the clone's (or the access) script ended a denial is put down to AWS still applying its
+# policy: past the script's own wait (setup_cmd._permission_lines) and the seven minutes seen.
+APPLYING = timedelta(minutes=15)
 
 _HOST_REGION = re.compile(r"\.(?P<region>[a-z]{2}(?:-[a-z]+){1,3}-\d)\.rds\.amazonaws\.com$")
 
@@ -96,8 +109,11 @@ class CredentialResolver:
         self,
         session_factory: Callable[..., Any] = boto3.session.Session,
         environ: Optional[Mapping[str, str]] = None,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self._session_factory = session_factory
+        self._sleep = sleep
+        self.denied_tries = DENIED_TRIES
         self._environ = os.environ if environ is None else environ
 
     def resolve(self, creds: CredentialsConfig, *, host: str, port: int, region: str) -> ResolvedCredentials:
@@ -213,12 +229,7 @@ class CredentialResolver:
                 "allows it (a new token was made just now and still failed)", ())
 
     def _from_secret(self, arn: str, creds: Optional[CredentialsConfig] = None) -> ResolvedCredentials:
-        region = arn.split(":")[3]
-        try:
-            client = calltrace.attach(self._session_factory(region_name=region).client("secretsmanager"))
-            payload = client.get_secret_value(SecretId=arn)["SecretString"]
-        except Exception as exc:  # noqa: BLE001
-            raise secret_error(exc, arn, secret_place(creds)) from None
+        payload = self._secret_text(arn, creds)
         try:
             data = json.loads(payload)
             resolved = ResolvedCredentials(str(data["username"]), str(data["password"]))
@@ -231,6 +242,27 @@ class CredentialResolver:
             ) from None
         remember(resolved.password)
         return resolved
+
+    def _secret_text(self, arn: str, creds: Optional[CredentialsConfig]) -> str:
+        """The secret's text. A denial that a script's policy lifts (``DENIED_OURS``, AWS naming no
+        policy of the role that allows it, the target made or granted by a script) is read again up
+        to ``denied_tries`` times, each with a client, so a connection, of its own: AWS may still be
+        applying the policy. Any other error stands at once."""
+        region = arn.split(":")[3]
+        for attempt in range(1, self.denied_tries + 1):
+            try:
+                client = calltrace.attach(self._session_factory(region_name=region).client("secretsmanager"))
+                text: str = client.get_secret_value(SecretId=arn)["SecretString"]
+                return text
+            except Exception as exc:  # noqa: BLE001
+                place = secret_place(creds)
+                error = secret_error(exc, arn, place)
+                scripted = place.clone or place.existing
+                if attempt == self.denied_tries or not scripted or error.detail_kind != DENIED_OURS \
+                        or denial(answer(exc)[1]) is None:
+                    raise error from None
+            self._sleep(DENIED_PAUSE)
+        raise AssertionError("unreachable")
 
 
 class CachingResolver(CredentialResolver):
@@ -284,6 +316,19 @@ class SecretPlace:
     # target.existing (batch F): the access script, not the clone's, gives the host's role the
     # permission (NC-31).
     existing: bool = False
+    # The script ended less than APPLYING ago (its drop-in's time): AWS may still be applying its policy.
+    applying: bool = False
+
+
+def _script_ended_lately(main: Any, clone: bool) -> bool:
+    """Whether the drop-in the script writes last (``50-clone.yaml``, ``50-access.yaml``) is from the
+    last ``APPLYING``. A run again that changes no value leaves it as it was, but then its policy
+    was there before too."""
+    from ..config.layers import ACCESS_DROP_IN, CLONE_DROP_IN
+    from ..host_state import drop_in_at
+
+    written = drop_in_at(main, CLONE_DROP_IN if clone else ACCESS_DROP_IN)
+    return written is not None and abs(datetime.now(timezone.utc) - written) < APPLYING
 
 
 def secret_place(creds: Optional[CredentialsConfig]) -> SecretPlace:
@@ -304,8 +349,9 @@ def secret_place(creds: Optional[CredentialsConfig]) -> SecretPlace:
         return SecretPlace()
     main = loaded.inputs.path if loaded.inputs is not None else loaded.path
     script = None if os.path.abspath(main) == HOST_CONFIG else str(main)
-    return SecretPlace(bool(getattr(target, "clone_of", None)), setting, script,
-                       existing=getattr(target, "existing", None) is not None)
+    clone, existing = bool(getattr(target, "clone_of", None)), getattr(target, "existing", None) is not None
+    return SecretPlace(clone, setting, script, existing=existing,
+                       applying=(clone or existing) and _script_ended_lately(main, clone))
 
 
 # The kinds of secret_error's errors (``detail_kind``, batch F): the host's own permission refused
@@ -315,6 +361,25 @@ DENIED_OURS, KMS_REFUSED, NOT_FOUND, OTHER = "denied_ours", "kms", "not_found", 
 # The access script's line (NC-31): it writes the host's target policy. One line under next:, no
 # guide citation (the 2026-12-18 skeleton).
 ACCESS_GRANTS = "run the access script again: it grants this permission"
+
+
+# The note while AWS is still applying the script's policy: the script again would change nothing.
+STILL_APPLYING = "AWS is still applying the permission: wait a few minutes, then run it again"
+
+
+def _still_applying(script: Optional[str]) -> tuple[str, tuple[Command, ...]]:
+    """``STILL_APPLYING`` with the command that was run (``crash.context``, which main sets): dfr
+    alone, status, check and the rollback's dry run as they are, start for start and what it runs
+    (init, run; a rehearsal's file alone); for any other, which may have needed more words, none."""
+    from .. import crash
+
+    words = crash.context.words
+    if words in ("", "status", "check", "rollback"):
+        again = file_command(script, *words.split()) if words or script else Command("dfr")
+        return STILL_APPLYING, (again,)
+    if words.split()[0] in ("start", "init", "run"):
+        return STILL_APPLYING, (file_command(script, *(["start"] if script is None else [])),)
+    return STILL_APPLYING, ()
 
 
 def _kind(error: ReplicatorError, kind: str) -> ReplicatorError:
@@ -380,6 +445,10 @@ def secret_error(exc: BaseException, arn: str, place: SecretPlace = SecretPlace(
             why = f"{code}: {first_sentence(message)}" if message else code
         # No "(access denied)": the why says what is lacking (V2-01, V2-15; source.aws does the same).
         what = "this host may not read the target's secret"
+        if place.applying and (found is None or found.ours):
+            note, commands = _still_applying(place.script)
+            return _kind(ReplicatorError(what, why=why, code=SECRET_CODE, detail=whole, action=note,
+                                         commands=commands), DENIED_OURS)
         if place.existing and (found is None or found.ours):
             return _kind(ReplicatorError(what, why=why, code=SECRET_CODE, detail=whole, action=ACCESS_GRANTS,
                                          commands=run_commands("access", place.script)), DENIED_OURS)

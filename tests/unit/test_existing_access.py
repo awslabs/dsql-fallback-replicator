@@ -118,6 +118,8 @@ def account(*, facts: Optional[str] = None, groups: Sequence[str] = (DB_GROUP,),
              "*revoke-security-group-ingress*) ;;",
              '"iam put-role-policy"*) ;;',
              '"ssm send-command"*dfr-host-config*) echo command-host;;',
+             '"ssm send-command"*dfr-secret.json*) echo command-secret;;',
+             '*"--command-id command-secret"*"--query StandardOutputContent"*) echo steady;;',
              '"ssm send-command"*) echo command-reach;;',
              f'*"--command-id command-host"*"--query Status "*) {host_answer};;',
              '*"--query Status "*) echo Success;;',
@@ -615,13 +617,15 @@ def test_the_script_holds_none_of_the_clone_s_changes(label: str, cfg: Replicato
     assert script.count('--security-group-rule-ids "$RECORDED_RULE" 2>&1') == 1
     [add] = [i for i, line in enumerate(script.splitlines()) if "authorize-security-group-ingress" in line]
     assert '--group-id "$GROUP"' in script.splitlines()[add] and "UserIdGroupPairs" in script
-    # send-command only in ssm_run, whose files are the probe's and the record's.
+    # send-command only in ssm_run, whose files are the reach's, the record's and the permission's.
     assert [line.strip()[:22] for line in script.splitlines() if "ssm send-command" in line] == ["if ! id=$(aws ssm send"]
-    assert {match for match in re.findall(r"ssm_run (\S+)", script)} == {"dfr-reach.json", "dfr-host-config.json",
-                                                                          "FILE"}
+    assert {match for match in re.findall(r"ssm_run (\S+)", script)} == {
+        "dfr-reach.json", "dfr-host-config.json", "FILE", *(["dfr-secret.json"] if "secret_probe" in script else [])}
     # 40,500 since decisions A and C of the 2026-12-20 retest, in the helpers every form holds (the
     # live line's count and the cut that keeps it, its cyan time, a ! row yellow): 40,304 at its worst.
-    assert len(setup_cmd.packed(script)) <= setup_cmd.SSM_SAFE and len(script.encode()) <= 40_500
+    # 41,620 since the wait until AWS has applied the target policy (the test of 2026-12-24,
+    # setup_cmd._permission_lines): 41,615 at its worst.
+    assert len(setup_cmd.packed(script)) <= setup_cmd.SSM_SAFE and len(script.encode()) <= 41_620
 
 
 def test_every_credential_variant_runs_under_set_u(tmp_path: Path) -> None:
@@ -763,3 +767,38 @@ def test_ctrl_c_while_the_reach_probe_waits_stops_before_anything_is_changed(tmp
     calls = (tmp_path / "calls").read_text().splitlines()
     assert [call for call in calls if WRITES.search(call)] == [], calls
     assert any("send-command" in call for call in calls), calls          # it stopped in the probe's wait
+
+
+# --------------------------------------------------------------------------- AWS applies the target policy (2026-12-24)
+
+
+def _ready(tmp_path: Path, answer: str = "echo steady", **changes: Any) -> Ran:
+    """A run of a database the host reaches already, the host's probe of its secret answering ``answer``."""
+    ran = _run(tmp_path, _script(), [f'*"--command-id command-secret"*"--query StandardOutputContent"*) {answer};;',
+                                     *account(reach="reachable", **changes)])
+    assert ran.code == 0 and "access ready: reporting-db, port 3306" in _said(ran), _said(ran)
+    return ran
+
+
+def test_the_access_is_ready_once_the_host_reads_the_secret_steadily(tmp_path: Path) -> None:
+    """The clone's wait (setup_cmd._permission_lines), after the record: the same policy, the same
+    minutes until AWS has applied it."""
+    ran = _ready(tmp_path, "echo x >> looks; if [ $(wc -l < looks) -gt 2 ]; then echo steady; else echo 'not yet'; fi")
+    said = _said(ran)
+    assert said.index("recorded on the host") < said.index(
+        "✓ the host reads the target's secret: AWS has applied its permission") < said.index("next: [host]")
+    assert len([call for call in ran.calls if "send-command" in call and "dfr-secret.json" in call]) == 3
+    [command] = json.loads(ran.file("dfr-secret.json"))["commands"]
+    assert command.endswith(f"dsql_fallback_replicator.target.secret_probe '{SECRET_ARN}'")
+
+
+def test_the_scripts_kms_permission_is_waited_for_too(tmp_path: Path) -> None:
+    ran = _ready(tmp_path, secrets={SECRET_ARN: f"dfr-run\\t{KEY}"}, keys={KEY: f"{KEY}\\tCUSTOMER"})
+    [command] = json.loads(ran.file("dfr-secret.json"))["commands"]
+    assert command.endswith(f"secret_probe --kms '{SECRET_ARN}'")
+
+
+def test_a_permission_that_never_settles_is_a_row_and_no_failure(tmp_path: Path) -> None:
+    said = _said(_ready(tmp_path, "echo 'not yet'"))
+    assert ("! AWS has not applied the host's permission yet; dfr check may be refused for some minutes: wait, then run "
+            "it again") in said

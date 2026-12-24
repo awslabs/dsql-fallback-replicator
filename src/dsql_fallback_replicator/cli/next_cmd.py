@@ -324,8 +324,11 @@ def read_target(cfg: ReplicatorConfig) -> TargetFacts:
     ``_dfr_meta`` (``operation.read`` reads the lock without the table)."""
     from ..meta import checkpoint, cutback_log, init_record, lease, markers, operation, schema, stream_identity
     from ..services import default_services
+    from ..target.credentials import BRIEF_TRIES
 
-    db = default_services(cfg).open_target(cfg)
+    services = default_services(cfg)
+    services.resolver.denied_tries = BRIEF_TRIES         # this read has TIMEOUT seconds in all
+    db = services.open_target(cfg)
     try:
         version = schema.schema_version(db)
         db.rollback()

@@ -6,16 +6,22 @@ misconfiguration stops run (D45)."""
 
 from __future__ import annotations
 
-from typing import Any
+import os
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Optional
 
 import pytest
+import yaml
 from botocore import exceptions as boto_errors
 
 from dsql_fallback_replicator.apply.errors import is_connection_loss
 from dsql_fallback_replicator.cli.run_cmd import _counts_as_crash
+from dsql_fallback_replicator.config import load_config
 from dsql_fallback_replicator.config.model import CredentialsConfig
 from dsql_fallback_replicator.errors import ConfigError, ReplicatorError, TargetUnavailable
 from dsql_fallback_replicator.meta.lease import LeaseHeldError
+from dsql_fallback_replicator.target import credentials
 from dsql_fallback_replicator.target.credentials import CredentialResolver
 
 ARN = "arn:aws:secretsmanager:ap-northeast-2:111122223333:secret:dfr"
@@ -97,3 +103,143 @@ def test_the_wrappers_file_is_next_s_one_line_and_the_rest_is_the_why() -> None:
         "    dfr config set-password DFR_RUN_PASSWORD"]
     full = format_error(err, verbose=True)
     assert WRAPPER_READS in " ".join(full.split()) and max(map(len, full.splitlines())) <= 76
+
+
+# --------------------------------------------------------------------------- AWS still applies the policy (2026-12-24)
+
+HOST = "app-fallback.cluster-abc.ap-northeast-2.rds.amazonaws.com"
+
+
+def _denied(reason: str = "because no identity-based policy allows the secretsmanager:GetSecretValue action",
+            action: str = "secretsmanager:GetSecretValue") -> boto_errors.ClientError:
+    return boto_errors.ClientError({"Error": {"Code": "AccessDeniedException", "Message":
+                                    "User: arn:aws:sts::111122223333:assumed-role/dfr-host/i-0abc is not authorized to "
+                                    f"perform: {action} on resource: {ARN} {reason}"},
+                                    "ResponseMetadata": {"HTTPStatusCode": 400}}, "GetSecretValue")
+
+
+class _Reads:
+    """A resolver whose reads take ``answers`` in turn (None: the secret), the last one for good."""
+
+    def __init__(self, *answers: Any) -> None:
+        self.answers, self.count, self.slept = list(answers), 0, []
+        self.resolver = CredentialResolver(session_factory=lambda **_: self, environ={}, sleep=self.slept.append)
+
+    def client(self, _: str) -> Any:
+        return self
+
+    def get_secret_value(self, **_: Any) -> dict[str, str]:
+        self.count += 1
+        answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        if answer is not None:
+            raise answer
+        return {"SecretString": '{"username": "dfr_run", "password": "Wombat-7"}'}
+
+    def resolve(self, cfg: Any) -> Any:
+        return self.resolver.resolve(cfg.target.credentials, host=HOST, port=5432, region="ap-northeast-2")
+
+
+def _loaded(tmp_path: Path, minimal: dict[str, Any], *, age: Optional[timedelta] = None, name: str = "50-clone.yaml",
+            **target: Any) -> Any:
+    """The configuration as this process loaded it, its script's drop-in written ``age`` ago."""
+    minimal["target"].update({"credentials": {"secret_arn": ARN}, **target})
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(minimal))
+    path.chmod(0o600)
+    if age is not None:
+        (tmp_path / "config.d").mkdir(mode=0o750)
+        drop_in = tmp_path / "config.d" / name
+        drop_in.write_text("target: {}\n")
+        drop_in.chmod(0o600)
+        written = datetime.now(timezone.utc) - age
+        os.utime(drop_in, (written.timestamp(), written.timestamp()))
+    return load_config(path, environ={})
+
+
+def test_a_read_denied_between_two_that_pass_is_read_again(tmp_path: Path, minimal: dict[str, Any]) -> None:
+    cfg = _loaded(tmp_path, minimal, clone_of="app-original")
+    reads = _Reads(_denied(), _denied(), None)
+    assert reads.resolve(cfg).username == "dfr_run"
+    assert reads.count == 3 and reads.slept == [credentials.DENIED_PAUSE] * 2
+
+
+def test_a_denial_that_stands_costs_a_few_seconds_and_dfr_alone_fewer(tmp_path: Path, minimal: dict[str, Any]) -> None:
+    from dsql_fallback_replicator.cli.next_cmd import TIMEOUT
+
+    cfg = _loaded(tmp_path, minimal, clone_of="app-original")
+    reads = _Reads(_denied())
+    with pytest.raises(ReplicatorError) as caught:
+        reads.resolve(cfg)
+    assert caught.value.action == "run the clone's script again: it grants this permission"
+    assert reads.count == credentials.DENIED_TRIES and sum(reads.slept) <= 5
+    brief = _Reads(_denied())
+    brief.resolver.denied_tries = credentials.BRIEF_TRIES
+    with pytest.raises(ReplicatorError):
+        brief.resolve(cfg)
+    assert brief.count == credentials.BRIEF_TRIES and sum(brief.slept) < TIMEOUT / 2
+
+
+@pytest.mark.parametrize("error", [
+    _denied("with an explicit deny in a service control policy"), _denied(action="kms:Decrypt"),
+    client_error("DecryptionFailure", 400), client_error("ResourceNotFoundException", 400),
+    client_error("AccessDeniedException", 400), client_error("ThrottlingException", 400)],
+    ids=["explicit deny", "kms", "decryption", "not found", "no reason given", "throttled"])
+def test_no_other_error_is_read_again(tmp_path: Path, minimal: dict[str, Any], error: Exception) -> None:
+    reads = _Reads(error)
+    with pytest.raises(ReplicatorError):
+        reads.resolve(_loaded(tmp_path, minimal, clone_of="app-original"))
+    assert reads.count == 1 and reads.slept == []
+
+
+def test_a_denial_no_script_lifts_is_not_read_again(tmp_path: Path, minimal: dict[str, Any]) -> None:
+    reads = _Reads(_denied())
+    with pytest.raises(ReplicatorError):
+        reads.resolve(_loaded(tmp_path, minimal))
+    assert reads.count == 1
+
+
+def test_ctrl_c_between_two_reads_ends_the_command(tmp_path: Path, minimal: dict[str, Any]) -> None:
+    def stop(_: float) -> None:
+        raise KeyboardInterrupt
+
+    reads = _Reads(_denied())
+    reads.resolver._sleep = stop
+    with pytest.raises(KeyboardInterrupt):
+        reads.resolve(_loaded(tmp_path, minimal, clone_of="app-original"))
+    assert reads.count == 1
+
+
+@pytest.mark.parametrize("words, command", [
+    ("start", None), ("init", None), ("run --check", None), ("", ""), ("status", "status"), ("check", "check"),
+    ("rollback", "rollback"), ("admin dlq", "none")])
+def test_soon_after_the_clone_a_denial_says_to_wait(tmp_path: Path, minimal: dict[str, Any],
+                                                    monkeypatch: pytest.MonkeyPatch, words: str,
+                                                    command: Optional[str]) -> None:
+    """Never the clone's script again while AWS applies what it wrote; the command that was run."""
+    from dsql_fallback_replicator import crash
+    from dsql_fallback_replicator.cli.output import format_error
+
+    cfg = _loaded(tmp_path, minimal, age=timedelta(minutes=8), clone_of="app-original")
+    monkeypatch.setattr(credentials, "HOST_CONFIG", str(tmp_path / "config.yaml"))    # the service's
+    monkeypatch.setattr(crash, "context", crash.Context(words, None))
+    with pytest.raises(ReplicatorError) as caught:
+        _Reads(_denied()).resolve(cfg)
+    err = caught.value
+    assert err.detail_kind == credentials.DENIED_OURS and err.code == credentials.SECRET_CODE
+    expected = {None: ["dfr start"], "": ["dfr"], "none": []}.get(command, [f"dfr {command}"])
+    assert [c.text for c in err.commands] == expected
+    shown = format_error(err).splitlines()
+    assert shown[0] == "error: this host may not read the target's secret" and max(map(len, shown)) <= 76
+    assert " ".join(" ".join(shown[2:]).split()).startswith(
+        f"next: {'[host] ' if expected else ''}AWS is still applying the permission: wait a few minutes, then run it again"), shown
+
+
+def test_later_or_for_another_reason_the_note_is_as_before(tmp_path: Path, minimal: dict[str, Any]) -> None:
+    cfg = _loaded(tmp_path, minimal, age=timedelta(minutes=16), clone_of="app-original")
+    with pytest.raises(ReplicatorError) as caught:
+        _Reads(_denied()).resolve(cfg)
+    assert caught.value.action == "run the clone's script again: it grants this permission"
+    os.utime(tmp_path / "config.d" / "50-clone.yaml")
+    with pytest.raises(ReplicatorError) as caught:
+        _Reads(_denied("with an explicit deny in a service control policy")).resolve(cfg)
+    assert (caught.value.action or "").startswith("ask your AWS administrator")

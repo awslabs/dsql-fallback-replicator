@@ -23,7 +23,8 @@ stops it before any change (exit 1, ``nothing was changed``). Then, in order:
 - C3: the recorded rule revoked, only when it was dfr's (bound, NC-56) and a new rule replaced it.
 - C4: the host's record, ``dfr config set --by setup-access`` (``config.d/50-access.yaml``), through
   Session Manager: the database, whether it was reached, and dfr's rule. The teardown's AWS part
-  revokes that rule and no other.
+  revokes that rule and no other. Then it waits until AWS has applied C1, as the clone's script does
+  (``setup_cmd._permission_lines``).
 
 Its values (NC-21): ``REGION``, ``REPLICATOR_ROLE`` (only with a policy to put), ``HOST_INSTANCE``,
 ``HOST_GROUPS``, ``TARGET``, and three that are empty by default, each with its note:
@@ -45,8 +46,8 @@ from . import setup_names
 from .setup_cmd import (HOST_GROUPS, HOST_INSTANCE, HOST_NAME_PATTERN, KMS_KEY_ARN_PATTERN, REPLICATOR_ROLE,
                         RESOURCE_ID_PATTERN, SECRET_ARN_PATTERN, Names, _blk, _cmd, _comment, _credential_secrets,
                         _fits, _helper_lines, _host_config_path, _iam_auth, _in_quotes, _online_lines,
-                        _own_group_lines, _printed_at, _put_target_policy_lines, _rds_instance, _reach_probe_lines,
-                        _secret_arns, _ssm_lines, _trap, _valid, _valid_lines, _variable, _wrapped,
+                        _own_group_lines, _permission_lines, _printed_at, _put_target_policy_lines, _rds_instance,
+                        _reach_probe_lines, _secret_arns, _ssm_lines, _trap, _valid, _valid_lines, _variable, _wrapped,
                         paste_word)
 from .setup_forms import _get_lines
 
@@ -743,8 +744,12 @@ def render_access(cfg: "ReplicatorConfig", config_label: str, *, role: Optional[
         *_rule_lines(path),
         # C4: the host's record.
         *_record_lines(path),
+        # The clone's wait until AWS has applied C1, kms:Decrypt too when it grants it.
+        *_permission_lines(cfg, start="dfr check" if path == SERVICE_CONFIG else "its check",
+                           kms="${KEY_NOTE:+ --kms}"),
+        *(['[[ -z $PERMISSION ]] || step ! "$PERMISSION"'] if secrets else []),
         "",
-        "VERDICT=1; echo",
+        'VERDICT=1 LIVE_TEXT=; live ""; echo',
         'if [[ $NEED_COUNT != 0 ]]; then',
         '  N="$NEED_COUNT items need"; [[ $NEED_COUNT != 1 ]] || N="1 item needs"',
         '  echo "access not done; $N you:"',

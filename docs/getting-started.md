@@ -293,6 +293,9 @@ then: [host] once nothing replicates from app into DSQL, start replication:
 access ready: app, port 3306
 ```
 
+Near its end it waits until AWS has applied the host's permission to read the secret, 10 minutes at
+most, as in step 5.
+
 **Days ahead [host]: `dfr check`.** Run it days before the cut over, not on the day. Give the list
 it prints to the database's owner, and run it again once they are done.
 
@@ -360,6 +363,10 @@ next: [host] start replication before 2026-12-10 04:53 UTC:
 Start replication before the time its `next:` names: after it, the first changes the replicator
 must read expire from Kinesis. If it says `clone created; 1 item needs you:`, do each item on the
 machine it names.
+
+Before `done`, the script waits until AWS has applied the host's permission to read the clone's
+secret: 30 seconds or more, 10 minutes at most. If a `!` row says that AWS has not applied it yet
+and `dfr start` is refused, wait a few minutes, then run `dfr start` again.
 
 > [!WARNING]
 > `cutover_at` must be before the application's first write to DSQL (earlier is safe). If the
