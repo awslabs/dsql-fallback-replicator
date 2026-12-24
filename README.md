@@ -30,6 +30,23 @@ keeps any Aurora MySQL or PostgreSQL database in step with DSQL, for example a r
 a copy in MySQL. You create the target's tables, and the replicator loads the current rows while
 the changes flow ([runbook](docs/runbook.md#using-it-as-a-continuous-replica)).
 
+## Migrating to DSQL first
+
+The replicator starts where a migration ends; it does not migrate anything itself. To move
+an RDS or Aurora MySQL or PostgreSQL database to Aurora DSQL, see the
+**[Aurora DSQL Migration Toolkit](https://github.com/awslabs/dsql-migration-toolkit)**: an
+open-source web tool that assesses the schema, converts it, loads the data, optionally keeps it
+in sync (CDC) until the cut over, and validates the result.
+
+```
+before the cut over:  Aurora ──dsql-migration-toolkit──▶ Aurora DSQL
+after the cut over:   Aurora DSQL ──dsql-fallback-replicator──▶ clone of Aurora
+```
+
+The replicator works with any migration tool. Whichever you use, stop its CDC on the cut over
+day, before the clone is made
+([getting started, step 4](docs/getting-started.md#step-4-stop-the-old-writes-and-the-forward-cdc)).
+
 ## How it works
 
 - **It replays DSQL's changes.** One service on EC2, run by systemd, reads the DSQL CDC stream
