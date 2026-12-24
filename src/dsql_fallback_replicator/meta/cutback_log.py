@@ -71,8 +71,10 @@ def update(db: TargetDb, entry_id: int, report: dict[str, Any], actions: list[An
     db.commit()
 
 
-def record(db: TargetDb, kind: str, report: dict[str, Any], actions: Optional[list[Any]] = None) -> int:
-    """A finished row in one INSERT, and its commit. Returns its id."""
+def record(db: TargetDb, kind: str, report: dict[str, Any], actions: Optional[list[Any]] = None, *,
+           commit: bool = True) -> int:
+    """A finished row in one INSERT, and its commit (``commit`` False: left to the caller's
+    transaction, which it belongs to). Returns its id."""
     d = db.dialect
     table = d.meta("cutback_log")
     values = (kind, _json(report), _json(actions) if actions is not None else None)
@@ -83,7 +85,8 @@ def record(db: TargetDb, kind: str, report: dict[str, Any], actions: Optional[li
         row = db.fetchone("SELECT LAST_INSERT_ID()")
     else:
         row = db.fetchone(insert + " RETURNING id", values)
-    db.commit()
+    if commit:
+        db.commit()
     assert row is not None
     return int(row[0])
 

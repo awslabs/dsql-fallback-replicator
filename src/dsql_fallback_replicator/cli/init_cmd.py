@@ -933,6 +933,15 @@ def _apply(checks: Checklist, seen: _Seen, found: _Found, options: InitOptions, 
         except ReplicatorError as err:
             _rollback(db if write.target else None)
             checks.add_error(write.label, err)
+        except KeyboardInterrupt:
+            # A Ctrl-C or a hangup (main.Hangup) stops it as a failure does: the earlier pass goes too.
+            if _META < write.rank < _OUTCOME and found.withdraw is not None:
+                _rollback(db)
+                try:
+                    found.withdraw()
+                except Exception:  # noqa: BLE001 - the connection it cut into; the stop is what is said
+                    _rollback(db)
+            raise
         added = checks.items[before:]
         del checks.items[before:]
         placed.append((write.slot, number, added))
@@ -996,7 +1005,7 @@ def _on_target(cfg: ReplicatorConfig, configured: ReplicatorConfig, services: Se
     steps.again = opts.again()
     if not started:
         _check_migration(cfg, checks, options)              # asked before the catalogs and the row counts
-    steps.run("stream identity", _check_identity, cfg, db, found.kinesis, checks, opts, phases=phases, host=host,
+    steps.run("stream ids", _check_identity, cfg, db, found.kinesis, checks, opts, phases=phases, host=host,
               exists=exists)
     _, server = steps.run("target", target_identity.read_server, db)
     recorded = target_identity.load(db) if exists else None
@@ -2617,10 +2626,10 @@ def _check_identity(cfg: ReplicatorConfig, db: TargetDb, kinesis: Optional[Kines
     """The streams this ``_dfr_meta`` was set up with: recorded when none are (by the apply phase,
     with ``phases``), else compared."""
     if kinesis is None:
-        checks.add("info", "stream identity", "not checked: the Kinesis stream could not be read")
+        checks.add("info", "stream ids", "not checked: the Kinesis stream could not be read")
         return
     if cfg.source.cdc_stream_id is None:
-        checks.add("info", "stream identity", "not checked: the CDC stream was not found")
+        checks.add("info", "stream ids", "not checked: the CDC stream was not found")
         return
     expected = stream_identity.expected_identity(cfg, kinesis)
     stored = stream_identity.read_identity(db) if exists else None
@@ -2628,20 +2637,20 @@ def _check_identity(cfg: ReplicatorConfig, db: TargetDb, kinesis: Optional[Kines
     if stored is None:
         def record() -> None:
             stream_identity.record_identity(db, expected)
-            checks.add("ok", "stream identity", "recorded")
+            checks.add("ok", "stream ids", "recorded")
 
-        _later(phases, checks, _RECORDS, "stream identity", record,
+        _later(phases, checks, _RECORDS, "stream ids", record,
                changes=(Change(host, "record the stream identity"),), written="recorded the stream identity")
         return
     # existing= only on target.existing: another deployment's _dfr_meta, without the reset (NC-61).
     error = (stream_identity.mismatch_error(stored, expected, existing=cfg.target.existing)
              if cfg.target.existing else stream_identity.mismatch_error(stored, expected))
     if error is None:
-        checks.add("ok", "stream identity", "matches the recorded streams")
+        checks.add("ok", "stream ids", "matches the recorded streams")
     else:
         other = error.what.startswith("this _dfr_meta belongs to")
         code = (OTHER_SETUP_EXISTING if cfg.target.existing else "other_setup") if other else "stream_replaced"
-        checks.add_error("stream identity", error, code=code)
+        checks.add_error("stream ids", error, code=code)
 
 
 def _first_init_target(cfg: ReplicatorConfig, server: target_identity.ServerIdentity, found: _Found,

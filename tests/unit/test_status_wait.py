@@ -486,8 +486,8 @@ def test_a_re_check_says_why_the_count_stands_still() -> None:
               "by_state": {"verified": 1, "differs": 997, "never": 1}}
     line = drawn(report(cfg=NOTIFIED, cache={**CACHE, "verify": widest}), 3599.0)
     assert line == "  ◌ re-checking (998 of 999 done, 997 differ), 59m 59s · safe to Ctrl-C" and cells(line) == 72
-    # Line 1 keeps the round's count; the re-check is --verbose's row.
-    assert render(look).splitlines()[0] == "READY  replication is current; comparing tables (1 of 7 done)"
+    # Line 1 says it in the same word (the retest of 2026-12-24); --verbose's row says when.
+    assert render(look).splitlines()[0] == "READY  replication is current; re-checking (1 of 7 done)"
 
 
 def test_the_live_line_near_the_limit_keeps_one_shape_for_a_whole_minute() -> None:

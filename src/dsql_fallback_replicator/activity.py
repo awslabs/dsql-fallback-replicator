@@ -407,6 +407,15 @@ def typed(stream: Any, word: Optional[str]) -> None:
         stream.kept_only(f"{word or ''}\n")
 
 
+def end_line(stream: Any) -> None:
+    """End the kept output's open line (a question a hangup left without its answer), so that what
+    is kept next starts a line of its own. The terminal, gone by then, gets nothing."""
+    if isinstance(stream, Tee):
+        last = next((text for text in reversed(stream.keep) if text), "\n")
+        if not last.endswith("\n"):
+            stream.kept_only("\n")
+
+
 @dataclass
 class Capture:
     """The screen output of one command while it runs, for the log (``keeps_output``). While it

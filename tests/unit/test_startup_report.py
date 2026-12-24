@@ -75,8 +75,7 @@ replication would start
   ✓ replication     not frozen by rollback
   ✓ init            passed at 2026-12-02 07:00 UTC
   ✓ Kinesis stream  dfr-cdc ACTIVE, retention 168h
-  ✓ stream identity
-                    str-abc123 to dfr-cdc, as init recorded it
+  ✓ stream ids      str-abc123 to dfr-cdc, as init recorded it
   ✓ configuration   as init checked it
   · target          the cluster is not recorded yet: the first init that
                     passes records it [target_unrecorded]

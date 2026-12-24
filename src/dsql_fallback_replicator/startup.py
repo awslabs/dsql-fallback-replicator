@@ -604,7 +604,7 @@ def _stream_identity(plan: _Plan, cfg: ReplicatorConfig, stored: Stored,
                      info: Optional[KinesisStreamInfo]) -> ReplicatorConfig:
     recorded = stored.identity
     if recorded is None:
-        plan.add("fail", "stream_identity", "stream identity", "init has not recorded the stream identity",
+        plan.add("fail", "stream_identity", "stream ids", "init has not recorded the stream identity",
                  why="the replicator reads only the Kinesis stream init recorded for this _dfr_meta",
                  note="init records it; then start replication",
                  commands=(init_command(), dfr("start")))
@@ -619,14 +619,14 @@ def _stream_identity(plan: _Plan, cfg: ReplicatorConfig, stored: Stored,
     error = (stream_identity.mismatch_error(recorded, expected, existing=cfg.target.existing)
              if cfg.target.existing else stream_identity.mismatch_error(recorded, expected))
     if error is None:
-        plan.ok("stream identity", f"{recorded.cdc_stream_id} to {recorded.kinesis_arn.rsplit('/', 1)[-1]}, as init "
+        plan.ok("stream ids", f"{recorded.cdc_stream_id} to {recorded.kinesis_arn.rsplit('/', 1)[-1]}, as init "
                 "recorded it", "stream_identity_ok")
         return cfg
     other = recorded.dsql_cluster_id != cfg.source.cluster_id or recorded.target_engine != cfg.target.engine
     if other:
-        plan.failed("other_setup", "stream identity", error)
+        plan.failed("other_setup", "stream ids", error)
     else:
-        plan.failed("stream_replaced", "stream identity", error, commands=rebuild_after_stream_replaced_commands())
+        plan.failed("stream_replaced", "stream ids", error, commands=rebuild_after_stream_replaced_commands())
     return cfg
 
 

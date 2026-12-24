@@ -48,7 +48,7 @@ def unfreeze(monkeypatch: pytest.MonkeyPatch, *, yes: bool = True, reason: Any =
     db = Db()
     monkeypatch.setattr(admin_meta.schema, "require_current", lambda db: None)
     monkeypatch.setattr(admin_meta.lease, "read_state", lambda db, **_: state)
-    monkeypatch.setattr(admin_meta.lease, "unfreeze", lambda db: state)
+    monkeypatch.setattr(admin_meta.lease, "unfreeze", lambda db, record: (record(state), state)[1])
     monkeypatch.setenv("DFR_BY", "ssm-user")
     services = SimpleNamespace(open_target=lambda cfg, admin=False: db, identity=SimpleNamespace(owner_id="i-0abc:1:2"))
     out = io.StringIO()
@@ -67,6 +67,51 @@ def test_the_unfreeze_records_who_and_why(monkeypatch: pytest.MonkeyPatch) -> No
     # The marker run's start plan and status read: the time, who and why.
     marker = markers.return_to_dsql(db)  # type: ignore[arg-type]
     assert marker == markers.ReturnToDsql(unfrozen_at=row["started_at"], by="ssm-user", reason="DSQL is back")
+
+
+@pytest.mark.parametrize("cut", [False, True])
+def test_the_freeze_is_lifted_and_recorded_in_one_transaction(monkeypatch: pytest.MonkeyPatch, cut: bool) -> None:
+    """Lifted in one commit and recorded in another, a Ctrl-C between them left the freeze lifted with
+    no row: no marker of the return to DSQL, so no resync was asked for."""
+    from dsql_fallback_replicator.meta import lease as real
+    from dsql_fallback_replicator.target.db import TargetDb
+
+    did: list[str] = []
+
+    class Session(LogDb):
+        transaction = TargetDb.transaction
+
+        def execute(self, sql: str, params: Any = ()) -> int:
+            did.append("lifted")
+            return 1
+
+        def fetchone(self, sql: str, params: Any = ()) -> Any:
+            if cut:
+                raise KeyboardInterrupt
+            did.append("recorded")
+            return super().fetchone(sql, params)
+
+        def commit(self) -> None:
+            did.append("commit")
+
+        def rollback(self) -> None:
+            did.append("rollback")
+
+    monkeypatch.setattr(real, "queue_ahead_of_batches", lambda db: None)
+    monkeypatch.setattr(real, "read_state", lambda db, **_: FROZEN)
+
+    db: Any = Session()
+
+    def lift() -> None:
+        real.unfreeze(db, lambda before: admin_meta.cutback_log.record(db, "unfreeze", {}, commit=False))
+
+    if cut:
+        with pytest.raises(KeyboardInterrupt):
+            lift()
+        assert did == ["lifted", "rollback"]
+    else:
+        lift()
+        assert did == ["lifted", "recorded", "commit"]
 
 
 def test_the_next_step_is_the_recipe_with_the_time_filled_in(monkeypatch: pytest.MonkeyPatch) -> None:

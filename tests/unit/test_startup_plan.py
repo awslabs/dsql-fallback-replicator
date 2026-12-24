@@ -191,7 +191,7 @@ def test_everything_in_order_passes_and_says_when_to_start(monkeypatch: pytest.M
     result = plan(monkeypatch, cfg, stored(cfg))
     assert fails(result) == [] and codes(result, "warn") == [] and result.exit_code == 0 and result.error() is None
     assert [item.label for item in result.items] == ["_dfr_meta", "replication", "init", "Kinesis stream",
-                                                     "stream identity", "configuration", "target", "mapping",
+                                                     "stream ids", "configuration", "target", "mapping",
                                                      "dead letters", "start"]
     # A shard with no checkpoint reads from START_MARGIN before cutover_at (retention.first_read_at).
     assert result.reads_from == f"5m before cutover_at {CUTOVER:%Y-%m-%d %H:%M} UTC (baseline.start: at-timestamp)"

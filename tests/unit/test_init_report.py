@@ -669,7 +669,7 @@ def test_the_plan_s_failures_are_init_s_and_its_own_items_are_not_repeated(init:
     dead = StartupItem("fail", "dlq_threshold", "dead letters", "12 pending, at or over the threshold (10)",
                        note="list them, fix the cause, then replay them",
                        commands=(init_cmd.dfr("admin", "dlq", "list"),))
-    repeated = StartupItem("fail", "stream_identity", "stream identity", "init has not recorded the stream identity")
+    repeated = StartupItem("fail", "stream_identity", "stream ids", "init has not recorded the stream identity")
     target = Target(triggers=(), consumed=False, plan_items=(dead, repeated))
     code, text = init(target, clean(), forward_cdc_stopped=True)
     assert code == 1 and "    dfr admin dlq list" in text.splitlines()
@@ -704,7 +704,7 @@ def test_one_sql_error_does_not_hide_the_others(init: Any, monkeypatch: pytest.M
     [failed] = [item for item in items if item["mark"] == "fail"]
     assert failed["label"] == "target server" and "SELECT command denied" in failed["text"]
     labels = {item["label"] for item in items}
-    assert {"_dfr_meta", "mapping", "baseline", "stream identity"} <= labels
+    assert {"_dfr_meta", "mapping", "baseline", "stream ids"} <= labels
 
 
 def test_the_migration_question_comes_before_the_catalogs_and_the_counts(init: Any,

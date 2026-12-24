@@ -81,7 +81,7 @@ from ..source import retention
 from . import surface
 from .output import next_block as next_lines
 from .output import Check, apart, cells, color_enabled, command_lines, count, prose_lines, when
-from .prompt import GO, Ask, Gate, confirm_question, through
+from .prompt import GO, Ask, Gate, confirm_question, read_answer, through
 from .report import Fact, Report, print_report, render_json, render_text
 from .report import _item_lines as report_item_lines
 
@@ -294,7 +294,7 @@ def _candidate(file: Optional[str], label: Optional[str], stdin: TextIO) -> tupl
     if file is None:
         return None, None
     if file == "-":
-        return stdin.read(), Path(label) if label else STDIN_LABEL
+        return read_answer(stdin, whole=True), Path(label) if label else STDIN_LABEL
     path = Path(file).expanduser().absolute()
     try:
         return path.read_text(encoding="utf-8"), path
@@ -521,7 +521,7 @@ def _ok_report(loaded: LoadedConfig, *, config_path: str, config: str, candidate
     cfg, base = loaded.config, loaded.base
     checks = [_warning_item(text) for text in cfg.warnings()]
     checks += [_replaced_item(found, loaded) for found in loaded.replaced()]
-    checks.append(Check("ok", "values", "every value passes the checks the replicator makes as it starts"))
+    checks.append(Check("ok", "values", "every value passes the replicator's start checks"))
     looks = sum(1 for item in checks if item.state == "warn")
     verdict = f"config OK: {count(looks, 'item')} {'needs' if looks == 1 else 'need'} a look" if looks else \
         f"config OK: {_files(loaded, candidate, long=True)}"

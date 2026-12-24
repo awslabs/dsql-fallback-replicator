@@ -99,7 +99,7 @@ def test_a_judgement_that_says_no_is_printed_and_asks_nothing(monkeypatch: pytes
     assert code == 1                       # run --check's code: a check says no
     text = screen.getvalue()
     assert text.startswith("replication would not start: 1 item blocks it\n")
-    assert "Type" not in text and "  ✗ stream identity" in text
+    assert "Type" not in text and "  ✗ stream ids" in text
     assert "[stream_identity]" not in text                 # the [code] is --verbose's and the record's
     assert rendered_problems(text) == []
     assert services(tmp_path).sentinel(cfg).consecutive_fatal == 0

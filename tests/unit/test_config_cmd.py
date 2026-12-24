@@ -211,7 +211,7 @@ def test_verbose_shows_the_items_the_facts_and_every_value_with_its_origin(tmp_p
         "config OK: config.yaml and 1 drop-in (50-clone.yaml)\n"
         "  · clone   target.host (config.yaml:7) is the clone's value from\n"
         "            config.d/50-clone.yaml:5\n"
-        "  ✓ values  every value passes the checks the replicator makes as it starts\n"
+        "  ✓ values  every value passes the replicator's start checks\n"
         "\n"
         "  files   config.yaml · config.d/50-clone.yaml (written by dfr setup clone\n"
         "          on 2026-12-01 05:02 UTC)\n"

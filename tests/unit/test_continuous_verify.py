@@ -347,9 +347,13 @@ def test_a_table_no_longer_replicated_leaves_the_list(monkeypatch: pytest.Monkey
         assert h.until(lambda: h.verifier.last_round_completed_at is not None), h.calls
         assert h.verifier.state()["extra_rows_not_checked"] == {"app.c": why}
         h.state = catalogs(["app.a", "app.b", "app.d"])
-        h.verifier._next_round = 0.0
-        assert h.until(lambda: h.calls.count("app.d") == 2)
-        assert h.verifier.state()["extra_rows_not_checked"] == {}
+
+        def compared_again() -> bool:
+            h.verifier._next_round = 0.0        # at each look: the round's own end may set it after one
+            return h.calls.count("app.d") >= 2
+
+        assert h.until(compared_again)
+        assert h.until(lambda: h.verifier.state()["extra_rows_not_checked"] == {})
 
 
 def test_the_state_names_20_tables_it_cannot_search_and_counts_them_all(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -188,7 +188,7 @@ def test_stop_on_a_stopped_unit_has_nothing_to_stop() -> None:
     runner = Runner()
     code, screen = stop(runner, Units(STOPPED), gate="ask")
     assert code == 0 and runner.calls == []
-    assert screen == "not running: nothing to stop\n"
+    assert screen == "replication is off: nothing to stop\n"
     assert activity._notes == ["not running"]
 
 
@@ -209,7 +209,7 @@ def test_disable_on_a_unit_off_at_boot_has_nothing_to_do() -> None:
     runner = Runner()
     code, screen = stop(runner, Units(NEVER), disable=True)
     assert code == 0 and runner.calls == []
-    assert screen == "not running and not started at boot: nothing to stop\n"
+    assert screen == "replication is off, and not started at boot: nothing to stop\n"
 
 
 def test_disable_of_a_running_unit_says_both() -> None:

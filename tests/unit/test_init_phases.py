@@ -364,6 +364,19 @@ def test_the_list_names_the_canary_schema_init_creates(init: Any, written: Writt
     assert rendered_problems(text, strict_width=True) == []
 
 
+def test_a_ctrl_c_in_the_apply_phase_withdraws_the_earlier_pass_too(init: Any) -> None:
+    """A Ctrl-C (or a hangup, a KeyboardInterrupt too) between the writes left the earlier pass on
+    record, although a failure at the same write withdraws it."""
+    def cut(db: Any, found: Any) -> Any:
+        raise KeyboardInterrupt
+
+    target = Target(consumed=False, record=PASSED)
+    with pytest.raises(KeyboardInterrupt):
+        init(target, clean(), label=HOST_CONFIG, forward_cdc_stopped=True,
+             patches=((init_cmd.triggers, "save_and_drop", cut),))
+    assert [o["passed"] for o in target.outcomes] == [False]
+
+
 def test_a_stop_whose_withdrawal_loses_the_connection_is_still_reported(init: Any) -> None:
     """The withdrawal after a stop is a write too: a connection lost there is not a crash, and the
     report claims no withdrawal."""

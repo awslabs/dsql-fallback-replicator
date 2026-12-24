@@ -333,12 +333,11 @@ def run_unfreeze(cfg: ReplicatorConfig, services: Services, *, yes: bool, out: T
                 say_cancelled(out, "a reason", Answer(""), again=(again,), color=color)
                 activity.note("declined at the prompt")
                 return ExitCode.OK
-        before = lease.unfreeze(db)
         # Who and why, for the record (F81); the marker of a return to DSQL is this row (D6).
-        cutback_log.record(db, cutback_log.UNFREEZE, {
+        lease.unfreeze(db, lambda before: cutback_log.record(db, cutback_log.UNFREEZE, {
             "frozen_at": before.frozen_at.isoformat() if before.frozen_at else None,
             "frozen_by": before.frozen_by, "frozen_reason": before.frozen_reason,
-            "unfrozen_by": activity.who(), "reason": reason, "process": services.identity.owner_id})
+            "unfrozen_by": activity.who(), "reason": reason, "process": services.identity.owner_id}, commit=False))
         marker = markers.return_to_dsql(db)
         db.rollback()
         unfrozen_at = marker.unfrozen_at if marker is not None else datetime.now(timezone.utc)

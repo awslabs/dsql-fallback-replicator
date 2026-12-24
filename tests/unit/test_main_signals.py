@@ -167,6 +167,25 @@ def test_a_signal_ends_a_person_s_command_with_its_line_and_a_journal_record(
     assert signal.getsignal(sig) is before          # the previous handler is back
 
 
+def test_a_hangup_at_a_question_is_on_a_line_of_its_own_in_the_record(
+        in_a_terminal: Path, journal: list[tuple[Any, ...]], monkeypatch: pytest.MonkeyPatch) -> None:
+    """The retest of 2026-12-24: dfr stop's question, a SIGHUP: the record had ``…keep it running:
+    hung up (SIGHUP): nothing changed`` on one line."""
+    def stop(args: Any) -> int:
+        sys.stdout.write("Type yes to stop replication: ")
+        prompt.asked = True
+        os.kill(os.getpid(), signal.SIGHUP)
+        time.sleep(5)
+        return 0
+
+    kept: list[str] = []
+    ended = activity.Capture.stop
+    monkeypatch.setattr(activity.Capture, "stop", lambda self: (kept.append(ended(self)), kept[-1])[1])
+    monkeypatch.setattr(commands, "cmd_teardown", stop)
+    assert main([CONFIG, "teardown"]) == 129
+    assert kept[0].splitlines()[-2:] == ["Type yes to stop replication: ", "hung up (SIGHUP): nothing changed"]
+
+
 def test_a_signal_the_command_took_as_its_ctrl_c_still_exits_128_plus_its_number(
         in_a_terminal: Path, journal: list[tuple[Any, ...]], monkeypatch: pytest.MonkeyPatch) -> None:
     """status --watch ends on a KeyboardInterrupt in its sleep and returns its verdict's code:
@@ -684,6 +703,36 @@ def test_a_question_left_when_the_session_closed_ends_as_a_hangup_with_nothing_c
     assert gone_terminal.nulled == [1, 2]
     assert len(journal) == 2
     assert re.fullmatch(r"dfr teardown: hung up \(terminal gone\) after [0-9.]+s", journal[1][1]), journal
+    assert _no_crash(crash_directory)
+
+
+@pytest.mark.parametrize("reads", ["a password", "config --file -"])
+def test_a_password_or_a_typed_file_left_when_the_session_closed_ends_as_a_hangup(
+        reads: str, gone_terminal: _Screens, journal: list[tuple[Any, ...]], monkeypatch: pytest.MonkeyPatch,
+        crash_directory: Path) -> None:
+    """getpass's read and ``dfr config --file -``'s, past ``prompt.read_answer``: their EIO was still
+    ``a bug in dfr`` with a crash file."""
+    from dsql_fallback_replicator.cli import config_cmd, password_cmd
+
+    def closed(*args: Any) -> str:
+        gone_terminal.go()
+        raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+    class Closed(_Terminal):
+        read = closed
+
+    def command(args: Any) -> int:
+        if reads == "a password":
+            password_cmd.ask_password("ADMIN_PASSWORD", getpass=closed, err=sys.stderr)
+        else:
+            sys.stdout.write(config_cmd._candidate("-", None, sys.stdin)[0] + "\n")
+        raise AssertionError("went on past the read")
+
+    monkeypatch.setattr(sys, "stdin", Closed())
+    monkeypatch.setattr(commands, "cmd_teardown", command)
+    assert gone_terminal.main([CONFIG, "teardown"]) == 129
+    [entry] = gone_terminal.records()
+    assert (entry.exit_code, entry.error) == (129, "hung up (terminal gone)")
     assert _no_crash(crash_directory)
 
 

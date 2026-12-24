@@ -171,3 +171,21 @@ def test_a_table_that_matches_again_since_the_last_document_is_ready_at_the_look
     assert status_cmd.wait_ended(cleared)
     code, out = wait(monkeypatch, [cleared])
     assert code == 0 and out.splitlines()[0] == "READY  replication is current; every table matches DSQL", out
+
+
+@pytest.mark.parametrize("differ", [0, 2])
+def test_line_1_says_re_checking_while_the_wait_s_line_does(differ: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The retest of 2026-12-24: plain status said ``comparing tables (1 of 7 done)`` in the minutes
+    the wait's line said ``re-checking (1 of 7 done)``."""
+    monkeypatch.setattr(jobs_mod.init_record, "reset_at", lambda db: None)
+    monkeypatch.setattr(jobs_mod.markers, "return_to_dsql", lambda db: None)
+    db = SqliteDb(NOW - timedelta(minutes=5))
+    record(db, VERIFIED, extra_searched=True, as_of_ts_ns=1)
+    for table in DIFFER[:differ]:
+        record(db, table, extra=2, written_differ=0)
+    counts = "(3 of 7 done, 2 differ)" if differ else "(1 of 7 done)"
+    waiting = look(db, document(db, RECHECKING, age=5.0), age=5.0)
+    assert f"re-checking {counts}" in render(waiting).splitlines()[0]
+    assert status_cmd._doing(waiting, 60.0, NOW)[0] == f"re-checking {counts}"
+    comparing = look(db, document(db, COMPARING, age=5.0), age=5.0)
+    assert f"comparing tables {counts}" in render(comparing).splitlines()[0]

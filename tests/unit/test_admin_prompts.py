@@ -600,7 +600,7 @@ def unfreeze(monkeypatch: pytest.MonkeyPatch, ends: tuple[Any, Any], *, yes: boo
     db = LogDb()
     monkeypatch.setattr(admin_meta.schema, "require_current", lambda db: None)
     monkeypatch.setattr(admin_meta.lease, "read_state", lambda db, **_: FROZEN)
-    monkeypatch.setattr(admin_meta.lease, "unfreeze", lambda db: FROZEN)
+    monkeypatch.setattr(admin_meta.lease, "unfreeze", lambda db, record: (record(FROZEN), FROZEN)[1])
     monkeypatch.setenv("DFR_BY", "ssm-user")
     services = SimpleNamespace(open_target=lambda cfg, admin=False: db, identity=SimpleNamespace(owner_id="i-0abc:1:2"))
     stdin, out = ends

@@ -20,6 +20,7 @@ line (the 2026-12-07 output review, finding X12).
 
 from __future__ import annotations
 
+import errno
 import getpass as _getpass
 import grp
 import os
@@ -62,8 +63,10 @@ def ask_password(name: str, *, getpass: Callable[..., str], err: TextIO, attempt
             if not first:
                 return None
             again = getpass("Again: ")
-        except EOFError:                # Ctrl+D at the question: the operator stopped it, not a bug
-            err.write("\n")
+        except (EOFError, OSError) as exc:      # Ctrl+D at the question: the operator stopped it, not a bug
+            if isinstance(exc, OSError) and exc.errno != errno.EIO:
+                raise
+            err.write("\n")             # a terminal gone (EIO, prompt.read_answer) is met here: the Hangup
             raise ReplicatorError(f"no password was set for {name}: the input ended",
                                   why="nothing was written", exit_code=ExitCode.RUNTIME_ERROR) from None
         if again != first:

@@ -97,7 +97,7 @@ def test_init_prepares_an_empty_target(target: DbTarget) -> None:
     code, out = init(target)
     assert code == ExitCode.OK, out
     assert "✓ _dfr_meta" in out and f"created at schema version {schema.latest_version()}" in out
-    assert "stream identity" in out and "recorded" in out
+    assert "stream ids" in out and "recorded" in out
     # The local databases are not quite a clone (tls: require, a Kinesis fake without a record size).
     assert out.splitlines()[1].startswith("init passed; dfr start would start replication")
     assert out.splitlines()[-1] == "    dfr start" and "dfr run --dry-run" not in out   # start samples it
@@ -123,7 +123,7 @@ def test_init_reports_a_replaced_kinesis_stream(target: DbTarget) -> None:
     aws.kinesis = replace(aws.kinesis, created_at=aws.kinesis.created_at + timedelta(days=1))
     code, out = init(target, aws)
     assert code == ExitCode.RUNTIME_ERROR
-    assert "✗ stream identity" in out and "was re-created" in out
+    assert "✗ stream ids" in out and "was re-created" in out
     assert "--accept-stream-replaced" in out
 
 

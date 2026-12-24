@@ -272,14 +272,17 @@ def freeze(db: TargetDb, frozen_by: str, reason: str) -> tuple[LeaseState, bool]
     return state, changed == 1
 
 
-def unfreeze(db: TargetDb) -> LeaseState:
-    """``admin state unfreeze --yes``: returns the state before. Commits."""
+def unfreeze(db: TargetDb, record: Callable[[LeaseState], object]) -> LeaseState:
+    """``admin state unfreeze --yes``: returns the state before. ``record`` writes the unfreeze's row
+    from that state in the same transaction, without a commit of its own: a Ctrl-C or a lost
+    connection never leaves the freeze lifted with no row (the marker of a return to DSQL). Commits."""
     d = db.dialect
     with db.transaction():
         queue_ahead_of_batches(db)
         before = read_state(db, for_update=True)
         db.execute(f"UPDATE {d.meta('lease')} SET frozen_at = NULL, frozen_by = NULL, frozen_reason = NULL, "
                    "heartbeat_seq = heartbeat_seq + 1 WHERE id = 1")
+        record(before)
     return before
 
 

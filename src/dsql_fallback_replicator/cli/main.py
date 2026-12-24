@@ -2310,6 +2310,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                 stop=STOPPED if hung is None else hung.what)
         try:
             if text:                      # "": the command printed its own stop (prompt.told)
+                if not text.startswith("\n"):
+                    activity.end_line(sys.stderr)       # a question left open: the stop on its own line
                 sys.stderr.write(text + "\n")
         except (OSError, ValueError):     # SIGHUP: a standard error that was no terminal may be gone too
             pass

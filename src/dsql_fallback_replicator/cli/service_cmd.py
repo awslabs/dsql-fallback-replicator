@@ -506,8 +506,8 @@ def run_stop(*, config_path: str, disable: bool, gate: Gate, out: TextIO, err: T
     now = clock()
     active = running(before) or before.active == "deactivating"
     if not active and not (disable and enabled(before)):
-        say(out, "not running: nothing to stop" if not disable else
-            "not running and not started at boot: nothing to stop")
+        say(out, "replication is off: nothing to stop" if not disable else
+            "replication is off, and not started at boot: nothing to stop")
         activity.note("not running")
         return ExitCode.OK
     report, question = _stop_preview(before, now, disable=disable)

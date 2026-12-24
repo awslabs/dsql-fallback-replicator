@@ -121,7 +121,7 @@ class FakeDb:
 
 
 PASSED = InitRecord(NOW - timedelta(days=1), "0.1.0", None, {})
-START_BEFORE = NOW + timedelta(days=6, hours=23, minutes=30)
+START_BEFORE = NOW + timedelta(days=6, hours=23, minutes=59)     # "in 6d 23h" through an hour-long run
 
 
 def plan(cfg: ReplicatorConfig, target: Target, db: Any) -> StartupPlan:

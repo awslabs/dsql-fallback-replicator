@@ -838,7 +838,8 @@ def _ready_forms(report: StatusReport) -> list[str]:
         return ["replication is current; every table matches DSQL"]
     if not _verification_on(report):
         return [f"replication is current; {unverified} of {count(total, 'table')} not verified yet"]
-    base = f"replication is current; comparing tables ({total - _left(verify)} of {total} done"
+    what = _rechecking(verify, report.now) or "comparing tables"      # the live line's word (_doing)
+    base = f"replication is current; {what} ({total - _left(verify)} of {total} done"
     left = round_left(report.doc, report.now)
     timed = [f"{base}, about {format_duration(eta.rounded(left))} left)"] if left is not None else []
     return [*timed, f"{base})"]
@@ -854,10 +855,11 @@ def _mismatch_forms(report: StatusReport) -> tuple[list[str], list[str]]:
     total = verify.get("tables")
     left = _left(verify)
     if left and _verification_on(report) and isinstance(total, int):
-        base = f"comparing tables ({total - left} of {total} done, {k} {_differ_word(k)}"
+        what = _rechecking(verify, report.now) or "comparing tables"
+        base = f"{what} ({total - left} of {total} done, {k} {_differ_word(k)}"
         eta_left = round_left(report.doc, report.now)
         timed = [f"{base}, about {format_duration(eta.rounded(eta_left))} left)"] if eta_left is not None else []
-        return [*timed, f"{base})", f"comparing tables ({total - left} of {total} done)"], []
+        return [*timed, f"{base})", f"{what} ({total - left} of {total} done)"], []
     from .verify_cmd import NEVER_WROTE      # verify's own words (canonical 4); lazy: no import cycle
 
     forms = [f"{count(k, 'table')} {_differ_word(k)} from DSQL, {NEVER_WROTE}"] if _never_wrote(report) else []

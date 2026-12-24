@@ -191,16 +191,17 @@ def drop_pending_input(stdin: TextIO) -> None:
         pass
 
 
-def read_answer(stdin: TextIO) -> str:
+def read_answer(stdin: TextIO, *, whole: bool = False) -> str:
     """The line typed at a question, "" at end of input, and also when the read fails with EIO.
     On Linux a read already waiting when the terminal's far side closed (a Session Manager idle
     timeout, a tab closed under sudo's use_pty) fails so, and only one begun after it reads end
     of input (the 2026-12-24 review, on AL2023's 6.18 kernel; macOS reads end of input both
     times): the question's line end written next meets the gone terminal and raises the Hangup
     (``live_line.TerminalStream``), not an OSError that became ``a bug in dfr``. At a terminal
-    still there (a background job's read) it is no answer. Any other error stays the caller's."""
+    still there (a background job's read) it is no answer. Any other error stays the caller's.
+    ``whole``: all of the input, not a line (``dfr config --file -``)."""
     try:
-        return stdin.readline()
+        return stdin.read() if whole else stdin.readline()
     except OSError as exc:
         if exc.errno != errno.EIO:
             raise
