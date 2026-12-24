@@ -626,7 +626,7 @@ def ask_migration_complete(target: str, *, stdin: Optional[TextIO] = None, out: 
     try:
         outcome = prompt.preview_then_ask(migration_preview(target, existing=existing), ask, yes=False, out=out,
                                           stdin=stdin, interactive=True)
-    except (OSError, ValueError):       # the terminal went away: not confirmed
+    except (OSError, ValueError):       # an answer it could not read (not UTF-8, a read error): not confirmed
         out.write("\n")
         return False
     return outcome == "go"

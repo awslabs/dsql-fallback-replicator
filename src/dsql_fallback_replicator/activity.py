@@ -493,13 +493,15 @@ def show(stream: Any, screen: str, *, full: Optional[str] = None) -> None:
     if full is None:
         stream.write(screen)
         return
+    # The record's rendering first: a screen whose write finds the terminal gone ends the command
+    # there (``live_line.TerminalStream``), and the record still holds what it said.
     if isinstance(stream, Tee):
-        _terminal(stream).write(screen)
         if full:
             stream.kept_only(_line_ended(full) if screen.endswith("\n") else full)
+        _terminal(stream).write(screen)
         return
-    stream.write(screen)
     keep(full)
+    stream.write(screen)
 
 
 def holds_detail(settings: Optional[Settings] = None) -> bool:

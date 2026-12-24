@@ -12,6 +12,7 @@ runs systemctl before the word.
 
 from __future__ import annotations
 
+import errno
 import io
 import json
 import os
@@ -2006,6 +2007,85 @@ def test_ctrl_c_at_the_question_is_main_s_to_say() -> None:
                            "DFR_ENV_FILE": "/etc/dsql-fallback-replicator/env"})
     assert prompt.asked and not prompt.went_on and not prompt.told
     assert runner.words("init") == [] and runner.systemctl_calls == []
+
+
+@pytest.mark.parametrize("read", ["EIO", "end of input"])
+def test_a_terminal_gone_at_the_question_is_a_hangup_and_starts_nothing(
+        read: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The session closed at start's question: on Linux the waiting read fails with EIO (only a
+    read begun after the close reads end of input), and the question's line end meets EIO too.
+    start's own ``except (OSError, ValueError)`` took that for a terminal gone, wrote its line end
+    to it again and crashed (``a bug in dfr``). Now the read's EIO is no answer
+    (``prompt.read_answer``) and main's guard (``live_line.TerminalStream``) raises the Hangup at
+    the line end, which passes start by: nothing runs, it is not declined at the prompt, and main
+    says ``hung up (terminal gone): nothing changed`` (exit 129)."""
+    from dsql_fallback_replicator.cli import main as main_module
+    from dsql_fallback_replicator.cli.live_line import TerminalStream
+
+    class Gone(Terminal):
+        gone = False
+
+        def write(self, text: str) -> int:
+            if self.gone:
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            return super().write(text)
+
+    screen = Gone()
+
+    class Closed(Terminal):
+        def readline(self, *args: Any) -> str:
+            screen.gone = True                  # the session closed while it waited
+            if read == "EIO":
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            return ""
+
+    hangups = main_module.Hangups()
+    monkeypatch.setattr(main_module.Hangups, "current", hangups)
+    out = TerminalStream(screen)
+    prompt.reset()
+    activity._notes.clear()
+    runner = Runner(run=NOT_PREPARED_RUN, check=full_check())
+    with hangups.handled(), pytest.raises(main_module.Hangup) as caught:
+        run_start(config_path=CONFIG, options=StartOptions(), gate=Gate("ask", Closed(""), out), out=out,  # type: ignore[arg-type]
+                  err=out, runner=runner, read_unit=Units(NEVER), clock=lambda: NOW, euid=lambda: 0,  # type: ignore[arg-type]
+                  wait_seconds=0.0, sleep=lambda s: None,
+                  environ={"DFR_STATE_DIR": "/var/lib/dsql-fallback-replicator",
+                           "DFR_ENV_FILE": "/etc/dsql-fallback-replicator/env"})
+    assert caught.value.what == "hung up (terminal gone)"
+    assert prompt.asked and not prompt.went_on and not prompt.told
+    assert runner.words("init") == [] and runner.systemctl_calls == []
+    assert "declined at the prompt" not in activity._notes
+    assert main_module.interrupted_text(main_module.parse_args([CONFIG, "start"]), "write", terminal=False,
+                                        stop=caught.value.what) == "hung up (terminal gone): nothing changed"
+    prompt.reset()
+    activity.reset()
+
+
+@pytest.mark.parametrize("error", [OSError(errno.EIO, "Input/output error"),
+                                   UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")],
+                         ids=["EIO", "not UTF-8"])
+def test_an_answer_it_could_not_read_declines_the_question(error: Exception) -> None:
+    """An answer it could not read at a terminal still there, now that a terminal gone at a write
+    is main's hangup: the read's EIO (a background job's) is no answer (``prompt.read_answer``),
+    and a pasted byte no UTF-8 decodes is what the question's own handler still takes. Either is
+    declined: nothing ran, declined at the prompt, exit 0."""
+    class Undecodable(Keyboard):
+        def readline(self, *args: Any) -> str:
+            raise error
+
+    prompt.reset()
+    activity._notes.clear()
+    runner = Runner(run=NOT_PREPARED_RUN, check=full_check())
+    out = Terminal()
+    code = run_start(config_path=CONFIG, options=StartOptions(), gate=Gate("ask", Undecodable("", out), out), out=out,
+                     err=out, runner=runner, read_unit=Units(NEVER), clock=lambda: NOW, euid=lambda: 0,
+                     wait_seconds=0.0, sleep=lambda s: None,
+                     environ={"DFR_STATE_DIR": "/var/lib/dsql-fallback-replicator",
+                              "DFR_ENV_FILE": "/etc/dsql-fallback-replicator/env"})
+    assert code == ExitCode.OK and "declined at the prompt" in activity._notes
+    assert runner.words("init") == [] and runner.systemctl_calls == []
+    prompt.reset()
+    activity.reset()
 
 
 def test_a_rehearsal_s_not_yet_waits_for_the_cdc_stream(monkeypatch: pytest.MonkeyPatch) -> None:

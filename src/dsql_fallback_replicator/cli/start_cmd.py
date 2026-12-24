@@ -1075,7 +1075,7 @@ class _Start:
         try:
             answer = prompt.ask_for(question, ["yes"], stdin=self.gate.input, out=self.gate.output,
                                     width=self.gate.width, color=self.color)
-        except (OSError, ValueError):       # the terminal went away: nothing changed
+        except (OSError, ValueError):       # an answer it could not read (not UTF-8, a read error): nothing changed
             self.gate.output.write("\n")
             answer = prompt.Answer(None)
         if answer.word != "yes":

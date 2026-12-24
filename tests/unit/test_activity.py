@@ -1021,6 +1021,25 @@ def test_keep_and_show_put_the_full_rendering_in_the_record_only() -> None:
     assert other.getvalue() == "short\n" and activity.kept_text() == "full\nmore\n" and activity.kept_text() == ""
 
 
+def test_show_keeps_the_full_rendering_when_the_screen_finds_the_terminal_gone() -> None:
+    """A screen whose write finds the terminal gone ends the command there (the Hangup of
+    ``live_line.TerminalStream``): the record still holds its full rendering, kept first, through
+    the capture's copy and without one."""
+    class Gone(io.StringIO):
+        def write(self, text: str) -> int:
+            raise KeyboardInterrupt             # as the guard's Hangup, raised at the write
+
+    kept: list[str] = []
+    with pytest.raises(KeyboardInterrupt):
+        activity.show(activity.Tee(Gone(), kept), "short\n", full="full\nrendering\n")
+    assert kept == ["full\nrendering\n"]
+    activity.reset()
+    activity.kept_text()
+    with pytest.raises(KeyboardInterrupt):
+        activity.show(Gone(), "short\n", full="full\n")
+    assert activity.kept_text() == "full\n"
+
+
 def test_what_keep_adds_counts_toward_the_cap_with_the_screen(monkeypatch: Any) -> None:
     """The record's share of one command stays capped (``MAX_OUTPUT`` twice, as the streams keep):
     keep's text and the screen's count together, without adding every part up again."""

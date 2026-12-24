@@ -32,7 +32,7 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from types import TracebackType
-from typing import Optional, TextIO, Union
+from typing import Any, Optional, TextIO, Union
 
 from .. import activity, calltrace
 from .output import WIDTH, cells, dumb_terminal, format_duration, marked, paint
@@ -156,14 +156,65 @@ def painted(text: str, *, color: bool) -> str:
 
 
 def gone(exc: BaseException) -> Optional[KeyboardInterrupt]:
-    """The Hangup a write's error means when it is EIO: the terminal went away while no SIGHUP
-    ended the command (``main.terminal_gone``: its descriptors at /dev/null, exit 129, never a bug
-    in dfr). None for any other error, which stays the caller's."""
+    """The Hangup a write's error means when it is EIO, a live line's or any other
+    (``TerminalStream``): the terminal went away while no SIGHUP ended the command
+    (``main.terminal_gone``: its descriptors at /dev/null, exit 129, never a bug in dfr). None for
+    any other error, which stays the caller's."""
     if not (isinstance(exc, OSError) and exc.errno == errno.EIO):
         return None
     from .main import terminal_gone      # main imports the commands that import this module
 
     return terminal_gone()
+
+
+class TerminalStream:
+    """A person's command's standard output or error while it is their terminal (``main.Hangups``
+    puts it there): any write that finds the terminal gone (EIO, ``gone``) ends the command as a
+    SIGHUP does, not only a live line's (3361eb0, the e2e of 2026-12-23). A question's line end at
+    a session that closed, a ✓ line or the end screen met EIO as an OSError: ``a bug in dfr``, a
+    crash file, and exit 120 once the exit's flush failed too. Standard input has no guard: a
+    question's read that fails with EIO is no answer (``prompt.read_answer``), and its line end
+    then finds the terminal gone here.
+
+    The first such write in the command's thread raises the Hangup there, when it ends the command
+    (``Hangups.ending``); after it, in a stop already under way (a signal, a Ctrl-C path) and in
+    main's own words after the command (its report, the record), the text goes nowhere, so that
+    they run to their end. In another thread (the watch's footer) and for any other error
+    (ENOSPC) the error stays the caller's."""
+
+    def __init__(self, target: TextIO) -> None:
+        self.target = target
+
+    def write(self, text: str) -> int:
+        try:
+            return self.target.write(text)
+        except OSError as exc:
+            if not self._lost(exc):
+                raise
+        return len(text)
+
+    def flush(self) -> None:
+        try:
+            self.target.flush()
+        except OSError as exc:
+            if not self._lost(exc):
+                raise
+
+    def _lost(self, exc: OSError) -> bool:
+        """Whether ``exc`` is the terminal gone; raises the Hangup when it ends the command."""
+        if exc.errno != errno.EIO or threading.current_thread() is not threading.main_thread():
+            return False
+        from .main import Hangups
+
+        hangups = Hangups.current
+        ends = hangups is not None and hangups.ending(exc)
+        hung = gone(exc)                    # its descriptors at /dev/null from here on
+        if ends and hung is not None:
+            raise hung from exc
+        return True
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.target, name)
 
 
 def terminal(stream: object) -> bool:
@@ -194,8 +245,9 @@ class LiveLine:
                  steps: Optional[Steps] = None) -> None:
         # The terminal itself, not activity_log_verbose's copy of it: a Tee says isatty() of its
         # terminal, and each repaint it kept became a line of the activity log, one a second.
-        # The live line is the terminal's only (STYLE rule 7; the review of the K6 patch).
-        while isinstance(stream, activity.Tee):
+        # The live line is the terminal's only (STYLE rule 7; the review of the K6 patch). Past
+        # main's guard on it too (``TerminalStream``): the line finds a terminal gone itself.
+        while isinstance(stream, (activity.Tee, TerminalStream)):
             stream = stream.target
         self.stream = stream
         self.color = color
@@ -326,5 +378,5 @@ def took(seconds: float, *, at_least: float = 10.0) -> str:
     return f" ({format_duration(seconds)})" if seconds >= at_least else ""
 
 
-__all__ = ["CLEAR", "LiveLine", "MARK", "SAFE", "Steps", "fitted", "gone", "line_text", "painted", "terminal",
-           "took", "widest"]
+__all__ = ["CLEAR", "LiveLine", "MARK", "SAFE", "Steps", "TerminalStream", "fitted", "gone", "line_text", "painted",
+           "terminal", "took", "widest"]

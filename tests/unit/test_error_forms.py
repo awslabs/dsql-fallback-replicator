@@ -529,7 +529,7 @@ def test_ctrl_c_says_whether_anything_changed(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(activity, "words", ["start"])
     prompt.went_on = True
     text = interrupted_text(start, "write", terminal=False)
-    assert text == ("stopped (Ctrl-C) while dfr start ran: it may have changed something\n"
+    assert text == ("stopped (Ctrl-C): it may have changed something\n"
                     "\n"
                     "next: [host] see where it stands and what to run:\n"
                     "    dfr")
@@ -614,7 +614,7 @@ def test_ctrl_c_after_configures_last_answer_does_not_say_nothing_was_written(
         configure(Terminal(answers))
     assert prompt.went_on
     text = interrupted_text(parse_args([CONFIG, "configure"]), "write", terminal=False)
-    assert text.startswith("stopped (Ctrl-C) while dfr configure ran: it may have changed something\n")
+    assert text.startswith("stopped (Ctrl-C): it may have changed something\n")
     prompt.reset()
     with pytest.raises(KeyboardInterrupt):
         configure(Stopped())

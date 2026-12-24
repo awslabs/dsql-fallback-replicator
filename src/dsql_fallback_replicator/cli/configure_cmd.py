@@ -102,7 +102,7 @@ from .output import (
     unglued,
     wrap,
 )
-from .prompt import DRY_RUN, GO, Gate, confirm_question, drop_pending_input, going, through
+from .prompt import DRY_RUN, GO, Gate, confirm_question, drop_pending_input, going, read_answer, through
 from .prompt import Ask as Question
 from .report import Report, print_report
 
@@ -746,10 +746,11 @@ def terminal_ask(stdin: TextIO, stderr: TextIO, again: Optional[Command] = None)
             question = _question(prompt, default)
             stderr.write(question)
             stderr.flush()
-            line = stdin.readline()
+            line = read_answer(stdin)       # a session closed while it waited too (EIO)
             if not line:
                 activity.typed(stderr, None)
                 # The terminal echoes no newline at Ctrl-D: line 1 under the question, not after it.
+                # At a terminal gone this line end raises the Hangup (``live_line.TerminalStream``).
                 stderr.write("\n")
                 raise ConfigError("the input ended before the last answer; nothing was written",
                                   action="run it again", commands=(again or dfr("configure"),))

@@ -34,6 +34,7 @@ watch's frame, whose verdict stays its line 1 (``record_stop``).
 from __future__ import annotations
 
 import dataclasses
+import errno
 import os
 import re
 import sys
@@ -190,14 +191,30 @@ def drop_pending_input(stdin: TextIO) -> None:
         pass
 
 
+def read_answer(stdin: TextIO) -> str:
+    """The line typed at a question, "" at end of input, and also when the read fails with EIO.
+    On Linux a read already waiting when the terminal's far side closed (a Session Manager idle
+    timeout, a tab closed under sudo's use_pty) fails so, and only one begun after it reads end
+    of input (the 2026-12-24 review, on AL2023's 6.18 kernel; macOS reads end of input both
+    times): the question's line end written next meets the gone terminal and raises the Hangup
+    (``live_line.TerminalStream``), not an OSError that became ``a bug in dfr``. At a terminal
+    still there (a background job's read) it is no answer. Any other error stays the caller's."""
+    try:
+        return stdin.readline()
+    except OSError as exc:
+        if exc.errno != errno.EIO:
+            raise
+    return ""
+
+
 def _ask(question: str, *, stdin: TextIO, out: TextIO, width: int = 76, color: bool = False) -> Optional[str]:
     global asked
     asked = True
     drop_pending_input(stdin)           # an answer typed before the question is not one (re-test P-4)
     out.write(question_lines(question, width=width, color=color))
     out.flush()
-    answer = stdin.readline()
-    if not answer:                      # end of input: the cursor is still after the question
+    answer = read_answer(stdin)
+    if not answer:                      # end of input (read_answer): the cursor is still after the question
         out.write("\n")
         return None
     return answer.strip()

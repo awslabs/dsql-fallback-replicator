@@ -466,7 +466,7 @@ def ask(gate: Gate, report: Report, word_ask: prompt.Ask, *, verbose: bool = Fal
     declined, 2 previewed), with its activity note."""
     try:
         outcome = prompt.through(gate, report, word_ask, verbose=verbose)
-    except (OSError, ValueError):       # the terminal went away: nothing changed
+    except (OSError, ValueError):       # an answer it could not read (not UTF-8, a read error): nothing changed
         gate.output.write("\n")
         outcome = "declined"
     if outcome == "go":

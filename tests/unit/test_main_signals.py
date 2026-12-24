@@ -8,8 +8,9 @@ KeyboardInterrupt), the activity line says ``hung up (SIGHUP)`` or ``terminated 
 journal record goes to syslog (``journalctl -t dfr``), and the exit is 128 + the signal's number
 (129, 143), as a shell reports it. ``run`` keeps its own handler, and a command without a
 terminal (the resync's unit, a script) keeps the default. A terminal that went away with no
-SIGHUP (ignored when the command started), found by a live line's write (EIO), ends it as a
-SIGHUP does: ``hung up (terminal gone)``, exit 129, never a bug in dfr."""
+SIGHUP (ignored when the command started), found by any write to it (EIO: a live line's, a
+question's, the end screen's), ends it as a SIGHUP does: ``hung up (terminal gone)``, exit 129,
+never a bug in dfr."""
 
 from __future__ import annotations
 
@@ -22,8 +23,10 @@ import select
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional
@@ -34,8 +37,9 @@ from dsql_fallback_replicator import activity
 from dsql_fallback_replicator.cli import commands, prompt
 from dsql_fallback_replicator.cli import main as main_module
 from dsql_fallback_replicator.cli.live import Live
-from dsql_fallback_replicator.cli.live_line import LiveLine
+from dsql_fallback_replicator.cli.live_line import LiveLine, TerminalStream
 from dsql_fallback_replicator.cli.main import Hangup, Hangups, interrupted_text, main, parse_args
+from dsql_fallback_replicator.errors import ConfigError
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG = "/etc/dsql-fallback-replicator/config.yaml"
@@ -85,8 +89,18 @@ def live(args):
     return 0
 
 
+# Writes its end screen after SLEEP (CHILD_SCREEN), once the terminal is gone: a part of a line
+# first, which waits in the buffer for its line end, then the screen, which fails with it.
+def screen(args):
+    print("waiting", flush=True)
+    time.sleep(SLEEP)
+    sys.stdout.write("starting replication")
+    sys.stdout.write("done: replication is on\\n")
+    return 0
+
+
 setattr(commands, sys.argv[2], stubborn if os.environ.get("CHILD_STUBBORN") else
-        live if os.environ.get("CHILD_LIVE") else wait)
+        live if os.environ.get("CHILD_LIVE") else screen if os.environ.get("CHILD_SCREEN") else wait)
 sys.exit(main.main(sys.argv[3:]))
 """
 
@@ -283,7 +297,8 @@ def test_the_screen_says_what_ended_it_in_ctrl_c_s_words(monkeypatch: pytest.Mon
                             stop=stop) == "terminated (SIGTERM): nothing changed"
     monkeypatch.setattr(prompt, "asked", False)
     text = interrupted_text(parse_args([CONFIG, "start"]), "write", terminal=False, stop=stop)
-    assert text.startswith("terminated (SIGTERM) while dfr start ran: it may have changed something\n")
+    # The command is not named (the user's decision of 2026-12-24): the record's row names it.
+    assert text.startswith("terminated (SIGTERM): it may have changed something\n")
 
 
 
@@ -303,7 +318,7 @@ def test_ctrl_c_at_the_rollback_s_checks_says_nothing_changed(monkeypatch: pytes
     monkeypatch.setattr(activity, "words", ["rollback"])
     assert interrupted_text(parse_args([CONFIG, "rollback"]), "write", terminal=False,
                             stop="terminated (SIGTERM)") == "terminated (SIGTERM) at the checks: nothing changed"
-    changed = "\nstopped (Ctrl-C) while dfr rollback ran: it may have changed something"
+    changed = "\nstopped (Ctrl-C): it may have changed something"
     yes = parse_args([CONFIG, "rollback", "--apply", "--reason", "DSQL incident", "--yes"])
     assert interrupted_text(yes, "write", terminal=True).startswith(changed)
     monkeypatch.setattr(prompt, "went_on", True)            # the word typed: the freeze may have begun
@@ -396,17 +411,21 @@ def test_a_cancel_without_main_s_words_offers_the_parsed_command(monkeypatch: py
 
 class _GoneTerminal(io.StringIO):
     """A terminal that goes away (a Session Manager command that timed out closed it) while SIGHUP
-    is ignored: from ``gone`` on, each write fails as a hung-up tty's does, EIO (or ``err``)."""
+    is ignored: from ``gone`` on, each write fails as a hung-up tty's does, EIO (or ``err``), until
+    main points its descriptor at /dev/null (``sunk``: a write goes nowhere, and it is no tty)."""
 
     def __init__(self, err: int = errno.EIO) -> None:
         super().__init__()
         self.gone = False
+        self.sunk = False
         self.err = err
 
     def isatty(self) -> bool:
-        return True
+        return not self.sunk
 
     def write(self, text: str) -> int:
+        if self.sunk:
+            return len(text)
         if self.gone:
             raise OSError(self.err, os.strerror(self.err))
         return super().write(text)
@@ -420,12 +439,14 @@ def person_s_hangups(monkeypatch: pytest.MonkeyPatch) -> Iterator[Hangups]:
     monkeypatch.delenv(activity.OFF_ENV, raising=False)
     monkeypatch.delenv(prompt.NO_PROMPT_ENV, raising=False)
     before = {sig: signal.getsignal(sig) for sig in main_module.HANGUPS}
+    streams = (sys.stdout, sys.stderr)
     hangups = Hangups()
     hangups.catch(parse_args([CONFIG, "status", "--wait"]))
     yield hangups
     hangups.restore()
     assert main_module.Hangups.current is None
     assert {sig: signal.getsignal(sig) for sig in main_module.HANGUPS} == before
+    assert (sys.stdout, sys.stderr) == streams
 
 
 def test_a_live_line_whose_terminal_went_away_ends_as_a_hangup(person_s_hangups: Hangups) -> None:
@@ -555,6 +576,381 @@ def test_status_wait_whose_terminal_went_away_exits_129_and_writes_no_crash_repo
     assert not crash_directory.exists() or not any(crash_directory.iterdir())
     assert main_module.Hangups.current is None
 
+# --------------------------------------------------------------------------- any write, not a live line's
+
+
+@dataclass
+class _Screens:
+    """A person's terminal as standard output and error (``gone_terminal``): ``go`` closes it,
+    ``nulled`` the descriptors main pointed at /dev/null, which makes each a sink (``sinks``)."""
+
+    monkeypatch: pytest.MonkeyPatch
+    log: Path
+    out: _GoneTerminal = field(default_factory=_GoneTerminal)
+    err: _GoneTerminal = field(default_factory=_GoneTerminal)
+    nulled: list[int] = field(default_factory=list)
+    sinks: bool = True
+
+    def go(self) -> None:
+        self.out.gone = self.err.gone = True
+
+    def use(self) -> None:
+        """Standard output and error are these (in the test itself: pytest's capture puts its own
+        back when the test's call begins)."""
+        self.monkeypatch.setattr(sys, "stdout", self.out)
+        self.monkeypatch.setattr(sys, "stderr", self.err)
+
+    def main(self, words: list[str]) -> int:
+        """main with these as its streams, which it puts back."""
+        self.use()
+        code = main(words)
+        assert sys.stdout is self.out and sys.stderr is self.err
+        assert main_module.Hangups.current is None
+        return code
+
+    def records(self) -> list[activity.Entry]:
+        rows = self.log.read_text().splitlines() if self.log.exists() else []
+        return [entry for entry in map(activity.parse_line, rows) if entry is not None]
+
+    def kept(self) -> list[str]:
+        """The screen the record kept (``dfr logs --activity -n 1 --output``)."""
+        rows = self.log.read_text().splitlines() if self.log.exists() else []
+        return [row[len(activity.OUTPUT_PREFIX):] for row in rows if row.startswith(activity.OUTPUT_PREFIX)]
+
+
+@pytest.fixture
+def gone_terminal(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[_Screens]:
+    """A person's command whose descriptors 1 and 2 are its terminal (``_terminal_fd``), so that
+    ``Hangups.catch`` puts its guard (``TerminalStream``) on standard output and error, two
+    ``_GoneTerminal`` (``_Screens.main``); stdin a terminal, the activity log in tmp_path, no
+    color. main's ``_to_null`` is recorded and turns them into sinks, as /dev/null is."""
+    screens = _Screens(monkeypatch, tmp_path / "activity.log")
+    monkeypatch.setattr(sys, "stdin", _Terminal())
+    monkeypatch.setattr(main_module, "_terminal_fd", lambda fd: fd in (1, 2))
+    monkeypatch.setattr(activity, "current", activity.Settings(path=str(screens.log)))
+    monkeypatch.setenv("NO_COLOR", "1")
+    monkeypatch.setenv("TERM", "xterm")
+    monkeypatch.delenv(activity.OFF_ENV, raising=False)
+    monkeypatch.delenv(prompt.NO_PROMPT_ENV, raising=False)
+
+    def to_null(fds: Any) -> None:
+        screens.nulled.extend(fds)
+        for fd in fds:
+            (screens.out if fd == 1 else screens.err).sunk = screens.sinks
+
+    monkeypatch.setattr(main_module, "_to_null", to_null)
+    yield screens
+
+
+def _no_crash(directory: Path) -> bool:
+    return not directory.exists() or not any(directory.iterdir())
+
+
+@pytest.mark.parametrize("read", ["EIO", "end of input"])
+def test_a_question_left_when_the_session_closed_ends_as_a_hangup_with_nothing_changed(
+        read: str, gone_terminal: _Screens, journal: list[tuple[Any, ...]], monkeypatch: pytest.MonkeyPatch,
+        crash_directory: Path) -> None:
+    """The likeliest case after 3361eb0: a teardown left at its question when the session closed
+    (a Session Manager idle timeout, SIGHUP never reaching dfr under sudo's use_pty). On Linux the
+    read that waits at the question fails with EIO (the host's kernel: the 2026-12-24 review);
+    only a read begun after the close reads end of input (macOS: both). The read's OSError, or
+    the question's line end after end of input, became ``a bug in dfr``, a crash file, exit 120.
+    Now either ends as a SIGHUP does: exit 129, ``hung up (terminal gone): nothing changed``, one
+    journal record, and the record keeps the preview and the question, then the stop (no blank
+    line: the stop is written to /dev/null, no terminal)."""
+    class Closed(_Terminal):
+        def readline(self, *args: Any) -> str:
+            gone_terminal.go()                  # the session closed while it waited
+            if read == "EIO":
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            return ""
+
+    def teardown(args: Any) -> int:
+        sys.stdout.write("teardown deletes the clone app-fallback and its instance\n\n")
+        prompt.ask_word("Type yes to delete them, or press Enter to stop", ["yes"], stdin=sys.stdin,
+                        out=sys.stdout)
+        raise AssertionError("went on past the question")
+
+    monkeypatch.setattr(sys, "stdin", Closed())
+    monkeypatch.setattr(commands, "cmd_teardown", teardown)
+    assert gone_terminal.main([CONFIG, "teardown"]) == 129
+    [entry] = gone_terminal.records()
+    assert (entry.exit_code, entry.error) == (129, "hung up (terminal gone)")
+    assert entry.said == "hung up (terminal gone): nothing changed"
+    assert activity.outcome(entry) == "stopped"
+    assert gone_terminal.kept() == ["teardown deletes the clone app-fallback and its instance", "",
+                                    "Type yes to delete them, or press Enter to stop: ",
+                                    "hung up (terminal gone): nothing changed"]
+    assert gone_terminal.nulled == [1, 2]
+    assert len(journal) == 2
+    assert re.fullmatch(r"dfr teardown: hung up \(terminal gone\) after [0-9.]+s", journal[1][1]), journal
+    assert _no_crash(crash_directory)
+
+
+def test_configure_s_question_left_when_the_session_closed_ends_as_a_hangup_with_nothing_changed(
+        gone_terminal: _Screens, journal: list[tuple[Any, ...]], monkeypatch: pytest.MonkeyPatch,
+        crash_directory: Path) -> None:
+    """configure asks on standard error (``terminal_ask``), past ``prompt._ask``: the read's EIO at
+    a session that closed escaped it as an OSError (``a bug in dfr``). Now it is the input's end,
+    whose line end meets the gone terminal: exit 129, ``hung up (terminal gone): nothing
+    changed`` (configure writes only after its last answer), not ``the input ended``."""
+    from dsql_fallback_replicator.cli import configure_cmd
+
+    class Closed(_Terminal):
+        def readline(self, *args: Any) -> str:
+            gone_terminal.go()
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+    def configure(args: Any) -> int:
+        configure_cmd.terminal_ask(sys.stdin, sys.stderr)("Target engine", "aurora-postgresql", lambda a: None)
+        raise AssertionError("went on past the question")
+
+    monkeypatch.setattr(sys, "stdin", Closed())
+    monkeypatch.setattr(commands, "cmd_configure", configure)
+    assert gone_terminal.main([CONFIG, "configure"]) == 129
+    [entry] = gone_terminal.records()
+    assert (entry.exit_code, entry.error) == (129, "hung up (terminal gone)")
+    assert entry.said == "hung up (terminal gone): nothing changed"
+    assert "the input ended" not in gone_terminal.log.read_text()
+    assert gone_terminal.nulled == [1, 2]
+    assert len(journal) == 2 and _no_crash(crash_directory)
+
+
+def test_eio_at_a_question_whose_terminal_is_still_there_is_no_answer() -> None:
+    """A read's EIO at a terminal still there (a background job's): no answer, the line end
+    written, as at end of input; any other error stays the caller's."""
+    class Failing(_Terminal):
+        def __init__(self, err: int) -> None:
+            super().__init__()
+            self.err = err
+
+        def readline(self, *args: Any) -> str:
+            raise OSError(self.err, os.strerror(self.err))
+
+    out = io.StringIO()
+    assert prompt.ask_word("Type yes to delete them", ["yes"], stdin=Failing(errno.EIO), out=out) is None
+    assert out.getvalue() == "Type yes to delete them: \n"
+    assert prompt.last_answer == prompt.Answer(None, None)
+    with pytest.raises(OSError) as raised:
+        prompt.ask_word("Type yes to delete them", ["yes"], stdin=Failing(errno.EBADF), out=io.StringIO())
+    assert raised.value.errno == errno.EBADF
+    prompt.reset()
+
+
+def test_a_write_command_s_end_screen_that_finds_the_terminal_gone_ends_as_a_hangup(
+        gone_terminal: _Screens, journal: list[tuple[Any, ...]], monkeypatch: pytest.MonkeyPatch,
+        crash_directory: Path) -> None:
+    """A ✓ line, then the terminal goes, then the end screen: the screen's write raises the Hangup
+    there (nothing after it runs), exit 129, ``hung up (terminal gone): it may have changed
+    something`` (the user's decision of 2026-12-24: the record's row names the command), listed as
+    stopped. The record keeps the screen the terminal could not take; the descriptors went to
+    /dev/null and main put its streams back."""
+    def teardown(args: Any) -> int:
+        sys.stdout.write("  ✓ saved the final status\n")
+        gone_terminal.go()
+        sys.stdout.write("done: the clone app-fallback is deleted\n")
+        sys.stdout.write("never written\n")
+        return 0
+
+    monkeypatch.setattr(commands, "cmd_teardown", teardown)
+    assert gone_terminal.main([CONFIG, "teardown"]) == 129
+    [entry] = gone_terminal.records()
+    assert (entry.exit_code, entry.error) == (129, "hung up (terminal gone)")
+    assert entry.said == "hung up (terminal gone): it may have changed something"
+    assert activity.outcome(entry) == "stopped"
+    assert gone_terminal.kept() == ["  ✓ saved the final status", "done: the clone app-fallback is deleted",
+                                    "hung up (terminal gone): it may have changed something", "",
+                                    "next: [host] see where it stands and what to run:", "    dfr"]
+    assert gone_terminal.out.getvalue() == "  ✓ saved the final status\n"
+    assert gone_terminal.nulled == [1, 2]
+    assert len(journal) == 2 and _no_crash(crash_directory)
+
+
+def test_status_wait_whose_verdict_finds_the_terminal_gone_keeps_its_verdict(
+        gone_terminal: _Screens, journal: list[tuple[Any, ...]], monkeypatch: pytest.MonkeyPatch,
+        crash_directory: Path) -> None:
+    """status --wait's verdict written after its look ended (cmd_status's last resort made the
+    OSError ``status could not be determined: a bug in dfr``): exit 129, and the record keeps the
+    verdict as line 1 with the stop a note (G09), listed as DEGRADED, no crash file."""
+    from dsql_fallback_replicator import services
+    from dsql_fallback_replicator.cli import status_cmd
+
+    verdict = "DEGRADED  6 tables differ, only in rows replication never wrote (31m 18s)"
+    cfg = SimpleNamespace(target=SimpleNamespace(credentials=SimpleNamespace(username="admin")))
+    monkeypatch.setattr(commands, "load_config_from_args", lambda args: cfg)
+    monkeypatch.setattr(services, "default_services", lambda found: SimpleNamespace())
+    monkeypatch.setattr(status_cmd, "_once", lambda *args, **kwargs: SimpleNamespace(
+        doc={"process": {"alive": True}}, exit_code=1))
+    monkeypatch.setattr(status_cmd, "wait_ended", lambda report: True)
+
+    def render(report: Any, **kwargs: Any) -> str:
+        activity.said(verdict)                  # line 1 is recorded as it is made (status_line)
+        gone_terminal.go()                      # the session closed between the live line and the screen
+        return verdict
+
+    monkeypatch.setattr(status_cmd, "render", render)
+    assert gone_terminal.main([CONFIG, "status", "--wait"]) == 129
+    [entry] = gone_terminal.records()
+    assert (entry.exit_code, entry.error) == (129, "hung up (terminal gone)")
+    assert entry.said == verdict
+    assert entry.notes == ("hung up (terminal gone): nothing changed (it only reads)",)
+    assert activity.outcome(entry) == "DEGRADED"
+    assert "could not be determined" not in gone_terminal.log.read_text()
+    assert len(journal) == 2 and _no_crash(crash_directory)
+
+
+@pytest.mark.parametrize("bug", [False, True], ids=["error", "bug"])
+def test_main_s_report_that_finds_the_terminal_gone_keeps_the_command_s_own_end(
+        bug: bool, gone_terminal: _Screens, journal: list[tuple[Any, ...]], monkeypatch: pytest.MonkeyPatch,
+        crash_directory: Path) -> None:
+    """An error whose report meets the gone terminal: the report's EIO escaped main (no clause
+    caught it), the record lost its error part and the exit was 120. Now the report goes nowhere,
+    nothing is raised out of main, and the record keeps the command's own end: an error stays that
+    error, a bug stays a bug with its crash file. No hangup ended it: no journal record."""
+    def fails(args: Any) -> int:
+        gone_terminal.go()
+        if bug:
+            raise RuntimeError("an unexpected state")
+        raise ConfigError("the clone app-fallback is not in the configuration")
+
+    monkeypatch.setattr(commands, "cmd_teardown", fails)
+    code = gone_terminal.main([CONFIG, "teardown"])
+    [entry] = gone_terminal.records()
+    assert entry.exit_code == code != 129
+    if bug:
+        assert entry.error == "unexpected internal error: a bug in dfr"
+        assert not _no_crash(crash_directory)
+    else:
+        assert (code, entry.error) == (2, "the clone app-fallback is not in the configuration")
+        assert _no_crash(crash_directory)
+    assert gone_terminal.nulled == [1, 2] and journal == []
+
+
+def test_only_eio_in_the_command_s_thread_on_its_terminal_ends_it(
+        gone_terminal: _Screens, journal: list[tuple[Any, ...]], monkeypatch: pytest.MonkeyPatch,
+        crash_directory: Path) -> None:
+    """Another thread's EIO keeps its OSError (the watch's footer ends on it) and the command's
+    next write ends it; a full disk (ENOSPC) stays the bug it was; a descriptor that is no terminal
+    gets no guard."""
+    found: list[BaseException] = []
+
+    def threaded(args: Any) -> int:
+        gone_terminal.go()
+
+        def footer() -> None:
+            try:
+                sys.stdout.write("refreshing\n")
+            except OSError as exc:
+                found.append(exc)
+
+        thread = threading.Thread(target=footer)
+        thread.start()
+        thread.join()
+        found.append(OSError(len(gone_terminal.nulled)))
+        sys.stdout.write("done: the clone app-fallback is deleted\n")
+        return 0
+
+    monkeypatch.setattr(commands, "cmd_teardown", threaded)
+    assert gone_terminal.main([CONFIG, "teardown"]) == 129
+    assert isinstance(found[0], OSError) and found[0].errno == errno.EIO
+    assert found[1].args == (0,)                # the footer's EIO pointed nothing at /dev/null
+    assert [(entry.exit_code, entry.error) for entry in gone_terminal.records()] == [(129, "hung up (terminal gone)")]
+
+    full = _Screens(monkeypatch, gone_terminal.log, out=_GoneTerminal(errno.ENOSPC))
+
+    def disk_full(args: Any) -> int:
+        full.out.gone = True
+        sys.stdout.write("done: the clone app-fallback is deleted\n")
+        return 0
+
+    monkeypatch.setattr(commands, "cmd_teardown", disk_full)
+    assert full.main([CONFIG, "teardown"]) == 1
+    assert full.records()[-1].error == "unexpected internal error: a bug in dfr"
+    assert not _no_crash(crash_directory) and gone_terminal.nulled == [1, 2]     # the first run's only
+
+    monkeypatch.setattr(main_module, "_terminal_fd", lambda fd: fd == 2)
+    hangups = Hangups()
+    hangups.catch(parse_args([CONFIG, "teardown"]))
+    try:
+        assert sys.stdout is full.out
+        assert isinstance(sys.stderr, TerminalStream) and sys.stderr.target is full.err
+    finally:
+        hangups.restore()
+    assert sys.stdout is full.out and sys.stderr is full.err
+
+
+def test_a_command_s_own_ctrl_c_path_runs_when_its_progress_finds_the_terminal_gone(
+        gone_terminal: _Screens, journal: list[tuple[Any, ...]], monkeypatch: pytest.MonkeyPatch) -> None:
+    """The resync's progress line after a committed chunk: its OSError ended its run record
+    ``stopped: OSError (see the log)`` through ``except BaseException``. Now the write raises the
+    Hangup, and its Ctrl-C path runs whole: ``stopped: interrupted`` and its stop screen, kept."""
+    ended: list[str] = []
+
+    def resync(args: Any) -> int:
+        try:
+            sys.stdout.write("  app.orders: copy phase · 1,000 rows copied · 0 deleted\n")
+            gone_terminal.go()
+            sys.stdout.write("  app.orders: copy phase · 2,000 rows copied · 0 deleted\n")
+        except KeyboardInterrupt:
+            ended.append("stopped: interrupted")
+            sys.stdout.write("stopped (Ctrl-C): 0 of 1 table reloaded\n")
+            sys.stdout.write("  to do  app.orders\n")
+            prompt.tell_own_stop()
+            return 130
+        except BaseException as exc:
+            ended.append(f"stopped: {type(exc).__name__} (see the log)")
+            raise
+        return 0
+
+    monkeypatch.setattr(commands, "cmd_resync", resync)
+    assert gone_terminal.main([CONFIG, "admin", "resync", "--tables", "app.orders", "--yes"]) == 129
+    assert ended == ["stopped: interrupted"]
+    assert gone_terminal.kept()[-2:] == ["stopped (Ctrl-C): 0 of 1 table reloaded", "  to do  app.orders"]
+    assert [(entry.exit_code, entry.error) for entry in gone_terminal.records()] == [(129, "hung up (terminal gone)")]
+
+
+@pytest.mark.parametrize(("stop", "code", "what"), [(signal.SIGTERM, 143, "terminated (SIGTERM)"),
+                                                    (signal.SIGINT, 129, "hung up (terminal gone)")])
+def test_a_stop_under_way_is_never_cut_when_the_terminal_goes(
+        stop: int, code: int, what: str, gone_terminal: _Screens, journal: list[tuple[Any, ...]],
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """The verifier's case: a SIGTERM came first, or a Ctrl-C's path runs, and then the terminal
+    goes. Each write of the stop path fails (no sink here), and none raises again: the path runs
+    to its end. The descriptors go to /dev/null the first time, also after the SIGTERM, which
+    stays what ended it (143, not 120 at the exit's flush); after a Ctrl-C, which Hangups never
+    records, the terminal gone does (as a SIGHUP then would)."""
+    gone_terminal.sinks = False
+    written: list[str] = []
+
+    def stopping(args: Any) -> int:
+        try:
+            if stop == signal.SIGTERM:
+                os.kill(os.getpid(), signal.SIGTERM)
+                time.sleep(5)
+            raise KeyboardInterrupt
+        except KeyboardInterrupt:
+            gone_terminal.go()
+            for line in ("stopped (Ctrl-C) at the clone", "  done   5 of 7 deleted", "  to do  the clone"):
+                sys.stdout.write(line + "\n")
+                written.append(line)
+            prompt.tell_own_stop()
+        return 130
+
+    monkeypatch.setattr(commands, "cmd_teardown", stopping)
+    assert gone_terminal.main([CONFIG, "teardown"]) == code
+    assert len(written) == 3
+    assert gone_terminal.nulled == [1, 2]
+    assert [(entry.exit_code, entry.error) for entry in gone_terminal.records()] == [(code, what)]
+
+
+def test_a_live_line_paints_past_main_s_guard() -> None:
+    """LiveLine and Live take the terminal itself, past the guard as past the record's copy: they
+    find a terminal gone on their own (3361eb0's tick and clear)."""
+    stream = _GoneTerminal()
+    for given in (TerminalStream(stream), activity.Tee(TerminalStream(stream), [])):    # type: ignore[arg-type]
+        assert LiveLine(given, "reading the status", enabled=True).stream is stream    # type: ignore[arg-type]
+        assert Live(given).stream is stream                                            # type: ignore[arg-type]
+
 
 # --------------------------------------------------------------------------- a real process
 
@@ -671,19 +1067,17 @@ def test_run_keeps_the_default_for_sighup_and_its_own_stop_for_sigterm(tmp_path:
     assert _activity(log) == []
 
 
-def test_a_terminal_gone_while_sighup_is_ignored_exits_129_with_its_line_and_no_crash_report(
-        tmp_path: Path) -> None:
-    """The e2e of 2026-12-23 in a real pseudo-terminal: SIGHUP ignored when it started, the live
-    line saying every 50 ms, and the terminal closed on its far side (as the Session Manager agent
-    closes a command's that timed out). The next write fails with EIO, and the command ends as a
-    SIGHUP ends it: its descriptors at /dev/null, so that neither main's words nor the exit's
-    flush fail, exit 129, its line ``hung up (terminal gone)``, no crash file."""
+def _gone_child(tmp_path: Path, handler: str, words: list[str], extra: dict[str, str]) -> tuple[int, bytes, Path, Path]:
+    """The child in a pseudo-terminal with SIGHUP ignored (as a shell's ``trap ''``), whose terminal
+    is closed on its far side once it says "waiting" (as the Session Manager agent closes a
+    command's that timed out): its exit as a shell reports it, what it printed, its activity log
+    and its crash directory."""
     script = tmp_path / "child.py"
     script.write_text(CHILD)
     log, crashes = tmp_path / "activity.log", tmp_path / "crash"
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "PYTHONPATH": str(ROOT / "src"), "HOME": str(tmp_path),
-           "NO_COLOR": "1", "TERM": "xterm", "CHILD_LIVE": "1", "CHILD_CRASH": str(crashes)}
-    argv = [sys.executable, str(script), str(log), "cmd_status", CONFIG, "status", "--wait"]
+           "NO_COLOR": "1", "TERM": "xterm", "CHILD_CRASH": str(crashes), **extra}
+    argv = [sys.executable, str(script), str(log), handler, CONFIG, *words]
     pid, fd = pty.fork()
     if pid == 0:                                            # the child: never returns
         try:
@@ -712,7 +1106,33 @@ def test_a_terminal_gone_while_sighup_is_ignored_exits_129_with_its_line_and_no_
             _, status = os.waitpid(pid, 0)
             break
         time.sleep(0.05)
+    return os.waitstatus_to_exitcode(status), screen, log, crashes
+
+
+def test_a_terminal_gone_while_sighup_is_ignored_exits_129_with_its_line_and_no_crash_report(
+        tmp_path: Path) -> None:
+    """The e2e of 2026-12-23 in a real pseudo-terminal: SIGHUP ignored when it started, the live
+    line saying every 50 ms, and the terminal closed on its far side. The next write fails with
+    EIO, and the command ends as a SIGHUP ends it: its descriptors at /dev/null, so that neither
+    main's words nor the exit's flush fail, exit 129, its line ``hung up (terminal gone)``, no
+    crash file."""
+    code, screen, log, crashes = _gone_child(tmp_path, "cmd_status", ["status", "--wait"], {"CHILD_LIVE": "1"})
     assert b"waiting" in screen, screen
-    assert os.waitstatus_to_exitcode(status) == 129
+    assert code == 129
     assert _activity(log) == [(129, "hung up (terminal gone)")]
-    assert not crashes.exists() or not any(crashes.iterdir())
+    assert _no_crash(crashes)
+
+
+def test_an_end_screen_written_after_the_terminal_went_exits_129_not_120(tmp_path: Path) -> None:
+    """Past a live line in a real pseudo-terminal: the terminal closed, then a part of a line
+    (left in the buffer) and the end screen, no live line. Before: the OSError became ``a bug in
+    dfr``, its report failed too and escaped main, the record said ``exit 1`` with no error and
+    the exit's flush made it 120. Now: exit 129, ``hung up (terminal gone)``, no crash file."""
+    code, screen, log, crashes = _gone_child(tmp_path, "cmd_start", ["start"],
+                                             {"CHILD_SCREEN": "1", "CHILD_SLEEP": "1"})
+    assert b"waiting" in screen, screen
+    assert code == 129
+    [entry] = [found for found in map(activity.parse_line, log.read_text().splitlines()) if found]
+    assert (entry.exit_code, entry.error) == (129, "hung up (terminal gone)")
+    assert entry.said == "hung up (terminal gone): it may have changed something"
+    assert _no_crash(crashes)

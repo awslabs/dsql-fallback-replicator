@@ -26,7 +26,8 @@ bug names the command to run again and the GitHub issue; Ctrl-C says whether any
 (STYLE rule 8). Notes are lowercase fragments (STYLE rule 2). SIGHUP and SIGTERM end a person's
 command the way Ctrl-C does (``Hangups``), exit 129 and 143, with the activity line and a journal
 record (``journalctl -t dfr``; qw15 of the 2026-12-09 CLI benchmark); so does a terminal that went
-away with no SIGHUP, found by a live line's write (``terminal_gone``).
+away with no SIGHUP, found by any write to it (``terminal_gone``: a live line's, a question's, the
+final screen's).
 
 The benchmark review of 2026-12-09 (items 11 and 13): ``--set`` is taken only where it holds for
 the one command (``surface.takes_set``): a command that refuses it neither accepts nor lists it,
@@ -61,7 +62,8 @@ import textwrap
 import threading
 import time
 import traceback
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, ClassVar, NoReturn, Optional
 
 from .. import activity, calltrace, crash, readonly, runnable, timeinput
@@ -2018,8 +2020,8 @@ class Hangup(KeyboardInterrupt):
     question, ``dfr`` alone's re-raise, an admin table's ``stopped: interrupted``, verify's
     report, the watch's end, D8); ``main`` then exits 128 + the signal's number, as a shell
     reports a command a signal ended (129, 143), and writes the activity line and one journal
-    record (``journalctl -t dfr``). ``gone``: the terminal went away and no SIGHUP came
-    (``terminal_gone``); it ends as a SIGHUP does."""
+    record (``journalctl -t dfr``). ``gone``: the terminal went away and no SIGHUP came, found by a
+    write to it (``terminal_gone``); it ends as a SIGHUP does."""
 
     def __init__(self, signum: int, *, gone: bool = False) -> None:
         super().__init__(signum)
@@ -2047,6 +2049,20 @@ def _terminal_fd(fd: int) -> bool:
         return False
 
 
+def _to_null(fds: Sequence[int]) -> None:
+    """``fds`` pointed at /dev/null: the terminal they were is gone, and a write there would fail
+    (EIO) before the activity line is written, or at the exit's flush (exit 120)."""
+    if not fds:
+        return
+    try:
+        null = os.open(os.devnull, os.O_WRONLY)
+        for fd in fds:
+            os.dup2(null, fd)
+        os.close(null)
+    except OSError:
+        pass
+
+
 class Hangups:
     """SIGHUP and SIGTERM raise ``Hangup`` while a person's command runs: one whose standard
     input or error is a terminal (``catch``). Not for ``run`` itself, whose own handler stops it
@@ -2064,17 +2080,22 @@ class Hangups:
     longer answers; A-S5), except while ``hold`` (main's finally) writes the line. On SIGHUP the
     descriptors that were the terminal are pointed at /dev/null first: the terminal is gone, and
     a write there would fail (EIO) before the line is written. A terminal that went away with no
-    SIGHUP (``lost``: ignored when it started) ends the command the same way. ``caught`` is the
-    one that came, also when the command took it as a Ctrl-C and ended on its own (the watch ends
-    so); ``restore`` puts the previous handlers back."""
+    SIGHUP (``lost``: ignored when it started) ends the command the same way, found by any write
+    to it: standard output and error, where they are the terminal, write through
+    ``live_line.TerminalStream`` while the command runs. ``caught`` is the one that came, also
+    when the command took it as a Ctrl-C and ended on its own (the watch ends so); ``restore``
+    puts the previous handlers and streams back."""
 
     current: ClassVar[Optional[Hangups]] = None       # the person's command's, while it runs
 
     def __init__(self) -> None:
         self.fired: list[int] = []
         self.gone = False
+        self.handling = False               # the command's handler runs (``handled``)
+        self._nulled = False                # the terminal's descriptors at /dev/null
         self._previous: dict[int, Any] = {}
         self._terminals: list[int] = []
+        self._streams: Optional[tuple[Any, Any]] = None   # sys.stdout and sys.stderr before the guard
 
     def catch(self, args: argparse.Namespace) -> None:
         from .prompt import NO_PROMPT_ENV
@@ -2085,6 +2106,14 @@ class Hangups:
             return
         self._terminals = [fd for fd in (1, 2) if _terminal_fd(fd)]    # known now: a hung-up tty is no tty
         Hangups.current = self
+        if self._terminals:
+            from .live_line import TerminalStream
+
+            self._streams = (sys.stdout, sys.stderr)
+            if 1 in self._terminals:
+                sys.stdout = TerminalStream(sys.stdout)     # type: ignore[assignment]
+            if 2 in self._terminals:
+                sys.stderr = TerminalStream(sys.stderr)     # type: ignore[assignment]
         for sig in HANGUPS:
             if signal.getsignal(sig) is signal.SIG_IGN:
                 continue                    # ignored on purpose by whoever started it: kept so
@@ -2097,23 +2126,44 @@ class Hangups:
         raise Hangup(signum)
 
     def lost(self) -> Hangup:
-        """The terminal went away and no SIGHUP came (``terminal_gone``): the end a SIGHUP's is."""
+        """The terminal went away and no SIGHUP came (``terminal_gone``): the end a SIGHUP's is.
+        Its descriptors go to /dev/null the first time it is found gone, also after a SIGTERM
+        whose Ctrl-C path is running (which then exits 143, not 120 at the exit's flush)."""
         self._end(signal.SIGHUP, gone=True)
         return Hangup(self.fired[0], gone=self.gone)
+
+    def ending(self, exc: BaseException) -> bool:
+        """Whether a write that found the terminal gone (``exc``, through ``TerminalStream``) ends
+        the command there: only while its handler runs (``handled``), before any signal, and not
+        in a Ctrl-C path (a KeyboardInterrupt in the error's context). Else its text goes nowhere,
+        so that a stop under way (its stop screen, the resync's ``stopped: interrupted``) and
+        main's report and record are never cut."""
+        if not self.handling or self.fired:
+            return False
+        context = exc.__context__
+        while context is not None:
+            if isinstance(context, KeyboardInterrupt):
+                return False
+            context = context.__context__
+        return True
+
+    @contextmanager
+    def handled(self) -> Iterator[None]:
+        """While the command's handler runs (``ending``)."""
+        self.handling = True
+        try:
+            yield
+        finally:
+            self.handling = False
 
     def _end(self, signum: int, *, gone: bool = False) -> None:
         first = not self.fired
         if first:
             self.fired.append(signum)
             self.gone = gone
-            if signum == signal.SIGHUP and self._terminals:
-                try:
-                    null = os.open(os.devnull, os.O_WRONLY)
-                    for fd in self._terminals:
-                        os.dup2(null, fd)
-                    os.close(null)
-                except OSError:
-                    pass
+        if signum == signal.SIGHUP and not self._nulled:
+            self._nulled = True
+            _to_null(self._terminals)
         # Only the main thread may set a handler: after a live line's tick found the terminal gone,
         # a SIGTERM still reaches _handler, which ends the command with it.
         if ((first or signum == signal.SIGTERM) and signal.SIGTERM in self._previous
@@ -2130,6 +2180,16 @@ class Hangups:
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
 
     def restore(self) -> None:
+        if self._streams is not None:
+            # Text a failed write left in a buffer meets the gone terminal here, through the guard
+            # (to /dev/null), not at the interpreter's exit, whose failed flush exits 120.
+            for stream in (sys.stdout, sys.stderr):
+                try:
+                    stream.flush()
+                except (OSError, ValueError):
+                    pass
+            sys.stdout, sys.stderr = self._streams
+            self._streams = None
         for sig, old in self._previous.items():
             signal.signal(sig, old)
         self._previous.clear()
@@ -2138,11 +2198,12 @@ class Hangups:
 
 
 def terminal_gone() -> Hangup:
-    """The Hangup to raise when a write to the terminal failed with EIO: the terminal went away (a
-    Session Manager command that timed out) and no SIGHUP ended the command (it was ignored when
-    the command started). Not a bug in dfr: it ends as a SIGHUP ends it (``Hangups.lost``), exit
-    129, ``hung up (terminal gone)``. Without the person's command's handlers (dfr's own children)
-    the Hangup alone."""
+    """The Hangup to raise when a write to the terminal failed with EIO, any write (a live line's,
+    or through ``live_line.TerminalStream``): the terminal went away (a Session Manager command
+    that timed out, a tab closed under ``sudo``'s use_pty) and no SIGHUP ended the command (it was
+    ignored when the command started, or never came). Not a bug in dfr: it ends as a SIGHUP ends
+    it (``Hangups.lost``), exit 129, ``hung up (terminal gone)``. Without the person's command's
+    handlers (dfr's own children) the Hangup alone."""
     hangups = Hangups.current
     return hangups.lost() if hangups is not None else Hangup(signal.SIGHUP, gone=True)
 
@@ -2195,15 +2256,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     cls = _class(args)
     read_only = cls == "read-only"
     capture = activity.Capture() if _captured(args, cls) else None
-    if capture is not None:
-        capture.start()
     code: int = int(ExitCode.RUNTIME_ERROR)
     error: Optional[str] = None
     traced: Optional[str] = None             # the bug's crash file the error names: the end note's too
     hung: Optional[Hangup] = None
     hangups = Hangups()
     try:
+        # The guard on the terminal (Hangups.catch: live_line.TerminalStream) first, the capture's
+        # copy over it: the record keeps a text the terminal could no longer take.
         hangups.catch(args)
+        if capture is not None:
+            capture.start()
         whom = os.environ.get(SUDO_REFUSED_ENV)
         if whom:
             raise sudo_refused(args, whom)
@@ -2211,7 +2274,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             raise refusal
         if read_only:
             _enter_read_only(args)
-        code = int(args.handler(args))
+        with hangups.handled():          # a write that finds the terminal gone ends it as a SIGHUP
+            code = int(args.handler(args))
         hung = hangups.caught()          # taken as a Ctrl-C by the command itself (the watch's end)
         if hung is not None:
             code, error = 128 + hung.signum, hung.what
@@ -2340,7 +2404,9 @@ def interrupted_text(args: argparse.Namespace, cls: Optional[str], *, terminal: 
     - At a question not answered with its word (configure's questions too): ``cancelled (Ctrl-C):
       nothing changed``, one blank line and ``next: [host] to go ahead after all, run it again:``.
     - Otherwise (a word typed, ``--yes``, a flag that confirms, or a command that asks nothing)
-      it may have changed something: ``dfr`` says where it stands, after one blank line (R-D).
+      ``<stop>: it may have changed something``, and ``dfr`` says where it stands, after one
+      blank line (R-D). The command is not named (the user's decision of 2026-12-24): the record's
+      row names it, and on the screen it was just typed; one wording for every stop.
 
     Exit 130 stays. ``stop`` names what ended it otherwise (``Hangup.what``: ``terminated
     (SIGTERM)``): ``terminated (SIGTERM): nothing changed`` where Ctrl-C's says nothing changed,
@@ -2391,8 +2457,7 @@ def interrupted_text(args: argparse.Namespace, cls: Optional[str], *, terminal: 
         # A question not answered with its word (configure writes only after its last one).
         return said(CANCELLED_CTRL_C if ctrl_c else f"{stop}: nothing changed", again=True)
     step = next_lines("see where it stands and what to run", (alone(commands.config_path(args)),), color=color)
-    name = f"dfr {words}" if words else "dfr"
-    first = f"{stop} while {name} ran: it may have changed something"
+    first = f"{stop}: it may have changed something"
     activity.said(first)
     return "\n".join(apart([f"{lead}{first}", *step]))
 

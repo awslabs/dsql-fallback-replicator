@@ -28,7 +28,7 @@ from types import TracebackType
 from typing import Any, Callable, Optional, TextIO
 
 from .. import activity, calltrace
-from .live_line import Steps, gone, line_text, painted
+from .live_line import Steps, TerminalStream, gone, line_text, painted
 from .output import WIDTH, cursor_ok, format_duration
 
 CLEAR = "\r\033[K"
@@ -73,7 +73,8 @@ class Live:
         # says isatty() and fileno() of its terminal, and each repaint it kept became a line of the
         # activity log, one a second (dfr start's "starting, 3s" while systemd starts run; the
         # 2026-12-09 review of the visual style v2, SAFE-2). The log keeps the screen, never a repaint.
-        while isinstance(stream, activity.Tee):
+        # Past main's guard on it too (``TerminalStream``): the line finds a terminal gone itself.
+        while isinstance(stream, (activity.Tee, TerminalStream)):
             stream = stream.target
         self.stream = stream
         self.color = color
