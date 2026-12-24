@@ -13,7 +13,7 @@ import pytest
 from botocore import exceptions as boto_errors
 
 from dsql_fallback_replicator.target import secret_probe
-from dsql_fallback_replicator.target.secret_probe import LIMIT, PAUSE, STEADY, probe
+from dsql_fallback_replicator.target.secret_probe import ADMIN, KEY_OWNER, KMS_TOO, LIMIT, PAUSE, STEADY, probe
 
 ARN = "arn:aws:secretsmanager:ap-northeast-2:111122223333:secret:dfr-AbC123"
 OTHER = "arn:aws:secretsmanager:us-east-1:111122223333:secret:dfr-admin-QwE456"
@@ -88,13 +88,13 @@ def test_one_that_never_settles_is_not_yet_within_its_limit() -> None:
 
 
 @pytest.mark.parametrize("error, line", [
-    (denied("with an explicit deny in a service control policy"), "refused: a service control policy denies it"),
-    (denied("with an explicit deny in an identity-based policy"), "refused: a policy of the role denies it"),
+    (denied("with an explicit deny in a service control policy"), f"refused: a service control policy denies it; {ADMIN}"),
+    (denied("with an explicit deny in an identity-based policy"), f"refused: a policy of the role denies it; {ADMIN}"),
     (denied("because no permissions boundary allows the {} action"),
-     "refused: the permissions boundary of the role does not allow it"),
-    (client_error("AccessDeniedException", "Access to KMS is not allowed"), "refused: its KMS key refused"),
-    (denied(action="kms:Decrypt"), "refused: its KMS key refused"),
-    (client_error("DecryptionFailure"), "refused: its KMS key refused"),
+     f"refused: the permissions boundary of the role does not allow it; {ADMIN}"),
+    (client_error("AccessDeniedException", "Access to KMS is not allowed"), f"refused: {KEY_OWNER}"),
+    (denied(action="kms:Decrypt"), f"refused: {KEY_OWNER}"),
+    (client_error("DecryptionFailure"), f"refused: {KEY_OWNER}"),
     (client_error("ResourceNotFoundException"), "unknown: ResourceNotFoundException"),
     (client_error("InvalidRequestException"), "unknown: InvalidRequestException")])
 def test_what_no_wait_changes_is_said_at_once(error: Exception, line: str) -> None:
@@ -107,6 +107,13 @@ def test_the_scripts_own_kms_permission_is_waited_for() -> None:
     host = Host([client_error("AccessDeniedException", "Access to KMS is not allowed"), None])
     assert host.probe(kms=True) == "steady"
     assert Host([denied("with an explicit deny in a service control policy")]).probe(kms=True).startswith("refused")
+
+
+def test_a_key_that_refuses_to_the_end_is_named() -> None:
+    """The key's own policy may be why, which no wait changes; not when the secret's denial came last."""
+    refused = client_error("AccessDeniedException", "Access to KMS is not allowed")
+    assert Host([denied(), refused]).probe(kms=True) == f"not yet{KMS_TOO}"
+    assert Host([refused, denied()]).probe(kms=True) == "not yet"
 
 
 def test_an_outage_is_waited_out_and_then_unknown() -> None:

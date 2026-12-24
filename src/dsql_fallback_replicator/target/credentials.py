@@ -11,7 +11,7 @@ code. AccessDenied is the clone's script's to grant when ``target.clone_of`` say
 target (its target policy holds the secret, ``setup_cmd.target_policy``): ``./dfr-run clone`` again
 (it is safe to run again). AWS applies what the script wrote over minutes, the same read allowed and
 denied by turns (the test of 2026-12-24), so such a denial is read again a few times first
-(``DENIED_TRIES``), and one that stands within ``APPLYING`` of the script's end says to wait, not to
+(``DENIED_TRIES``), and one that stands within ``APPLYING`` of the script's record says to wait, not to
 run the script again (``_still_applying``). Without a script the role's policy needs the action,
 which no dfr script writes; an explicit deny or a boundary is the AWS administrator's. A KMS
 refusal, a secret that is not there, refused credentials and an outage have their own words.
@@ -53,9 +53,10 @@ SECRET_UNREACHABLE = "secret_unreachable"   # the same for an outage (TargetUnav
 # this many seconds apart, before it stands. BRIEF_TRIES: for a caller that waits a few seconds in all
 # (dfr alone's timed read of the target, next_cmd.TIMEOUT).
 DENIED_TRIES, BRIEF_TRIES, DENIED_PAUSE = 5, 3, 1.0
-# How long after the clone's (or the access) script ended a denial is put down to AWS still applying its
-# policy: past the script's own wait (setup_cmd._permission_lines) and the seven minutes seen.
-APPLYING = timedelta(minutes=15)
+# How long after the clone's (or the access) script wrote its drop-in a denial is put down to AWS still
+# applying its policy. The script waits after that write (setup_cmd._permission_lines: ten minutes, and
+# Session Manager's own time), then its row says some minutes more: this covers both.
+APPLYING = timedelta(minutes=30)
 
 _HOST_REGION = re.compile(r"\.(?P<region>[a-z]{2}(?:-[a-z]+){1,3}-\d)\.rds\.amazonaws\.com$")
 
@@ -316,14 +317,15 @@ class SecretPlace:
     # target.existing (batch F): the access script, not the clone's, gives the host's role the
     # permission (NC-31).
     existing: bool = False
-    # The script ended less than APPLYING ago (its drop-in's time): AWS may still be applying its policy.
+    # The script wrote its drop-in less than APPLYING ago: AWS may still be applying its policy.
     applying: bool = False
 
 
-def _script_ended_lately(main: Any, clone: bool) -> bool:
-    """Whether the drop-in the script writes last (``50-clone.yaml``, ``50-access.yaml``) is from the
-    last ``APPLYING``. A run again that changes no value leaves it as it was, but then its policy
-    was there before too."""
+def _script_wrote_lately(main: Any, clone: bool) -> bool:
+    """Whether the drop-in the script writes before it waits for AWS (``50-clone.yaml``,
+    ``50-access.yaml``) is from the last ``APPLYING``. The script again with no value changed leaves
+    its time as it was (teardown's records are compared with it): mostly its policy was there before
+    too; if not, the note names the script again, which waits for AWS itself."""
     from ..config.layers import ACCESS_DROP_IN, CLONE_DROP_IN
     from ..host_state import drop_in_at
 
@@ -351,7 +353,7 @@ def secret_place(creds: Optional[CredentialsConfig]) -> SecretPlace:
     script = None if os.path.abspath(main) == HOST_CONFIG else str(main)
     clone, existing = bool(getattr(target, "clone_of", None)), getattr(target, "existing", None) is not None
     return SecretPlace(clone, setting, script, existing=existing,
-                       applying=(clone or existing) and _script_ended_lately(main, clone))
+                       applying=(clone or existing) and _script_wrote_lately(main, clone))
 
 
 # The kinds of secret_error's errors (``detail_kind``, batch F): the host's own permission refused
@@ -369,12 +371,15 @@ STILL_APPLYING = "AWS is still applying the permission: wait a few minutes, then
 
 def _still_applying(script: Optional[str]) -> tuple[str, tuple[Command, ...]]:
     """``STILL_APPLYING`` with the command that was run (``crash.context``, which main sets): dfr
-    alone, status, check and the rollback's dry run as they are, start for start and what it runs
-    (init, run; a rehearsal's file alone); for any other, which may have needed more words, none."""
+    alone, status and check as they are, the dry run for any rollback (``words`` do not say which it
+    was, and rollback alone may freeze replication), start for start and what it runs (init, run; a
+    rehearsal's file alone); for any other, which may have needed more words, none."""
     from .. import crash
 
     words = crash.context.words
-    if words in ("", "status", "check", "rollback"):
+    if words == "rollback":
+        return STILL_APPLYING, (file_command(script, "rollback", "--dry-run"),)
+    if words in ("", "status", "check"):
         again = file_command(script, *words.split()) if words or script else Command("dfr")
         return STILL_APPLYING, (again,)
     if words.split()[0] in ("start", "init", "run"):
@@ -428,11 +433,14 @@ def secret_error(exc: BaseException, arn: str, place: SecretPlace = SecretPlace(
         if place.existing:
             # The access script's target policy allows kms:Decrypt through Secrets Manager on a
             # customer managed key (NC-58); a key policy that does not let IAM grant it needs its owner.
+            note, commands = ACCESS_GRANTS, run_commands("access", place.script)
+            if place.applying and (found is None or found.ours):
+                note, commands = _still_applying(place.script)
             return _kind(ReplicatorError(
                 "this host may not read the target's secret (its KMS key refused)", why=why, code=SECRET_CODE,
-                detail=whole, action=f"{ACCESS_GRANTS}; if it still refuses, the key's policy must let IAM policies "
+                detail=whole, action=f"{note}; if it still refuses, the key's policy must let IAM policies "
                                      f"allow kms:Decrypt for {who} (its owner changes it)",
-                commands=run_commands("access", place.script)), KMS_REFUSED)
+                commands=commands), KMS_REFUSED)
         return _kind(ReplicatorError(
             "this host may not read the target's secret (its KMS key refused)", why=why, code=SECRET_CODE,
             detail=whole, action=f"allow kms:Decrypt on the secret's KMS key for {who} (in "

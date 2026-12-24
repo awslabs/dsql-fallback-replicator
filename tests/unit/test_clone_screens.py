@@ -24,7 +24,7 @@ import pytest
 from dsql_fallback_replicator.cli import setup_cmd
 from dsql_fallback_replicator.config.model import ReplicatorConfig
 from dsql_fallback_replicator.source.retention import CLOCK_MARGIN, Retention, stream_floor
-from dsql_fallback_replicator.target.secret_probe import LIMIT
+from dsql_fallback_replicator.target.secret_probe import ADMIN, KEY_OWNER, LIMIT
 
 from .setup_harness import (CLONE_SECRET, CREATED, DEDICATED_SECRET, DEFAULTS, INSTANCE, SERVICE_CONFIG, bash_or_skip,
                             clone_config, denied, run_script)
@@ -654,11 +654,16 @@ def test_a_permission_that_never_settles_ends_done_with_a_row_that_says_so(tmp_p
 
 
 @pytest.mark.parametrize("arms, row", [
-    ([f"{_ANSWER} echo 'refused: a service control policy denies it';;"],
-     "! this host may not read the target's secret: a service control policy denies it"),
+    ([f"{_ANSWER} echo 'refused: a service control policy denies it; {ADMIN}';;"],
+     "! this host may not read the target's secret: a service control policy denies it; ask your AWS administrator to "
+     "allow it before replication starts"),
+    ([f'{_ANSWER} echo "refused: {KEY_OWNER}";;'],
+     "! this host may not read the target's secret: its KMS key refused; its owner must allow kms:Decrypt for the "
+     "host's role before replication starts"),
+    ([f"{_ANSWER} echo 'unknown: ResourceNotFoundException';;"],
+     "! the host could not read the target's secret (ResourceNotFoundException); dfr start says what to do"),
     ([f"{_ANSWER} echo 'unknown: EndpointConnectionError';;"],
-     "! the host's permission was not checked (EndpointConnectionError); dfr start may be refused for some minutes: "
-     "wait, then run it again"),
+     "! the host could not read the target's secret (EndpointConnectionError); dfr start says what to do"),
     (['*"--command-id command-secret"*"--query Status "*) echo Failed;;', f"{_ANSWER} ;;"],     # an older host
      "! the host's permission was not checked (Session Manager: Failed); dfr start may be refused for some minutes: "
      "wait, then run it again")])

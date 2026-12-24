@@ -404,7 +404,9 @@ directions would undo each other's changes, and nothing would tell you.
    Session Manager and without showing it, until 25 reads in a row pass: about 30 seconds when the
    policy is applied already, 10 minutes at most. After that it says `done` with a `!` row; a
    refused `dfr start` then needs only a few minutes more. A denial for another reason (an
-   explicit deny, the KMS key) is a `!` row at once. With IAM database authentication the delay is
+   explicit deny, the KMS key) is a `!` row at once, with who must allow it before replication
+   starts; a secret that is not there or not reachable is one too, and `dfr start` says what to do.
+   With IAM database authentication the delay is
    the same and the script does not wait: if the login is refused, wait a few minutes.
 5. Cut the application over to DSQL. If it can wait for the clone and for step 6, start first:
    with nothing written yet, the row counts match exactly.
@@ -765,7 +767,8 @@ lacks.
 **The access script** writes the host's target policy, `dsql-fallback-replicator-target-<h8>`, on
 the host's role: the database's secrets and their customer managed KMS keys, or `rds-db:connect`.
 As its last step it waits until AWS has applied it, as the clone's script does
-([b](#b-start-order-around-the-cut-over), step 4).
+([b](#b-start-order-around-the-cut-over), step 4). When the KMS key still refuses after that, the
+key's own policy may not let IAM policies allow `kms:Decrypt`: its owner changes it.
 The script refuses the master user's secret unless `MASTER_SECRET=yes`; a dedicated account is
 better ([database accounts](#database-accounts)).
 

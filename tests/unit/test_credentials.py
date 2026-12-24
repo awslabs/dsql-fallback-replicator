@@ -211,15 +211,16 @@ def test_ctrl_c_between_two_reads_ends_the_command(tmp_path: Path, minimal: dict
 
 @pytest.mark.parametrize("words, command", [
     ("start", None), ("init", None), ("run --check", None), ("", ""), ("status", "status"), ("check", "check"),
-    ("rollback", "rollback"), ("admin dlq", "none")])
+    ("rollback", "rollback --dry-run"), ("admin dlq", "none")])
 def test_soon_after_the_clone_a_denial_says_to_wait(tmp_path: Path, minimal: dict[str, Any],
                                                     monkeypatch: pytest.MonkeyPatch, words: str,
                                                     command: Optional[str]) -> None:
-    """Never the clone's script again while AWS applies what it wrote; the command that was run."""
+    """Never the clone's script again while AWS applies what it wrote, its own ten minutes' wait included; the
+    command that was run, but for a rollback its dry run, which freezes nothing."""
     from dsql_fallback_replicator import crash
     from dsql_fallback_replicator.cli.output import format_error
 
-    cfg = _loaded(tmp_path, minimal, age=timedelta(minutes=8), clone_of="app-original")
+    cfg = _loaded(tmp_path, minimal, age=timedelta(minutes=20), clone_of="app-original")
     monkeypatch.setattr(credentials, "HOST_CONFIG", str(tmp_path / "config.yaml"))    # the service's
     monkeypatch.setattr(crash, "context", crash.Context(words, None))
     with pytest.raises(ReplicatorError) as caught:
@@ -235,7 +236,7 @@ def test_soon_after_the_clone_a_denial_says_to_wait(tmp_path: Path, minimal: dic
 
 
 def test_later_or_for_another_reason_the_note_is_as_before(tmp_path: Path, minimal: dict[str, Any]) -> None:
-    cfg = _loaded(tmp_path, minimal, age=timedelta(minutes=16), clone_of="app-original")
+    cfg = _loaded(tmp_path, minimal, age=timedelta(minutes=31), clone_of="app-original")
     with pytest.raises(ReplicatorError) as caught:
         _Reads(_denied()).resolve(cfg)
     assert caught.value.action == "run the clone's script again: it grants this permission"
@@ -243,3 +244,14 @@ def test_later_or_for_another_reason_the_note_is_as_before(tmp_path: Path, minim
     with pytest.raises(ReplicatorError) as caught:
         _Reads(_denied("with an explicit deny in a service control policy")).resolve(cfg)
     assert (caught.value.action or "").startswith("ask your AWS administrator")
+
+
+def test_soon_after_the_access_script_a_kms_refusal_says_to_wait_and_names_the_key() -> None:
+    refused = client_error("AccessDeniedException", 400)
+    refused.response["Error"]["Message"] = "Access to KMS is not allowed"
+    key = "; if it still refuses, the key's policy must let IAM policies allow kms:Decrypt for "
+    soon = credentials.secret_error(refused, ARN, credentials.SecretPlace(existing=True, applying=True))
+    assert (soon.action or "").startswith(credentials.STILL_APPLYING + key)
+    assert not any("dfr-run" in c.text for c in soon.commands) and soon.detail_kind == credentials.KMS_REFUSED
+    later = credentials.secret_error(refused, ARN, credentials.SecretPlace(existing=True))
+    assert (later.action or "").startswith(credentials.ACCESS_GRANTS + key)

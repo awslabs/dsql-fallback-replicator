@@ -2696,8 +2696,9 @@ def _permission_lines(cfg: ReplicatorConfig, *, start: str, kms: str = "") -> li
     ``PERMISSION_TRIES`` commands at most; a policy applied already costs one, about 30 seconds.
 
     It never fails the script: ``PERMISSION`` is a ``!`` row's text for the end, empty once steady. It says
-    that AWS is not done, that the host is refused for another reason (said at once: no wait changes
-    it), or that nothing answered (an older host has no probe). Skipped when something is left to the
+    that AWS is not done, that the host is refused for another reason and who must allow it (said at
+    once: no wait changes it), that the read failed (the secret is not there, no network path: the host's
+    own command says what to do), or that nothing answered (an older host has no probe). Skipped when something is left to the
     operator (``need``: Session Manager offline, too), who has more to do first; nothing at all
     without a secret (an IAM token needs a login to try: its delay is not waited for).
     ``start``: what may be refused meanwhile, as the row names it; ``kms``: a bash word that adds
@@ -2722,10 +2723,13 @@ def _permission_lines(cfg: ReplicatorConfig, *, start: str, kms: str = "") -> li
         '  case $SSM_OUT in',
         '    steady*) step ✓ "the host reads the target\'s secret: AWS has applied its permission";;',
         '    refused:*) PERMISSION="this host may not read the target\'s secret:${SSM_OUT#refused:}";;',
+        '    unknown:*) PERMISSION="the host could not read the target\'s secret (${SSM_OUT#*: });'
+        f' {start} says what to do";;',
         '    *) PERMISSION="AWS has not applied the host\'s permission yet"',
-        '      [[ $SSM_OUT ]] || SSM_OUT=": Session Manager: $SSM_STATUS"',
-        '      [[ $SSM_OUT == not* ]] || PERMISSION="the host\'s permission was not checked (${SSM_OUT#*: })"',
-        f'      PERMISSION+="; {start} may be refused for some minutes: wait, then run it again";;',
+        '      [[ $SSM_OUT == not* ]] || PERMISSION="the host\'s permission was not checked (Session Manager: $SSM_STATUS)"'
+        ' SSM_OUT=',
+        # After "not yet": what else may be why (secret_probe.KMS_TOO).
+        f'      PERMISSION+="; {start} may be refused for some minutes: wait, then run it again${{SSM_OUT#not yet}}";;',
         "  esac",
         "fi",
     ]

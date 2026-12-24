@@ -234,6 +234,7 @@ details: ~/dfr-setup/prepare.log
   ✓ the replicator host reaches
     app.cluster-c1a2b3c4d5e6.us-east-1.rds.amazonaws.com:3306
   ✓ recorded on the host: config.d/50-access.yaml
+  ✓ the host reads the target's secret: AWS has applied its permission
 
 next: [host] see now what app's owner must change (read-only):
     dfr check

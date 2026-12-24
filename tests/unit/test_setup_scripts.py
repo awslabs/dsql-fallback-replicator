@@ -2266,9 +2266,9 @@ SSM_LIMIT = 24_000
 # the scripts' end does (error: ssm:SendCommand denied, AWS's answer under details:): 42,604 at its
 # worst with a wire of 20,020. 42,620 since the run-word sweep of 2026-12-24: the preparation's
 # Kinesis comment says replication, not run (the longest outage replication survives): 42,612 at
-# its worst with a wire of 20,020. 42,730 since the access script waits until AWS has applied the
+# its worst with a wire of 20,020. 42,820 since the access script waits until AWS has applied the
 # host's target policy, as the clone's does (the test of 2026-12-24, setup_cmd._permission_lines):
-# it is the largest now, 42,724 at its worst. The ~42,000 above was the first release's bound; from these sizes,
+# it is the largest now, 42,818 at its worst. The ~42,000 above was the first release's bound; from these sizes,
 # at 0.61 a byte, the wire could bind first only past about 48,000.
 #
 # History: the plain budgets were 23,400 each since the review of K5 (D17's 20,000, then 22,000,
@@ -2277,7 +2277,7 @@ SSM_LIMIT = 24_000
 # v2 (V2-18), with a 23,700 ceiling for the 63-character canary schema's teardown. Retired with them;
 # the one-letter locals were made readable names in batch E (STYLE rule 45).
 WIRE_BUDGET = 23_400
-PLAIN_CAP = 42_730
+PLAIN_CAP = 42_820
 # What an older client (tools 4, an older block) may get plain through Session Manager: past it, the
 # host refuses on stderr (setup_cmd.SSM_SAFE, commands._emit).
 SSM_SAFE = 23_400

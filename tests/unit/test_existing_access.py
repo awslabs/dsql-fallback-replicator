@@ -22,6 +22,7 @@ from dsql_fallback_replicator import runnable
 from dsql_fallback_replicator.cli import commands, setup_access, setup_cmd
 from dsql_fallback_replicator.config.model import AccessRecord, ReplicatorConfig
 from dsql_fallback_replicator.errors import ConfigError
+from dsql_fallback_replicator.target.secret_probe import KMS_TOO
 
 from .conftest import _MINIMAL, SECRET_ARN
 from .setup_harness import INSTANCE, SERVICE_CONFIG, Ran, host_setup, run_script
@@ -623,9 +624,9 @@ def test_the_script_holds_none_of_the_clone_s_changes(label: str, cfg: Replicato
         "dfr-reach.json", "dfr-host-config.json", "FILE", *(["dfr-secret.json"] if "secret_probe" in script else [])}
     # 40,500 since decisions A and C of the 2026-12-20 retest, in the helpers every form holds (the
     # live line's count and the cut that keeps it, its cyan time, a ! row yellow): 40,304 at its worst.
-    # 41,620 since the wait until AWS has applied the target policy (the test of 2026-12-24,
-    # setup_cmd._permission_lines): 41,615 at its worst.
-    assert len(setup_cmd.packed(script)) <= setup_cmd.SSM_SAFE and len(script.encode()) <= 41_620
+    # 41,710 since the wait until AWS has applied the target policy (the test of 2026-12-24,
+    # setup_cmd._permission_lines): 41,709 at its worst.
+    assert len(setup_cmd.packed(script)) <= setup_cmd.SSM_SAFE and len(script.encode()) <= 41_710
 
 
 def test_every_credential_variant_runs_under_set_u(tmp_path: Path) -> None:
@@ -801,4 +802,12 @@ def test_the_scripts_kms_permission_is_waited_for_too(tmp_path: Path) -> None:
 def test_a_permission_that_never_settles_is_a_row_and_no_failure(tmp_path: Path) -> None:
     said = _said(_ready(tmp_path, "echo 'not yet'"))
     assert ("! AWS has not applied the host's permission yet; dfr check may be refused for some minutes: wait, then run "
-            "it again") in said
+            "it again next: [host]") in said
+
+
+def test_a_kms_key_that_goes_on_refusing_is_named_in_the_row(tmp_path: Path) -> None:
+    """The key's own policy may be why: the row does not promise that a wait is enough."""
+    said = _said(_ready(tmp_path, f'echo "not yet{KMS_TOO}"', secrets={SECRET_ARN: f"dfr-run\\t{KEY}"},
+                        keys={KEY: f"{KEY}\\tCUSTOMER"}))
+    assert ("wait, then run it again; if it is still refused, the KMS key's policy must let IAM policies allow "
+            "kms:Decrypt (its owner changes it) next: [host]") in said
