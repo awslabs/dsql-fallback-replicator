@@ -1389,9 +1389,9 @@ affected. Fix what `dfr logs --errors` shows, then run `dfr stop` and `dfr start
 
 **How a match is recorded.**
 
-- Continuous verification records a difference only after a re-check about five minutes later, once
-  every shard has applied everything up to then. A row that replication changed since was on its
-  way, and is not recorded.
+- Continuous verification records a difference only after a re-check about five minutes later
+  (the round compares the other tables meanwhile), once every shard has applied everything up to
+  then. A row that replication changed since was on its way, and is not recorded.
 - `dfr verify --wait-for-replication` and `rollback --verify` do not re-check. Run them only when
   DSQL is quiet: nothing has written to DSQL for five minutes, and `status --verbose` shows every
   open shard `behind 0.0s` ([canary writer](#canary-writer) says what the shard states mean).

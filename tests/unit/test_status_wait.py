@@ -455,9 +455,10 @@ def test_the_live_line_says_what_it_waits_for_in_line_1_s_counts() -> None:
 
 def test_a_re_check_says_why_the_count_stands_still() -> None:
     """The 2026-12-19 retest, 36 and 47: continuous verification records a difference only after a
-    re-check minutes after it found it (5 minutes, one table at a time), and the round's count
-    stands still meanwhile. The live line says ``re-checking`` in place of ``comparing tables``,
-    with one clock (the wait's). One word (the retest of 2026-12-23): with the count of tables that
+    re-check minutes after it found it (5 minutes; once no table is left to compare the round
+    waits for the last one), and the round's count stands still meanwhile. The live line says
+    ``re-checking`` in place of ``comparing tables``, with one clock (the wait's), however many
+    tables wait (``tables``). One word (the retest of 2026-12-23): with the count of tables that
     differ the line keeps its Ctrl-C hint, up to 999 tables and 59m 59s (``re-checking a
     difference`` lost it once a table differed)."""
     recheck = {"table": "app.inventory", "keys": 54, "recheck_at": (NOW + timedelta(seconds=178)).isoformat()}
@@ -472,6 +473,9 @@ def test_a_re_check_says_why_the_count_stands_still() -> None:
         return LiveLine(Terminal(), enabled=True, form=lambda: status_cmd.live_forms(found, "", second, NOW)).text()
 
     assert drawn(look, 370.0) == "  ◌ re-checking (1 of 7 done), 6m 10s · safe to Ctrl-C"
+    together = {**verifying, "rechecking": {**recheck, "tables": 6}}          # the six that differ, set aside
+    assert drawn(report(cfg=NOTIFIED, cache={**CACHE, "verify": together}), 370.0) == \
+        "  ◌ re-checking (1 of 7 done), 6m 10s · safe to Ctrl-C"
     # With tables that differ and minutes gone, the count of tables that differ and the hint stay.
     differing = {**verifying, "verified": 1, "unverified": 6, "mismatching": 3,
                  "mismatching_tables": ["app.a", "app.b", "app.c"],

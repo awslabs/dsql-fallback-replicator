@@ -789,9 +789,10 @@ def test_a_table_waiting_for_its_recheck_is_shown() -> None:
 
 def test_the_table_being_re_checked_is_not_also_being_verified() -> None:
     """The hands-on re-test, P-12 (1): ``verifying app.orders (572 of about 500 rows)`` and
-    ``re-checking app.orders (572 keys)`` side by side; the re-check runs inside that table's
-    pass. The re-check names it; another table's pass is still said. More rows than the estimate
-    drop the estimate, which was wrong."""
+    ``re-checking app.orders (572 keys)`` side by side, from a document that still named the
+    table whose pass had ended. The re-check names it; another table's pass, which a re-check can
+    stop between two chunks, is still said. More rows than the estimate drop the estimate, which
+    was wrong."""
     from dsql_fallback_replicator.meta.trust import VERIFY_CURRENT
 
     cache = copy.deepcopy(CACHE)
@@ -808,6 +809,43 @@ def test_the_table_being_re_checked_is_not_also_being_verified() -> None:
     assert "verifying app.items (572 rows)" in line and "re-checking app.orders" in line
     cache["verify"] = {"tables": 7, VERIFY_CURRENT: {"table": "app.items", "rows": 300, "estimate": 400}}
     assert "verifying app.items (300 of about 400 rows)" in last_verified(render(report(cache=cache), verbose=True))
+
+
+def test_a_round_waiting_for_several_re_checks_counts_them() -> None:
+    """The retest of 2026-12-23: the round now sets the tables that differ aside and re-checks
+    them together after one delay. --verbose counts them (``tables``) and they stay in the
+    never-verified list, each named once (P-12). One table, or a document from before ``tables``
+    (an older run), reads as before: the table and its keys, not listed again."""
+    from dsql_fallback_replicator.cli.output import cells
+
+    names = [f"app.t{i}" for i in range(2, 8)]
+
+    def verbose(tables: Optional[int]) -> list[str]:
+        cache = copy.deepcopy(CACHE)
+        recheck = {"table": "app.t7", "keys": 20, "recheck_at": (NOW + timedelta(minutes=2, seconds=18)).isoformat(),
+                   **({"tables": tables} if tables is not None else {})}
+        cache["verify"] = {**copy.deepcopy(ROUND), "tables": 7, "verified": 1, "unverified": 6, "round_tables_left": 6,
+                           "oldest_last_match_at": (NOW - timedelta(minutes=3)).isoformat(), "oldest_table": "app.t1",
+                           "first_round_started_at": (NOW - timedelta(minutes=4)).isoformat(),
+                           "unverified_tables": names, "by_state": {"verified": 1, "never": 6}, "rechecking": recheck}
+        lines = render(_installed(2, cache=cache), verbose=True).splitlines()
+        assert all(cells(line) <= 76 for line in lines), lines
+        start = next(i for i, line in enumerate(lines) if line.startswith("  Last verified"))
+        return lines[start:start + 5]
+
+    assert verbose(6) == [
+        "  Last verified       1 of 7 tables verified",
+        "                      · oldest match 14:29 UTC (3m ago): app.t1",
+        "                      · re-checking 6 tables in 2m 18s",
+        "                      · never verified: app.t2, app.t3, app.t4, app.t5,",
+        "                        app.t6, app.t7"]
+    alone = [
+        "  Last verified       1 of 7 tables verified",
+        "                      · oldest match 14:29 UTC (3m ago): app.t1",
+        "                      · re-checking app.t7 (20 keys) in 2m 18s",
+        "                      · never verified: app.t2, app.t3, app.t4,",
+        "                        app.t5, app.t6"]
+    assert verbose(1) == alone and verbose(None) == alone
 
 
 def test_the_tables_that_differ_are_not_listed_again_as_not_verified() -> None:

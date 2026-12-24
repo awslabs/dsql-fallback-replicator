@@ -78,12 +78,15 @@ def test_recheck_reads_checkpoint_and_watermarks_in_one_snapshot(target: DbTarge
             # Row 1 replicated again (arrives T0 + 10 s, committed in DSQL before the read); row 2
             # untouched since the pass.
             env.applier.apply(env.batch(order(env, 1, 30, 3), first_seq=10))
-            first = counted(env, db)
-            outcome = verifier._recheck(first, db)
+            # Two passes re-checked together (tables set aside, D94): one snapshot, each its own keys.
+            first, twin = counted(env, db), counted(env, db)
+            outcome, same = verifier._recheck([first, twin], db)
             assert outcome.done and outcome.caught_up and outcome.due == T0 + timedelta(seconds=7)
-            report = first.report
-            assert (report.different, report.rechecked, report.cleared, report.not_rechecked) == (1, 2, 1, 0)
-            assert report.samples == ["2 (different: qty)"] and report.columns == {"qty": 1}
+            assert same == outcome
+            for report in (first.report, twin.report):
+                assert (report.different, report.rechecked, report.cleared, report.not_rechecked) == (1, 2, 1, 0)
+                assert report.samples == ["2 (different: qty)"] and report.columns == {"qty": 1}
+            assert verifier.state()["rechecking"] is None
 
             # A batch committed after the checkpoint read is not seen: the watermarks come from
             # the checkpoint's snapshot, on both engines.
@@ -96,13 +99,13 @@ def test_recheck_reads_checkpoint_and_watermarks_in_one_snapshot(target: DbTarge
             monkeypatch.setattr(checkpoint, "applied_through", then_a_batch)
             second = counted(env, db)
             second.suspects[0] = Suspect("different", "1", (30, False), READ_NS, ("qty",), 0)
-            assert verifier._recheck(second, db).done
+            assert verifier._recheck([second], db)[0].done
             assert (second.report.different, second.report.cleared) == (2, 0)
             monkeypatch.setattr(checkpoint, "applied_through", real)
             # Row 2's change of ts 40 came after the read: rewritten, not known; row 1 stays.
             third = counted(env, db)
             third.suspects[0] = Suspect("different", "1", (30, False), READ_NS, ("qty",), 0)
-            assert verifier._recheck(third, db).done
+            assert verifier._recheck([third], db)[0].done
             assert (third.report.different, third.report.cleared, third.report.changed_again) == (1, 0, 1)
             assert third.report.samples == ["1 (different: qty)"]
 
@@ -113,7 +116,7 @@ def test_recheck_reads_checkpoint_and_watermarks_in_one_snapshot(target: DbTarge
             held = counted(env, db)
             held.suspects[0] = Suspect("different", "1", (30, False), READ_NS, ("qty",), 0)
             held.suspects.pop()
-            assert not verifier._recheck(held, db).done
+            assert not verifier._recheck([held], db)[0].done
             assert (held.report.different, held.report.held) == (0, 1)
             # Once a newer change is applied the hold is superseded: no longer a hold, and the
             # watermark moved after the read.
@@ -126,7 +129,7 @@ def test_recheck_reads_checkpoint_and_watermarks_in_one_snapshot(target: DbTarge
             env.db.commit()
             gone = counted(env, db)
             gone.suspects.pop(0)
-            assert verifier._recheck(gone, db).done
+            assert verifier._recheck([gone], db)[0].done
             assert (gone.report.different, gone.report.samples) == (1, ["2 (different: qty)"])
 
             # A closed shard whose children are not in the checkpoint yet: not known, nothing recorded.
@@ -134,16 +137,16 @@ def test_recheck_reads_checkpoint_and_watermarks_in_one_snapshot(target: DbTarge
             checkpoint.advance(env.db, PARENT, ME.owner_id, sequence_number="9", last_ts_ns=None,
                                last_arrival_at=T0 + timedelta(seconds=20), caught_up_at=None, closed=True)
             env.db.commit()
-            gave_up = verifier._recheck(counted(env, db), db)
+            gave_up = verifier._recheck([counted(env, db)], db)[0]
             assert not gave_up.done and gave_up.behind == (PARENT,)
             # Its child is listed but not read yet: still not known.
             checkpoint.ensure_shards(env.db, [ShardInfo(CHILD, PARENT, None, "10", None)])
-            assert verifier._recheck(counted(env, db), db).behind == (CHILD,)
+            assert verifier._recheck([counted(env, db)], db)[0].behind == (CHILD,)
             # Once the child has been read to its tip, every shard is past the due time.
             checkpoint.advance(env.db, CHILD, ME.owner_id, sequence_number=None, last_ts_ns=None,
                                last_arrival_at=None, caught_up_at=T0 + timedelta(seconds=30), closed=False)
             env.db.commit()
-            assert verifier._recheck(counted(env, db), db).done
+            assert verifier._recheck([counted(env, db)], db)[0].done
         finally:
             db.close()
 

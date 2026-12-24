@@ -1374,8 +1374,10 @@ def _verified_parts(verify: dict[str, Any], now: datetime) -> list[str]:
     (the count, the oldest match, the tables that differ, by name), then progress (the table being
     compared, a verification process that is down, the round when it is not the count of the tables
     not verified, a re-check), then the unverified tables by name (H25). Each table is said once (the
-    hands-on re-test, P-12 (1), (3)): the one being re-checked is not also "verifying" nor among the
-    never-verified names, and the tables that differ, when the document lists them all, are not also
+    hands-on re-test, P-12 (1), (3)): a table re-checked alone is named by its re-check, not also
+    "verifying" nor among the never-verified names; tables re-checked together are counted
+    (``re-checking 6 tables in 2m 18s``: the round sets them aside, the retest of 2026-12-23) and
+    named in their list. The tables that differ, when the document lists them all, are not also
     among the unverified names."""
     total = verify.get("tables")
     unverified = int(verify.get("unverified") or 0)
@@ -1392,7 +1394,8 @@ def _verified_parts(verify: dict[str, Any], now: datetime) -> list[str]:
         more = f" … and {mismatching - len(differ)} more" if mismatching > len(differ) else ""
         parts.append(f"{mismatching} {_differ_word(mismatching)}: {', '.join(differ)}{more}")
     rechecking = verify.get("rechecking") or {}
-    again = rechecking.get("table")         # its re-check names it below: not "verifying" it as well
+    several = _number(rechecking.get("tables")) > 1     # no ``tables`` (an older run's document): one
+    again = None if several else rechecking.get("table")    # named below by its re-check, not again
     current = verify.get(VERIFY_CURRENT)
     if isinstance(current, dict) and current.get("table"):
         rows, estimate = int(current.get("rows") or 0), current.get("estimate")
@@ -1415,7 +1418,9 @@ def _verified_parts(verify: dict[str, Any], now: datetime) -> list[str]:
         when = ("?" if due is None else f"in {format_duration((due - now).total_seconds())}" if due > now
                 else "now")
         keys = _count(int(rechecking.get("keys") or 0), "key")
-        parts.append(f"re-checking {rechecking.get('table')} ({keys}) {when}")
+        what = (_count(_number(rechecking.get("tables")), "table") if several
+                else f"{rechecking.get('table')} ({keys})")
+        parts.append(f"re-checking {what} {when}")
     unsearched = verify.get("extra_rows_not_checked") or {}
     if unsearched:
         parts.append(f"{verify.get('extra_rows_not_checked_count') or len(unsearched)} cannot be searched for extra "
@@ -2334,11 +2339,12 @@ def live_forms(report: Optional[StatusReport], said: str, elapsed: float, now: d
 def _rechecking(verify: Mapping[str, Any], now: datetime) -> Optional[str]:
     """What the round waits for while it holds for a re-check (the 2026-12-19 retest, 36 and 47):
     continuous verification looks at a table's differences again only minutes after it found them
-    (``ContinuousVerifier.RECHECK_DELAY_SECONDS``), one table at a time, so the count stands still
-    meanwhile. ``re-checking``, with no countdown: one clock on the line, the wait's (a second one
-    that ran down and started again for each table read as a restart: the retest of 2026-12-20,
-    15). One word: ``re-checking a difference`` left no room for the Ctrl-C hint once a table
-    differed (the retest of 2026-12-23); --verbose's row names the table. None when no re-check
+    (``ContinuousVerifier.RECHECK_DELAY_SECONDS``), and once no table is left to compare the round
+    waits for the last of them, so the count stands still meanwhile. ``re-checking``, with no
+    countdown: one clock on the line, the wait's (a second one that ran down and started again
+    for each table read as a restart: the retest of 2026-12-20, 15). One word: ``re-checking a
+    difference`` left no room for the Ctrl-C hint once a table differed (the retest of
+    2026-12-23); --verbose's row names the table, or counts the tables. None when no re-check
     waits."""
     rechecking = verify.get("rechecking")
     if not isinstance(rechecking, dict) or not rechecking.get("table"):

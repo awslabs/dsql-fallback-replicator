@@ -27,10 +27,11 @@ that carried a canary written after ``U`` has applied it, while another shard, o
 continuous verification does not record a difference at once (``ContinuousVerifier._recheck``):
 the pass keeps the keys with their watermarks, and once every shard has applied what arrived
 up to ``RECHECK_DELAY_SECONDS`` after the last of them was found, it reads the watermarks
-again. Only keys replication has not touched since are differences. For that the kept
-watermark must be no newer than the row it was compared with: continuous verification reads
-the target in REPEATABLE READ, so the rows and the watermarks of one compare come from one
-snapshot (two READ COMMITTED statements could see a batch commit in between).
+again; the round compares other tables meanwhile. Only keys replication has not touched since
+are differences. For that the kept watermark must be no newer than the row it was compared
+with: continuous verification reads the target in REPEATABLE READ, so the rows and the
+watermarks of one compare come from one snapshot (two READ COMMITTED statements could see a
+batch commit in between).
 
 The hashes of the design are not needed: rows are compared column by column in Python, which
 also names the columns that differ.
@@ -197,7 +198,8 @@ class TableVerifier:
                  mappings: MappingSet, engine: str, policy: EncodePolicy, margin_ns: int = 1_000_000_000,
                  wait: Optional[Wait] = None, pace: Callable[[], None] = lambda: None, keep_suspects: int = 0,
                  now: Callable[[], datetime] = _utc_now,
-                 on_chunk: Optional[Callable[[TableReport], None]] = None) -> None:
+                 on_chunk: Optional[Callable[[TableReport], None]] = None,
+                 between: Callable[[], None] = lambda: None) -> None:
         self.dsql = dsql
         self.target = target
         self.info = info
@@ -222,6 +224,10 @@ class TableVerifier:
         # Called after each chunk the forward pass compared (``report.rows_checked`` grown): the
         # progress verify prints in a terminal, and the verifier's ``current`` in the status.
         self.on_chunk = on_chunk
+        # Called between two chunks of the pass, forward or reverse, when none of its transactions
+        # is open (every read ends with a rollback): continuous verification re-checks the other
+        # tables whose re-check is due there (``ContinuousVerifier._between_chunks``).
+        self.between = between
 
     # ------------------------------------------------------------------ whole table
 
@@ -235,9 +241,11 @@ class TableVerifier:
             cursor, more = self.forward(cursor, chunk_rows)
             if not more:
                 break
+            self.between()
         if reverse:
             after: Optional[list[Any]] = None
             while True:
+                self.between()          # the first: after the last forward chunk
                 after, more = self.backward(after, chunk_rows)
                 if not more:
                     break
@@ -661,15 +669,20 @@ class ContinuousVerifier(threading.Thread):
     ``run``. The watchdog does not watch this thread: a stuck verification must not restart the
     replicator, and the DSQL connection's TCP timeouts bound every wait.
 
-    A round keeps the tables it has not compared yet (D70). When replication falls behind, the
-    round pauses between tables and goes on with the next table as soon as replication is current
-    again; after an error it goes on with the table that failed, ``RETRY_SECONDS`` later. Only a
-    round that compared every table schedules the next one, ``interval_seconds`` after it ended.
+    A round keeps the tables it has not compared yet (D70), and those set aside for their
+    re-check (below). When replication falls behind, the round pauses between tables and goes on
+    with the next table as soon as replication is current again; after an error it goes on with
+    the table that failed, ``RETRY_SECONDS`` later. A set-aside table whose mapping changed during
+    the pause is compared again. Only a round that compared every table schedules the next one,
+    ``interval_seconds`` after it ended.
 
     A table whose comparison keeps failing while DSQL and the target answer (``SELECT 1`` after the
     error) is skipped in this round after ``MAX_TABLE_ATTEMPTS`` and listed in ``failing_tables``
     until it is verified again (D72); the round goes on with the next table. When a connection
-    does not answer, the error is not the table's: the round waits and retries, as before.
+    does not answer, the error is not the table's: the round waits and retries, as before. A
+    failure while re-checking (or recording) compares the tables again, like one in their pass;
+    it counts against a table only when that table was re-checked on its own. Tables that failed
+    together are re-checked one at a time after that, so that only the one that fails is listed.
 
     A table whose target keys do not map back to DSQL keys cannot be searched for extra rows:
     its passes record no match (D91). It is listed in ``extra_rows_not_checked`` with the reason
@@ -689,6 +702,15 @@ class ContinuousVerifier(threading.Thread):
     log says so as a warning. ``verify`` and ``rollback --verify`` do not re-check: they
     run when DSQL takes no writes and replication is current.
 
+    The table is set aside while the round compares the next ones: in the retest of 2026-12-23,
+    6 tables that differed took 31 minutes, one wait after another. Between two tables, and
+    between two chunks of a table while replication is current (the decision of 2026-12-24: a
+    long pass does not hold back the record of a difference that is due), every set-aside table
+    whose delay is over is re-checked, together in one snapshot (``_recheck_due``). Once no
+    table is left to compare, or the set-aside tables keep ``MAX_WAITING_SUSPECTS``
+    differences, the round waits once for the last of them. They are kept in memory only:
+    after a restart they are compared again.
+
     Reloads and checkpoint resets (``meta/trust.py``) decide the order (H25, H26, D44):
 
     - a round compares first the tables that are not ``verified``: never matched, or not since
@@ -702,12 +724,15 @@ class ContinuousVerifier(threading.Thread):
       once per round. Otherwise such a table stayed unverified until the next round, an hour later.
 
     ``state()["current"]`` (``trust.VERIFY_CURRENT``) is the table being compared, with the rows
-    compared so far and an estimate of its rows, updated per chunk.
+    compared so far and an estimate of its rows, updated per chunk. ``state()["rechecking"]`` is
+    the re-check in progress: the table due last, when, its kept keys, and how many tables wait
+    with it (``tables``: an older status reads the rest as before, one table's).
 
     ``state()["round_eta_seconds"]`` (other6 of the 2026-12-09 CLI benchmark, D22; ``eta``) is how
     long the round has left: the rows left (each table's estimate, the current one's less the rows
     compared) at the rate of this round's passes, the time inside them only (``_active``: never a
-    pause for lag, a reload or a re-check). Absent until the round has compared ``eta.ROWS`` rows in
+    pause for lag, a reload or a re-check, not even one between two chunks). A set-aside table
+    has no rows left. Absent until the round has compared ``eta.ROWS`` rows in
     ``eta.ACTIVE_SECONDS``, and while a table left has no estimate: its last pass, the newest
     resync's count, else the target's own estimate (read once a round; the first round has no
     other).
@@ -723,6 +748,10 @@ class ContinuousVerifier(threading.Thread):
     # the wait (a server's idle timeout, a NAT's), and record() and the next table use it after.
     RECHECK_PING_SECONDS = 60.0
     MAX_SUSPECTS = 10_000               # differences kept per table for the re-check
+    # Differences kept by the set-aside tables together (about 35 MB, 345 bytes a key): at it the
+    # round re-checks them before its next pass. Ten tables that each keep MAX_SUSPECTS (a column
+    # the migration left out makes every row differ) still wait for one delay together.
+    MAX_WAITING_SUSPECTS = 100_000
     RELOAD_WAIT_SECONDS = 30.0          # how often a round whose tables are all reloading looks again
 
     def __init__(self, *, settings: VerifySettings, open_dsql: Callable[[], TargetDb],
@@ -752,13 +781,16 @@ class ContinuousVerifier(threading.Thread):
         self._next_round = 0.0
         self._last_call = 0.0
         self._pending: Optional[list[str]] = None     # tables of the round in progress not compared yet
+        self._deferred: list[_Deferred] = []          # compared tables whose differences wait for the re-check
+        self._alone: set[str] = set()                 # tables re-checked on their own in this round (D72)
         self._round_tables = 0
         self._round_mismatching = 0
         self._attempts: dict[str, int] = {}           # failed comparisons per table in this round
         self._failing: dict[str, str] = {}            # table -> error, until the table is verified again
         self._unsearched: dict[str, str] = {}         # table -> why its extra rows cannot be searched
         self._inconclusive: dict[str, int] = {}       # table -> rounds in a row that recorded nothing for it
-        self.rechecking: Optional[dict[str, Any]] = None    # the re-check in progress: table, recheck_at, keys
+        # The re-check in progress: the table due last, recheck_at, keys, and how many tables.
+        self.rechecking: Optional[dict[str, Any]] = None
         # The tables' trust states (meta/trust.py): read from the target unless given (tests).
         self._trust_states = trust_states
         self._trust_error: Optional[str] = None       # the last error reading them, logged once
@@ -772,6 +804,7 @@ class ContinuousVerifier(threading.Thread):
         self._round_rows = 0
         self._pass_started: Optional[float] = None    # the clock when the current pass began
         self._pass_key: Optional[str] = None
+        self._held_at: Optional[float] = None         # the clock when it stopped for a re-check between chunks
 
     def state(self) -> dict[str, Any]:
         with self._lock:
@@ -779,7 +812,7 @@ class ContinuousVerifier(threading.Thread):
                     "first_round_started_at": _iso(self.first_round_started_at),
                     "last_round_completed_at": _iso(self.last_round_completed_at),
                     "current_table": self.current_table, "error": self.last_error,
-                    "round_tables_left": len(self._pending) if self._pending is not None else None,
+                    "round_tables_left": self._left_count() if self._pending is not None else None,
                     "failing_tables": dict(sorted(self._failing.items())[:20]),
                     # Named up to 20 like failing_tables; rollback needs the count to know it saw them all.
                     "extra_rows_not_checked": dict(sorted(self._unsearched.items())[:20]),
@@ -797,7 +830,7 @@ class ContinuousVerifier(threading.Thread):
             return None
         passing = self._pass_started is not None
         current = int((self._current or {}).get("rows") or 0) if passing else 0
-        active = self._active + (self._clock() - self._pass_started if self._pass_started is not None else 0.0)
+        active = self._active + self._in_pass()
         rows_left = 0
         for key in self._pending:
             estimate = self._estimate(key)
@@ -805,6 +838,19 @@ class ContinuousVerifier(threading.Thread):
                 return None
             rows_left += max(estimate - current, 0) if passing and key == self._pass_key else estimate
         return eta.seconds_left(self._round_rows + current, active, rows_left)
+
+    def _in_pass(self) -> float:
+        """The seconds the current pass has run, a re-check between its chunks left out (under
+        ``_lock``); 0 between passes."""
+        if self._pass_started is None:
+            return 0.0
+        end = self._held_at if self._held_at is not None else self._clock()
+        return max(end - self._pass_started, 0.0)
+
+    def _left_count(self) -> int:
+        """The round's tables without a result yet: those to compare and those set aside for their
+        re-check. Lock-free (two lengths): ``state()`` calls it under ``_lock``."""
+        return len(self._pending or ()) + len(self._deferred)
 
     def _pace(self) -> None:
         gap = 1.0 / self.settings.source_rps
@@ -834,7 +880,8 @@ class ContinuousVerifier(threading.Thread):
                 self._next_round = self._clock() + self.RETRY_SECONDS
 
     def _round(self) -> bool:
-        """A new round, or the rest of a paused one. True when every table has been compared."""
+        """A new round, or the rest of a paused one. True when every table has been compared, and
+        every one set aside re-checked."""
         state = self._catalogs()
         dsql_catalog: CatalogSnapshot = state.dsql
         mappings: MappingSet = state.mappings
@@ -845,20 +892,26 @@ class ContinuousVerifier(threading.Thread):
             now = datetime.now(timezone.utc)
             with self._lock:
                 self._pending = list(tables)
+                self._deferred = []
                 self.round_started_at = now
                 self.first_round_started_at = self.first_round_started_at or now
                 self._failing = {k: v for k, v in self._failing.items() if k in tables}
                 self._unsearched = {k: v for k, v in self._unsearched.items() if k in tables}
             self._inconclusive = {k: v for k, v in self._inconclusive.items() if k in tables}
             self._round_tables, self._round_mismatching, self._attempts = len(tables), 0, {}
-            self._again = set()
+            self._again, self._alone = set(), set()
             with self._lock:
                 self._active, self._round_rows = 0.0, 0
             event(self.log, logging.INFO, "verification round started", tables=len(tables))
         else:
             with self._lock:   # a table no longer replicated since the pause is not compared
                 self._pending = [k for k in self._pending if k in tables]
-            event(self.log, logging.INFO, "verification round resumed", tables_left=len(self._pending),
+                # A set-aside table whose mapping changed meanwhile is compared again: its pass
+                # compared what the old mapping writes.
+                kept = [d for d in self._deferred if d.key in tables]
+                self._deferred = [d for d in kept if d.verifier.mapping == tables[d.key][1]]
+                self._pending[0:0] = [d.key for d in kept if d.verifier.mapping != tables[d.key][1]]
+            event(self.log, logging.INFO, "verification round resumed", tables_left=self._left_count(),
                   tables=self._round_tables)
         dsql = self._open_dsql()
         target = self._open_target()
@@ -871,13 +924,15 @@ class ContinuousVerifier(threading.Thread):
                 self._order_by_trust(target)
                 self._server_estimates = _target_estimates(target, tables)
             waiting: set[str] = set()                   # found reloading since the last table compared
-            while self._pending:
+            while self._pending or self._deferred:
                 if self._stop_event.is_set():
                     raise _Stopping()
                 if self._lagging():
                     event(self.log, logging.INFO, "verification round paused: replication is behind",
-                          tables_left=len(self._pending), tables=self._round_tables)
+                          tables_left=self._left_count(), tables=self._round_tables)
                     return False
+                if self._recheck_ready(dsql, target):
+                    continue
                 key = self._pending[0]
                 if self._reloading(target, key):
                     # A resync is replacing its rows: compared once the reload is done (H26).
@@ -886,7 +941,7 @@ class ContinuousVerifier(threading.Thread):
                         self._pending.append(self._pending.pop(0))
                     if waiting.issuperset(self._pending):
                         event(self.log, logging.INFO, "verification round waits for a resync to finish its tables",
-                              tables_left=len(self._pending), reloading=sorted(waiting)[:MAX_SAMPLES])
+                              tables_left=self._left_count(), reloading=sorted(waiting)[:MAX_SAMPLES])
                         self._next_round = self._clock() + self.RELOAD_WAIT_SECONDS
                         return False
                     continue
@@ -898,68 +953,39 @@ class ContinuousVerifier(threading.Thread):
                 try:
                     verifier = TableVerifier(dsql=dsql, target=target, info=info, mapping=mapping, mappings=mappings,
                                              engine=self.engine, policy=self.policy, wait=wait, pace=self._pace,
-                                             keep_suspects=self.MAX_SUSPECTS, now=self._now, on_chunk=self._progress)
+                                             keep_suspects=self.MAX_SUSPECTS, now=self._now, on_chunk=self._progress,
+                                             between=lambda: self._between_chunks(dsql, target))
                     with self._lock:
                         self._pass_started, self._pass_key = self._clock(), key
                     try:
                         report = verifier.run(self.settings.chunk_rows)
                     finally:
                         self._passed()
-                    found = report.differences
-                    # Inside the try: a failure while re-checking retries the table, like one in the pass.
-                    outcome = self._recheck(verifier, target) if found and not report.lag_unknown else None
-                except _Stopping:
-                    raise
+                except (_Stopping, _OtherTables):
+                    raise              # _OtherTables: another table's re-check, between this one's chunks
                 except Exception as exc:
                     if not self._skip_failing(key, exc, dsql, target):
                         raise          # retried RETRY_SECONDS later, from this table
                     continue
                 with self._lock:
-                    self._pending.pop(0)
-                    self._failing.pop(key, None)
+                    self._pending.remove(key)       # not always the first: a failed re-check goes before it
                     self._current = None
+                    self.current_table = None
                 if report.complete:
                     self._rows_seen[key] = report.rows_checked
-                if report.differences and report.lag_unknown:
-                    # The replicator did not pass the read time: the differences may be lag. Next round.
-                    event(self.log, logging.INFO, "verification inconclusive: replication did not catch up",
-                          table=report.table, differences=report.differences)
-                    self._recorded_nothing(key, report, found)
+                found = report.differences
+                if found and not report.lag_unknown:
+                    # Set aside: re-checked at a later table or chunk boundary once its delay is over,
+                    # or when the round has no table left to compare (_recheck_ready).
+                    keys = len(verifier.suspects)
+                    due = self._due(verifier)
+                    event(self.log, logging.INFO, "verification re-checks differences", table=report.table,
+                          missing=report.missing, different=report.different, extra=report.extra, keys=keys,
+                          not_rechecked=found - keys, recheck_at=due.isoformat())
+                    with self._lock:
+                        self._deferred.append(_Deferred(key, verifier, found, due))
                     continue
-                if outcome is not None and not outcome.caught_up:
-                    # Not every shard got past the differences in time: they may be lag. Next round.
-                    event(self.log, logging.INFO, "verification inconclusive: replication did not catch up",
-                          table=report.table, differences=found, recheck_at=outcome.due.isoformat(),
-                          shards_behind=list(outcome.behind[:MAX_SAMPLES]))
-                    self._recorded_nothing(key, report, found)
-                    continue
-                if outcome is not None and not outcome.done:
-                    # Replication caught up, but nothing remained and some differences are not
-                    # known (rewritten since, held, or not kept): neither a match nor a mismatch.
-                    event(self.log, logging.INFO, "verification inconclusive after the re-check", table=report.table,
-                          differences=found, **report.recheck_counts())
-                    if _only_rewritten(report) and self._compare_again(
-                            key, "the re-check found only rows replication wrote since the pass read them"):
-                        self._note_extra_search(key, report)
-                        continue
-                    self._recorded_nothing(key, report, found)
-                    continue
-                cleared = outcome is not None and not report.differences
-                if cleared:
-                    event(self.log, logging.INFO, "verification differences cleared on re-check", table=report.table,
-                          rechecked=report.rechecked, cleared=report.cleared)
-                record(target, report)
-                self._inconclusive.pop(key, None)
-                if report.differences:
-                    self._round_mismatching += 1
-                    event(self.log, logging.WARNING, "verification found differences", table=report.table,
-                          missing=report.missing, different=report.different, extra=report.extra,
-                          samples=report.samples[:5], columns=report.columns, **report.recheck_counts())
-                self._note_extra_search(key, report)
-                if cleared and key not in self._again and not self._verified(target, key):
-                    # The match is as of the pass's first read, which a reload or a reset came after.
-                    self._compare_again(key, "the match it recorded is older than the table's last reload or "
-                                             "checkpoint reset")
+                self._conclude(key, report, found, None, target)
         finally:
             dsql.close()
             target.close()
@@ -1059,37 +1085,136 @@ class ContinuousVerifier(threading.Thread):
         """A pass ended (or failed): its seconds and its rows count for the round's rate (other6)."""
         with self._lock:
             if self._pass_started is not None:
-                self._active += max(self._clock() - self._pass_started, 0.0)
+                self._active += self._in_pass()
                 self._round_rows += int((self._current or {}).get("rows") or 0)
-            self._pass_started = self._pass_key = None
+            self._pass_started = self._pass_key = self._held_at = None
 
     def _progress(self, report: TableReport) -> None:
         with self._lock:
             if self._current is not None:
                 self._current = {**self._current, "rows": report.rows_checked}
 
-    def _recheck(self, verifier: TableVerifier, target: TargetDb) -> _Recheck:
-        """Look at the pass's differences again once replication has certainly passed them.
+    # ------------------------------------------------------------------ the re-check (D94)
 
-        Waits until ``RECHECK_DELAY_SECONDS`` after the pass last found a difference, then until
-        the checkpoint shows that every shard has applied everything that arrived in Kinesis up
-        to that moment. In the transaction of that checkpoint read (one snapshot: the session is
-        REPEATABLE READ) it reads the kept keys' watermarks and live holds, and ``apply_recheck``
-        keeps the keys replication has not touched since. Not done when the shards do not get
-        there within ``RECHECK_TIMEOUT_SECONDS``.
+    def _due(self, verifier: TableVerifier) -> datetime:
+        """When a pass's differences may be looked at again: ``RECHECK_DELAY_SECONDS`` after it
+        last found one."""
+        assert verifier.last_found_at is not None      # the pass counted differences
+        return verifier.last_found_at + timedelta(seconds=self.RECHECK_DELAY_SECONDS)
+
+    def _recheck_ready(self, dsql: TargetDb, target: TargetDb) -> bool:
+        """At a table boundary: re-check the set-aside tables whose delay is over, or all of them
+        when no table is left to compare or they keep ``MAX_WAITING_SUSPECTS`` differences (the
+        round then waits for the last one's delay). False when none was due."""
+        kept = sum(len(d.verifier.suspects) for d in self._deferred)
+        rest = not self._pending or kept >= self.MAX_WAITING_SUSPECTS
+        now = self._now()
+        ready = [d for d in self._deferred if rest or d.due <= now]
+        if ready:
+            self._recheck_due(ready, dsql, target)
+        return bool(ready)
+
+    def _between_chunks(self, dsql: TargetDb, target: TargetDb) -> None:
+        """Between two chunks of a pass (none of its transactions open, ``TableVerifier.between``):
+        re-check the set-aside tables whose delay is over. A difference is then recorded about
+        ``RECHECK_DELAY_SECONDS`` after its pass however long this one is (the decision of
+        2026-12-24). The pass's clock stops meanwhile: the round's rate counts passes only (other6).
+        A failure stops the pass as ``_OtherTables``: the round waits as after any failure, and it
+        is not counted against this table (D72). While replication is behind they wait for the
+        table boundary, where the round pauses for the lag and keeps them set aside: here the
+        re-check would hold the pass while it polls the checkpoint (up to
+        ``RECHECK_TIMEOUT_SECONDS``) and then likely record nothing (the review of 2026-12-24)."""
+        now = self._now()
+        ready = [d for d in self._deferred if d.due <= now]
+        if not ready or self._lagging():
+            return
+        with self._lock:
+            self._held_at = self._clock()
+        try:
+            self._recheck_due(ready, dsql, target)
+        except _Stopping:
+            raise
+        except Exception as exc:
+            raise _OtherTables(exc) from exc
+        finally:
+            with self._lock:
+                if self._pass_started is not None and self._held_at is not None:
+                    self._pass_started += self._clock() - self._held_at
+                self._held_at = None
+
+    def _recheck_due(self, ready: list[_Deferred], dsql: TargetDb, target: TargetDb) -> None:
+        """Re-check ``ready`` (set-aside tables) and record what each found (``_conclude``): those
+        not re-checked on their own in this round together, in one snapshot, then each of the
+        others alone.
+
+        A table whose re-check or record fails is handled as after a failure in its pass (D70,
+        D72): it is compared again (its report may be rewritten already: ``apply_recheck``), and
+        this raises, so that the round waits ``RETRY_SECONDS``, unless every such table is
+        skipped. The failure counts against a table only when both connections answer and it was
+        re-checked on its own; tables that failed together are re-checked on their own from then
+        on, so that a healthy one never lands in ``failing_tables``. The target is rolled back
+        after each failure: on PostgreSQL the transaction stays aborted, and the next table's
+        statements would fail on it and count against that table (the review of 2026-12-24)."""
+        together = [d for d in ready if d.key not in self._alone]
+        groups = ([together] if together else []) + [[d] for d in ready if d.key in self._alone]
+        failed: list[tuple[_Deferred, Exception, bool]] = []     # the table, the error, with others
+        for group in groups:
+            try:
+                outcomes = self._recheck([d.verifier for d in group], target)
+            except _Stopping:
+                raise
+            except Exception as exc:  # noqa: BLE001 - like a failure in their pass: compared again
+                failed.extend((d, exc, len(group) > 1) for d in group)
+                _rolled_back(target)
+                continue
+            for d, outcome in zip(group, outcomes):
+                try:
+                    self._conclude(d.key, d.verifier.report, d.found, outcome, target)
+                except _Stopping:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - record() on a lost connection: compared again
+                    failed.append((d, exc, False))
+                    _rolled_back(target)
+                    continue
+                with self._lock:
+                    self._deferred = [w for w in self._deferred if w is not d]
+        if not failed:
+            return
+        with self._lock:     # one step: round_tables_left counts them throughout
+            assert self._pending is not None
+            self._deferred = [w for w in self._deferred if all(w is not d for d, _, _ in failed)]
+            self._pending[0:0] = [d.key for d, _, _ in failed]
+        if not _answers(dsql) or not _answers(target):
+            raise failed[0][1]          # not the tables' error: never counted
+        retried: list[Exception] = []
+        for d, exc, shared in failed:
+            if shared:
+                self._alone.add(d.key)
+                retried.append(exc)
+            elif not self._skip_failing(d.key, exc, dsql, target):
+                retried.append(exc)
+        if retried:
+            raise retried[0]
+
+    def _recheck(self, verifiers: Sequence[TableVerifier], target: TargetDb) -> list[_Recheck]:
+        """Look at the passes' differences again once replication has certainly passed them.
+
+        Waits until ``RECHECK_DELAY_SECONDS`` after the last of the passes last found a difference
+        (at or after each one's own due time), then until the checkpoint shows that every shard
+        has applied everything that arrived in Kinesis up to that moment. In the transaction of
+        that checkpoint read (one snapshot: the session is REPEATABLE READ) it reads each table's
+        kept keys' watermarks and live holds, and ``apply_recheck`` keeps the keys replication
+        has not touched since. Not done when the shards do not get there within
+        ``RECHECK_TIMEOUT_SECONDS``: then none is.
 
         No DSQL query: a key replication gave a change committed before the read was lag
         whatever DSQL holds now, and a key it did not change still differs from what DSQL had at
         the read."""
-        report = verifier.report
-        assert verifier.last_found_at is not None      # the pass counted differences
-        due = verifier.last_found_at + timedelta(seconds=self.RECHECK_DELAY_SECONDS)
-        keys = [s.pk for s in verifier.suspects]
-        event(self.log, logging.INFO, "verification re-checks differences", table=report.table,
-              missing=report.missing, different=report.different, extra=report.extra, keys=len(keys),
-              not_rechecked=report.differences - len(keys), recheck_at=due.isoformat())
+        last = max(verifiers, key=self._due)
+        due = self._due(last)
         with self._lock:
-            self.rechecking = {"table": report.table, "recheck_at": due.isoformat(), "keys": len(keys)}
+            self.rechecking = {"table": last.report.table, "recheck_at": due.isoformat(), "keys": len(last.suspects),
+                               "tables": len(verifiers)}
         try:
             while (left := (due - self._now()).total_seconds()) > 0:
                 watchdog.note_wait("waiting to re-check verification differences")
@@ -1102,19 +1227,71 @@ class ContinuousVerifier(threading.Thread):
                 progress = checkpoint.load_progress(target)
                 through = checkpoint.applied_through(progress)
                 if through is not None and through >= due:
-                    marks = _watermarks(target, verifier.mapping.target_key, keys)
-                    held = _live_holds(target, verifier.mapping.target_key, keys)
+                    seen = []
+                    for verifier in verifiers:
+                        keys = [s.pk for s in verifier.suspects]
+                        table_key = verifier.mapping.target_key
+                        seen.append((_watermarks(target, table_key, keys), _live_holds(target, table_key, keys)))
                     target.rollback()
-                    return _Recheck(verifier.apply_recheck(marks, held), due, (), True)
+                    return [_Recheck(v.apply_recheck(marks, held), due, (), True)
+                            for v, (marks, held) in zip(verifiers, seen)]
                 target.rollback()
                 left = deadline - self._clock()
                 if left <= 0:
-                    return _Recheck(False, due, tuple(checkpoint.behind(progress, due)), False)
+                    behind = tuple(checkpoint.behind(progress, due))
+                    return [_Recheck(False, due, behind, False) for _ in verifiers]
                 watchdog.note_wait("waiting for every shard to pass the verification differences")
                 self._sleep(min(self.RECHECK_POLL_SECONDS, left))
         finally:
             with self._lock:
                 self.rechecking = None
+
+    def _conclude(self, key: str, report: TableReport, found: int, outcome: Optional[_Recheck],
+                  target: TargetDb) -> None:
+        """What a pass, after its re-check if it had one (``outcome``), records. ``found``: the
+        differences the pass counted (``apply_recheck`` rewrites the report's)."""
+        with self._lock:
+            self._failing.pop(key, None)
+        if report.differences and report.lag_unknown:
+            # The replicator did not pass the read time: the differences may be lag. Next round.
+            event(self.log, logging.INFO, "verification inconclusive: replication did not catch up",
+                  table=report.table, differences=report.differences)
+            self._recorded_nothing(key, report, found)
+            return
+        if outcome is not None and not outcome.caught_up:
+            # Not every shard got past the differences in time: they may be lag. Next round.
+            event(self.log, logging.INFO, "verification inconclusive: replication did not catch up",
+                  table=report.table, differences=found, recheck_at=outcome.due.isoformat(),
+                  shards_behind=list(outcome.behind[:MAX_SAMPLES]))
+            self._recorded_nothing(key, report, found)
+            return
+        if outcome is not None and not outcome.done:
+            # Replication caught up, but nothing remained and some differences are not
+            # known (rewritten since, held, or not kept): neither a match nor a mismatch.
+            event(self.log, logging.INFO, "verification inconclusive after the re-check", table=report.table,
+                  differences=found, **report.recheck_counts())
+            if _only_rewritten(report) and self._compare_again(
+                    key, "the re-check found only rows replication wrote since the pass read them"):
+                self._note_extra_search(key, report)
+                return
+            self._recorded_nothing(key, report, found)
+            return
+        cleared = outcome is not None and not report.differences
+        if cleared:
+            event(self.log, logging.INFO, "verification differences cleared on re-check", table=report.table,
+                  rechecked=report.rechecked, cleared=report.cleared)
+        record(target, report)
+        self._inconclusive.pop(key, None)
+        if report.differences:
+            self._round_mismatching += 1
+            event(self.log, logging.WARNING, "verification found differences", table=report.table,
+                  missing=report.missing, different=report.different, extra=report.extra,
+                  samples=report.samples[:5], columns=report.columns, **report.recheck_counts())
+        self._note_extra_search(key, report)
+        if cleared and key not in self._again and not self._verified(target, key):
+            # The match is as of the pass's first read, which a reload or a reset came after.
+            self._compare_again(key, "the match it recorded is older than the table's last reload or "
+                                     "checkpoint reset")
 
     def _recorded_nothing(self, key: str, report: TableReport, differences: int) -> None:
         """An inconclusive pass: the extra-row search was done all the same, so its list is kept
@@ -1153,7 +1330,7 @@ class ContinuousVerifier(threading.Thread):
         message = (getattr(exc, "what", None) or str(exc) or type(exc).__name__)[:300]
         with self._lock:
             assert self._pending is not None
-            self._pending.pop(0)
+            self._pending.remove(key)       # the first, unless a failed re-check went before it
             self._failing[key] = message
         event(self.log, logging.WARNING, "verification of a table keeps failing; skipped in this round",
               table=key, attempts=attempts, error=message)
@@ -1168,6 +1345,15 @@ class _Stopping(Exception):
     pass
 
 
+class _OtherTables(Exception):
+    """A re-check between two chunks of a pass failed (``_between_chunks``): the round waits and
+    retries, as after any failure, and the table being compared is not blamed for it (D72)."""
+
+    def __init__(self, error: Exception) -> None:
+        self.what = getattr(error, "what", None) or str(error) or type(error).__name__
+        super().__init__(self.what)
+
+
 class _Recheck(NamedTuple):
     done: bool                      # False: inconclusive, nothing is recorded
     due: datetime                   # every shard had to have applied what arrived before it
@@ -1175,10 +1361,28 @@ class _Recheck(NamedTuple):
     caught_up: bool                 # every shard got there: the watermarks were read again
 
 
+class _Deferred(NamedTuple):
+    """A compared table whose differences wait for their re-check (in memory, like ``_pending``)."""
+
+    key: str                        # the DSQL key
+    verifier: TableVerifier         # the pass: its report, kept differences and mapping
+    found: int                      # the differences it counted (``apply_recheck`` rewrites the report's)
+    due: datetime                   # ``_due``: when they may be looked at again
+
+
 def _only_rewritten(report: TableReport) -> bool:
     """After an inconclusive re-check: every difference it kept was on a row replication rewrote
     since the pass read it, and none was held or left out. A pass again reads what is there now."""
     return bool(report.changed_again) and not report.held and not report.not_rechecked
+
+
+def _rolled_back(db: TargetDb) -> None:
+    """After a failed statement: on PostgreSQL its transaction refuses every statement until a
+    rollback. A connection that is lost stays so: the next statement, or ``_answers``, finds it."""
+    try:
+        db.rollback()
+    except Exception:  # noqa: BLE001 - a lost connection: the failure's own error goes on
+        pass
 
 
 def _answers(db: TargetDb) -> bool:

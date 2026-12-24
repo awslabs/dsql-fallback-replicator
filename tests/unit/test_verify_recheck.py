@@ -52,6 +52,7 @@ from dsql_fallback_replicator.mapping.derive import derive_mappings
 from dsql_fallback_replicator.mapping.pk import canonical_pk
 from dsql_fallback_replicator.meta import checkpoint as checkpoint_mod
 from dsql_fallback_replicator.meta import verify_log
+from dsql_fallback_replicator.meta.trust import VERIFY_CURRENT
 from dsql_fallback_replicator.source import dsql_rows
 from dsql_fallback_replicator.source.retention import ShardProgress
 from dsql_fallback_replicator.supervisor import canary as canary_mod
@@ -848,16 +849,26 @@ class IdleTimeoutDb(Db):
 
 def test_the_target_connection_is_kept_in_use_while_the_recheck_waits(monkeypatch: pytest.MonkeyPatch) -> None:
     """The re-check waits minutes, and the round's target connection must work afterwards: it
-    reads the checkpoint, records the result and compares the next table. This one is dropped
-    after 90 idle seconds. The old re-check slept the whole delay at once: the round failed and
-    came back to the same table, which failed the same way."""
-    world = World({**{f"s{i}": lag(5) for i in range(7)}, "slow": lag(150)}, seed=2, tables=(KEY, OTHER))
-    world.patch(monkeypatch)
-    world.baseline(range(1, 501), (KEY, OTHER))
-    load(world, 200, range(0), 20, insert_from=9_100_000)
-    done = Round(world, monkeypatch, open_target=lambda: IdleTimeoutDb(world, 90.0)).run()
-    assert done.kinds() == [("match", KEY), ("match", OTHER)], done.recorded
-    assert done.fields(RECHECKS)["missing"] > 50
+    reads the checkpoint, records the result and, when the waiting differences reach
+    ``MAX_WAITING_SUSPECTS``, compares the next table. This one is dropped after 90 idle seconds.
+    The old re-check slept the whole delay at once: the round failed and came back to the same
+    table, which failed the same way."""
+    def round_with(bound: Optional[int]) -> Round:
+        if bound is not None:
+            monkeypatch.setattr(ContinuousVerifier, "MAX_WAITING_SUSPECTS", bound)
+        world = World({**{f"s{i}": lag(5) for i in range(7)}, "slow": lag(150)}, seed=2, tables=(KEY, OTHER))
+        world.patch(monkeypatch)
+        world.baseline(range(1, 501), (KEY, OTHER))
+        load(world, 200, range(0), 20, insert_from=9_100_000)
+        return Round(world, monkeypatch, open_target=lambda: IdleTimeoutDb(world, 90.0)).run()
+
+    # The round's one wait, at its end: app.other is compared and recorded while app.items waits.
+    at_the_end = round_with(None)
+    assert at_the_end.kinds() == [("match", OTHER), ("match", KEY)], at_the_end.recorded
+    assert at_the_end.fields(RECHECKS)["missing"] > 50
+    # At the bound the round waits before its next pass, which then uses the connection.
+    before_a_pass = round_with(1)
+    assert before_a_pass.kinds() == [("match", KEY), ("match", OTHER)], before_a_pass.recorded
 
 
 def test_the_state_names_the_table_whose_differences_wait_for_the_recheck(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -876,9 +887,131 @@ def test_the_state_names_the_table_whose_differences_wait_for_the_recheck(monkey
     monkeypatch.setattr(done.verifier, "_sleep", sleep)
     done.run()
     recheck = done.fields(RECHECKS)
-    assert seen and all(s == {"table": KEY, "recheck_at": recheck["recheck_at"], "keys": recheck["keys"]}
-                        for s in seen)
+    assert seen and all(s == {"table": KEY, "recheck_at": recheck["recheck_at"], "keys": recheck["keys"],
+                              "tables": 1} for s in seen)
     assert done.verifier.state()["rechecking"] is None
+
+
+# =========================================================================== tables set aside for their re-check
+
+TABLES = tuple(f"app.t{i}" for i in range(1, 8))
+DELAY = ContinuousVerifier.RECHECK_DELAY_SECONDS
+
+
+def test_a_round_re_checks_its_tables_together_after_one_delay(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The retest of 2026-12-23: 6 of 7 tables differed, and the round waited for each one's
+    re-check in turn, 31 minutes for about 1m 20s of comparing (this world: 1,866 s). Set aside,
+    the six wait once, together. Each re-check line still comes at its pass's end with its own
+    time, and the results come together after one delay. Meanwhile the state names the table due
+    last and counts the six, which are still tables left; no table is being compared."""
+    world = World({f"s{i}": lag(1) for i in range(4)}, seed=13, tables=TABLES)
+    world.patch(monkeypatch)
+    world.baseline(range(1, 301), TABLES)
+    for name in TABLES[1:]:
+        world.target[name][100] = (8, "edited")                         # behind the replicator's back
+    done = Round(world, monkeypatch)
+    seen: list[dict[str, Any]] = []
+
+    def sleep(seconds: float) -> None:
+        state = done.verifier.state()
+        seen.append({k: state[k] for k in ("rechecking", "round_tables_left", "current_table", VERIFY_CURRENT)})
+        world.advance(seconds)
+
+    monkeypatch.setattr(done.verifier, "_sleep", sleep)
+    start = world.now
+    done.run()
+    assert done.kinds() == [("match", "app.t1"), *[("mismatch", t) for t in TABLES[1:]]], done.recorded
+    rechecks = [(f, t) for m, f, _, t in done.events if m == RECHECKS]
+    assert [f["table"] for f, _ in rechecks] == list(TABLES[1:])
+    for fields, at in rechecks:
+        assert at < done.at(FOUND)
+        due = datetime.fromisoformat(fields["recheck_at"]).timestamp()
+        assert 0 <= at + DELAY - due <= 5                                # its own: its pass's end + the delay
+    compared = rechecks[-1][1] - start
+    took = done.at("verification round completed") - start
+    assert DELAY <= took < compared + DELAY + 120                       # one delay, not six
+    last = rechecks[-1][0]
+    waiting = {"rechecking": {"table": "app.t7", "recheck_at": last["recheck_at"], "keys": 1, "tables": 6},
+               "round_tables_left": 6, "current_table": None, VERIFY_CURRENT: None}
+    assert seen and all(s == waiting for s in seen), seen[:2]
+    assert done.fields("verification round completed") == {"tables": 7, "mismatching": 6}
+
+
+class SlowWorld(World):
+    """A world where each chunk of the tables in ``slow`` takes that many seconds to read from DSQL."""
+
+    def __init__(self, progress: dict[str, Callable[[float], float]], *, seed: int, tables: tuple[str, ...],
+                 slow: dict[str, float]) -> None:
+        super().__init__(progress, seed=seed, tables=tables)
+        self.slow = slow
+
+    def read_chunk(self, dsql: Any, info: Any, cursor: Optional[list[str]], limit: int) -> dsql_rows.Chunk:
+        self.advance(self.slow.get(info.key, 0.0))
+        return super().read_chunk(dsql, info, cursor, limit)
+
+
+def test_a_difference_is_recorded_between_two_chunks_of_a_long_pass(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The decision of 2026-12-24: a set-aside table whose delay is over is re-checked between two
+    chunks of the table being compared, once that chunk's reads have ended, not only after the
+    table. Its difference is recorded about RECHECK_DELAY_SECONDS after its pass, however long
+    the next pass is: app.other takes 10 minutes. Re-checked only between tables, app.items
+    would be recorded after app.other. The re-check's wait (a shard 20 s behind) is not counted
+    as time in app.other's pass: the round's rate is the passes' (other6)."""
+    zz = "app.zz"
+    world = SlowWorld({**{f"s{i}": lag(1) for i in range(3)}, "slow": lag(20)}, seed=14, tables=(KEY, OTHER, zz),
+                      slow={OTHER: 30.0})
+    world.patch(monkeypatch)
+    world.baseline(range(1, 301), (KEY, zz))
+    world.baseline(range(1, 2001), (OTHER,))
+    world.target[KEY][100] = (8, "edited")                              # behind the replicator's back
+    done = Round(world, monkeypatch, chunk_rows=100)
+    during: list[Any] = []
+    recorded = verify_log.record_mismatch                               # Round's
+
+    def record_mismatch(db: Any, key: str, detail: Any) -> None:
+        during.append(done.verifier.state()[VERIFY_CURRENT])
+        recorded(db, key, detail)
+
+    monkeypatch.setattr(verify_log, "record_mismatch", record_mismatch)
+    closed: list[bool] = []
+    held = [0.0]
+    between = done.verifier._between_chunks
+
+    def between_chunks(dsql: Any, target: Any) -> None:
+        closed.append(target.view is None)                              # no transaction of the pass open
+        before = world.now
+        between(dsql, target)
+        held[0] += world.now - before
+
+    monkeypatch.setattr(done.verifier, "_between_chunks", between_chunks)
+    done.run()
+    assert done.kinds() == [("mismatch", KEY), ("match", OTHER), ("match", zz)], done.recorded
+    due = datetime.fromisoformat(done.fields(RECHECKS)["recheck_at"]).timestamp()
+    assert due + 20 <= done.at(FOUND) < due + 60                        # a chunk is 30 s, a shard 20 s behind
+    [current] = during
+    assert current["table"] == OTHER and 0 < current["rows"] < 2000     # in the middle of app.other's pass
+    assert closed and all(closed)
+    took = done.at("verification round completed") - done.at("verification round started")
+    assert held[0] >= 15 and abs(done.verifier._active + held[0] - took) < 1
+    assert done.fields("verification round completed") == {"tables": 3, "mismatching": 1}
+
+
+def test_kept_differences_at_max_waiting_suspects_are_re_checked_before_the_next_pass(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Memory: the set-aside tables keep about MAX_WAITING_SUSPECTS differences at most. At the
+    bound the round re-checks them before it compares the next table, and then goes on."""
+    monkeypatch.setattr(ContinuousVerifier, "MAX_WAITING_SUSPECTS", 5)
+    world = World({f"s{i}": lag(1) for i in range(4)}, seed=15, tables=(KEY, OTHER))
+    world.patch(monkeypatch)
+    world.baseline(range(1, 301), (KEY, OTHER))
+    for name in (KEY, OTHER):
+        for i in range(10, 16):
+            world.target[name][i] = (8, "edited")                        # 6 kept: at the bound
+    done = Round(world, monkeypatch).run()
+    assert done.kinds() == [("mismatch", KEY), ("mismatch", OTHER)], done.recorded
+    assert [(m, f["table"]) for m, f, _, _ in done.events if m in (RECHECKS, FOUND)] == [
+        (RECHECKS, KEY), (FOUND, KEY), (RECHECKS, OTHER), (FOUND, OTHER)]
+    assert done.fields("verification round completed") == {"tables": 2, "mismatching": 2}
 
 
 # =========================================================================== nothing recorded
