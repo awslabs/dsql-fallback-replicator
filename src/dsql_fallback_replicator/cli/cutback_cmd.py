@@ -535,10 +535,15 @@ def _hold(db: TargetDb) -> operation.Holder:
     if holder is None:
         other = operation.held_by(db, "rollback") or operation.InProgress("rollback", written=False)
         raise operation.refusal("rollback", other, why=operation.own_lock_why(other))
-    teardown = operation.held_by(db, "teardown")
-    if teardown is not None:
+    try:
+        teardown = operation.held_by(db, "teardown")
+        if teardown is not None:
+            raise operation.refusal("rollback", teardown, why=operation.WHY[("rollback", "teardown")])
+    except BaseException:
+        # Refused, or a Ctrl-C or a hangup while it reads: the row goes too, not the lock alone
+        # with the connection (as admin_tables._hold).
         holder.end()
-        raise operation.refusal("rollback", teardown, why=operation.WHY[("rollback", "teardown")])
+        raise
     activity.started()
     return holder
 

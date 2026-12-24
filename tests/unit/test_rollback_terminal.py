@@ -460,6 +460,27 @@ def test_a_teardown_in_progress_refuses_the_rollback(monkeypatch: pytest.MonkeyP
     assert s.collects == 0 and server.locks == {"teardown": other.id} and list(server.rows) == ["in_progress:teardown"]
 
 
+def test_a_ctrl_c_while_it_looks_for_a_teardown_takes_its_row_away(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Its row written, the rollback reads whether a teardown holds its lock (round trips that take
+    seconds on a slow target): a Ctrl-C or a hangup there gave the lock back with the connection,
+    and left the row, which said for 24 h that the rollback ended without finishing."""
+    server = Server(mysql=True)
+    real = operation.held_by
+
+    def held_by(db: Any, kind: str, **kwargs: Any) -> Any:
+        if kind == "teardown":
+            assert list(server.rows) == ["in_progress:rollback"]
+            raise KeyboardInterrupt
+        return real(db, kind, **kwargs)
+
+    monkeypatch.setattr(operation, "held_by", held_by)
+    s = Scenario()
+    with pytest.raises(KeyboardInterrupt):
+        locked(monkeypatch, s, server, "DSQL incident INC-1\nrollback\n")
+    assert s.collects == 0
+    assert server.locks == {} and server.rows == {}
+
+
 def test_a_stale_row_blocks_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
     """A rollback killed at its questions left its row; its lock went with its connection."""
     server = Server(mysql=True)

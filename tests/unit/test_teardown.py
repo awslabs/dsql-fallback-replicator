@@ -15,8 +15,12 @@ from __future__ import annotations
 import io
 import json
 import os
+import signal
 import stat
+import subprocess
 import sys
+import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -2156,6 +2160,169 @@ def test_start_hold_drives_the_holder_child_on_its_pipes(tmp_path: Path, monkeyp
     holding = teardown_cmd.start_hold(CONFIG, {}, "ssm-user")
     assert holding.failed is not None and holding.failed.trace == trace
     assert holding.failed.action == teardown_cmd.crash.NOT_AGAIN and holding.failed.kind == "internal"
+
+
+# The holder child for real (_hold_main): its target a lock_fakes Server whose status_cache is a
+# file, so that what is left of it outlives the child. CHILD_SLOW: seconds it waits once its row
+# is written, before it says it holds the lock.
+HOLD_CHILD = """\
+import json, os, sys, time
+from pathlib import Path
+from types import SimpleNamespace
+from dsql_fallback_replicator import config, crash, services
+from dsql_fallback_replicator.cli import teardown_cmd
+from dsql_fallback_replicator.meta import operation
+from tests.unit.lock_fakes import Server
+
+rows = Path(sys.argv[1])
+rows.with_name("child.pid").write_text(str(os.getpid()))
+crash.DIRECTORY = rows.with_name("crash")
+
+
+class Rows(dict):
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        rows.write_text(json.dumps(self))
+
+    def pop(self, key, default=None):
+        found = super().pop(key, default)
+        rows.write_text(json.dumps(self))
+        return found
+
+
+server = Server()
+server.rows = Rows()
+begin = operation.begin
+
+
+def slow(*args, **kwargs):
+    holder = begin(*args, **kwargs)
+    time.sleep(float(os.environ.get("CHILD_SLOW") or 0))
+    return holder
+
+
+operation.begin = slow
+teardown_cmd.envfile.load = lambda environ: None
+config.load_config = lambda path, environ: None
+services.default_services = lambda cfg: SimpleNamespace(open_target=lambda cfg, admin=False: server.session())
+sys.exit(teardown_cmd._main(sys.argv[2:]))
+"""
+
+# The host part at its question, as run_teardown holds the lock (its finally ends the holder). A
+# SIGHUP or a SIGTERM is its Ctrl-C, as main's Hangups makes it.
+HOST_PART = """\
+import signal, sys
+from pathlib import Path
+from dsql_fallback_replicator import crash
+from dsql_fallback_replicator.cli import teardown_cmd
+
+rows, child, config_path = sys.argv[1:4]
+crash.DIRECTORY = Path(rows).with_name("crash")
+
+
+def hung_up(signum, frame):
+    raise KeyboardInterrupt
+
+
+signal.signal(signal.SIGHUP, hung_up)
+signal.signal(signal.SIGTERM, hung_up)
+teardown_cmd.hold_argv = lambda config_path, environ, by, pid, command=None: [
+    sys.executable, child, rows, "hold", config_path, "--by", by, "--pid", str(pid)]
+holding = teardown_cmd._NoHold()
+try:
+    print("taking the lock", flush=True)
+    holding = teardown_cmd.start_hold(config_path, {}, "ssm-user")
+    print("held" if holding.held else "not held", flush=True)
+    sys.stdin.readline()
+except KeyboardInterrupt:
+    pass
+finally:
+    holding.end()
+"""
+
+
+@contextmanager
+def host_part(tmp_path: Path, *, slow: float = 0.0) -> Iterator[tuple[Any, Path]]:
+    """The host part and its holder child as real processes, the host part in a process group of
+    its own, as sudo's use_pty runs dfr (and a shell a job): the host part, and the file that is
+    status_cache. Its pipes closed at the end, and its end waited for."""
+
+    def ctrl_c_at_its_default() -> None:
+        # As a person's shell starts dfr, and sudo it: a job in the background of a non-interactive
+        # shell (several test runs at once, `… &`) starts pytest with SIGINT ignored, which the host
+        # part would keep (as dfr does), so that no Ctrl-C reached it.
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+    (tmp_path / "child.py").write_text(HOLD_CHILD)
+    (tmp_path / "host.py").write_text(HOST_PART)
+    rows = tmp_path / "rows.json"
+    root = Path(__file__).resolve().parents[2]
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(tmp_path), "CHILD_SLOW": str(slow),
+           "PYTHONPATH": os.pathsep.join((str(root / "src"), str(root)))}
+    host = subprocess.Popen([sys.executable, str(tmp_path / "host.py"), str(rows), str(tmp_path / "child.py"),
+                             CONFIG], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env,
+                            start_new_session=True, preexec_fn=ctrl_c_at_its_default)
+    with host:
+        assert host.stdout is not None and host.stdout.readline() == "taking the lock\n"
+        yield host, rows
+
+
+def left(rows: Path, *, gone: bool = False) -> dict[str, Any]:
+    """status_cache as the holder child left it (``gone``: once it is gone, 20 s at most)."""
+    pid = int((rows.parent / "child.pid").read_text()) if gone else None
+    deadline = time.monotonic() + 20
+    while pid is not None and time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    try:
+        found: dict[str, Any] = json.loads(rows.read_text())
+    except (OSError, ValueError):                           # not written yet, or being written
+        return {}
+    return found
+
+
+@pytest.mark.parametrize("sig", ["SIGINT", "SIGHUP", "SIGTERM"], ids=["ctrl-c", "hangup", "sigterm"])
+def test_the_terminal_s_ctrl_c_or_hangup_never_ends_the_holder_before_its_input(tmp_path: Path, sig: str) -> None:
+    """The e2e of 2026-12-24: a tab closed at the teardown's first question, or Ctrl-C there, said
+    nothing changed, and dfr and dfr status said for 24 h that the teardown ended without
+    finishing. The terminal sends its Ctrl-C to its foreground process group, and sudo's use_pty
+    sends every signal it relays to the command's whole group: the holder child was in it, and
+    ended before it took its row away. Only the host part gets them now; its holder ends at the end
+    of its input, its row taken away."""
+    with host_part(tmp_path) as (host, rows):
+        assert host.stdout.readline() == "held\n"
+        assert set(left(rows)) == {"in_progress:teardown"}
+        time.sleep(0.2)                                     # at its question
+        os.killpg(host.pid, getattr(signal, sig))
+        assert host.wait(timeout=20) == 0
+    assert left(rows) == {}
+
+
+def test_a_ctrl_c_while_the_holder_takes_the_lock_ends_it_too(tmp_path: Path) -> None:
+    """A Ctrl-C while the holder child is still taking the lock (a slow target, HOLD_SECONDS
+    ["start"] at most): the host part ends without it, and the child, which cannot say it holds
+    the lock to a host part gone, takes its row away. In a session of its own alone, it stopped
+    there, its row left."""
+    with host_part(tmp_path, slow=2.0) as (host, rows):
+        deadline = time.monotonic() + 20
+        while not left(rows) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert set(left(rows)) == {"in_progress:teardown"}
+        os.killpg(host.pid, signal.SIGINT)
+        assert host.wait(timeout=20) == 0
+    assert left(rows, gone=True) == {}
+
+
+def test_a_host_part_killed_at_its_question_still_has_its_holder_s_row_taken_away(tmp_path: Path) -> None:
+    """SIGKILL of the host part alone: no finally of its own runs, but its holder's input ends."""
+    with host_part(tmp_path) as (host, rows):
+        assert host.stdout.readline() == "held\n"
+        host.kill()
+        assert host.wait(timeout=20) == -signal.SIGKILL
+    assert left(rows, gone=True) == {}
 
 
 def test_a_lock_not_taken_refuses_the_teardown_or_says_so(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

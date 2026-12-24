@@ -847,8 +847,11 @@ def _hold_main(argv: list[str], *, out: TextIO = sys.stdout, inp: TextIO = sys.s
     on its standard input, written and committed, each answered
     ``ok``: between them it holds no open transaction, so that the drop's ``DROP SCHEMA … CASCADE``
     or ``DROP DATABASE`` never waits on it. At the end of its input (the host part is done, or
-    died) it takes its row away while ``_dfr_meta`` is still there, gives the lock back and exits;
-    killed, its connection ends and the lock with it.
+    died), or when it cannot answer (the host part is gone), it takes its row away while
+    ``_dfr_meta`` is still there, gives the lock back and exits; killed, its connection ends and
+    the lock with it, and its row reads as left over. It runs in a session of its own
+    (``start_hold``): the terminal's Ctrl-C and hangup, and the signals sudo relays to dfr's
+    process group, reach the host part only (the e2e of 2026-12-24).
 
     ``hold CONFIG [--by NAME] [--pid N] [--command TEXT]``: the operator, the host part's process
     and its command as the activity log writes it (masked again, at most 500 characters), for the
@@ -896,19 +899,20 @@ def _hold_main(argv: list[str], *, out: TextIO = sys.stdout, inp: TextIO = sys.s
             other = operation.held_by(db, "teardown") or operation.InProgress("teardown", written=False)
             answer({"refused": other.as_json()})
             return ExitCode.RUNTIME_ERROR
-        rollback = operation.held_by(db, "rollback")
-        if rollback is not None:
+        try:
+            rollback = operation.held_by(db, "rollback")
+            if rollback is not None:
+                answer({"refused": rollback.as_json()})
+                return ExitCode.RUNTIME_ERROR
+            answer({"held": True, "session": holder.session})
+            for line in inp:
+                phase = line.strip()
+                if phase in operation.PHASES:
+                    holder.phase(phase)
+                answer({"ok": True})
+            return ExitCode.OK
+        finally:
             holder.end()
-            answer({"refused": rollback.as_json()})
-            return ExitCode.RUNTIME_ERROR
-        answer({"held": True, "session": holder.session})
-        for line in inp:
-            phase = line.strip()
-            if phase in operation.PHASES:
-                holder.phase(phase)
-            answer({"ok": True})
-        holder.end()
-        return ExitCode.OK
     finally:
         try:
             db.close()
@@ -1061,8 +1065,12 @@ def start_hold(config_path: str, environ: Mapping[str, str], by: str) -> Any:
                                            note=LOCK_NOTE, commands=(own_command(config_path, "teardown"),)))
     with errors:
         try:
+            # In a session of its own: the terminal sends its Ctrl-C and hangup to its foreground
+            # process group, and sudo's use_pty every signal it relays to dfr's whole group, which
+            # ended the holder before it took its row away (left over, the e2e of 2026-12-24).
             process = subprocess.Popen(hold_argv(config_path, environ, by=by, pid=os.getpid(), command=command),
-                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, text=True)
+                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, text=True,
+                                       start_new_session=True)
         except OSError as exc:
             return _Hold(None, failed=_refusal(LOCK_NOT_TAKEN, why=f"its holder did not start as {SERVICE_USER}: "
                                                f"{exc.strerror or exc}", note=LOCK_NOTE,
