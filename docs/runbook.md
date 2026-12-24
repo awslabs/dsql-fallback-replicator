@@ -2504,8 +2504,8 @@ The maximum is 8760h. Retention beyond 24 hours is charged as extended retention
 days as long-term retention; see
 [Kinesis Data Streams pricing](https://aws.amazon.com/kinesis/data-streams/pricing/).
 
-Watch what is left with `dfr status`'s `Safety margin` ([e](#e-long-target-outage)), or with the
-`RetentionHeadroomHours` metric that the replicator publishes ([a](#a-infrastructure), step 5).
+Watch what is left with `dfr status --verbose`'s `Safety margin` ([e](#e-long-target-outage)), or
+with the `RetentionHeadroomHours` metric that the replicator publishes ([a](#a-infrastructure), step 5).
 
 ---
 

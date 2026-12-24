@@ -512,7 +512,7 @@ def run_stop(*, config_path: str, disable: bool, gate: Gate, out: TextIO, err: T
             "replication is off, and not started at boot: nothing to stop")
         activity.note("not running")
         return ExitCode.OK
-    report, question = _stop_preview(before, now, disable=disable)
+    report, question = _stop_preview(before, now, disable=disable, headed=gate.mode != "preview")
     words = ["stop", *(["--disable"] if disable else [])]
     refused = ask(gate, report, prompt.Ask("yes", question, (dfr(*words, "--yes"),), again=(dfr(*words),)))
     if refused is not None:
@@ -521,23 +521,34 @@ def run_stop(*, config_path: str, disable: bool, gate: Gate, out: TextIO, err: T
                clock=clock, began=now, color=gate.color)
 
 
-def _stop_preview(before: UnitState, now: datetime, *, disable: bool) -> tuple[Report, str]:
+def _stop_preview(before: UnitState, now: datetime, *, disable: bool, headed: bool = True) -> tuple[Report, str]:
     """The preview and its question: ``would stop replication (on since 21:57 UTC):`` (``would keep
-    replication off at boot:`` for ``--disable`` on a stopped unit), then its rows: ``now``, the
-    unit's state when it is not simply on; ``meanwhile``, where the changes wait (no hours: dfr
-    status reads the retention, dfr stop asks nothing of AWS or the target); ``at boot``. The pid
-    is the record's (``unit``)."""
-    on = running(before)
-    note = None
+    replication off at boot:`` for ``--disable`` on a stopped unit; one still stopping is stopped),
+    then its rows: ``now``, the unit's state when the header does not say it (not simply on, or not
+    ``headed``: without a terminal the header is not shown); ``meanwhile``, where the changes wait
+    (no hours: dfr status --verbose reads the retention, dfr stop asks nothing of AWS or the
+    target); ``at boot`` (after a rollback without dfr start, which refuses a frozen target). The
+    pid is the record's (``unit``)."""
+    on = running(before) or before.active == "deactivating"
+    since = None
     if before.active == "active" and before.since is not None:
-        note = f"on since {when(before.since, now, ago=False)}"
-    header = preview_header("stop replication" if on else "keep replication off at boot", note=note)
-    again = not disable and enabled(before)
-    rows = [] if before.active == "active" else [("now", run_state(before, now))]
+        since = f"since {when(before.since, now, ago=False)}"
+    header = preview_header("stop replication" if on else "keep replication off at boot",
+                            note=f"on {since}" if since else None)
+    rows = []
+    if before.active != "active":
+        rows.append(("now", run_state(before, now)))
+    elif not headed:
+        rows.append(("now", "replication is on" + (f" ({since})" if since else "")))
     if on:
-        rows.append(("meanwhile", "changes wait in Kinesis; dfr status says how long"))
-    rows.append(("at boot", "it starts again (dfr stop --disable keeps it off)" if again else
-                 "it stays off (dfr start starts it again)"))
+        rows.append(("meanwhile", "changes wait in Kinesis; dfr status --verbose says how long"))
+    if not disable and enabled(before):
+        boot = "it starts again (dfr stop --disable keeps it off)"
+    elif not on and before.exit_code == ExitCode.FROZEN:
+        boot = "it stays off"
+    else:
+        boot = "it stays off (dfr start starts it again)"
+    rows.append(("at boot", boot))
     verb = "keep it off at boot" if not on else "stop it and keep it off at boot" if disable else "stop it"
     facts = [Fact("unit", running_text(before, now))] if before.active == "active" else []
     return Report(command="stop", config="", checks=[], verdict=header.removesuffix(":"), state=header,
