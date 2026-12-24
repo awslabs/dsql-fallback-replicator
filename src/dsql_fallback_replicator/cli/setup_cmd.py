@@ -271,6 +271,13 @@ RENEW = "xpiredToken|has expired|ClientTokenId|nrecognizedClient|locate cred"
 # dfr-fetch then say to set the shell's clock right, with the time it reads (the benchmark review
 # of 2026-12-09, rank 12 (3): exactly this pattern). A grep -E pattern, as RENEW.
 CLOCK = "ignature (expired|not yet)"
+# The action AWS names when IAM denies a call ("... is not authorized to perform: <action> on
+# resource: ..."), a grep -o pattern whose match, after its first word, is the action; and the
+# next: that fixes it (the retest of 2026-12-23). The scripts' end and dfr-fetch's refused say
+# "<action> denied" with them alike: a denied ssm:SendCommand is named as a denied
+# kinesis:DescribeStreamSummary is. An answer that names no action reads as before.
+DENIED_ACTION = "perform: [a-z0-9-]*:[A-Za-z0-9]*"
+DENIED_NEXT = "once this shell's credentials allow it, run it again"
 # A guide citation stays whole in a wrapped line (STYLE: never break inside "(getting started,
 # <title>)" or "(runbook, <title>)", F16): its spaces are printed as this mark in the bash, which
 # wrap turns back into spaces once the line is made (as output.glued does for the CLI). The code
@@ -357,8 +364,9 @@ def _helper_lines(*, ask: bool = True, not_found: Sequence[str] = NOT_FOUND, rds
       ``details: ~/dfr-setup/NAME.log`` when dfr-run keeps the log (``DFR_LOG``). ``CAUSE`` is the
       script's, else read from AWS's answer (``creds``: expired, missing or unknown credentials,
       a clock AWS refused, each with its NEXT), else ``<action> denied`` when AWS names it (``is
-      not authorized to perform: <action>``), its NEXT "once this shell's credentials allow it"
-      over the script's own, else ``AWS refused a call (<code>)``. ``NEXT``
+      not authorized to perform: <action>``, ``DENIED_ACTION``), its NEXT "once this shell's
+      credentials allow it" (``DENIED_NEXT``, as dfr-fetch's) over the script's own, else ``AWS
+      refused a call (<code>)``. ``NEXT``
       replaces "fix what the log shows" (a wait that ran out, a stop); ``AGAIN`` names another
       script to run first (the preparation, NS10); ``KEEP`` goes on the run line before
       ``./dfr-run`` (the value to give: a placeholder ``guard`` refused, the pinned cutover_at);
@@ -690,11 +698,11 @@ def _helper_lines(*, ask: bool = True, not_found: Sequence[str] = NOT_FOUND, rds
         '  live ""; [[ -z $WAITING ]] || step · "$WAITING"',
         "  code=$(sed -n 's/.*An error occurred (\\([A-Za-z0-9.]*\\)).*/\\1/p' dfr-aws.err 2>/dev/null | head -n 1) || :",
         # || : as for code: under pipefail, a grep that finds nothing would end the trap.
-        "  act=$(grep -so 'perform: [a-z0-9-]*:[A-Za-z0-9]*' dfr-aws.err | head -n 1) || :",
+        f"  act=$(grep -so '{DENIED_ACTION}' dfr-aws.err | head -n 1) || :",
         '  if [[ $1 == 130 && $STOPPED ]]; then line="stopped (Ctrl-C) $WHERE"',
         '  elif [[ $LEAD ]]; then line=$LEAD',
         '  else creds || [[ $CAUSE ]] || { CAUSE="a step failed"; [[ ! -s dfr-aws.err ]] || CAUSE="AWS refused a call${code:+ ($code)}"',
-        f'    [[ -z $act ]] || CAUSE="${{act#* }}{_CITE_GLUE}denied" NEXT="once this shell\'s credentials allow it, run it again"; }}',
+        f'    [[ -z $act ]] || CAUSE="${{act#* }}{_CITE_GLUE}denied" NEXT="{DENIED_NEXT}"; }}',
         '    line="stopped $WHERE: $CAUSE"; fi',
         '  ((SECONDS - RUN_START < 60)) || total=" ($(dur $((SECONDS - RUN_START))))"',
         '  [[ $line != stopped* ]] || { line+=$total; ((${#line} < 77)) || line=${line/" ($code)"/}'
@@ -1402,14 +1410,17 @@ def fetch_script(instance_id: Optional[str], region: str, config: Optional[str] 
     under ``DFR_RUN``, which then says nothing more), and ``details:`` when there is a file to read.
     A call Session Manager refused is exit 3: ``refused: this shell's AWS credentials expired`` (or
     unknown, or missing: ``RENEW``), ``refused: this shell's clock is off (it reads HH:MM UTC)``
-    (``CLOCK``), else ``error: Session Manager refused the call (<code>)`` (``error: the call to
-    Session Manager failed`` when AWS gave no code: no network, a proxy) with AWS's answer in
-    dfr-fetch.err under ``details:``. No instance id (a dfr-fetch printed off the host): ``error:``,
-    with ``I=<instance-id>`` in its line. A copy that did not come whole is said by the host's command's
-    state (``Status``, read once then, and only then): ``Pending``, ``Delayed`` or ``Undeliverable``,
-    the host does not answer (stopped, or its SSM agent is offline); ``InProgress``, it did not
-    finish; else the host's own error, as it printed it (its own line 1 and next:), or ``came
-    incomplete``. Exit 1 in all of them."""
+    (``CLOCK``), else ``error: <action> denied`` when AWS's answer names the action it denied
+    (``DENIED_ACTION``: ``ssm:SendCommand``, ``ssm:GetCommandInvocation``, or ``sts:AssumeRole`` for
+    a profile's role), with the scripts' end's next: (``DENIED_NEXT``; the retest of 2026-12-23),
+    else ``error: Session Manager refused the call (<code>)`` (``error: the call to Session Manager
+    failed`` when AWS gave no code: no network, a proxy); these two with AWS's answer in
+    dfr-fetch.err under ``details:``, which says whose policy denies. No instance id (a dfr-fetch
+    printed off the host): ``error:``, with ``I=<instance-id>`` in its line. A copy that did not
+    come whole is said by the host's command's state (``Status``, read once then, and only then):
+    ``Pending``, ``Delayed`` or ``Undeliverable``, the host does not answer (stopped, or its SSM
+    agent is offline); ``InProgress``, it did not finish; else the host's own error, as it printed
+    it (its own line 1 and next:), or ``came incomplete``. Exit 1 in all of them."""
     own = config is not None and config != SERVICE_CONFIG
     stem = "-" + PurePosixPath(config).stem if own and config else ""
     remote = f"sudo -u dfr {BINARY} {_plain_path(config or '')}" if own else "/usr/local/bin/dfr"
@@ -1464,15 +1475,21 @@ def fetch_script(instance_id: Optional[str], region: str, config: Optional[str] 
         # no line of its own; it is exit 3 (the 2026-12-07 output review, ADM-17, ADM-18). Its cause
         # on line 1, in the words of the scripts' own account check (creds): expired, unknown or
         # missing credentials (RENEW), or the shell's clock (CLOCK, with the time it reads: rank 12
-        # (3)), each with its next:, nothing more (a refusal: no details); else AWS's error code,
-        # its answer kept in dfr-fetch.err, which details: names. AWS's raw error is no longer shown.
+        # (3)), each with its next:, nothing more (a refusal: no details); else the action AWS
+        # denied when its answer names it (DENIED_ACTION: "error: ssm:SendCommand denied", with the
+        # scripts' end's next:, DENIED_NEXT; the retest of 2026-12-23), else AWS's error code; either
+        # with its answer kept in dfr-fetch.err, which details: names (whose policy denies it: an
+        # identity policy, an SCP, a boundary). AWS's raw error is no longer shown.
         "refused() {",
-        "  local why=\"this shell's AWS credentials expired\" next=\"renew this shell's AWS credentials\"",
+        "  local why=\"this shell's AWS credentials expired\" next=\"renew this shell's AWS credentials\" act",
         f"  if grep -qE '{RENEW}' dfr-fetch.err; then case $(<dfr-fetch.err) in",
         "    *ClientTokenId*|*nrecognizedClient*) why=\"AWS does not know this shell's credentials\";;",
         "    *locate\\ cred*) why=\"this shell has no AWS credentials\";; esac",
         f"  elif grep -qE '{CLOCK}' dfr-fetch.err; then",
         "    why=\"this shell's clock is off (it reads $(date -u +%H:%M) UTC)\" next=\"set this shell's clock right\"",
+        # set -e is off in an elif's test: a grep that finds nothing (pipefail) goes on to the else.
+        f"  elif act=$(grep -o '{DENIED_ACTION}' dfr-fetch.err | head -n 1); [[ $act ]]; then",
+        f'    fail 3 "error: ${{act#* }} denied" "{DENIED_NEXT}" \\~/dfr-setup/dfr-fetch.err',
         # Refused only when AWS answered with an error code; else (no network, a proxy) it failed.
         "  else why=$(sed -n 's/.*An error occurred (\\([A-Za-z0-9.]*\\)).*/\\1/p' dfr-fetch.err | head -n 1)",
         "    why=${why:+Session Manager refused the call ($why)}",

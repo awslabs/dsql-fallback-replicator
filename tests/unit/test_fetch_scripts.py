@@ -39,7 +39,7 @@ from dsql_fallback_replicator.runnable import (BINARY, BLOCK_WIDTH, FETCH_ALIASE
                                                run_command)
 
 from .runnable_checks import printed_problems, problems, rendered_problems
-from .setup_harness import (INSTANCE, PREPARE, SERVICE_CONFIG, STS, bash_or_skip, clone_config, run_script,
+from .setup_harness import (INSTANCE, PREPARE, SERVICE_CONFIG, STS, bash_or_skip, clone_config, denied, run_script,
                             run_typing)
 
 REGION = "ap-northeast-2"
@@ -188,6 +188,10 @@ NO_ID = "error: the replicator host's instance id is not known"
 NO_ID_STEP = "put the host's instance id in, then run it again"
 EXPIRED_SAID = "refused: this shell's AWS credentials expired"
 RENEW_NEXT = "renew this shell's AWS credentials, then run it again"
+# A call IAM denied whose answer names the action: its name on line 1, the scripts' end's next:
+# (the retest of 2026-12-23), AWS's answer under details: (whose policy denies it).
+DENIED_NEXT = "once this shell's credentials allow it, run it again"
+FETCH_ERR = "~/dfr-setup/dfr-fetch.err"
 
 
 def _fail_screen(line: str, step: str, again: str = "./dfr-fetch clone", details: str = "") -> list[str]:
@@ -650,14 +654,37 @@ def test_a_fetch_that_fails_runs_nothing_and_says_why_once(tmp_path: Path, shell
     # dfr-fetch alone: the same, with its own run line, and its exit 3.
     alone = shell_line(shell, tmp_path, home, fetch_command("clone").text, [expired])
     assert alone.returncode == 3 and alone.stderr.splitlines() == _fail_screen(EXPIRED_SAID, RENEW_NEXT)
-    # Another refusal (AccessDenied): not renew, which would not help, but AWS's answer to read.
-    denied = ('"ssm get-command-invocation"*) printf "\\nAn error occurred (AccessDeniedException) when calling'
-              ' the GetCommandInvocation operation: no\\n" >&2; exit 254;;')
-    alone = shell_line(shell, tmp_path, home, fetch_command("clone").text, [denied])
+    # Another refusal (AccessDenied) whose answer names no action: not renew, which would not help,
+    # but AWS's answer to read, as before the action was named. A grep that finds no action
+    # (pipefail) does not end dfr-fetch before it says so.
+    unnamed = ('"ssm get-command-invocation"*) printf "\\nAn error occurred (AccessDeniedException) when calling'
+               ' the GetCommandInvocation operation: no\\n" >&2; exit 254;;')
+    alone = shell_line(shell, tmp_path, home, fetch_command("clone").text, [unnamed])
     assert alone.returncode == 3 and alone.stderr.splitlines() == _fail_screen(
         "error: Session Manager refused the call (AccessDeniedException)", "fix what the log shows, then run it again",
-        details="~/dfr-setup/dfr-fetch.err")
+        details=FETCH_ERR)
     assert "AccessDeniedException) when calling" in (home / "dfr-setup" / "dfr-fetch.err").read_text()
+    # IAM denied the call and AWS named the action (the retest of 2026-12-23): line 1 names it, as
+    # the scripts' end does, next: says what fixes it, and AWS's answer stays whole in the file
+    # details: names (whose policy denies it). The send-command; its read once the host has printed
+    # the script; a profile's role the AWS CLI could not assume, whatever the call. Exit 3 alone,
+    # 1 through dfr-run, with dfr-run's line.
+    for call, action, code in (("send-command", "ssm:SendCommand", "AccessDeniedException"),
+                               ("get-command-invocation", "ssm:GetCommandInvocation", "AccessDeniedException"),
+                               ("send-command", "sts:AssumeRole", "AccessDenied")):
+        arm = f'"ssm {call}"*) {denied(action, code)};;'
+        alone = shell_line(shell, tmp_path, home, fetch_command("clone").text, [arm])
+        assert alone.returncode == 3 and alone.stdout == ""
+        assert alone.stderr.splitlines() == _fail_screen(f"error: {action} denied", DENIED_NEXT, details=FETCH_ERR)
+        answer = denied(action, code).split('echo "', 1)[1].split('" >&2', 1)[0]
+        assert (home / "dfr-setup" / "dfr-fetch.err").read_text() == answer + "\n"
+        ran = shell_line(shell, tmp_path, home, run_command("clone").text, [arm])
+        assert ran.returncode == 1 and ran.stdout == ""
+        assert ran.stderr.splitlines() == _fail_screen(f"error: {action} denied", DENIED_NEXT, "./dfr-run clone",
+                                                       details=FETCH_ERR)
+        assert (home / "dfr-setup" / "dfr-clone.sh").read_text() == earlier
+        for screen in (alone.stderr, ran.stderr):
+            assert printed_problems(screen) == [] and rendered_problems(screen, here="admin shell") == []
     # A host that printed an incomplete script (and no error): nothing saved, nothing ran, the
     # line again; the copy fetched before is kept, not offered.
     (tmp_path / "host-out").write_text(earlier[:500])
@@ -2366,6 +2393,7 @@ def _tools5_case(name: str) -> _Tools5Case:
     clone = ran_marker(clone_from_host())
     skewed = (f'"ssm send-command"*) printf "\\nAn error occurred (InvalidSignatureException) when calling the '
               f'SendCommand operation: {CLOCK_ERRORS[0]}\\n" >&2; exit 254;;')
+    refused = f'"ssm send-command"*) {denied("ssm:SendCommand")};;'
     cases = {
         "the stream, fetched packed and run": _Tools5Case(
             "./dfr-run stream --yes", 0, "CDC stream ready: newstream1", _stream_answers(), stream,
@@ -2382,6 +2410,9 @@ def _tools5_case(name: str) -> _Tools5Case:
         "expired credentials, dfr-run": _Tools5Case("./dfr-run clone", 1, "renew this shell's AWS credentials",
                                                     (REFUSED,)),
         "a clock AWS refuses": _Tools5Case("./dfr-run clone", 1, "this shell's clock is off", (skewed,)),
+        "a denied action, dfr-fetch": _Tools5Case("./dfr-fetch clone", 3, "error: ssm:SendCommand denied", (refused,)),
+        "a denied action, dfr-run": _Tools5Case("./dfr-run clone", 1, "once this shell's credentials allow it",
+                                                (refused,)),
         "a form the host does not have": lambda: _Tools5Case("./dfr-run nosuch", 2, "the host has no form nosuch",
                                                              host_err=no_such_form("nosuch")),
         "a form whose text is no script": _Tools5Case(f"./dfr-fetch {NEW_FORM}", 2, "is no admin shell script",
@@ -2418,7 +2449,8 @@ def _tools5_case(name: str) -> _Tools5Case:
 
 TOOLS5_CASES = ["the stream, fetched packed and run", "the teardown without a terminal", "a whole fetch, dfr-fetch alone",
                 "a host before --packed", "expired credentials, dfr-fetch", "expired credentials, dfr-run",
-                "a clock AWS refuses", "a form the host does not have", "a form whose text is no script",
+                "a clock AWS refuses", "a denied action, dfr-fetch", "a denied action, dfr-run",
+                "a form the host does not have", "a form whose text is no script",
                 "Pending, dfr-fetch", "Pending, dfr-run", "InProgress, dfr-run", "the host's error, dfr-fetch",
                 "the host's error, dfr-run", "a cut copy and the copy fetched before",
                 "the dry run, values set by you", "yes typed", "no typed", "the copy here, --local",
@@ -2426,8 +2458,10 @@ TOOLS5_CASES = ["the stream, fetched packed and run", "the teardown without a te
                 "a stem with no dfr-fetch", "dfr-run's usage", "dfr-fetch's usage"]
 # The failures of the fetch, whose screens are redesigned since tools 5 (the 2026-12-19 retest,
 # problems 17, 29 and 71: one line 1, one tagged next:, no "nothing ran", no offer of the copy
-# fetched before): their exit status, calls, requests and files stay tools 5's.
+# fetched before), and an action AWS denied, named since the retest of 2026-12-23: their exit
+# status, calls, requests and files stay tools 5's.
 TOOLS5_REDESIGNED = {"expired credentials, dfr-fetch", "expired credentials, dfr-run", "a clock AWS refuses",
+                     "a denied action, dfr-fetch", "a denied action, dfr-run",
                      "a form the host does not have", "a form whose text is no script", "Pending, dfr-fetch",
                      "Pending, dfr-run", "InProgress, dfr-run", "the host's error, dfr-fetch",
                      "the host's error, dfr-run", "a cut copy and the copy fetched before"}
@@ -2500,10 +2534,10 @@ def test_tools_5_from_before_the_rename_run_this_host_s_scripts_alike(tmp_path: 
     with this host's, against the same host and account: every screen, exit status, aws call,
     request to the host and file left in ~/dfr-setup (NAME.log, the saved script) byte for byte
     the same, the clock aside. A whole fetch and run, the teardown's plan, every failure of
-    dfr-fetch's own (a refusal, a skewed clock, no such form, no script, no answer, not done, the
-    host's error) as dfr-fetch and through dfr-run, the question, the dry run with values set by
-    you, --local, a form they do not know, the usages. The failures of the fetch
-    (``TOOLS5_REDESIGNED``) alike but for their screens, which are this host's."""
+    dfr-fetch's own (a refusal, a skewed clock, a denied action, no such form, no script, no
+    answer, not done, the host's error) as dfr-fetch and through dfr-run, the question, the dry
+    run with values set by you, --local, a form they do not know, the usages. The failures of the
+    fetch (``TOOLS5_REDESIGNED``) alike but for their screens, which are this host's."""
     shell = shell_or_skip(shell_name)
     case = _tools5_case(name)
     runs = [_run_tools(shell, tmp_path / which, which, case) for which in ("before", "now")]

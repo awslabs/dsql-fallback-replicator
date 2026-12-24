@@ -2261,8 +2261,10 @@ SSM_LIMIT = 24_000
 # same day and the same way: the live line's estimate in whole minutes, rounded up (tick): 42,188 at
 # its worst with a wire of 19,883. 42,390 since the retest of 2026-12-23: end's cause names the
 # action AWS denied ("<action> denied", with its own next:), in every script: 42,380 at its worst
-# with a wire of 19,972. The ~42,000 above was the first release's bound; from these sizes, at 0.61
-# a byte, the wire could bind first only past about 48,000.
+# with a wire of 19,972. 42,610 since dfr-fetch, which the preparation writes, names it too, as
+# the scripts' end does (error: ssm:SendCommand denied, AWS's answer under details:): 42,604 at its
+# worst with a wire of 20,020. The ~42,000 above was the first release's bound; from these sizes,
+# at 0.61 a byte, the wire could bind first only past about 48,000.
 #
 # History: the plain budgets were 23,400 each since the review of K5 (D17's 20,000, then 22,000,
 # 23,000, 22,200 ... as the scripts grew), kept by compacting the bash (one-letter locals, the
@@ -2270,7 +2272,7 @@ SSM_LIMIT = 24_000
 # v2 (V2-18), with a 23,700 ceiling for the 63-character canary schema's teardown. Retired with them;
 # the one-letter locals were made readable names in batch E (STYLE rule 45).
 WIRE_BUDGET = 23_400
-PLAIN_CAP = 42_390
+PLAIN_CAP = 42_610
 # What an older client (tools 4, an older block) may get plain through Session Manager: past it, the
 # host refuses on stderr (setup_cmd.SSM_SAFE, commands._emit).
 SSM_SAFE = 23_400
