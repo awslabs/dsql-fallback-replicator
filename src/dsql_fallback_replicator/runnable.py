@@ -7,7 +7,7 @@ Actions, ``next:`` lines and hints are copied into a shell on the replicator hos
 names a command that works there as printed: the ``dfr`` wrapper (deploy/dfr), which runs the
 replicator's commands as the service user with the configuration and the env file (D104), and
 the service's own as root: ``dfr start`` (prepares when needed, checks, then systemctl enable
---now, or a restart of a running run), ``dfr stop`` (``--disable``) and ``dfr logs``
+--now, or a restart of a running replicator), ``dfr stop`` (``--disable``) and ``dfr logs``
 (journalctl). The replicator's commands are written out (``dfr verify --tables …``); these are
 built here, in the new names (S7) and without their confirmation (S4): a command printed for a
 person asks in a terminal; only a script's line carries ``--yes`` (``Command.confirmed``).
@@ -195,9 +195,9 @@ def shell_sql(statement: str, *, on: Literal["target", "dsql"] = "target", write
 
 
 def start_commands() -> tuple[Command, ...]:
-    """Every ``next:`` that starts run, or applies a change to a running one: ``dfr start`` (S8: it
-    restarts a running run after checking; S30: it clears the crash-loop sentinel itself, after
-    showing why)."""
+    """Every ``next:`` that starts replication, or applies a change to a running replicator:
+    ``dfr start`` (S8: it restarts a running replicator after checking; S30: it clears the
+    crash-loop sentinel itself, after showing why)."""
     return (dfr("start"),)
 
 
@@ -458,8 +458,8 @@ SERVICE_ONLY = frozenset({"logs", "--version", "help"})
 # disable, and the journal, have no command (``in_rehearsal``).
 SERVICE_START = frozenset({"start", "restart"})
 SERVICE_STOP = frozenset({"stop", "disable"})
-FOREGROUND_STOP = "Ctrl-C in its terminal stops a rehearsal's run, which is in the foreground"
-FOREGROUND_LOG = "a rehearsal's run logs to its own terminal, not the service's journal"
+FOREGROUND_STOP = "Ctrl-C in its terminal stops a rehearsal's replicator, which runs in the foreground"
+FOREGROUND_LOG = "a rehearsal's replicator logs to its own terminal, not the service's journal"
 # And the commands of the service's file whatever the context: configure --rehearsal writes a
 # rehearsal's file from config.yaml (refused with another one).
 _SERVICE_FORMS = ("configure --rehearsal ",)
@@ -1189,6 +1189,6 @@ def admin_shell_run_lines(form: str = "prepare", config: Optional[str] = None, e
 def rebuild_after_stream_replaced() -> str:
     """The host's commands after the CDC or Kinesis stream was replaced (runbook, CDC stream
     FAILED), written one way wherever they are printed: accept the new stream and read all it
-    holds, start run, then make every table equal to DSQL while it runs (changes between the
+    holds, start replication, then make every table equal to DSQL while it runs (changes between the
     old stream and the new one were never delivered). Each asks in a terminal (S4)."""
     return joined(rebuild_after_stream_replaced_commands())

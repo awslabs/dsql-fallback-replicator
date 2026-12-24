@@ -71,11 +71,11 @@ Weight (the 2026-12-09 visual style v2, V2-01, V2-02, V2-09, V2-13 and V2-17; ST
 - ``lead``: a headline's or a verdict's first line with only its lead painted, in the role V2-02's
   outcome table gives it (``ROLE_COLORS``): a lead that opens the line with its colon (``error:``,
   ``not yet:``, ``taken down:``, ``started:``, ``not started:``, ``dry run:``) or the outcome
-  phrase after the subject (``init passed``, ``check: run would not start yet``). ok is green and
-  look yellow, never bold; fail bold red; planned (not yet, a preview, a decline, finished as
-  planned) bold with no hue. An ok word takes the look hue when the screen shows a ``!`` or ``✗``
-  (``look``), and a preview before a question is never green (``preview``). The rest of the line
-  stays plain.
+  phrase after the subject (``init passed``, ``check: replication would not start yet``). ok is
+  green and look yellow, never bold; fail bold red; planned (not yet, a preview, a decline,
+  finished as planned) bold with no hue. An ok word takes the look hue when the screen shows a
+  ``!`` or ``✗`` (``look``), and a preview before a question is never green (``preview``). The
+  rest of the line stays plain.
 - ``cited``: the guide citations of a line dim, each whole (the glue keeps it on one line);
   ``quiet``: a whole line dim after its indent (``More:``, the watch footer).
 - ``question_lines`` (report) paints the word to type bold, and nothing else of the question.
@@ -318,14 +318,20 @@ _OUTCOMES: tuple[tuple[str, Role], ...] = (
 # phrase counts only after one of them, or at the very start for a plan (``would change x:``), so
 # that a sentence such as ``what init would change changed …`` is never read as a verdict. After
 # ``check: ``, ``init: ``, ``start: `` or the rehearsal's ``dry run recorded: `` the clause is
-# painted with its own subject (``check: run would start``, as the mockups show it; ``init: run
-# would not start: replication is frozen by rollback``, check's words for the state, V2-01;
-# ``dry run recorded: rollback would refuse``). ``dry run`` is the dry run's subject (``dry run
-# passed``, ``dry run cannot tell: …``), ``mapping refresh`` the refresh's preview's (``mapping
-# refresh would cache the catalogs: …``).
+# painted with its own subject (``check: replication would start``, as the mockups show it;
+# ``init: replication would not start: it is frozen by rollback``, check's words for the state,
+# V2-01; ``dry run recorded: rollback would refuse``), and exit 3's words alone after it, where
+# replication is judged (``check: cannot tell: …``, ``report.cannot_tell``). ``dry run`` is the dry
+# run's subject (``dry run passed``, ``dry run cannot tell: …``), ``mapping refresh`` the refresh's
+# preview's (``mapping refresh would cache the catalogs: …``). ``run`` stays for the records and
+# documents of earlier versions (``run would start``).
 _SUBJECTS = ("admin state drop", "checkpoint replay", "checkpoint reset", "dfr configure", "dlq purge", "dlq replay",
              "host part", "mapping refresh", "transactions ack", "clone", "config", "dry run", "init", "password",
-             "preparation", "resync", "rollback", "run", "teardown", "verify")
+             "preparation", "replication", "resync", "rollback", "run", "teardown", "verify")
+# The subjects that are a state, not a command: a verdict of theirs is a plan only (``replication
+# would start``, ``… would not start yet``), so that a sentence such as ``replication started
+# earlier …`` or teardown's ``replication stopped, and kept off at boot`` is never read as one.
+_PLAN_SUBJECTS = frozenset({"replication"})
 _OUTCOME = re.compile(r"(?P<command>(?:check|init|start|dry run recorded): )?(?:(?P<subject>"
                       + "|".join(map(re.escape, _SUBJECTS)) + r") )?(?P<phrase>"
                       + "|".join(pattern for pattern, _ in _OUTCOMES) + r")(?=$|[ :;,.)])")
@@ -333,7 +339,9 @@ _OUTCOME = re.compile(r"(?P<command>(?:check|init|start|dry run recorded): )?(?:
 
 def lead_span(line: str, *, phrases: bool = True) -> Optional[tuple[int, int, Role]]:
     """Where ``line``'s lead is (start, end) and its role, or None: a lead that opens it with its
-    colon, else (``phrases``) the outcome phrase after its subject. ``line`` is plain."""
+    colon, else (``phrases``) the outcome phrase after its subject (only a plan's after a state's,
+    ``_PLAN_SUBJECTS``), or with none for a plan (``would …``) and for exit 3 after a command's
+    ``check: `` (``check: cannot tell: …``). ``line`` is plain."""
     for pattern, step_role in _STEP_LEADS:
         stepped = pattern.match(line)
         if stepped is not None:
@@ -342,20 +350,30 @@ def lead_span(line: str, *, phrases: bool = True) -> Optional[tuple[int, int, Ro
     if found is not None:
         return 0, found.end(), _LEADS[found.group(0)]
     found = _OUTCOME.match(line) if phrases else None
-    if found is None or found.group("subject") is None and not found.group("phrase").startswith("would "):
+    if found is None or found.group("subject") is None and not _subjectless(found):
         return None
     phrase = found.group("phrase")
+    if found.group("subject") in _PLAN_SUBJECTS and not phrase.startswith("would "):
+        return None
     role = next(role for pattern, role in _OUTCOMES if re.fullmatch(pattern, phrase))
     start = found.start("subject") if found.group("command") and found.group("subject") else found.start("phrase")
     return start, found.end("phrase"), role
+
+
+def _subjectless(found: re.Match[str]) -> bool:
+    """An outcome phrase with no subject before it that is a verdict all the same: a plan's
+    (``would change x:``), or exit 3's after a command's ``check: `` where replication is judged
+    (``check: cannot tell: the target does not answer``: replication tells nothing itself)."""
+    phrase = found.group("phrase")
+    return phrase.startswith("would ") or (bool(found.group("command")) and phrase == "cannot tell")
 
 
 def lead(line: str, *, color: bool, look: bool = False, preview: bool = False, phrases: bool = True) -> str:
     """A headline's or a verdict's first line with its lead painted (V2-01, V2-02), when ``color``:
     the lead that opens it (``error:``, ``not yet:``, ``started:``) or (``phrases``: a verdict made
     of a subject and its outcome) the outcome phrase after its subject (``init <passed>``,
-    ``check: <run would not start yet>``), in its role's paint (``role_color``). The rest stays
-    plain; a line with no lead, or painted already, stays as it is."""
+    ``check: <replication would not start yet>``), in its role's paint (``role_color``). The rest
+    stays plain; a line with no lead, or painted already, stays as it is."""
     if not color or plain(line) != line:
         return line
     span = lead_span(line, phrases=phrases)

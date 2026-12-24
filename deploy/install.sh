@@ -523,8 +523,9 @@ else
   AT=$(in_git rev-parse --short=7 HEAD 2> /dev/null) || AT=""
   note "source: the checkout $SOURCE${AT:+ at $AT}"
 fi
-# Replacing the files under a running run could mix two versions in one process. Only inactive
-# or failed is stopped: activating (a start, or a restart after a crash) is refused like active.
+# Replacing the files under a running replicator could mix two versions in one process. Only
+# inactive or failed is stopped: activating (a start, or a restart after a crash) is refused like
+# active.
 SERVICE=$(systemctl show --property=ActiveState --value "$UNIT" 2> /dev/null || true)
 case "$SERVICE" in
   inactive|failed) ;;

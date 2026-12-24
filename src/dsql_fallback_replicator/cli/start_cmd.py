@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """``dfr start``: prepare when needed, check, sample the conversion before the first start, then
-start replication, or restart a running run whose configuration changed (design §5, S8, S10).
+start replication, or restart it when its configuration changed (design §5, S8, S10).
 
 It runs as root through the wrapper; the database work runs in children as the service user
 (``service_cmd.child_argv``, §5.6):
@@ -39,9 +39,9 @@ then start again``; once init passed, every refusal ends ``; init's changes are 
 started: 1 item blocks it; init's changes are made``, re-test P-23), and a freeze it finds is the
 frozen refusal (exit 4, no "start again"); before the clone ``not started yet: no clone yet
 (nothing changed)`` with the item's own step (X1, F1). Exit 3 reads ``not started: cannot tell
-whether run would start: <why>`` (X3, STYLE rule 5), a child that did not finish too (``the check
-did not finish within 2m``), and an init that did not finish names neither its words nor its
-digest (F11). The questions say how to decline (F18).
+whether replication would start: <why>`` (X3, STYLE rule 5), a child that did not finish too
+(``the check did not finish within 2m``), and an init that did not finish names neither its words
+nor its digest (F11). The questions say how to decline (F18).
 """
 
 from __future__ import annotations
@@ -188,10 +188,10 @@ def _prose(text: str, indent: int = 0) -> list[str]:
 
 
 def _reads_from(fact: Optional[str], cfg: Any, *, started: bool, seconds: bool = False) -> str:
-    """Where run reads from, as the children's ``reads from`` fact says it (``_Judgement.fact``),
-    with the start margin a shard with no checkpoint starts by (``5m before cutover_at 2026-12-03
-    04:59 UTC``; retention.with_margin). Without the fact: its checkpoints once started, else the
-    configuration's cut over time, else the stream."""
+    """Where the replicator reads from, as the children's ``reads from`` fact says it
+    (``_Judgement.fact``), with the start margin a shard with no checkpoint starts by (``5m before
+    cutover_at 2026-12-03 04:59 UTC``; retention.with_margin). Without the fact: its checkpoints
+    once started, else the configuration's cut over time, else the stream."""
     moment = getattr(getattr(cfg, "baseline", None), "cutover_at", None)
     if fact:
         fact = fact.split(" (baseline.start:", 1)[0]
@@ -268,7 +268,7 @@ def sentinel_check(detail: Optional[str]) -> tuple[str, Check]:
         title = "restarts were stopped after repeated fatal errors" + (f" ({detail})" if detail else "")
     since = last_fatal_at(detail or "")
     check = Check("warn", "restarts", "starting clears the stop: fix the cause first",
-                  "what run logged since then" if since else "what run logged",
+                  "what the replicator logged since then" if since else "what the replicator logged",
                   (logs_command(since=since, errors=True),), None)
     return title, check
 
@@ -292,7 +292,7 @@ class _Judgement:
     migration: bool = False                     # the first init needs the migration confirmed
     sample: Optional[CheckResult] = None        # the sample before the question
     unchecked: Optional[str] = None             # could not check, starting anyway (after the first start)
-    init_unchecked: bool = False                # init could not check the change (DSQL), run starts anyway
+    init_unchecked: bool = False                # init could not check the change (DSQL), it starts anyway
     clone_confirmed: bool = False               # the clone's question confirmed the migration (canonical 7)
 
     @property
@@ -492,7 +492,7 @@ class _Start:
         return code
 
     def cannot_tell(self, result: CheckResult, code: int, activity_note: str,
-                    whether: str = "whether run would start") -> int:
+                    whether: str = "whether replication would start") -> int:
         """Exit 3's refusal (X3): ``cannot tell: <why>``, the child's items; a child that did not
         finish left none, so the next step is the checks themselves."""
         del whether
@@ -595,8 +595,9 @@ class _Start:
             self.quiet()                # an error or Ctrl-C under a stage: its live line goes first
         self.keep_detail()
         if self.wants_details:
-            # start's own record (G06; output.log_pointer), as service_cmd's systemd screens: run's
-            # "started" row after a restart, or the dfr status of next:, is newer (-n 1 alone).
+            # start's own record (G06; output.log_pointer), as service_cmd's systemd screens: the
+            # replicator's "started" row after a restart, or the dfr status of next:, is newer (-n 1
+            # alone).
             say_details(self.out, COMMAND, color=self.color)
         return code
 
@@ -764,7 +765,7 @@ class _Start:
         item = _item(run, "frozen")
         boot = enabled(self.before)
         return self.refuse(state_line("refused", _frozen_forms(item), record=False), [], ExitCode.FROZEN,
-                           label="keep run off at boot" if boot else None,
+                           label="keep replication off at boot" if boot else None,
                            commands=(stop_command(disable=True),) if boot else (), activity_note="refused: frozen",
                            details=False, to_do=None)
 
@@ -954,8 +955,8 @@ class _Start:
         if result.document and result.document.get("tables"):
             lines += table_lines(result.document)
         again = dfr("start", *self.options.accept_flags(), "--force") if self.init_passed else self.again(force=True)
-        lines += ["", *prose_lines("to start although they do not convert (run sets them aside as dead letters):",
-                                   indent=0, hang=0, width=WIDTH), "    " + again.text]
+        lines += ["", *prose_lines("to start although they do not convert (the replicator sets them aside as dead "
+                                   "letters):", indent=0, hang=0, width=WIDTH), "    " + again.text]
         self.sample_detail = "\n".join(lines)
 
     sample_detail: Optional[str] = None
@@ -1000,7 +1001,7 @@ class _Start:
         if restart:
             sections = _changed_sections(judged.full or judged.run)
             what = ", ".join([part for part in (sections, f"in {', '.join(changed)}" if changed else "") if part])
-            self.record_step("·", f"the configuration changed since run started ({what})")
+            self.record_step("·", f"the configuration changed since the replicator started ({what})")
         from .init_cmd import one_way_changes
 
         asks = judged.init and (first or one_way_changes(judged.would_change))
@@ -1019,7 +1020,7 @@ class _Start:
     def preview(self, judged: _Judgement, *, first: bool, verbose: bool) -> list[str]:
         """The preview's lines (G06): ``would prepare <the target> for replication (one way):`` and
         its rows; on a first start that asks for the migration (target.existing, a target of your
-        own) where run reads from and what only replication may write to from now on."""
+        own) where the replicator reads from and what only replication may write to from now on."""
         from .init_cmd import change_row_lines, change_rows, target_name
 
         target = self.cfg.target if self.cfg is not None else None
@@ -1152,8 +1153,8 @@ class _Start:
             self.stage = "check"
             blocking = [check for check in _fails(again) if check.code != "sentinel"]
             if again.code == 3:
-                # Could not check (an outage, or the child did not finish): after the first start run
-                # waits for it; before it, refused as step 2 refuses it (§5.1).
+                # Could not check (an outage, or the child did not finish): after the first start
+                # the replicator waits for it; before it, refused as step 2 refuses it (§5.1).
                 if first:
                     return self.cannot_tell(again, 3, "refused: cannot tell after init")
                 self.record_step("!", service_cmd.could_not_check(again), seconds)
@@ -1451,18 +1452,19 @@ def _clone_confirmed(cfg: Any) -> bool:
 
 
 # X3 (the 2026-12-07 output review, STYLE rule 5): "cannot tell", after the thing judged.
-INIT_UNCHECKED = ("init cannot tell whether the change is right: DSQL is out of reach; run starts with it "
-                  "unchecked, and dfr init checks it once DSQL answers")
+INIT_UNCHECKED = ("init cannot tell whether the change is right: DSQL is out of reach; replication starts with "
+                  "it unchecked, and dfr init checks it once DSQL answers")
 
 
-def _cannot_tell(result: CheckResult, whether: str = "whether run would start") -> str:
-    """Exit 3 before the start (X3, STYLE rule 5): ``not started: cannot tell whether run would
-    start: the target does not answer``; a child that did not finish says so (F11: ``the check did
-    not finish within 2m``)."""
+def _cannot_tell(result: CheckResult, whether: str = "whether replication would start") -> str:
+    """Exit 3 before the start (X3, STYLE rule 5): ``not started: cannot tell whether replication
+    would start: the target does not answer``; a child that did not finish says so (F11: ``the
+    check did not finish within 2m``)."""
     why = told_why(result.report.verdict_line) if result.report is not None else None
     if why is None and result.report is not None:
-        # check's dsql_down verdict (``check: run would start; DSQL could not be checked ...``) has no
-        # ``cannot tell: `` part: name what it could not check, never quote its "run would start".
+        # check's dsql_down verdict (``check: replication would start; DSQL could not be checked
+        # ...``) has no ``cannot tell: `` part: name what it could not check, never quote its
+        # "replication would start".
         missed = result.report.data.get("could_not_check") or ()
         why = (f"{', '.join(missed)} could not be checked" if missed
                else result.report.verdict_line.removeprefix("check: "))
@@ -1518,8 +1520,8 @@ def _changed_files(config_path: str, env_path: str, since: Optional[datetime]) -
 
 
 def _load(config_path: str, environ: Mapping[str, str]) -> Any:
-    """The configuration as run reads it, for the activity log's place, the target, the sentinel and
-    the baseline's mode; None when it does not load (the check says why)."""
+    """The configuration as the replicator reads it, for the activity log's place, the target, the
+    sentinel and the baseline's mode; None when it does not load (the check says why)."""
     from .. import envfile
     from ..config import load_config
 

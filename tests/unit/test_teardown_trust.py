@@ -457,7 +457,7 @@ def test_the_host_part_says_the_clone_goes_only_if_it_is_tagged(tmp_path: Path,
     assert code == 0
     # The tag sentence is the record's (G11-03's verbose_text); the AWS part's own preview names
     # the clone where its word is typed (G11-06).
-    assert ("host part done: run is off, _dfr_meta and the DSQL canary are dropped; the final reports are in "
+    assert ("host part done: replication is off, _dfr_meta and the DSQL canary are dropped; the final reports are in "
             f"{tmp_path.name}; the AWS part deletes the clone app-fallback too, if it is tagged dfr:fallback-of=app "
             "(a final snapshot is kept)") in flat(kept())
     assert out.startswith("done: the host part is taken down\n") and "fallback-of" not in out

@@ -428,7 +428,7 @@ def test_status_check_and_init_keep_the_teardown_until_configured_again(
 
     screens = _screens(cfg, path, state, aws)
     assert screens["status"].startswith("UNAVAILABLE  no clone: a teardown is recorded on this host\n")
-    assert screens["check"].startswith("check: run would not start: a teardown is recorded on this host\n")
+    assert screens["check"].startswith("check: replication would not start: a teardown is recorded on this host\n")
     assert "\ninit cannot run: a teardown is recorded on this host\n" in screens["init"]
     assert [client.calls for client in clients] == [0, 0, 0]
 
@@ -454,7 +454,7 @@ def test_status_check_and_init_keep_the_teardown_after_a_config_d_edit(
 
     screens = _screens(cfg, path, state, aws)
     assert screens["status"].startswith("UNAVAILABLE  no clone: a teardown is recorded on this host\n")
-    assert screens["check"].startswith("check: run would not start: a teardown is recorded on this host\n")
+    assert screens["check"].startswith("check: replication would not start: a teardown is recorded on this host\n")
     assert "\ninit cannot run: a teardown is recorded on this host\n" in screens["init"]
     assert all("copy from here" not in screen for screen in screens.values()), screens
     assert [client.calls for client in clients] == [0, 0, 0]

@@ -178,7 +178,8 @@ def heartbeat(db: TargetDb, owner_id: str) -> None:
     raise LeaseLostError(
         "this replicator lost its lease",
         why=f"the lease is now held by {state.owner_id or 'nobody'}",
-        action="another replicator may be running against this target: check status before starting run again",
+        action="another replicator may be running against this target: check status before starting replication "
+               "again",
         commands=(dfr("status"),),
     )
 
@@ -213,7 +214,8 @@ def raise_not_held(db: TargetDb) -> None:
     raise LeaseLostError(
         "this replicator lost its lease; the batch was not committed",
         why=f"the lease is now held by {state.owner_id or 'nobody'}",
-        action="another replicator may be running against this target: check status before starting run again",
+        action="another replicator may be running against this target: check status before starting replication "
+               "again",
         commands=(dfr("status"),),
     )
 

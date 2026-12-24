@@ -36,9 +36,9 @@ target whose rollback did not finish completes whatever is left, and on one whos
 finished changes nothing and writes no new row.
 
 ``--force`` accepts what the checks found, not the checks by name (D95): right before the
-freeze the quick checks run again, and anything worse (run stopped since the lag was accepted,
-application writes arriving again, more holds, dead letters or incomplete transactions, a resync
-started since the checks or the interrupted one they found running again) refuses even with
+freeze the quick checks run again, and anything worse (replication stopped since the lag was
+accepted, application writes arriving again, more holds, dead letters or incomplete transactions, a
+resync started since the checks or the interrupted one they found running again) refuses even with
 ``--force``: it accepts a resync the checks found running, not another one. A target that is
 not the cluster the first init recorded refuses even with ``--force`` (exit 2); one the server
 cannot tell apart from another cluster is a failed check that ``--force`` accepts (in a
@@ -115,9 +115,9 @@ MAX_TABLE_ROWS = 50
 SHORTEST_KINESIS_RETENTION = timedelta(hours=24)
 # Where the guide says to stop the application's writes before a rollback (cited by its title).
 STOP_WRITES_SECTION = "getting started, Rolling back to Aurora"
-# When it passes: run counts rows by the clock minute and writes its status every minute, and the
-# check's ``→ passes from about 14:35 UTC`` line says when (D11; it said "wait three minutes" before
-# the CLI benchmark of 2026-12-09, rank 6).
+# When it passes: the replicator counts rows by the clock minute and writes its status every minute,
+# and the check's ``→ passes from about 14:35 UTC`` line says when (D11; it said "wait three
+# minutes" before the CLI benchmark of 2026-12-09, rank 6).
 WRITES_ACTION = (f"stop the application's writes to DSQL ({STOP_WRITES_SECTION}) and check again once it passes, "
                  "or accept them with --force (changes committed in DSQL after the freeze stay there)")
 # A resync in progress: the wait that ends by itself once status says READY, at most status
@@ -129,7 +129,7 @@ WAIT_EVERY = 10.0
 WAIT_SHORTEST, WAIT_LONGEST = 30.0, 30 * 60.0
 # The quick checks' labels (``_quick_checks``): the items a look during --wait replaces.
 _QUICK_LABELS = ("lag", "writes", "holds", "dead letters", "transactions")
-# A status run has not written yet heals when run started this recently (D10).
+# A status the replicator has not written yet heals when it started this recently (D10).
 _STARTING_SECONDS = 120.0
 # A match older than this is a ! row before the rollback's questions (G10-05).
 VERIFY_STALE_HOURS = 24
@@ -236,8 +236,8 @@ class CutbackOptions:
 class _Quick:
     """What the quick checks found, as values. ``--apply`` compares the look right before the
     freeze with the first one by these (D95), not by check label: every lag failure is "lag"
-    (run stopped, canary not written, lag too high), and a count accepted with --force can grow.
-    ``lag_kind`` is None when the lag check passed, and ``writes`` when the writes check did.
+    (replication stopped, canary not written, lag too high), and a count accepted with --force can
+    grow. ``lag_kind`` is None when the lag check passed, and ``writes`` when the writes check did.
     ``resync``: the newest resync as this look read it (``_resync_state``); None when not read.
     ``purges``: the dead-letter purge record as this look read it (``dlq_purge.read``): a purge
     since the first look lowers the dead-letter count, which reads as better (batch B's D19)."""
@@ -251,8 +251,9 @@ class _Quick:
     application: dict[str, Any] = field(default_factory=dict)
     resync: Optional[resync_run.ResyncState] = None
     # The labels of the quick checks that failed in a way time alone heals (D10: the writes while
-    # run applies them, the lag while run is alive and the canary measured or not in yet), and
-    # when the writes check passes if no write arrives (D11); a screen's, never the JSON's.
+    # the replicator applies them, the lag while replication is on and the canary measured or not
+    # in yet), and when the writes check passes if no write arrives (D11); a screen's, never the
+    # JSON's.
     heals: frozenset[str] = frozenset()
     pass_at: Optional[datetime] = None
     purges: Mapping[str, Purge] = field(default_factory=dict)
@@ -265,13 +266,14 @@ class _Quick:
 
     def worse_than(self, first: _Quick) -> set[str]:
         """Labels of the checks that fail now in a way the first look did not show: the lag fails
-        now and passed then, or run has stopped since a lag was accepted while it ran (DSQL down,
-        then run stopped: the changes still in Kinesis are never applied), or more records wait
-        than were accepted, or a resync started since (``resync_started_since``), or pending dead
-        letters were purged since (``purged_since``: the count went down, the changes lost). The kinds of a
-        lag while run is alive (canary off, none arrived yet, not written, too high) are one
-        class: during a DSQL brownout the canary write fails and succeeds by turns, and a lag that
-        grew stays accepted; the trust report shows the lag right before the freeze."""
+        now and passed then, or replication has stopped since a lag was accepted while it was on
+        (DSQL down, then replication stopped: the changes still in Kinesis are never applied), or
+        more records wait than were accepted, or a resync started since (``resync_started_since``),
+        or pending dead letters were purged since (``purged_since``: the count went down, the
+        changes lost). The kinds of a lag while replication is on (canary off, none arrived yet, not
+        written, too high) are one class: during a DSQL brownout the canary write fails and succeeds
+        by turns, and a lag that grew stays accepted; the trust report shows the lag right before
+        the freeze."""
         stopped = self.lag_kind == "not_running" and first.lag_kind != "not_running"
         worse = {"lag"} if self.lag_kind is not None and (first.lag_kind is None or stopped) else set()
         # Application changes seen now where none were, or none could be seen: --force accepted
@@ -319,15 +321,15 @@ class _Quick:
         return current.running and not seen.running
 
     def wrote_since(self, first: _Quick) -> bool:
-        """The first look found the writes stopped, and run has applied a change newer than any it
-        saw: the application wrote in between, though each look may pass on its own."""
+        """The first look found the writes stopped, and the replicator has applied a change newer
+        than any it saw: the application wrote in between, though each look may pass on its own."""
         if first.writes is not None:
             return False
         now, before = self.application.get("last_change_at"), first.application.get("last_change_at")
         return now is not None and (before is None or datetime.fromisoformat(now) > datetime.fromisoformat(before))
 
 
-# How much a writes check says is wrong. Run down says nothing here: the lag check fails for it.
+# How much a writes check says is wrong (replication down: nothing, the lag check fails for it).
 _WRITES_RANK: dict[Optional[str], int] = {None: 0, "not_running": 0, "unknown": 1, "flowing": 2}
 
 
@@ -618,8 +620,8 @@ def _look(cfg: ReplicatorConfig, db: TargetDb, services: Services, options: Cutb
     _say(live, "checking replication")
     report = status_cmd.collect(cfg, db, config_label=config_label, now=now,
                                 **status_cmd.sentinel_inputs(services, cfg))
-    # A table that cannot be replicated is a failed check here (exit 1), not run's stop: on a
-    # frozen target the remaining steps leave it out, and dfr start would refuse there.
+    # A table that cannot be replicated is a failed check here (exit 1), not the replicator's stop:
+    # on a frozen target the remaining steps leave it out, and dfr start would refuse there.
     catalogs = load_catalogs(cfg, db, check_triggers=False, check_infeasible=False)
     found = _Findings(restore_triggers=cfg.rollback.restore_triggers, target=named_target(cfg),
                       host_label=cfg.target.host_label if cfg.target.rds_region else cfg.target.host,
@@ -714,9 +716,9 @@ def _check_replication(cfg: ReplicatorConfig, db: TargetDb, services: Services, 
         n = len(infeasible)
         every = _every([m.source_key + (f" ({'; '.join(m.reasons)})" if m.reasons else "") for m in infeasible],
                         sep="; ")
-        _add(checks, "fail", "tables", f"{count(n, 'table')} cannot be replicated (mapping.on_infeasible: fail): run "
-                   f"stops on {_them(n)}, and {_their(n)} changes stay in DSQL: " + every.cut,
-                   f"leave {_them(n)} out, start run and check again (or fix the target "
+        _add(checks, "fail", "tables", f"{count(n, 'table')} cannot be replicated (mapping.on_infeasible: fail): the "
+                   f"replicator stops on {_them(n)}, and {_their(n)} changes stay in DSQL: " + every.cut,
+                   f"leave {_them(n)} out, start replication and check again (or fix the target "
                    f"{'table' if n == 1 else 'tables'} first); or accept the loss with --force",
                    commands=(dfr("init", "--exclude-unsupported-tables"), dfr("start"), dfr("rollback")),
              short=f"{count(n, 'table')} cannot be replicated: {_their(n)} changes stay in DSQL",
@@ -953,8 +955,9 @@ def _verify_tables(tables: Sequence[str]) -> Command:
 
 
 def _verifying(report: Any) -> bool:
-    """Whether continuous verification runs now (the keys status reads for its next:): run alive,
-    verification not turned off (run's document, else the configuration), its process not down."""
+    """Whether continuous verification runs now (the keys status reads for its next:): replication
+    on, verification not turned off (the replicator's document, else the configuration), its
+    process not down."""
     doc = getattr(report, "doc", None) or {}
     if not (doc.get("process") or {}).get("alive"):
         return False
@@ -1222,7 +1225,7 @@ def _quick_checks(cfg: ReplicatorConfig, db: TargetDb, report: Any, checks: Chec
                   dry_run: bool = False, resync: Optional[resync_run.ResyncState] = None,
                   states: Optional[Mapping[str, TableTrust]] = None, again: Optional[Command] = None) -> _Quick:
     """The checks whose answer can change while the slow ones (orphan scan, --verify) and the
-    terminal's questions run: lag and run alive, application writes, holds, dead letters,
+    terminal's questions run: lag and replication on, application writes, holds, dead letters,
     incomplete transactions, and the resync. ``--apply`` runs them again right before the freeze
     and compares what they found. ``resync``: the newest resync as this look read it, kept for
     that comparison; the first look's check of it is ``_check_resync``'s. ``states``: the first
@@ -1231,7 +1234,7 @@ def _quick_checks(cfg: ReplicatorConfig, db: TargetDb, report: Any, checks: Chec
     the writes check gives to check again (``_again``)."""
     lag_kind, lag = _check_lag(cfg, db, report, checks)
     writes, application = _check_writes(cfg, report, checks, dry_run=dry_run, again=again)
-    heals = {"lag"} if lag_kind in ("behind", "no_canary") else set()     # run is alive in both
+    heals = {"lag"} if lag_kind in ("behind", "no_canary") else set()     # replication is on in both
     if not dry_run and (writes == "flowing" or writes == "unknown" and _status_heals(report)):
         heals.add("writes")
     pass_at = _writes_pass_at(report.doc, cfg) if writes == "flowing" else None
@@ -1283,10 +1286,11 @@ def _quick_checks(cfg: ReplicatorConfig, db: TargetDb, report: Any, checks: Chec
 
 
 def _status_heals(report: Any) -> bool:
-    """The writes check's "not measured" heals by itself (D10) while run is alive and its status is
-    either not written yet by a run started under ``_STARTING_SECONDS`` ago, or late by at most a
-    minute past ``STALE_CACHE_SECONDS``: run writes it every minute. Later than that, something
-    stops run writing it (status says what), and waiting does not help."""
+    """The writes check's "not measured" heals by itself (D10) while replication is on and its
+    status is either not written yet by a replicator started under ``_STARTING_SECONDS`` ago, or
+    late by at most a minute past ``STALE_CACHE_SECONDS``: the replicator writes it every minute.
+    Later than that, something keeps it from writing it (status says what), and waiting does not
+    help."""
     doc = report.doc
     if not (doc.get("process") or {}).get("alive"):
         return False
@@ -1299,19 +1303,19 @@ def _status_heals(report: Any) -> bool:
     if started:
         now = getattr(report, "now", None) or _now()
         return (now - datetime.fromisoformat(started)).total_seconds() < _STARTING_SECONDS
-    # No status written yet, so no started_at (only run's status carries it): run's age is the
-    # lease's, which every start takes anew (status_cmd.assemble's lease_held_seconds).
+    # No status written yet, so no started_at (only the replicator's status carries it): its age is
+    # the lease's, which every start takes anew (status_cmd.assemble's lease_held_seconds).
     held = process.get("lease_held_seconds")
     return held is not None and held < _STARTING_SECONDS
 
 
 def _writes_pass_at(doc: Mapping[str, Any], cfg: ReplicatorConfig) -> Optional[datetime]:
     """When the writes check passes if no application write arrives after the last one (D11): the
-    first status run writes (every minute after the one read, ``updated_at + k·60s``, k >= 1) that
-    is later than the last change plus the check's window and the lag it was applied with
-    (``_check_writes``), and no earlier than two clock minutes after the minute run applied it in:
-    ``rows_1m`` counts the whole minute before the status (``supervisor/metrics``). None when the
-    document does not say when the last change was applied."""
+    first status the replicator writes (every minute after the one read, ``updated_at + k·60s``,
+    k >= 1) that is later than the last change plus the check's window and the lag it was applied
+    with (``_check_writes``), and no earlier than two clock minutes after the minute the replicator
+    applied it in: ``rows_1m`` counts the whole minute before the status (``supervisor/metrics``).
+    None when the document does not say when the last change was applied."""
     lag = doc.get("lag") or {}
     last, updated = lag.get("last_applied_at"), doc.get("updated_at")
     if not last or not updated:
@@ -1322,7 +1326,7 @@ def _writes_pass_at(doc: Mapping[str, Any], cfg: ReplicatorConfig) -> Optional[d
         return None
     late = max(lag.get("canary_seconds") or 0.0, (lag.get("max_millis_behind") or 0) / 1000, 0.0)
     edge = committed + timedelta(seconds=2 * cfg.evidence.canary_interval_seconds + late)
-    applied = committed + timedelta(seconds=late)        # about when run applied it: its minute counts
+    applied = committed + timedelta(seconds=late)        # about when the replicator applied it: its minute counts
     minute = applied.replace(second=0, microsecond=0) + timedelta(seconds=120)
     after_edge = math.floor((edge - moment).total_seconds() / 60) + 1          # strictly later than the edge
     after_minute = math.ceil((minute - moment).total_seconds() / 60)
@@ -1353,9 +1357,9 @@ def _check_lag(cfg: ReplicatorConfig, db: TargetDb, report: Any,
     result: dict[str, Any] = {"threshold_seconds": threshold, "max_millis_behind": behind}
     shards_note = "confirm that every open shard is behind 0.0s, then accept it with --force"
     if not (doc.get("process") or {}).get("alive"):
-        _add(checks, "fail", "lag", "run is not running: changes still in Kinesis are not being applied",
-             "start run and wait until status says READY", commands=(dfr("start"), dfr("status", "--wait")),
-             short="run is not running: changes still in Kinesis are not applied",
+        _add(checks, "fail", "lag", "replication is not running: changes still in Kinesis are not being applied",
+             "start replication and wait until status says READY", commands=(dfr("start"), dfr("status", "--wait")),
+             short="replication is not running: changes still in Kinesis are not applied",
              step=("start replication", (dfr("start"),)))
         return "not_running", result
     if not cfg.evidence.canary:
@@ -1406,9 +1410,9 @@ def _check_lag(cfg: ReplicatorConfig, db: TargetDb, report: Any,
 
 
 def _application(doc: dict[str, Any]) -> dict[str, Any]:
-    """What run's status document says about the application's changes: when the newest one run
-    applied was committed in DSQL (``lag.last_applied_at``; canary rows do not count), the rows
-    applied in the minute before, and the moment of the document."""
+    """What the replicator's status document says about the application's changes: when the newest
+    one it applied was committed in DSQL (``lag.last_applied_at``; canary rows do not count), the
+    rows applied in the minute before, and the moment of the document."""
     return {"last_change_at": (doc.get("lag") or {}).get("last_applied_at"),
             "rows_1m": (doc.get("throughput") or {}).get("rows_1m"),
             "status_updated_at": doc.get("updated_at")}
@@ -1418,22 +1422,23 @@ def _check_writes(cfg: ReplicatorConfig, report: Any, checks: Checklist, *, dry_
                   again: Optional[Command] = None) -> tuple[Optional[str], dict[str, Any]]:
     """Whether the application still writes to DSQL: every change committed there after the
     freeze stays there. Returns why it failed (``_Quick.writes``; None when it passed) and what
-    run's status document says (``_application``). In a dry run (D41, S44) what would fail is a
-    look (``--apply`` and the terminal still refuse it): a rehearsal runs while the application writes.
+    the replicator's status document says (``_application``). In a dry run (D41, S44) what would
+    fail is a look (``--apply`` and the terminal still refuse it): a rehearsal runs while the
+    application writes.
 
-    The canary arrives every ``canary_interval_seconds`` while run keeps up, so when no
+    The canary arrives every ``canary_interval_seconds`` while the replicator keeps up, so when no
     application change was committed within twice that before the document was written, and no
     application row was applied in the minute before it (``rows_1m``: an application that writes
     less often than the window shows there), the application had stopped writing by then. The
-    document is up to a minute old (run writes it every minute): a change it does not show yet
-    comes from writes it showed still arriving, or from writes started again after they stopped;
-    ``--apply`` asks again right before the freeze, and refuses a change newer than any the first
-    look saw (``_Quick.wrote_since``). ``last_applied_at`` is the change's commit time in DSQL; run
-    applied it about the lag later: the canary lag of the document, or the shards' lag behind the
-    stream when that is larger or the canary lag is not measured (a lag accepted with --force can
-    be longer than the window). While a backlog drains the changes applied are old ones: this
-    check fails with the lag check until the backlog is gone. ``again``: the command that checks
-    again (``dfr rollback``; in a ``--wait`` run, its ``--wait`` form)."""
+    document is up to a minute old (the replicator writes it every minute): a change it does not
+    show yet comes from writes it showed still arriving, or from writes started again after they
+    stopped; ``--apply`` asks again right before the freeze, and refuses a change newer than any the
+    first look saw (``_Quick.wrote_since``). ``last_applied_at`` is the change's commit time in
+    DSQL; the replicator applied it about the lag later: the canary lag of the document, or the
+    shards' lag behind the stream when that is larger or the canary lag is not measured (a lag
+    accepted with --force can be longer than the window). While a backlog drains the changes applied
+    are old ones: this check fails with the lag check until the backlog is gone. ``again``: the
+    command that checks again (``dfr rollback``; in a ``--wait`` run, its ``--wait`` form)."""
     again = again or dfr("rollback")
     doc = report.doc
     window = 2 * cfg.evidence.canary_interval_seconds
@@ -1441,7 +1446,7 @@ def _check_writes(cfg: ReplicatorConfig, report: Any, checks: Checklist, *, dry_
     found = {**_application(doc), "window_seconds": window, "canary_seconds": lag.get("canary_seconds")}
     failing = "warn" if dry_run else "fail"
     if not (doc.get("process") or {}).get("alive"):
-        checks.add("info", "writes", "not measured: run is not running")
+        checks.add("info", "writes", "not measured: replication is not running")
         return "not_running", found
     cache = doc.get("cache") or {}
     age = cache.get("age_seconds")
@@ -1449,11 +1454,12 @@ def _check_writes(cfg: ReplicatorConfig, report: Any, checks: Checklist, *, dry_
     if not cache.get("present") or updated is None or (age is not None and age > STALE_CACHE_SECONDS):
         late = "yet" if not cache.get("present") or updated is None or age is None else f"for {format_duration(age)}"
         heals = _status_heals(report)
-        _add(checks, failing, "writes", f"not measured: run has not written its status {late}",
-             "wait a minute and check again (status says why run's status is late), or accept it with "
-             "--force once nothing writes to DSQL any more", commands=(dfr("status"), again),
-             hint="passes when run writes its status (every minute)" if heals else None,
-             short=None if dry_run else "the application's writes are not measured (run's status is late)",
+        _add(checks, failing, "writes", f"not measured: the replicator has not written its status {late}",
+             "wait a minute and check again (status says why the replicator's status is late), or accept it "
+             "with --force once nothing writes to DSQL any more", commands=(dfr("status"), again),
+             hint="passes when the replicator writes its status (every minute)" if heals else None,
+             # One line at "  ✗ " (73 of 76 columns): "the application's" made it 79.
+             short=None if dry_run else "application writes are not measured (the replicator's status is late)",
              step=None if dry_run else ("wait a minute, then check again", (again,)))
         return "unknown", found
     now = getattr(report, "now", None)
@@ -1461,7 +1467,8 @@ def _check_writes(cfg: ReplicatorConfig, report: Any, checks: Checklist, *, dry_
     last = found["last_change_at"]
     if last is None:
         started = (doc.get("process") or {}).get("started_at")
-        since = f" since run started at {when(datetime.fromisoformat(started), now or _now())}" if started else ""
+        since = (f" since the replicator started at {when(datetime.fromisoformat(started), now or _now())}"
+                 if started else "")
         checks.add("ok", "writes", f"no application change applied{since}")
         return None, found
     applied = datetime.fromisoformat(last)
@@ -1483,19 +1490,19 @@ def _check_writes(cfg: ReplicatorConfig, report: Any, checks: Checklist, *, dry_
             return "flowing", found
         ago = format_duration(max(((now or _now()) - applied).total_seconds(), 0.0))
         _add(checks, "fail", "writes", f"the application still writes to DSQL: last application change applied at "
-             f"{stamp}, {format_duration(max(quiet, 0.0))} before run's last status"
+             f"{stamp}, {format_duration(max(quiet, 0.0))} before the replicator's last status"
              + (f"; {count(rows, 'row')} applied in the last minute" if rows else ""), WRITES_ACTION,
              commands=(again,), hint=hint, short=f"the application still writes to DSQL (its last change {ago} ago)",
              step=("stop the application's writes to DSQL, then check again", (again,)))
         return "flowing", found
-    checks.add("ok", "writes", f"no application change applied in the {format_duration(window)} before run's last "
-               f"status, and no row in the minute before it; the last at {stamp}")
+    checks.add("ok", "writes", f"no application change applied in the {format_duration(window)} before the "
+               f"replicator's last status, and no row in the minute before it; the last at {stamp}")
     return None, found
 
 
 def _wrote_since(last: _Quick, first: _Quick) -> Check:
-    """The writes check right before the freeze when run applied a change newer than any the
-    first look saw (``_Quick.wrote_since``), though this look passed on its own."""
+    """The writes check right before the freeze when the replicator applied a change newer than any
+    the first look saw (``_Quick.wrote_since``), though this look passed on its own."""
     def at(value: str) -> str:
         return when(datetime.fromisoformat(value), _now())
 
@@ -1786,7 +1793,7 @@ def _trust(cfg: ReplicatorConfig, db: TargetDb, report: Any, catalogs: CatalogSt
                          "untracked_records": (doc.get("ledger") or {}).get("untracked_records")},
         "dlq_pending": pending, "holds": holds,
         "canary_lag_seconds": lag, "rpo_seconds": lag,
-        # On a frozen target, run's last document from before the freeze.
+        # On a frozen target, the replicator's last document from before the freeze.
         "last_application_change_at": _application(doc)["last_change_at"],
         "record_balance": {"ok": invariants.get("record_balance_ok"), "difference": invariants.get("record_balance")},
         "baseline": baseline,
@@ -1827,10 +1834,10 @@ def _apply(cfg: ReplicatorConfig, db: TargetDb, services: Services, catalogs: Ca
     last = _Quick(None, 0, 0, 0)
     if state.frozen_at is None:
         # The checks above ran before the orphan scan, --verify and the terminal's questions, which
-        # can take a long time: run may have stopped, records may have been dead-lettered, or a
-        # colleague may have started a resync since. Ask again now, and compare what was found,
-        # not the labels --force accepted (D95): a lag accepted while DSQL was down does not
-        # accept run stopping, nor 1 dead letter 250, nor the resync running then another one.
+        # can take a long time: replication may have stopped, records may have been dead-lettered,
+        # or a colleague may have started a resync since. Ask again now, and compare what was
+        # found, not the labels --force accepted (D95): a lag accepted while DSQL was down accepts
+        # no stop of replication, nor 1 dead letter 250, nor the resync running then another one.
         assert found.quick is not None, "an unfrozen target was checked"
         with _live(live, ("checking replication once more, before the freeze", "checking replication once more")):
             fresh = status_cmd.collect(cfg, db, config_label=config_label,
@@ -1848,7 +1855,7 @@ def _apply(cfg: ReplicatorConfig, db: TargetDb, services: Services, catalogs: Ca
         if steps is not None:
             steps.finished()
         # What the application starts with is the lag right before the freeze, not at the first
-        # look: unknown (null) once run has stopped. The report's lag block says the same.
+        # look: unknown (null) once replication has stopped. The report's lag block says the same.
         found.lag, found.writes = last.lag, last.application
         found.trust["rpo_seconds"] = found.trust["canary_lag_seconds"] = last.lag.get("canary_seconds")
         found.trust["last_application_change_at"] = last.application.get("last_change_at")
@@ -2156,15 +2163,15 @@ NOT_WAITING_NOTE = "fix it, then wait again"
 
 def _unhealing(found: _Findings) -> list[Check]:
     """The failed checks time alone does not heal (D10): every failure but the quick checks' that
-    ``_Quick.heals`` names (the writes while run applies them, the lag while run is alive and the
-    canary measured or not in yet)."""
+    ``_Quick.heals`` names (the writes while the replicator applies them, the lag while replication
+    is on and the canary measured or not in yet)."""
     heals = found.quick.heals if found.quick is not None else frozenset()
     return [check for check in found.checks.failures if check.label not in heals]
 
 
 def _gist(check: Check) -> str:
     """A failed check's text in a few words, for a line about it: ``2 records were not applied``,
-    ``last application change applied at 14:36 UTC``, ``run is not running``."""
+    ``last application change applied at 14:36 UTC``, ``replication is not running``."""
     detail = check.detail.splitlines()[0] if check.detail else ""
     for opening in ("the application still writes to DSQL: ", "now: "):
         if detail.startswith(opening):
@@ -2245,8 +2252,8 @@ def _wait(cfg: ReplicatorConfig, db: TargetDb, services: Services, options: Cutb
     - they all pass: ``the checks again at 14:35 UTC, after 3m 40s of waiting: every one passes``
       and their rows;
     - one gets worse than the screen showed (``_Quick.worse_than``): the D95 refusal, exit 1;
-    - one fails in a way waiting does not heal any more (run stopped is worse; a canary write
-      that fails is not): ``the wait ended after 1m 10s: ...``;
+    - one fails in a way waiting does not heal any more (replication stopped is worse; a canary
+      write that fails is not): ``the wait ended after 1m 10s: ...``;
     - the time is up: ``the wait ended after 5m: the writes check still fails (...)``.
 
     None to go on to the same questions with the last look's items (``_replace_quick``): nothing
@@ -2550,8 +2557,8 @@ def _plan_lines(found: _Findings, frozen: bool) -> list[str]:
     margin's value (finding F26)."""
     lines: list[str] = []
     if not frozen:
-        lines.append(f"· first, freeze replication: run stops (exit code 4) and {found.target} belongs to the "
-                     "application")
+        lines.append(f"· first, freeze replication: the replicator stops (exit code 4) and {found.target} belongs "
+                     "to the application")
     for g in (g for g in found.generators if g.needed):
         margin = f" {g.new_value - g.max_value:,}" if g.new_value is not None and g.max_value is not None else ""
         lines.append(f"· advance {_counter(g.kind)} of {g.label}: next {g.next_value:,} → {g.new_next:,} "
@@ -2598,7 +2605,7 @@ def _definer_words(found: _Findings, check: integrity.TriggerCheck) -> str:
 
 def _last_change(trust_report: Mapping[str, Any], now: Optional[datetime]) -> Optional[str]:
     """``the last application change applied at <time>``: what the lag does not show, the newest
-    application change run applied (run's status document)."""
+    application change the replicator applied (its status document)."""
     last = trust_report.get("last_application_change_at")
     if not last:
         return None
@@ -3313,10 +3320,10 @@ def _frozen_text(found: _Findings, document: Mapping[str, Any], config_label: st
 
 
 def _done_step() -> Step:
-    """After a finished rollback: keep run off at boot while its unit still starts it (bare dfr
-    says the same), else the teardown once the fallback is no longer needed (it asks)."""
+    """After a finished rollback: keep replication off at boot while its unit still starts it (bare
+    dfr says the same), else the teardown once the fallback is no longer needed (it asks)."""
     if _unit_enabled():
-        return "keep the replicator off at boot", (stop_command(disable=True),)
+        return "keep replication off at boot", (stop_command(disable=True),)
     return "once the fallback is no longer needed, take it down", (dfr("teardown"),)
 
 
@@ -3393,7 +3400,8 @@ def _dry_run_screen(found: _Findings, document: Mapping[str, Any], config_label:
 
 
 def _unit_enabled() -> bool:
-    """Whether run's unit still starts at boot (``dfr`` alone asks the same, next_cmd)."""
+    """Whether the replicator's unit still starts at boot (``dfr`` alone asks the same,
+    next_cmd)."""
     unit = systemd.read_unit(systemd.UNIT)
     return unit is not None and unit.load != "not-found" and unit.enabled in ("enabled", "enabled-runtime")
 
@@ -3401,11 +3409,11 @@ def _unit_enabled() -> bool:
 def _done_next() -> tuple[str, tuple[Command, ...]]:
     """After a finished rollback: nothing to do for it now; how to replicate into the target
     again, then the likely next step, the teardown once the fallback is no longer needed, with
-    ``dfr stop --disable`` first while run's unit still starts at boot, as ``dfr`` alone says. It
-    was "next: nothing to do; to replicate into it again: (runbook, …)", a colon that led to a
-    citation (the 2026-12-07 output review, findings F16 and NS16)."""
+    ``dfr stop --disable`` first while the replicator's unit still starts at boot, as ``dfr`` alone
+    says. It was "next: nothing to do; to replicate into it again: (runbook, …)", a colon that led
+    to a citation (the 2026-12-07 output review, findings F16 and NS16)."""
     enabled = _unit_enabled()
-    take = "keep the replicator off at boot and take it down" if enabled else "take it down"
+    take = "keep replication off at boot and take it down" if enabled else "take it down"
     note = (f"nothing to do now; to replicate into it again, see {RETURN_SECTION}; once the fallback is no longer "
             f"needed, {take} (it shows what it removes, then asks)")
     return note, ((stop_command(disable=True),) if enabled else ()) + (dfr("teardown"),)
@@ -3553,9 +3561,9 @@ def _refused_screen(options: CutbackOptions, found: _Findings, document: Mapping
 
 def after_freeze(check: Check) -> Check:
     """A failed check as shown once the target is frozen: its remedy was a way to make it pass
-    (start run, wait, replay, verify, reload), and replication has stopped for good, so it says it
-    was accepted, and no longer blocks. Records left unapplied can only be reviewed. A check about
-    the target keeps its remedy: it still holds for the application's writes. The JSON report
+    (start replication, wait, replay, verify, reload), and replication has stopped for good, so it
+    says it was accepted, and no longer blocks. Records left unapplied can only be reviewed. A check
+    about the target keeps its remedy: it still holds for the application's writes. The JSON report
     keeps the check as found."""
     if check.state != "fail":
         return check
@@ -3766,10 +3774,10 @@ def _target_item(cfg: ReplicatorConfig, existing: Optional[str] = None) -> Check
     return Check("warn", "target", text)
 
 
-# After --apply: the order the target item says, the replicator kept off at boot first (it was
+# After --apply: the order the target item says, replication kept off at boot first (it was
 # "point the application at the target, make it production-ready, then keep run off at boot",
 # the item's order backwards, and its one command for the step named last; finding F18).
-APPLIED_NOTE = ("keep the replicator off at boot, make the target production-ready (the target item above), "
+APPLIED_NOTE = ("keep replication off at boot, make the target production-ready (the target item above), "
                 "then point the application at it")
 
 

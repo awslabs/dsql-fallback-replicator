@@ -83,7 +83,7 @@ class CutoverDoubt:
     text: str
 
 
-# The item codes (runbook, "Why run does not start").
+# The item codes (runbook, "Why replication does not start").
 BEFORE_STREAM = "cutover_before_stream"
 AHEAD = "cutover_ahead"
 
@@ -97,17 +97,17 @@ def cutover_command() -> Command:
 
 def cutover_doubt(cutover_at: Optional[datetime], *, stream_created_at: Optional[datetime], now: datetime,
                   declared: bool = True) -> Optional[CutoverDoubt]:
-    """``cutover_at`` later than this host's clock plus ``START_MARGIN`` (run would skip what is
-    written before it), or, for a declared baseline (``declared``), before the Kinesis stream was
-    created (no record holds the changes in between; in snapshot mode the resync loads every table
-    anyway). None when neither, or nothing to judge."""
+    """``cutover_at`` later than this host's clock plus ``START_MARGIN`` (the replicator would skip
+    what is written before it), or, for a declared baseline (``declared``), before the Kinesis
+    stream was created (no record holds the changes in between; in snapshot mode the resync loads
+    every table anyway). None when neither, or nothing to judge."""
     from ..cli.output import when     # a moment a person reads (STYLE rule 4)
 
     if cutover_at is None:
         return None
     if cutover_at > now + START_MARGIN:
-        return CutoverDoubt(AHEAD, f"cutover_at {when(cutover_at, now)} is later than this host's clock: run "
-                            "would skip what is written before it")
+        return CutoverDoubt(AHEAD, f"cutover_at {when(cutover_at, now)} is later than this host's clock: the "
+                            "replicator would skip what is written before it")
     if declared and stream_created_at is not None and cutover_at < stream_created_at:
         return CutoverDoubt(BEFORE_STREAM, f"cutover_at {when(cutover_at, now, ago=False)} is before the Kinesis "
                             f"stream was created ({when(stream_created_at, now, ago=False)}): no record holds the "
@@ -251,12 +251,12 @@ class CheckpointOutOfRetention(ReplicatorError):
             shard = f"shard {shard_id} was never read" if shard_id else "no shard was read yet"
             what = f"{shard} and records older than the retention period may be gone"
             action = ("if the target already holds every change up to a known time (the cut over), set "
-                      "baseline.cutover_at to that time and start run: only later records are needed; otherwise "
-                      "read what Kinesis holds, start run and rebuild the baseline")
+                      "baseline.cutover_at to that time and start replication: only later records are needed; "
+                      "otherwise read what Kinesis holds, start replication and rebuild the baseline")
         else:
             what = f"shard {shard_id}: changes after the checkpoint may have expired from Kinesis"
-            action = ("if the outage was longer than the retention period, reset the shard, start run and rebuild "
-                      "the baseline; if the shard was idle and nothing could have been lost, reset and start it the "
+            action = ("if the outage was longer than the retention period, reset the shard, start replication and "
+                      "rebuild the baseline; if the shard was idle and nothing could have been lost, reset and start it the "
                       "same way, then verify the tables instead of the resync")
         from ..cli.output import when     # a moment a person reads, never isoformat() (STYLE rule 4)
 

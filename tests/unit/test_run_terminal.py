@@ -72,8 +72,9 @@ def test_run_in_a_terminal_shows_its_judgement_and_asks(monkeypatch: pytest.Monk
     code, _ = foreground(cfg, tmp_path, Gate("ask", Keyboard("yes\n", screen), screen))
     assert code is TAKEN                   # the word typed: run goes on to the lease
     lines = screen.getvalue().splitlines()
-    # CRIT-13 (the 2026-12-07 output review): the verdict says run, once.
-    assert lines[0].startswith("run would start: it reads from its checkpoints and writes to")
+    # CRIT-13 (the 2026-12-07 output review): the verdict says replication, once; what reads and
+    # writes is the replicator.
+    assert lines[0].startswith("replication would start: the replicator reads from its checkpoints and")
     assert lines[-1] == "Type yes to start replication in the foreground (Enter cancels): yes"
     assert all(len(line) <= 76 or " " not in line.strip() for line in lines)
 
@@ -97,7 +98,7 @@ def test_a_judgement_that_says_no_is_printed_and_asks_nothing(monkeypatch: pytes
     code, _ = foreground(cfg, tmp_path, Gate("ask", Keyboard("yes\n", screen), screen))
     assert code == 1                       # run --check's code: a check says no
     text = screen.getvalue()
-    assert text.startswith("run would not start: 1 item blocks it\n")
+    assert text.startswith("replication would not start: 1 item blocks it\n")
     assert "Type" not in text and "  ✗ stream identity" in text
     assert "[stream_identity]" not in text                 # the [code] is --verbose's and the record's
     assert rendered_problems(text) == []
@@ -214,7 +215,7 @@ def test_reset_crash_limit_shows_the_stop_and_asks(tmp_path: Path, cfg: Replicat
     assert code == ExitCode.OK and sentinel.sentinel_path.exists()
     shown = screen.getvalue()
     assert shown.startswith("would clear the restart stop:\n  remove"), shown
-    assert f"{sentinel.sentinel_path}: systemd may start run again; dfr start starts it" in " ".join(shown.split())
+    assert f"{sentinel.sentinel_path}: systemd may start the replicator again; dfr start starts it" in " ".join(shown.split())
     assert shown.endswith("\n\nType yes to clear the restart stop (Enter cancels): \n"
                           "cancelled: nothing changed (got an empty line, not yes)\n"), shown
     assert "dfr run --reset-crash-limit" not in shown and rendered_problems(shown, strict_width=True) == []
@@ -236,7 +237,7 @@ def test_reset_crash_limit_without_a_terminal_previews_and_exits_2(tmp_path: Pat
     # line naming the command.
     lines = out.getvalue().splitlines()
     assert lines[0] == "dry run: nothing changed (no terminal to ask in)" and lines[1].startswith("  remove"), lines
-    assert f"{sentinel.sentinel_path}: systemd may start run again; dfr start starts it" in " ".join(
+    assert f"{sentinel.sentinel_path}: systemd may start the replicator again; dfr start starts it" in " ".join(
         out.getvalue().split())
     assert not any(line.startswith("run --reset-crash-limit") for line in lines), lines
     # Not the old form with its flag (it is an old name, S30): the start clears the stop itself; no

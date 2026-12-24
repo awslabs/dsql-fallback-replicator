@@ -256,13 +256,14 @@ AFTER = MappingSet("aurora-postgresql",
 MOVED = [{"table": "app.new", "before": Classification.UNMAPPED_NEW.value, "after": Classification.OK.value}]
 
 
-def test_a_refresh_says_when_run_takes_the_mapping_and_what_to_copy() -> None:
-    """D34 and D42: the tables that changed, each with its commands, and when run takes it."""
+def test_a_refresh_says_when_the_replicator_takes_the_mapping_and_what_to_copy() -> None:
+    """D34 and D42: the tables that changed, each with its commands, and when the replicator takes
+    it."""
     report = admin_mapping.refresh_report(["dsql app.new: table added"], MOVED, AFTER, frozen=False, running=True)
     # Line 1 a lead (the 2026-12-18 skeleton); each table one row, next: the first one's first
     # step (decision 4), no [code], no More:.
     assert render_text(report).splitlines() == [
-        "done: 1 table changed; run takes the new mapping within a minute",
+        "done: 1 table changed; the replicator takes the new mapping within a minute",
         "  ! app.new: its rows written before now are not on the target",
         "  ! app.later is new in DSQL, not on the target: a rollback loses its rows",
         "",
@@ -279,7 +280,7 @@ def test_a_refresh_says_when_run_takes_the_mapping_and_what_to_copy() -> None:
     assert "                    rollback loses its rows [new_tables]" in verbose
     assert "                    dsql app.new: table added" in verbose          # the catalog changes
     stopped = admin_mapping.refresh_report([], MOVED, AFTER, frozen=False, running=False)
-    assert stopped.verdict_line == "mapping refresh: 1 table changed; run reads it when it starts"
+    assert stopped.verdict_line == "mapping refresh: 1 table changed; the replicator reads it when it starts"
 
 
 def test_a_refresh_lists_at_most_100_catalog_changes() -> None:
@@ -289,8 +290,8 @@ def test_a_refresh_lists_at_most_100_catalog_changes() -> None:
     assert catalogs.detail.splitlines()[0] == "130 changes" and len(catalogs.detail.splitlines()) == 102
     assert catalogs.detail.splitlines()[-1] == "… 30 more (in the JSON)" and catalogs.verbose
     # A column added on both sides changes the catalogs, not which tables replicate.
-    assert report.verdict_line == ("mapping refresh: 130 catalog changes; the same tables are replicated; run reads "
-                                   "it when it starts")
+    assert report.verdict_line == ("mapping refresh: 130 catalog changes; the same tables are replicated; the "
+                                   "replicator reads it when it starts")
     quiet = admin_mapping.refresh_report([], [], AFTER, frozen=False, running=True)
     assert quiet.verdict_line == "mapping refresh: nothing changed"
 

@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """init on a frozen target (D95): after ``rollback --apply`` the target is the application's
-database, and init may not change it for replication or send the operator to start run.
+database, and init may not change it for replication or send the operator to start replication.
 
 ``init`` runs for real here: only what it reads and writes is replaced (AWS, the DSQL catalog,
-``_dfr_meta``, the target catalog, the server facts, and run's start judgement at the end, which
+``_dfr_meta``, the target catalog, the server facts, and the start judgement at the end, which
 ``test_startup_plan.py`` covers), so the trigger decision and the closing ``next:`` line are the
 ones an operator sees. The statements sent to the target are recorded.
 """
@@ -74,7 +74,7 @@ class Target:
     sql: list[str] = field(default_factory=list)                    # every statement sent to the target
     record: Optional[InitRecord] = None                              # INIT_KEY as init finds it
     reset: Optional[datetime] = None                                 # when admin checkpoint reset put shards back
-    plan_items: tuple[StartupItem, ...] = ()                         # what run's start judgement adds
+    plan_items: tuple[StartupItem, ...] = ()                         # what the start judgement adds
     outcomes: list[dict[str, Any]] = field(default_factory=list)    # record_outcome's keywords
     plans: list[dict[str, Any]] = field(default_factory=list)       # startup_plan's calls
     identity: Any = None                                             # the target identity recorded before
@@ -125,7 +125,7 @@ START_BEFORE = NOW + timedelta(days=6, hours=23, minutes=30)
 
 
 def plan(cfg: ReplicatorConfig, target: Target, db: Any) -> StartupPlan:
-    """run's start judgement as the fixture's target has it: nothing blocks, unless ``plan_items``."""
+    """The start judgement as the fixture's target has it: nothing blocks, unless ``plan_items``."""
     items = (StartupItem("ok", "no_sentinel", "restarts", "no restart stop"), *target.plan_items)
     running = target.states[-1].held
     started = target.consumed
@@ -146,10 +146,11 @@ def harness(monkeypatch: pytest.MonkeyPatch) -> Callable[..., tuple[int, str]]:
             order: Optional[list[str]] = None, patch_server: bool = True, patch_plan: bool = True,
             gate: Any = None, expect: Optional[str] = None, patches: tuple[tuple[Any, str, Any], ...] = (),
             **options: Any) -> tuple[int, str]:
-        """``account``: what the run account is (the AccountFacts read_account gives); ``dsql_down``: DSQL
-        does not answer; ``order``: gets "dsql catalog" and "counted" as init reads them; ``patch_server``
-        and ``patch_plan`` False: the test replaced read_server or startup_plan itself; ``gate`` and
-        ``expect``: run_init's (S3, S33); ``patches``: (owner, name, fake) set over the harness's own."""
+        """``account``: what the replicator's account is (the AccountFacts read_account gives);
+        ``dsql_down``: DSQL does not answer; ``order``: gets "dsql catalog" and "counted" as init
+        reads them; ``patch_server`` and ``patch_plan`` False: the test replaced read_server or
+        startup_plan itself; ``gate`` and ``expect``: run_init's (S3, S33); ``patches``: (owner,
+        name, fake) set over the harness's own."""
         dsql_catalog = CatalogSnapshot(side="dsql", engine="aurora-dsql", taken_at=NOW, tables={
             "app.orders": TableInfo("app", "orders", columns(("id", "int8"), ("qty", "int4")), ("id",))})
         target_catalog = CatalogSnapshot(side="target", engine="aurora-mysql", taken_at=NOW, tables={
@@ -268,7 +269,7 @@ def closing_lines(text: str) -> list[str]:
 
 # Nothing to run: a closing sentence and no next: (V2-10 a); the JSON keeps next.note.
 FROZEN_CLOSING = ["the target belongs to the application now", "(runbook, Returning to DSQL after a rollback)"]
-FROZEN_VERDICT = "init: run would not start: replication is frozen by rollback"
+FROZEN_VERDICT = "init: replication would not start: it is frozen by rollback"
 
 
 # --------------------------------------------------------------------------- init
@@ -287,7 +288,7 @@ def test_init_on_a_frozen_target_leaves_the_application_triggers_in_place(init: 
     assert "saved and dropped" not in text
     assert text.splitlines()[1] == FROZEN_VERDICT
     assert closing_lines(text) == FROZEN_CLOSING and "next:" not in text
-    assert target.plans == []                          # run's start judgement is not asked on a frozen target
+    assert target.plans == []                          # the start judgement is not asked on a frozen target
 
 
 def test_init_sees_a_freeze_that_came_while_it_ran(init: Any) -> None:
@@ -330,12 +331,12 @@ def test_init_on_a_frozen_target_warns_of_saved_triggers_the_application_lacks(i
                                                          "    dfr status"]),
     (Target(triggers=(), consumed=False), ["next: [host] start replication before {deadline} (in 6d 23h); it",
                                            "tries the conversion first:", "    dfr start"]),
-    (Target(triggers=()), ["next: [host] start run:", "    dfr start"]),
+    (Target(triggers=()), ["next: [host] start replication:", "    dfr start"]),
 ], ids=["running", "not started", "started, stopped since"])
 def test_the_next_line_follows_what_init_found(init: Any, target: Target, expected: list[str]) -> None:
     """The commands to run, each on a line of its own, through the wrapper (D108). Before, every
-    passing init said "start replication: dsql-fallback-replicator CONFIG run", also with run already
-    running. Before the first start the note has the time by which run must start (D34)."""
+    passing init said "start replication: dsql-fallback-replicator CONFIG run", also with replication
+    already on. Before the first start the note has the time by which replication must start (D34)."""
     code, text = init(target, forward_cdc_stopped=True)
     assert code == ExitCode.OK, text
     deadline = f"{START_BEFORE:%Y-%m-%d %H:%M} UTC"

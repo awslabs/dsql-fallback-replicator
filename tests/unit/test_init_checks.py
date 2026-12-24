@@ -273,12 +273,12 @@ def test_inactive_replication_slots_fail_unless_ignored() -> None:
     assert ("warn", "replication slots") in states(ignored)
 
 
-# --------------------------------------------------------------------------- run account
+# --------------------------------------------------------------------------- account
 
 
 def test_superuser_run_account_warns() -> None:
     assert states(run(init_checks.account, AccountFacts("dfr_run"))) == []
-    assert states(run(init_checks.account, AccountFacts("postgres", superuser=True))) == [("warn", "run account")]
+    assert states(run(init_checks.account, AccountFacts("postgres", superuser=True))) == [("warn", "account")]
     checks = run(init_checks.account, AccountFacts("admin", rds_superuser=True))
     assert "member of rds_superuser" in checks.items[0].detail
     assert texts(checks.items[0]) == ["dfr setup sql"]
@@ -607,9 +607,9 @@ def test_init_reports_the_fractional_warning_with_the_mapping(monkeypatch: pytes
 
 
 class _MetaDb:
-    """The admin connection init holds: records statements. ``held``: the run account already has
-    everything on _dfr_meta; ``fail`` makes GRANTs raise; ``granted``: committed GRANTs give it
-    everything (False: an admin that does not own _dfr_meta, whose GRANTs only warn)."""
+    """The admin connection init holds: records statements. ``held``: the replicator's account
+    already has everything on _dfr_meta; ``fail`` makes GRANTs raise; ``granted``: committed GRANTs
+    give it everything (False: an admin that does not own _dfr_meta, whose GRANTs only warn)."""
 
     def __init__(self, *, mysql: bool = False, admin: str = "dfr_admin", fail: bool = False,
                  granted: bool = True, held: bool = False) -> None:
@@ -665,16 +665,16 @@ def test_init_grants_the_run_account_dml_on_dfr_meta_itself() -> None:
     assert init_cmd._grant_meta(db, "dfr_run", checks)  # type: ignore[arg-type]
     assert db.sql == META_GRANTS and db.commits == 1
     assert [(c.state, c.label, c.detail) for c in checks.items] == [
-        ("ok", "run account", "dfr_run granted DML on _dfr_meta")]
+        ("ok", "account", "dfr_run granted DML on _dfr_meta")]
     quoted = _MetaDb()
     init_cmd._grant_meta(quoted, "Run-User", Checklist())  # type: ignore[arg-type]
     assert quoted.sql[0] == 'GRANT USAGE ON SCHEMA _dfr_meta TO "Run-User"'
 
 
 def test_meta_grants_only_when_something_is_missing() -> None:
-    """A later init whose run account has it all grants nothing: an admin that cannot grant
-    (it does not own _dfr_meta) must not fail it, and the GRANTs would rewrite the catalog rows
-    of the hot _dfr_meta tables on every init. The privilege probe reports the account then."""
+    """A later init whose account for the replicator has it all grants nothing: an admin that cannot
+    grant (it does not own _dfr_meta) must not fail it, and the GRANTs would rewrite the catalog
+    rows of the hot _dfr_meta tables on every init. The privilege probe reports the account then."""
     from dsql_fallback_replicator.cli import init_cmd
 
     for db in (_MetaDb(held=True), _MetaDb(held=True, fail=True)):
@@ -699,14 +699,15 @@ def test_failed_meta_grants_print_the_statements_for_the_owner() -> None:
     checks = Checklist()
     assert not init_cmd._grant_meta(_MetaDb(fail=True), "dfr_run", checks)  # type: ignore[arg-type]
     [item] = checks.items
-    assert (item.state, item.label) == ("fail", "run account")
+    assert (item.state, item.label) == ("fail", "account")
     assert item.detail == "cannot grant dfr_run DML on _dfr_meta: permission denied for table dlq"
     # In the note, which the default screen shows whole (detail lines need --verbose), as one
     # account runs them; then init again, as a command of its own.
     assert item.action == "as meta_owner run " + " ".join(f"{s};" for s in META_GRANTS) + "; then check again"
     assert texts(item) == ["dfr init"]
-    # An admin that does not own _dfr_meta: GRANT only warns, and the run account still lacks some
-    # of it. What it holds afterwards decides, not the GRANT's result: no false "granted".
+    # An admin that does not own _dfr_meta: GRANT only warns, and the replicator's account still
+    # lacks some of it. What it holds afterwards decides, not the GRANT's result: no false
+    # "granted".
     checks = Checklist()
     assert not init_cmd._grant_meta(_MetaDb(granted=False), "dfr_run", checks)  # type: ignore[arg-type]
     [item] = checks.items
@@ -771,7 +772,7 @@ def test_the_run_account_s_line_in_each_phase_says_one_thing(monkeypatch: pytest
         init_cmd._check_run_privileges(config(), services, _MetaDb(), mappings, checks,  # type: ignore[arg-type]
                                        init_cmd._Pending(), part=part)  # type: ignore[arg-type]
         [item] = checks.items
-        assert (item.state, item.label, item.action, item.commands) == ("ok", "run account", None, ())
+        assert (item.state, item.label, item.action, item.commands) == ("ok", "account", None, ())
         return item.detail
 
     assert said("tables") == "dfr_run can read and write 2 replicated tables"
@@ -1089,9 +1090,9 @@ def test_print_setup_sql_mysql() -> None:
 
 @pytest.mark.parametrize("engine", ["aurora-mysql", "aurora-postgresql"])
 def test_print_setup_sql_with_one_account_grants_it_everything_and_no_admin(engine: str) -> None:
-    """Without admin_credentials one account runs init, run and rollback: the SQL must neither
-    create dfr_admin nor leave the one account without the admin privileges, and it says that
-    the admin user RDS created with the cluster, the usual one account, already has them."""
+    """Without admin_credentials one account is used by init, the replicator and rollback: the SQL
+    must neither create dfr_admin nor leave the one account without the admin privileges, and it
+    says that the admin user RDS created with the cluster, the usual one account, already has them."""
     cfg = setup_config(engine, target={"credentials": {"username": "master", "password_env": "PW"}})
     sql = unwrapped(setup_cmd.render(cfg, "sql", "prod.yaml"))
     assert "dfr_admin" not in sql and "dfr_run" not in sql
@@ -1501,13 +1502,14 @@ def test_a_baseline_difference_on_the_cut_over_day_points_to_accepting_it(monkey
         "app.refunds  DSQL        40  target        52  (-12)"]
     action = check.action or ""
     assert action.startswith("make the clone again from the cut over, then check again;")
-    # Accepting comes before reloading, which waits until run is going; the tables are filled in.
+    # Accepting comes before reloading, which waits until replication is on; the tables are
+    # filled in.
     assert texts(check) == ["dfr init --confirm-migration-complete --accept-row-count-mismatch",
                             "dfr admin resync --tables app.orders,app.refunds"]
-    assert "once run is going" in action and "dfr" not in action
+    assert "once replication is on" in action and "dfr" not in action
 
     # Only a few rows more in DSQL: the writes since the cut over. The line names the cutover_at
-    # they are counted from, and promises nothing about run: counts do not show updated rows.
+    # they are counted from, and promises nothing about replication: counts do not show updated rows.
     counts["app.refunds"] = (52, 50)
     checks = Checklist()
     cut = config(baseline={"start": "at-timestamp", "cutover_at": "2026-11-01T09:00:00Z"})

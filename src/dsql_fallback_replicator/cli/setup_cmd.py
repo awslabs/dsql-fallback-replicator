@@ -1057,9 +1057,9 @@ def _stream_name(n: Names) -> str:
 
 
 def _stream_lines(cfg: ReplicatorConfig, n: Names) -> list[str]:
-    """Step 1: the Kinesis stream, made or brought up to what run needs: records up to 10 MiB (a
-    stream of an earlier preparation may have 1 MiB), the retention, encryption. A stream in any
-    other state than ACTIVE, or on its way there, stops the script."""
+    """Step 1: the Kinesis stream, made or brought up to what the replicator needs: records up to
+    10 MiB (a stream of an earlier preparation may have 1 MiB), the retention, encryption. A stream
+    in any other state than ACTIVE, or on its way there, stops the script."""
     hours = max(cfg.source.min_retention_hours, 168)
     on = '--stream-name "$STREAM" --region "$REGION"'
     wait = "  kinesis_wait"
@@ -1068,9 +1068,10 @@ def _stream_lines(cfg: ReplicatorConfig, n: Names) -> list[str]:
     # retention is written 168h, the AWS unit (the 2026-12-07 output review, X8).
     # The stream's name once (_stream_name, set before the preview): its ARN and the policies'
     # resources are made from it (_STREAM_MARK), since a name may have 128 characters (SSM_LIMIT;
-    # the review of K5). A failed create is a step's ✗, as a check's (failed).
+    # the review of K5). A failed create is a step's ✗, as a check's (failed). Line 1 is 99 columns
+    # at 168h and 100 at 8760h, the script comments' limit.
     return [
-        f"# 1. The Kinesis stream: records up to 10 MiB, kept {hours}h (the longest outage run survives).",
+        f"# 1. The Kinesis stream: records up to 10 MiB, kept {hours}h (the longest outage replication survives).",
         'begin "Kinesis stream"',
         f"summary() {{ aws kinesis describe-stream-summary {on} \\",
         '  --query "StreamDescriptionSummary.$1" --output text; }',
@@ -2087,7 +2088,7 @@ def _target_policy_lines(cfg: ReplicatorConfig, n: Names, target: str, *, instan
     authentication; its resource id was unknown at preparation), and with its own admin user
     secret. An RDS-managed secret rotates its own cluster's password (every 7 days by default):
     the original's secret, which the clone's admin user matches at first, stops matching the
-    clone at its first rotation, and run could no longer connect. Only a secret of the
+    clone at its first rotation, and the replicator could no longer connect. Only a secret of the
     configuration that is the original's admin user secret (or an RDS-managed one, of an earlier
     clone) is replaced: a dedicated account's secret stays. ``OLD_SECRETS`` and ``SECRET_ARN`` are
     what the host step writes.
@@ -3387,7 +3388,7 @@ def render_sql(cfg: ReplicatorConfig, config_label: str) -> str:
             *(_sql(f"CREATE ROLE {_pg(run_user)} LOGIN;") + _sql(f"GRANT rds_iam TO {_pg(run_user)};") if iam
               else _sql(f"CREATE ROLE {_pg(run_user)} LOGIN;", "set its password")),
             *_sql(f"GRANT SET ON PARAMETER session_replication_role TO {_pg(run_user)};",
-                  "PostgreSQL 15+: lets run skip FK checks and ordinary triggers"),
+                  "PostgreSQL 15+: lets the replicator skip FK checks and ordinary triggers"),
         ]
         for schema in schemas:
             out += [
@@ -3425,23 +3426,24 @@ def render_sql(cfg: ReplicatorConfig, config_label: str) -> str:
 
 
 def _one_account_sql(cfg: ReplicatorConfig, user: str, schemas: list[str]) -> list[str]:
-    """Without admin_credentials one account runs init, run and rollback, so it needs both sets of
-    privileges. The admin user has them already; a new account gets them here, connected as the
-    admin user: one lead-in (CRIT-06: "Only for a new account" then "Otherwise" read as two)."""
+    """Without admin_credentials one account runs init, the replicator and rollback, so it needs
+    both sets of privileges. The admin user has them already; a new account gets them here,
+    connected as the admin user: one lead-in (CRIT-06: "Only for a new account" then "Otherwise"
+    read as two)."""
     iam = cfg.target.credentials.iam_auth
     who = "the account in target.credentials.secret_arn" if cfg.target.credentials.secret_arn else user
     on = f" on database {_pg(cfg.target.database)}," if cfg.target.engine == "aurora-postgresql" else ""
     existing = cfg.target.existing
     if existing:
         # A database others use (target.existing, NC-33): its owner runs them.
-        lines = _sql_head(2, f"One target account for everything (no admin_credentials): init, run and rollback"
-                             f" all use {who}. On {existing}, a database others use, {existing}'s owner runs"
-                             f" these{on.rstrip(',')} as an account that may create users.")
+        lines = _sql_head(2, f"One target account for everything (no admin_credentials): init, the replicator"
+                             f" and rollback all use {who}. On {existing}, a database others use, {existing}'s"
+                             f" owner runs these{on.rstrip(',')} as an account that may create users.")
     else:
-        lines = _sql_head(2, f"One target account for everything (no admin_credentials): init, run and rollback"
-                             f" all use {who}. The admin user RDS created with the cluster (the default of dfr"
-                             f" configure) has these privileges already: nothing to run. For a new account of its"
-                             f" own,{on} connected as that admin user:")
+        lines = _sql_head(2, f"One target account for everything (no admin_credentials): init, the replicator"
+                             f" and rollback all use {who}. The admin user RDS created with the cluster (the default"
+                             f" of dfr configure) has these privileges already: nothing to run. For a new account of"
+                             f" its own,{on} connected as that admin user:")
     if cfg.target.engine == "aurora-postgresql":
         lines += [
             *(_sql(f"CREATE ROLE {_pg(user)} LOGIN;") + _sql(f"GRANT rds_iam TO {_pg(user)};") if iam
@@ -3449,7 +3451,7 @@ def _one_account_sql(cfg: ReplicatorConfig, user: str, schemas: list[str]) -> li
             *_sql(f"GRANT CREATE ON DATABASE {_pg(cfg.target.database)} TO {_pg(user)};",
                   f"init creates schema {META_SCHEMA}"),
             *_sql(f"GRANT SET ON PARAMETER session_replication_role TO {_pg(user)};",
-                  "PostgreSQL 15+: lets run skip FK checks and ordinary triggers"),
+                  "PostgreSQL 15+: lets the replicator skip FK checks and ordinary triggers"),
         ]
         for schema in schemas:
             lines += [

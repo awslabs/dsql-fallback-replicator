@@ -8,7 +8,7 @@ would do. In a terminal they then ask for ``yes`` (unfreeze also for its reason)
 they say ``dry run: nothing changed``, name the command with ``--yes`` (confirmed, S4) and exit
 2 (the benchmark review of 2026-12-09, rank 10: it was 0, S5). Every other command they print is a
 person's, without ``--yes``: it shows and asks. ``reset``
-and ``drop`` refuse while a live ``run`` holds the lease, before any preview.
+and ``drop`` refuse while replication is on (a live replicator holds the lease), before any preview.
 
 - ``unfreeze``: lift the rollback freeze, and record who did it and why. On a frozen target it
   prints why that is dangerous first, and after it the one recipe back to DSQL with the
@@ -112,11 +112,11 @@ WARNING: the freeze protects the application's writes.
 DROP_FROZEN_WARNING = """\
 WARNING: replication is frozen by rollback, and
   the freeze record is part of _dfr_meta. Dropping _dfr_meta removes it:
-  nothing then marks this target as the application's. run cannot start
-  without _dfr_meta, but a new init creates it again, drops the MySQL
-  triggers of replicated tables and lets run apply DSQL changes over the
-  application's writes. Drop only if replication is never to run on this
-  target again."""
+  nothing then marks this target as the application's. Replication cannot
+  start without _dfr_meta, but a new init creates it again, drops the MySQL
+  triggers of replicated tables and lets the replicator apply DSQL changes
+  over the application's writes. Drop only if replication is never to run
+  on this target again."""
 
 
 RETURN_SECTION = "(runbook, Returning to DSQL after a rollback)"
@@ -182,8 +182,8 @@ def _refuse_in_progress(db: TargetDb, command: str) -> None:
 
 
 def _still_stopped(db: TargetDb, command: str, *, frozen: bool) -> None:
-    """After the question: run may have started, a rollback frozen the target, or one started,
-    while the operator read the preview. Each refuses what was confirmed."""
+    """After the question: replication may have started, a rollback frozen the target, or one
+    started, while the operator read the preview. Each refuses what was confirmed."""
     state = lease.read_state(db)
     db.rollback()
     _refuse_while_running(state, command)
@@ -224,12 +224,13 @@ def _lost(letters: int, held: int, incomplete: int) -> str:
 
 def _refuse_while_running(state: lease.LeaseState, command: str) -> None:
     if state.held and state.frozen_at is None:
-        # Who runs it and when it last said so, not the lease's words ("Rules that stay" of the
-        # 2026-12-07 output review: run stays, "holds the lease" and "heartbeat" go).
-        raise ReplicatorError(f"`admin state {command}` refused: run is replicating",
-                              why=f"run is running as {readable_owner(state.owner_id)}, last heard from "
+        # Who runs it and when it last said so, not the lease's words (the run words of 2026-12-24
+        # reverse the "Rules that stay" of the 2026-12-07 output review, which kept run: the state
+        # is replication and the process the replicator; "holds the lease" and "heartbeat" go).
+        raise ReplicatorError(f"`admin state {command}` refused: replication is on",
+                              why=f"the replicator runs as {readable_owner(state.owner_id)}, last heard from "
                                   f"{format_duration(state.seconds_since_heartbeat or 0)} ago",
-                              action="stop run first", commands=(dfr("stop"),))
+                              action="stop replication first", commands=(dfr("stop"),))
 
 
 def _open(cfg: ReplicatorConfig, services: Services) -> TargetDb:
@@ -245,8 +246,8 @@ def _open(cfg: ReplicatorConfig, services: Services) -> TargetDb:
 def freeze_owner(frozen_by: Optional[str]) -> str:
     """Who froze the target, as a person reads it: ``dba on i-0abc`` for ``dba@i-0abc:4123:17``.
     The freeze was made by a rollback that has ended, so its pid is noise (the 2026-12-07 output
-    review, finding F24); run's lease owner keeps its pid (``host.readable_owner``): it tells a
-    process that still runs."""
+    review, finding F24); the replicator's lease owner keeps its pid (``host.readable_owner``): it
+    tells a process that still runs."""
     if not frozen_by:
         return "unknown"
     instance, _ = parse_owner_id(frozen_by)
@@ -783,13 +784,14 @@ def _find_canary(cfg: ReplicatorConfig, services: Services) -> tuple[CanaryFound
 
 def _watch_canary(cfg: ReplicatorConfig, found: CanaryFound, dsql: Optional[TargetDb], out: TextIO) -> CanaryFound:
     """Whether another replicator writes the canary row: replicators on one DSQL cluster with the
-    same canary_schema share it (id 1). This replicator's run is stopped (the lease is not held),
-    so a change seen now is another's. A row written within the window is watched for one
-    window: either run stopped moments ago, or another replicator writes it every
+    same canary_schema share it (id 1). This replicator is stopped (the lease is not held), so a
+    change seen now is another's. A row written within the window is watched for one window:
+    either it stopped moments ago, or another replicator writes it every
     canary_interval_seconds. One that writes less often, or is stopped for now, is not seen: its
     writer fails until init creates the table again. A canary_schema of each replicator's own is
-    no way out: run takes every _dfr_canary change of the cluster as its own (apply/batch.py) and
-    keeps the largest seq, so separate counters stall the one that is behind."""
+    no way out: the replicator takes every _dfr_canary change of the cluster as its own
+    (apply/batch.py) and keeps the largest seq, so separate counters stall the one that is
+    behind."""
     if dsql is None or found.error is not None or not found.table or found.shared_age is not None:
         return found
     window = cfg.evidence.canary_interval_seconds + WATCH_MARGIN_SECONDS

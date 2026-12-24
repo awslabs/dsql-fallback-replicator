@@ -341,7 +341,7 @@ def test_a28_a_hung_process_is_ended_by_the_watchdog(scenario: Any) -> None:
     outcome = s.run(services=services, cfg=cfg, done=lambda: bool(exits), timeout=20)
     assert exits == [ExitCode.RUNTIME_ERROR], outcome
     assert time.monotonic() - started < 15
-    assert '"msg": "progress stalled: run exits now"' in outcome.logs
+    assert '"msg": "progress stalled: the replicator exits now"' in outcome.logs
     assert counted == [1]                       # counted before the exit (8-11)
     assert s.orders() == {}
 

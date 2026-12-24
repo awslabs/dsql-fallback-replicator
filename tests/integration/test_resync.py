@@ -158,7 +158,7 @@ def test_snapshot_without_yes_shows_what_it_would_overwrite_and_changes_nothing(
         assert code == ExitCode.CONFIG_ERROR
         # Line 1 the dry run and why, the preview's verdict under it (the 2026-12-18 skeleton).
         assert text.startswith(f"dry run: nothing changed (no terminal to ask in) resync would replace {schema}.orders "
-                               "with DSQL's rows (about 3 rows); run is not running"), text
+                               "with DSQL's rows (about 3 rows); replication is not running"), text
         # The command to run, whole (D108).
         # The question's words: app_<8 hex>.orders makes it pass its cap, so the table is counted.
         assert (f"next: [host] overwrite 1 table on the target: dfr admin resync --tables "
@@ -266,7 +266,7 @@ def test_snapshot_next_to_run_never_deletes_a_newer_insert(target: DbTarget) -> 
         code, error, logs = run_with(cfg, make_services(target, kinesis=kinesis, job_intervals=FAST), done)
         assert error is None and code == ExitCode.OK, logs[-2000:]
         snap_code, text = result["snapshot"]
-        assert snap_code == ExitCode.OK and "0 deleted · 1 kept (run changed them later)" in text, text
+        assert snap_code == ExitCode.OK and "0 deleted · 1 kept (the replicator changed them later)" in text, text
         state = full_state(target, schema)
         assert state[99] == (7, "late", "1.00") and sorted(state) == [1, 2, 3, 4, 5, 99]
 

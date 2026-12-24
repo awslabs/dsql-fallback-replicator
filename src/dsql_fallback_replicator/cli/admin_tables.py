@@ -7,7 +7,7 @@ design §8, §12; D42, D43, D45, D46). ``verify`` itself is in ``verify_cmd``.
 Both read DSQL directly, with the replicator's DSQL role, and use a mapping derived from a fresh
 DSQL catalog and the live target catalog (the DSQL tables known at the first init are kept, so
 new tables are still reported as ``unmapped-new``). Neither needs the lease: snapshot writes go
-through last-writer-wins and are safe next to a running ``run`` (design §12); a rollback freeze
+through last-writer-wins and are safe while replication is on (design §12); a rollback freeze
 stops both.
 
 The resync, in order:
@@ -20,15 +20,16 @@ The resync, in order:
   10; it was 0), or with ``--yes`` runs here, in the foreground, so a script waits for its result. As
   root it first runs itself again as dfr: a resync never runs as root. Without systemd, or with
   ``--foreground``, a terminal's resync runs here too. One resync runs at a time.
-- **Run's mapping first (D42).** It writes a table only with the mapping run applies the changes
-  after it with: it compares the fingerprints, asks run to refresh, and waits up to two minutes;
-  then it refuses with ``dfr start`` (it restarts a running run after checking, S8).
+- **The replicator's mapping first (D42).** It writes a table only with the mapping the
+  replicator applies the changes after it with: it compares the fingerprints, asks the replicator
+  to refresh, and waits up to two minutes; then it refuses with ``dfr start`` (it restarts
+  replication that is on after checking, S8).
 - **Resume (D43).** An interrupted table is resumed only while that is still correct
   (``snapshot_progress.resume_blockers``); otherwise it is reloaded from the start, and the
   preview says why. When every chosen table belongs to one interrupted resync, it takes that
   resync over and skips the tables it finished.
 - **What it could not write (D45).** Held rows and dead letters are counted apart from the rows
-  run changed later, and a table with either is an item; ``✓`` needs neither.
+  the replicator changed later, and a table with either is an item; ``✓`` needs neither.
 """
 
 from __future__ import annotations
@@ -144,7 +145,7 @@ SERVICE_USER = "dfr"
 RESYNC_UNIT = systemd.RESYNC_UNIT
 # Set in the background unit's environment: the resync it runs records the unit (D46).
 UNIT_ENV = "DFR_RESYNC_UNIT"
-MAPPING_WAIT_SECONDS = 120.0        # how long a resync waits for run to take its mapping (D42)
+MAPPING_WAIT_SECONDS = 120.0        # how long a resync waits for the replicator to take its mapping (D42)
 MAPPING_POLL_SECONDS = 5.0
 _RUNNING = ("active", "activating", "reloading", "deactivating")
 # What the wrapper gives (deploy/dfr) that a child run as dfr must see too.
@@ -156,8 +157,8 @@ WIDTH = 76
 
 SNAPSHOT_EFFECT = (
     "for each table it replaces the target's rows with DSQL's rows (every column, NULLs included), adds the "
-    "rows only DSQL has and deletes the target rows DSQL does not have; a row run changes after the snapshot "
-    "read keeps run's newer change. A value that is right on the target and wrong in DSQL (for example a "
+    "rows only DSQL has and deletes the target rows DSQL does not have; a row the replicator changes after the "
+    "snapshot read keeps its newer change. A value that is right on the target and wrong in DSQL (for example a "
     "column the migration left out, NULL in DSQL) is overwritten.")
 # The preview's caveat, on the default screen: the question is the one point where the operator
 # decides, and the overwrite was only behind --verbose (the 2026-12-07 output review, CRIT-05). No
@@ -351,8 +352,9 @@ def _in_background(words: Words, unit: systemd.UnitState, *, out: TextIO, stdin:
                    environ: Mapping[str, str], runner: Callable[..., Any], config: str, color: bool = False) -> int:
     if unit.active in _RUNNING:
         raise _running_refusal(f"a resync is running already in the background ({RESYNC_UNIT})")
-    # The preview, as dfr: its own checks (run's mapping, a resync of its own running) refuse here,
-    # before the question; their lines go to the terminal (standard error), its report comes back.
+    # The preview, as dfr: its own checks (the replicator's mapping, a resync of its own running)
+    # refuse here, before the question; their lines go to the terminal (standard error), its report
+    # comes back.
     done = runner(preview_argv(config, words, environ=environ), stdout=subprocess.PIPE, text=True, check=False)
     try:
         document = json.loads(done.stdout or "")
@@ -435,7 +437,7 @@ class Plan:
     tables: list[TablePlan]
     run_id: str
     adopted: bool                          # an interrupted resync's run id, taken over
-    live: bool                             # a run holds a live lease
+    live: bool                             # a replicator holds a live lease
     by: str
 
     @property
@@ -540,8 +542,9 @@ def preview_report(plan: Plan, words: Words, *, config: str) -> Report:
     skipped = len(plan.tables) - len(work)
     if skipped:
         rows += f"; {skipped} more done by the interrupted resync"
-    tail = ("run keeps running" if plan.live
-            else "run is not running: it applies the changes made meanwhile when it starts")
+    # The replicator applies the changes, never replication (the run words of 2026-12-24, D9).
+    tail = ("replication keeps running" if plan.live
+            else "replication is not running: the replicator applies the changes made meanwhile when it starts")
     checks: list[Check] = [Check("warn", "overwrites", OVERWRITES)]
     for t in plan.tables:
         row = t.progress
@@ -658,24 +661,24 @@ def _refuse_if_running(db: TargetDb, *, now: datetime, unit_active: Optional[boo
         raise _running_refusal(f"a resync is running already (started {_at(found.run.started_at)}{who})")
 
 
-# --------------------------------------------------------------------------- run's mapping (D42)
+# --------------------------------------------------------------------------- the replicator's mapping (D42)
 
 
 def _differing(db: TargetDb, mine: Mapping[str, str], owner: Optional[str]) -> list[str]:
     published = run_mapping.published(db)
     db.rollback()
     if published is None or published.owner != owner:
-        return sorted(mine)                 # not published yet by the run that holds the lease
+        return sorted(mine)                 # not published yet by the replicator that holds the lease
     return sorted(k for k, fp in mine.items() if published.fingerprints.get(k) != fp)
 
 
 def await_run_mapping(session: Session, mappings: Sequence[TableMapping], words: Words, *, out: TextIO,
                       clock: Callable[[], float], sleep: Callable[[float], None], by: str,
                       wait_seconds: float = MAPPING_WAIT_SECONDS, poll_seconds: float = MAPPING_POLL_SECONDS) -> None:
-    """Refuse unless run applies the changes after the reload with the mapping the resync writes
-    the tables with (D42, A1). While a run holds the lease: compare the fingerprints it published,
-    ask it to refresh when they differ, and wait. Without one: compare with the mapping run would
-    start with (the cached DSQL catalog and the live target)."""
+    """Refuse unless the replicator applies the changes after the reload with the mapping the
+    resync writes the tables with (D42, A1). While a replicator holds the lease: compare the
+    fingerprints it published, ask it to refresh when they differ, and wait. Without one: compare
+    with the mapping replication would start with (the cached DSQL catalog and the live target)."""
     db = session.db
     mine = {m.source_key: table_fingerprint(m) for m in mappings}
     if not mine:
@@ -690,7 +693,8 @@ def await_run_mapping(session: Session, mappings: Sequence[TableMapping], words:
         return
     asked = run_mapping.request_refresh(db, by=by)
     names = ", ".join(differ)
-    waiting = f"waiting for run to take the new mapping of {names} (asked at {when(asked, asked, ago=False)})"
+    waiting = (f"waiting for the replicator to take the new mapping of {names} (asked at "
+               f"{when(asked, asked, ago=False)})")
     out.write("\n".join(prose_lines(waiting, indent=0, hang=0, width=WIDTH)) + "\n")
     out.flush()
     deadline = clock() + wait_seconds
@@ -706,11 +710,11 @@ def await_run_mapping(session: Session, mappings: Sequence[TableMapping], words:
             return
     names = ", ".join(differ)
     raise ReplicatorError(
-        f"run still replicates {names} with an older mapping",
+        f"the replicator still replicates {names} with an older mapping",
         why="changes made after the reload would be dropped or written without the new columns",
-        # Nothing in the configuration changed, so the start alone would leave a running run as it
-        # is (S8): a restart with nothing changed is a stop, then a start.
-        action="restart run (it derives the mapping at its start), then resync again",
+        # Nothing in the configuration changed, so the start alone would leave replication that is
+        # on as it is (S8): a restart with nothing changed is a stop, then a start.
+        action="restart replication (the replicator derives the mapping at its start), then resync again",
         commands=(dfr("stop"), dfr("start"), words.command(tables=",".join(differ))))
 
 
@@ -721,15 +725,15 @@ def _check_start_mapping(session: Session, mine: Mapping[str, str], words: Words
     found, _ = catalog_state(session.cfg, db, check_triggers=False, check_infeasible=False)
     db.rollback()
     if found is None:
-        return                              # run cannot start without init: its start says so
+        return                              # replication cannot start without init: its start says so
     differ = sorted(k for k, fp in mine.items()
                     if (m := found.mappings.tables.get(k)) is None or not m.replicable or table_fingerprint(m) != fp)
     if differ:
         names = ", ".join(differ)
         raise ReplicatorError(
-            f"run would start with an older mapping of {names}",
-            why="run derives its mapping from the DSQL catalog init stored, which is older than DSQL's: changes "
-                "made after the reload would be dropped or written without the new columns",
+            f"replication would start with an older mapping of {names}",
+            why="the replicator derives its mapping from the DSQL catalog init stored, which is older than DSQL's: "
+                "changes made after the reload would be dropped or written without the new columns",
             action="store DSQL's catalog, then resync again",
             commands=(dfr("admin", "mapping", "refresh"), words.command(tables=",".join(differ))))
 
@@ -867,11 +871,12 @@ def _one_table(snapshotter: Snapshotter, t: TablePlan, plan: Plan, words: Words)
 
 
 def table_text(r: TableResult) -> str:
-    """``573 rows copied · 2 deleted · 3 kept (run changed them later) · 3s``: what changed on the
-    target, the rows run had changed later (kept, newer) only when there are some."""
+    """``573 rows copied · 2 deleted · 3 kept (the replicator changed them later) · 3s``: what
+    changed on the target, the rows the replicator had changed later (kept, newer) only when there
+    are some."""
     parts = [f"{count(r.written, 'row')} copied", f"{r.deleted:,} deleted"]
     if r.kept:
-        parts.append(f"{r.kept:,} kept (run changed them later)")
+        parts.append(f"{r.kept:,} kept (the replicator changed them later)")
     return " · ".join(parts) + f" · {format_duration(r.seconds)}" + (" (resumed)" if r.resumed else "")
 
 
@@ -895,7 +900,7 @@ def _incomplete(r: TableResult) -> Check:
     parts = []
     if r.held:
         parts.append(f"{r.held:,} row{'s' if r.held != 1 else ''} held (a UNIQUE value is still taken on the target; "
-                     "run retries them)")
+                     "the replicator retries them)")
     letters = r.dead_letters + r.delete_dead_letters
     if letters:
         parts.append(f"{letters:,} dead letter{'s' if letters != 1 else ''}")
@@ -907,7 +912,7 @@ def _incomplete(r: TableResult) -> Check:
         note = f"see them and fix the cause, then replay the dead letter{'s' if letters != 1 else ''}"
         commands = (dlq_list_command(),)
     else:
-        note = "see them; run writes them once the value is free"
+        note = "see them; the replicator writes them once the value is free"
         commands = (dfr("status", "--verbose"),)
     # The default screen (the 2026-12-18 skeleton): one row, and next: the first step of the
     # first such table, one command; the full rendering keeps the remedy as it was.
@@ -940,7 +945,7 @@ def resync_report(results: Sequence[TableResult], *, every: bool, skipped: Seque
              "target yet" if missing else "; ".join(parts))
     report = Report(command="admin resync", config=config, checks=checks, verdict="resync done: " + "; ".join(parts),
                     state=state_line("done", ["; ".join(parts), short], record=False),
-                    facts=[Fact("meanwhile", "run applies the changes made after each table's read")],
+                    facts=[Fact("meanwhile", "the replicator applies the changes made after each table's read")],
                     data={"tables_done": [r.table for r in results], "skipped": list(skipped)},
                     verbose_option=False)
     if not missing:

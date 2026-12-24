@@ -167,7 +167,7 @@ def test_checkpoint_show_and_reset(target: DbTarget) -> None:
             reset(all_shards=True, to_timestamp=old)
         sql(target, f"UPDATE {meta(target, 'lease')} SET owner_id = 'i-0other:1:1', heartbeat_at = "
                     f"{'UTC_TIMESTAMP(6)' if target.engine == 'aurora-mysql' else 'now()'} WHERE id = 1")
-        with pytest.raises(ReplicatorError, match="run is replicating"):
+        with pytest.raises(ReplicatorError, match="replication is on"):
             reset(all_shards=True, to="trim-horizon")
         sql(target, f"UPDATE {meta(target, 'lease')} SET owner_id = NULL, heartbeat_at = NULL WHERE id = 1")
 
@@ -463,7 +463,7 @@ def test_mapping_show_refresh_and_export(target: DbTarget) -> None:
         assert f"dsql {schema}.orders: column extra added (int4)" in text and f"dsql {schema}.events: table added" in text
         joined = " ".join(line.strip() for line in text.splitlines())
         assert "new → unmapped-new: a new DSQL table the target does not have; a rollback loses its rows" in joined
-        assert text.startswith("done: 1 table changed; run reads it when it starts"), text
+        assert text.startswith("done: 1 table changed; the replicator reads it when it starts"), text
         # It asks run to take the new mapping (D42): run's status job answers the request.
         db = open_db(target)
         try:

@@ -307,7 +307,8 @@ def test_the_service_is_told_to_check_its_unit(default_file: Path, marker: str) 
     service = {marker: "/var/lib/dsql-fallback-replicator"}
     err = _missing(service)
     assert (err.why or "").endswith(f"; {default_file} does not exist")
-    assert (err.action or "").endswith("then start run again: it reads the file when it starts")
+    assert (err.action or "").endswith("then start replication again: the replicator reads the file when it "
+                                       "starts")
     assert [c.text for c in err.commands] == [f"dfr config set-password {VAR}", "dfr start"]
     default_file.write_text(f"{PASSWORD_LINE}\n")
     err = _missing(service)
@@ -316,7 +317,7 @@ def test_the_service_is_told_to_check_its_unit(default_file: Path, marker: str) 
     # The file may not set it, or the unit may not read the file: the password first, then the unit.
     assert (err.action or "") == (f"put it in {default_file} (asked twice, not shown), and check that the unit has "
                                   f"EnvironmentFile=-{default_file} (an older unit does not: install this version's "
-                                  "unit, then reload systemd); then start run again")
+                                  "unit, then reload systemd); then start replication again")
     assert [c.text for c in err.commands] == [f"dfr config set-password {VAR}",
                                               "sudo systemctl cat dsql-fallback-replicator",
                                               "sudo systemctl daemon-reload", "dfr start"]
@@ -356,8 +357,8 @@ _SET = f"dfr config set-password {VAR}"
 @pytest.mark.parametrize(("credentials", "where", "action", "commands"), [
     # run under systemd: start it again, after clearing the sentinel the failures may have written.
     (_RUN, {"STATE_DIRECTORY": "/var/lib/dsql-fallback-replicator"},
-     _WRONG + f"put the right one in {DEFAULT_ENV_FILE}, then start run again (it reads the file only when it "
-     "starts; the restart limit is cleared first, in case the failures reached it)",
+     _WRONG + f"put the right one in {DEFAULT_ENV_FILE}, then start replication again (the replicator reads the "
+     "file only when it starts; the restart limit is cleared first, in case the failures reached it)",
      [_SET, "dfr start"]),                    # S8, S30: dfr start clears the restart limit and restarts
     # A command through the wrapper: run it again; set-password says whether the service restarts.
     (_RUN, {ENV_FILE_ENV: "/srv/dfr/env"},

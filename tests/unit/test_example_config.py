@@ -116,7 +116,7 @@ def test_the_example_states_the_rules_operators_otherwise_meet_late() -> None:
     assert "also with lossy: null; on aurora-mysql, lossy: clamp stores it rounded too" in described(
         PolicyConfig, "fractional_seconds")
     text = render_example_config()
-    assert "Set exactly one of secret_arn, iam_auth,\n  # password_env." in text
+    assert "Set exactly one of secret_arn,\n  # iam_auth, password_env." in text
 
 
 def test_example_config_is_the_generated_one() -> None:

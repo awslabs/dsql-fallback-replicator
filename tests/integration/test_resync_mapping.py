@@ -83,7 +83,7 @@ def test_a_resync_waits_for_run_to_take_a_new_column_and_later_changes_keep_it(
         assert error is None and code == ExitCode.OK, logs[-3000:]
         snap_code, text = result["snapshot"]
         assert snap_code == ExitCode.OK, text
-        assert text.startswith(f"waiting for run to take the new mapping of {table} (asked at "), text
+        assert text.startswith(f"waiting for the replicator to take the new mapping of {table} (asked at "), text
         assert "done: 1 table equals DSQL as of its read" in text
         assert extra_state(target, schema) == {1: "e1", 3: "e3", 4: "late"}
         assert '"msg": "mapping refresh request answered"' in logs
@@ -116,7 +116,7 @@ def test_a_run_that_keeps_another_mapping_is_refused_with_a_restart(target: DbTa
         code, error, logs = run_with(cfg, services, done, timeout=60)
         assert error is None and code == ExitCode.OK, logs[-3000:]
         refused = result["error"]
-        assert refused.what == f"run still replicates {table} with an older mapping"
+        assert refused.what == f"the replicator still replicates {table} with an older mapping"
         assert [c.text for c in refused.commands] == [
             "dfr stop", "dfr start", f"dfr admin resync --tables {table} --chunk-rows 4"]
         assert progress_of(target, table) is None

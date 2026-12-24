@@ -450,7 +450,7 @@ def test_another_rollback_in_progress_refuses_this_one_before_its_checks(monkeyp
 def test_a_teardown_in_progress_refuses_the_rollback(monkeypatch: pytest.MonkeyPatch) -> None:
     server = Server(mysql=True)
     other = server.session()
-    assert operation.begin(other, "teardown", command="teardown", by="carol", phase="stopping run") is not None
+    assert operation.begin(other, "teardown", command="teardown", by="carol", phase="stopping replication") is not None
     s = Scenario()
     with pytest.raises(ReplicatorError) as caught:
         locked(monkeypatch, s, server, "DSQL incident INC-1\nrollback\n")

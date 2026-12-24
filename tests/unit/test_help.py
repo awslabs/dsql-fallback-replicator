@@ -45,7 +45,7 @@ These only read, and change nothing:
   status     Is it safe to roll back now? --watch follows it.
   check      Would replication start now? init's checks too.
   logs       The service's log (-f, --errors); --activity: who ran what.
-  config     The configuration as run reads it, checked.
+  config     The configuration as the replicator reads it, checked.
 
 This reads by default, and does not enforce it:
   shell      SQL on the target or DSQL; reads (not enforced) unless --write.
@@ -702,7 +702,7 @@ def test_the_admin_help_s_exit_codes_are_the_runbooks(wrapper: None, capsys: pyt
                        "a bug in dfr where 1 is an answer, in `verify`, `rollback --dry-run`"),
                       ("or sudo would not run it (3 for status, check and dfr alone)",
                        "sudo would not run it for this account (`sudo_refused`"),
-                      ("3 cannot tell", "The others: cannot tell (`check: run cannot tell: …`)")):
+                      ("3 cannot tell", "The others: cannot tell (`check: cannot tell: …`)")):
         assert said in flat and row in runbook, said
     numbers = {int(number) for number in re.findall(r"^  (\d)  ", block, re.MULTILINE)}
     assert numbers == {0, 1, 2, 3, 4} and all(f"| {n} |" in runbook for n in numbers)

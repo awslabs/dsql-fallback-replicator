@@ -41,9 +41,10 @@ RestartSec=10
 RestartPreventExitStatus=2 3 4
 # Exit code 4 is the stop a rollback asks for: shown as inactive (dead), not as a failure.
 SuccessExitStatus=4
-# run's own watchdog thread pings systemd every 5 s while it is checking the workers, the
-# supervisor and the lease heartbeat; it exits run itself after concurrency.watchdog_seconds
-# without progress (default 300). systemd's watchdog catches the case where that thread stops.
+# The replicator's own watchdog thread pings systemd every 5 s while it is checking the workers,
+# the supervisor and the lease heartbeat; it exits the replicator itself after
+# concurrency.watchdog_seconds without progress (default 300). systemd's watchdog catches the case
+# where that thread stops.
 WatchdogSec=120
 # SIGTERM lets workers finish or roll back their batch (up to 30 s), then releases the lease.
 KillSignal=SIGTERM
@@ -56,16 +57,17 @@ StateDirectory=dsql-fallback-replicator
 LogsDirectory=dsql-fallback-replicator
 LogsDirectoryMode=0750
 Environment=PYTHONUNBUFFERED=1
-# Optional (the leading -): variables for run, such as the password a target.credentials
-# password_env names, so it is in neither the configuration nor a command line. systemd reads the
-# file as root each time the service starts, before the sandbox below applies: after changing it,
-# dfr start restarts run with it. Owner root, group dfr and mode 0640 like config.yaml: the dfr
-# wrapper reads the same file (DFR_ENV_FILE) for the commands it runs as dfr. One NAME='value'
-# per line; dfr config set-password NAME writes one without the password reaching the shell
-# history.
+# Optional (the leading -): variables for the replicator, such as the password a
+# target.credentials password_env names, so it is in neither the configuration nor a command line.
+# systemd reads the file as root each time the service starts, before the sandbox below applies:
+# after changing it, dfr start restarts the replicator with it. Owner root, group dfr and mode 0640
+# like config.yaml: the dfr wrapper reads the same file (DFR_ENV_FILE) for the commands it runs as
+# dfr. One NAME='value' per line; dfr config set-password NAME writes one without the password
+# reaching the shell history.
 EnvironmentFile=-/etc/dsql-fallback-replicator/env
-# Hardening: run needs outbound TCP (Kinesis, DSQL, the target, AWS APIs), the notify socket and
-# pipes for the verification process (AF_UNIX), and nothing of the host beyond its state directory.
+# Hardening: the replicator needs outbound TCP (Kinesis, DSQL, the target, AWS APIs), the notify
+# socket and pipes for the verification process (AF_UNIX), and nothing of the host beyond its state
+# directory.
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true

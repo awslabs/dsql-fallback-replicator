@@ -363,7 +363,8 @@ def test_the_preview_takes_the_replicator_off_the_database_and_keeps_all_of_it(
     # The plan of both parts: the record's (G11-02's code_changes: 'in AWS, after:' moves there).
     said = " ".join(kept().split())
     assert said.startswith("teardown would take the replicator off reporting-db on this host now: save the final "
-                           "status and trust report, stop and disable run, create the 2 saved triggers again as "
+                           "status and trust report, stop replication, and keep it off at boot, create the 2 saved "
+                           "triggers again as "
                            "their definers, drop _dfr_meta and the DSQL canary"), said
     assert ("in AWS, after: the CDC and Kinesis streams, the CDC role, the host's policies, the ingress rule dfr "
             "added on reporting-db's security groups (ap-northeast-2, account 111122223333)") in said

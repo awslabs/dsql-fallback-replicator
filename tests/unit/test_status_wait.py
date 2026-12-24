@@ -115,7 +115,7 @@ def test_a_resync_the_resync_row_shows_running_is_not_said_twice() -> None:
 
 
 TEARDOWN = operation.InProgress("teardown", command="teardown", by="ssm-user", pid=4242, host="ip-10-0-1-5",
-                                session=7, phase="stopping run", since=NOW - timedelta(minutes=1))
+                                session=7, phase="stopping replication", since=NOW - timedelta(minutes=1))
 
 
 @pytest.mark.parametrize("alive", [True, False])

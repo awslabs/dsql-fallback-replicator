@@ -4,8 +4,8 @@
 """The start judgement as a report: ``run --check``'s default and ``--verbose`` screens (D34), its
 JSON, and the items init and the dry run add (``plan_checks``).
 
-The screens are pinned whole for the states an operator meets: run would start (the deadline in the
-``next:`` note), a block before the first start, run running. Every command on them runs as printed
+The screens are pinned whole for the states an operator meets: replication would start (the deadline
+in the ``next:`` note), a block before the first start, replication on. Every command on them runs as printed
 (``runnable_checks``); commands of wave 1b's new parser entries are checked once they are there.
 """
 
@@ -65,12 +65,12 @@ def test_run_would_start(monkeypatch: pytest.MonkeyPatch) -> None:
     report = plan_report(plan(monkeypatch, cfg, stored(cfg)), config_label=SERVICE, now=NOW)
     default, verbose = screens(report)
     assert default == """\
-run would start
+replication would start
 
 next: [host] start replication before 2026-12-09 07:54 UTC (in 6d 22h):
     dfr start"""
     assert verbose == """\
-run would start
+replication would start
   ✓ _dfr_meta       schema version 3
   ✓ replication     not frozen by rollback
   ✓ init            passed at 2026-12-02 07:00 UTC
@@ -82,7 +82,7 @@ run would start
                     passes records it [target_unrecorded]
   ✓ mapping         1 replicated · 0 excluded
   ✓ dead letters    0 pending (threshold 10)
-  ✓ start           dfr start would start run
+  ✓ start           dfr start would start replication
 
   reads from    5m before cutover_at 2026-12-02 08:00 UTC (baseline.start:
                 at-timestamp)
@@ -101,7 +101,7 @@ def test_a_block_before_the_first_start(monkeypatch: pytest.MonkeyPatch) -> None
     report = plan_report(plan(monkeypatch, cfg, stored(checked)), config_label=SERVICE, now=NOW)
     default, verbose = screens(report)
     assert default == """\
-run would not start: 1 item blocks it
+replication would not start: 1 item blocks it
   ✗ configuration  changed since init passed at
                    2026-12-02 07:00 UTC (baseline)
                    → check it again:
@@ -118,13 +118,13 @@ def test_after_the_start_the_same_change_needs_a_look(monkeypatch: pytest.Monkey
     report = plan_report(plan(monkeypatch, cfg, started(checked)), config_label=SERVICE, now=NOW)
     default, _ = screens(report)
     assert default == """\
-run would start: 1 item needs a look
+replication would start: 1 item needs a look
   ! configuration  changed since init passed at
                    2026-12-02 07:00 UTC (mapping)
                    → start replication to apply it:
     dfr start
 
-next: [host] start run:
+next: [host] start replication:
     dfr start"""
     assert report.exit_code == 0
     check_screens(report)
@@ -135,7 +135,7 @@ def test_while_run_runs_next_is_its_status(monkeypatch: pytest.MonkeyPatch) -> N
     held = lease.LeaseState("dfr@i-0aaaaaaaaaaaaaaaa:4242:1800000000", None, None, None, 3.0, 60, 0, None, None, None)
     report = plan_report(plan(monkeypatch, cfg, started(cfg, lease=held)), config_label=SERVICE, now=NOW)
     default, verbose = screens(report)
-    assert default.splitlines()[:4] == ["run would start", "", "next: [host] see how it is doing:",
+    assert default.splitlines()[:4] == ["replication would start", "", "next: [host] see how it is doing:",
                                         "    dfr status"]
     assert "  running     dfr on i-0aaaaaaaaaaaaaaaa (pid 4242)" in verbose
     assert report.data["running"] == "dfr on i-0aaaaaaaaaaaaaaaa (pid 4242)"
@@ -150,7 +150,7 @@ def test_a_rehearsal_s_screen_names_its_configuration(monkeypatch: pytest.Monkey
 
 @pytest.mark.parametrize("code, expected", [
     ("AccessDeniedException", ["[admin shell]", "cd ~/dfr-setup && ./dfr-run prepare"]),
-    ("LimitExceededException", ["run cannot tell: cannot read Kinesis stream x", "dfr status"]),
+    ("LimitExceededException", ["cannot tell: cannot read Kinesis stream x", "dfr status"]),
 ])
 def test_kinesis_screens(monkeypatch: pytest.MonkeyPatch, code: str, expected: list[str]) -> None:
     cfg = config()
@@ -192,11 +192,11 @@ def test_the_json_round_trips(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_plan_checks_for_init_and_the_dry_run(monkeypatch: pytest.MonkeyPatch) -> None:
     cfg = config()
     passing = plan_checks(plan(monkeypatch, cfg, stored(cfg)), skip_codes={"init_passed", "mapping_ok"})
-    assert [c.label for c in passing][-1] == "start" and passing[-1].detail == "dfr start would start run"
+    assert [c.label for c in passing][-1] == "start" and passing[-1].detail == "dfr start would start replication"
     assert passing[-1].state == "ok" and "init" not in [c.label for c in passing]
     blocked = plan_checks(plan(monkeypatch, cfg, started(cfg, dead_letters=99)))
     assert [c.code for c in blocked if c.state == "fail"] == ["dlq_threshold"]
-    assert "dfr start would start run" not in [c.detail for c in blocked]
+    assert "dfr start would start replication" not in [c.detail for c in blocked]
     # A passed check carries no code; the others keep theirs.
     assert all(c.code is None for c in blocked if c.state == "ok")
 
@@ -214,10 +214,11 @@ def test_unreachable(monkeypatch: pytest.MonkeyPatch) -> None:
     error = TargetUnavailable("cannot connect to the target app-fallback.cluster-x:5432/postgres as dfr_run",
                               why="connection timeout expired")
     report = unreachable_report(error, config_label=SERVICE)
-    # X3: "cannot tell"; F9: the cause on the first line and, before run's first start, the
-    # network to check (no run yet to reconnect).
+    # X3: "cannot tell", with no subject (replication tells nothing itself); F9: the cause on the
+    # first line and, before the replicator's first start, the network to check (no replicator yet
+    # to reconnect).
     assert render_text(report) == """\
-run cannot tell: the target does not answer
+cannot tell: the target does not answer
   ✗ target  cannot connect to the target as dfr_run (timed out):
             app-fallback.cluster-x:5432/postgres
             → check that this host reaches the target's port (security
@@ -249,7 +250,7 @@ def test_a_secret_that_cannot_be_read_names_secrets_manager_not_the_target_s_por
         monkeypatch: pytest.MonkeyPatch, exc: str, item: str, says: str, ran: bool) -> None:
     """Secrets Manager or this host's AWS credentials out of reach (TargetUnavailable.origin, S8):
     the verdict and the remedy are theirs, as status says, never the target's port and security
-    groups (the review of 2026-12-08, R3-1/R5-A). "run retries" only once there is a run (F9)."""
+    groups (the review of 2026-12-08, R3-1/R5-A). "the replicator retries" only once it has run (F9)."""
     from botocore.exceptions import EndpointConnectionError, NoCredentialsError
 
     from dsql_fallback_replicator.cli import startup_report
@@ -264,10 +265,10 @@ def test_a_secret_that_cannot_be_read_names_secrets_manager_not_the_target_s_por
     report = unreachable_report(error, config_label=SERVICE)
     text = render_text(report)
     flat = " ".join(text.split())
-    assert text.startswith(f"run cannot tell: {ORIGIN_SUBJECT[error.origin]}\n"), text
+    assert text.startswith(f"cannot tell: {ORIGIN_SUBJECT[error.origin]}\n"), text
     assert item in flat and says in flat, text
     assert "target's port" not in flat and "security groups" not in flat, text
-    assert ("run itself retries" in flat) is ran, text
+    assert ("the replicator retries this on its own" in flat) is ran, text
     assert [c.text for c in report.checks[0].commands] == ["dfr check"]
     assert report.exit_code == 3 and report.checks[0].code == "target_unreachable"
     assert rendered_problems(text, strict_width=True) == [], text

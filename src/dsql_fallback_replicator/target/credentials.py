@@ -158,12 +158,12 @@ class CredentialResolver:
                 # Either the file does not set it, or the unit does not read the file: both, in order.
                 note = (f"put it in {path} (asked twice, not shown), and check that the unit has "
                         f"EnvironmentFile=-{path} (an older unit does not: install this version's unit, then reload "
-                        "systemd); then start run again")
+                        "systemd); then start replication again")
                 commands = (*commands, Command(f"sudo systemctl cat {SERVICE}"),
                             Command("sudo systemctl daemon-reload"), *start_commands())
             else:
-                note = (f"put it in {path} (asked twice, not shown), then start run again: it reads the file when "
-                        "it starts")
+                note = (f"put it in {path} (asked twice, not shown), then start replication again: the replicator "
+                        "reads the file when it starts")
                 commands = (*commands, *start_commands())
         else:
             default = envfile.DEFAULT_ENV_FILE
@@ -189,8 +189,9 @@ class CredentialResolver:
             wrong = f"{name} does not hold the password of {username}"
             context = envfile.started_by(self._environ)
             if context == "service":
-                return (f"{wrong}: put the right one in {path}, then start run again (it reads the file only when it "
-                        "starts; the restart limit is cleared first, in case the failures reached it)",
+                return (f"{wrong}: put the right one in {path}, then start replication again (the replicator reads "
+                        "the file only when it starts; the restart limit is cleared first, in case the failures "
+                        "reached it)",
                         (set_password_command(name), *start_commands()))
             if context == "wrapper":
                 return (f"{wrong}: put the right one in {path} and run the command again (each command reads the "

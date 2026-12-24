@@ -4,7 +4,7 @@
 """``dfr teardown``: the host part of taking the fallback down (D38, D13, §3.18).
 
 It runs as root through the wrapper (systemctl needs it), and every step that reads or drops
-``_dfr_meta`` runs as the service user dfr (``runuser``), as run would. In order:
+``_dfr_meta`` runs as the service user dfr (``runuser``), as the replicator would. In order:
 
 1. The facts, read first, while ``_dfr_meta`` is there: the recorded CDC stream, the freeze
    record (a rollback was made), a running resync; the effective ``target.host`` and
@@ -19,8 +19,8 @@ It runs as root through the wrapper (systemctl needs it), and every step that re
    ``_dfr_meta`` are the activity record's. ``--yes`` asks nothing, ``--delete-clone`` answers
    the choice. The record it would write is checked first, as ``read_record`` checks it: a
    configuration the record cannot hold is refused before anything changes.
-3. The final status and trust report, saved while run is up (their exit codes are recorded, never
-   a stop), ``systemctl disable --now``, and the confirmed drop of ``admin state drop``
+3. The final status and trust report, saved while replication is on (their exit codes are recorded,
+   never a stop), ``systemctl disable --now``, and the confirmed drop of ``admin state drop``
    (``--drop-freeze`` on a frozen target) as dfr, with this state directory: the drop writes its
    marker there (S12). The drop child (this module, ``drop CONFIG``) reports what it did as JSON.
    Each step is a live line while it runs and a ✓ line in the activity record; the screen says
@@ -60,26 +60,27 @@ fallback set up again on this host since: this teardown replaces it (and ignores
 
 Before the clone (``host_state.no_clone``: ``target.clone_of`` set, no ``<stem>.d/50-clone.yaml``)
 there is no target: only the preparation is taken down. No facts child, no final reports and no
-drop (there is no ``_dfr_meta`` and no DSQL canary: init cannot run before the clone); run is
-disabled when its unit is installed, and the record is written with ``delete_clone`` false. Its
-preview and its done screen say so, with the AWS part's command, which then deletes what the
-preparation made (the clone's parameter group ``dfr-<h8>`` included, for MySQL) and skips what is
-not there. The 2026-12-07 hands-on test found the teardown a dead end there: the facts child
-could not read the original's secret, and its error sent the operator to ``dfr status``, which
-says to create the clone.
+drop (there is no ``_dfr_meta`` and no DSQL canary: init cannot run before the clone); replication
+is stopped and kept off at boot when its unit is installed, and the record is written with
+``delete_clone`` false. Its preview and its done screen say so, with the AWS part's command, which
+then deletes what the preparation made (the clone's parameter group ``dfr-<h8>`` included, for
+MySQL) and skips what is not there. The 2026-12-07 hands-on test found the teardown a dead end
+there: the facts child could not read the original's secret, and its error sent the operator to
+``dfr status``, which says to create the clone.
 
 A configuration other than the service's (a rehearsal's, S31): the unit runs only the service's
 file (S32), so this host part never reads or drives it, nor the resync's unit: decided from the
-path before anything is touched, as ``dfr start`` and ``dfr stop`` refuse such a file. Its run is
-the operator's to stop (Ctrl-C in its terminal; the drop refuses while it replicates), and a
-running resync refuses it. When the service's ``config.yaml`` names the same Kinesis stream, every
-AWS name is the same (``setup_names``: they come from its ARN), so the record keeps them
-(``kept_shared``): the AWS part deletes only the clone (when asked, tagged) and its security
-group, as the runbook's rehearsal step 7 does by hand. The record names its file (``config``),
-and only that file's readers take it (``host_state.current_teardown``): production's ``dfr`` and
-``dfr start`` never read a rehearsal's teardown as their own. Every command a screen prints for it
-is that file's own (``own_command``: the program itself, as root for the teardown), never ``dfr
-teardown``, which would take the service down (the benchmark review of 2026-12-09, rank 1, A).
+path before anything is touched, as ``dfr start`` and ``dfr stop`` refuse such a file. Its
+replicator is the operator's to stop (Ctrl-C in its terminal; the drop refuses while it
+replicates), and a running resync refuses it. When the service's ``config.yaml`` names the same
+Kinesis stream, every AWS name is the same (``setup_names``: they come from its ARN), so the
+record keeps them (``kept_shared``): the AWS part deletes only the clone (when asked, tagged) and
+its security group, as the runbook's rehearsal step 7 does by hand. The record names its file
+(``config``), and only that file's readers take it (``host_state.current_teardown``):
+production's ``dfr`` and ``dfr start`` never read a rehearsal's teardown as their own. Every
+command a screen prints for it is that file's own (``own_command``: the program itself, as root
+for the teardown), never ``dfr teardown``, which would take the service down (the benchmark
+review of 2026-12-09, rank 1, A).
 """
 
 from __future__ import annotations
@@ -156,8 +157,8 @@ _ROW = 10
 # it is 76 columns, one line), and what the host part did; said once, no step line for what is not
 # done (re-test Q-03).
 NO_CLONE_PREVIEW = "no clone was made: teardown undoes the preparation"
-NO_CLONE_DONE = "run is off (no clone was made: nothing else to do here)"
-# The same of another configuration's host part (a rehearsal's), which never stops run (S32).
+NO_CLONE_DONE = "replication is off (no clone was made: nothing else to do here)"
+# The same of another configuration's host part (a rehearsal's): it never stops replication (S32).
 NO_CLONE_DONE_OTHER = "its record is written (no clone was made: nothing else to do here)"
 # Why a clone stays without an original (F2): the AWS part deletes only one tagged as its fallback.
 _NO_ORIGINAL = f"target.clone_of is not set, so the AWS part cannot check the clone's {FALLBACK_TAG} tag"
@@ -581,7 +582,7 @@ def facts_from_json(document: Mapping[str, Any]) -> HostFacts:
 
 
 def read_facts(cfg: Any, services: Any, *, now: datetime, unit_active: Optional[bool]) -> HostFacts:
-    """The facts from the target, over the admin connection run's tools use. A missing
+    """The facts from the target, over the admin connection the replicator's tools use. A missing
     ``_dfr_meta`` is a fact (``meta=False``); the lease row is required, the stream identity and
     the resync are read when they can be (an older store may lack them)."""
     from ..meta import lease, resync_run, schema, stream_identity
@@ -1250,9 +1251,9 @@ def account_statements(cfg: Any) -> list[str]:
     for its owner: printed, never run. Each known user name (``credentials`` and
     ``admin_credentials``), or ``<the user in secret NAME>``; never the master user (its name
     on the engine, or an ``rds!`` secret). On PostgreSQL ``dfr setup sql``'s grants are revoked
-    first (``REVOKE SET ON PARAMETER session_replication_role`` for the run user), as DROP USER
-    refuses a role that still holds privileges; a ``<schema>`` stands where ``dfr setup sql`` put
-    one."""
+    first (``REVOKE SET ON PARAMETER session_replication_role`` for the replicator's account), as
+    DROP USER refuses a role that still holds privileges; a ``<schema>`` stands where ``dfr setup
+    sql`` put one."""
     from .init_checks import MASTER_NAMES
     from .setup_cmd import _my_user, _pg
 
@@ -1379,18 +1380,18 @@ class _Plan:
     def host_now(self, delete_clone: bool = False) -> str:
         """What the host part does now. With a dedicated DSQL role the drop does not drop the
         canary: it prints the statements the DSQL admin role runs, as ``admin state drop``'s own
-        preview says (finding F1). Another file's host part never stops or disables run: the unit
-        is the service's (S32). Before the clone the verdict says there is none (re-test Q-03).
+        preview says (finding F1). Another file's host part never stops replication: the unit is
+        the service's (S32). Before the clone the verdict says there is none (re-test Q-03).
         ``delete_clone``: the clone goes too, and with ``_dfr_meta`` the saved trigger definitions
         never restored (re-test P-27); a rollback never comes with a delete (``may_delete_clone``)."""
         if not self.cloned:
-            return "stop and disable run" if self.service else "write the teardown record only"
+            return f"stop {REPLICATION_OFF}" if self.service else "write the teardown record only"
         goes = " (with the freeze record)" if self.rolled_back else ""
         if _forced(self):
             # Whether the clone goes or stays (G11-02, G11-02b): they go with _dfr_meta.
             goes = f" (with {count(_forced(self), 'saved trigger definition')})"
         role = self.cfg.source.database_role
-        steps = ["save the final status and trust report", *(["stop and disable run"] if self.service else [])]
+        steps = ["save the final status and trust report", *([f"stop {REPLICATION_OFF}"] if self.service else [])]
         if self.existing is not None and self.mysql and self.facts.triggers:
             # Before _dfr_meta goes, as their own definers (NC-45): they are its owner's.
             steps.append(f"create the {count(self.facts.triggers, 'saved trigger')} again as their definers")
@@ -1589,9 +1590,9 @@ def _preview_rows(plan: _Plan, delete_clone: bool) -> list[tuple[str, str]]:
     return rows + [("stays", part) for part in kept] + _packed("stays", parts[len(kept):])
 
 
-# The look row of another file's host part (S32): nothing here stops its run, and the drop refuses
-# while it replicates.
-OTHER_RUN = "stop this file's run first, if it runs (Ctrl-C in its terminal)"
+# The look row of another file's host part (S32): nothing here stops its replicator, and the drop
+# refuses while it replicates. 76 columns after "  ! ".
+OTHER_RUN = "stop this file's replication first, if it is on (Ctrl-C in its terminal)"
 # The look row when the target did not answer the teardown lock's holder (D9 of batch B).
 NOT_LOCKED = "a rollback started now is not refused: the teardown lock was not taken"
 
@@ -1618,8 +1619,7 @@ def _plan_record(plan: _Plan, *, delete_clone: Optional[bool]) -> str:
     and what stays. ``delete_clone`` None while the clone's choice is still to be asked."""
     checks: list[Check] = []
     if not plan.service:
-        checks.append(Check("warn", "service", f"not touched: its unit runs only {_service_path()}; stop this "
-                            "file's run first, if it runs (Ctrl-C in its terminal)"))
+        checks.append(Check("warn", "service", f"not touched: its unit runs only {_service_path()}; {OTHER_RUN}"))
     if plan.clone and not plan.rolled_back and plan.cloned:
         if plan.may_delete_clone:
             checks.append(Check("warn", "clone", f"no rollback was made: the clone {plan.clone} is only the "
@@ -1631,8 +1631,8 @@ def _plan_record(plan: _Plan, *, delete_clone: Optional[bool]) -> str:
                                 "was made is not known"))
     if plan.replaces is not None:
         checks.append(Check("warn", "record", f"the record of an earlier teardown (host part done "
-                            f"{_clock(plan.replaces.host_done_at, plan.now)}) is replaced: run is enabled again "
-                            "since"))
+                            f"{_clock(plan.replaces.host_done_at, plan.now)}) is replaced: the fallback was set "
+                            "up again since"))
     if plan.facts.resync_running and plan.facts.resync_unit:
         tables = _listed(list(plan.facts.resync_tables[:3])) or "its tables"
         checks.append(Check("warn", "resync", f"a resync is reloading {tables}: the host part stops it first"))
@@ -1746,15 +1746,15 @@ _CANARY_MARK = {"dropped": "✓", "gone": "✓", "none": "·", "left": "!", "kep
 
 
 def _done_words(meta: bool, canary: Optional[str], *, above: bool, service: bool = True) -> str:
-    """The record's sentence of what the host part did: ``run is off, _dfr_meta and the DSQL canary
-    are dropped``, or what the drop did instead (finding F1). ``above``: the steps above say more
-    (the first run; a second run has only the record). ``service`` False: another file's host
-    part, which never stops run (S32): no ``run is off``."""
+    """The record's sentence of what the host part did: ``replication is off, _dfr_meta and the
+    DSQL canary are dropped``, or what the drop did instead (finding F1). ``above``: the steps
+    above say more (the first run; a second run has only the record). ``service`` False: another
+    file's host part, which never stops replication (S32): no ``replication is off``."""
     if meta and canary == "dropped":
-        return "run is off, _dfr_meta and the DSQL canary are dropped" if service else \
+        return "replication is off, _dfr_meta and the DSQL canary are dropped" if service else \
             "_dfr_meta and the DSQL canary are dropped"
     gone = "_dfr_meta is dropped" if meta else "_dfr_meta is gone"
-    off = "run is off and " if service else ""
+    off = "replication is off and " if service else ""
     if canary is None:
         return f"{off}{gone}"
     more = " (above)" if above and canary in ("left", "kept", "unchecked", "failed") else ""
@@ -1783,7 +1783,8 @@ def _refusal(what: str, *, why: Optional[str] = None, note: Optional[str] = None
 
 
 def _load(config_path: str, environ: Mapping[str, str]) -> Any:
-    """The configuration as run reads it (root reads what dfr may read: the loader checks)."""
+    """The configuration as the replicator reads it (root reads what dfr may read: the loader
+    checks)."""
     from ..config import load_config
 
     loaded = dict(environ)
@@ -1816,7 +1817,7 @@ def _service_stream(config_path: str, environ: Mapping[str, str]) -> Optional[st
 def _gather(config_path: str, *, runner: Callable[..., Any], environ: Mapping[str, str],
             saved: Optional[HostFacts]) -> HostFacts:
     """The facts, read as dfr; merged with those an interrupted run saved: they speak for
-    ``_dfr_meta`` once it is gone, and their final reports were taken while run was up."""
+    ``_dfr_meta`` once it is gone, and their final reports were taken while replication was on."""
     try:
         done = runner(facts_argv(config_path, environ), capture_output=True, text=True, check=False,
                       timeout=SECONDS["facts"], stdin=subprocess.DEVNULL)
@@ -1854,7 +1855,7 @@ def _gather(config_path: str, *, runner: Callable[..., Any], environ: Mapping[st
                        why=str(exc) or None) from exc
     if saved is None:
         return facts
-    reports = dict(saved.final_reports) or dict(facts.final_reports)    # saved while run was up
+    reports = dict(saved.final_reports) or dict(facts.final_reports)    # saved while replication was on
     if facts.meta:
         return replace(facts, final_reports=reports)        # the store is still there: what it says now
     return replace(facts, meta=saved.meta, frozen_at=saved.frozen_at, cdc_stream_id=saved.cdc_stream_id,
@@ -2087,9 +2088,9 @@ def run_teardown(*, config_path: str, yes: bool, delete_clone: bool, out: TextIO
     unit = read_unit() if service else None
     recheck = partial(_recheck_canary, config_path=config_path, out=out, err=err, runner=runner, environ=environ,
                       directory=directory, ticks=ticks, color=color)
-    # run enabled or running again after the host part was done: when the state store is there again
-    # too, the record (and any facts kept) are an earlier teardown's, of a fallback set up again
-    # since, and this teardown replaces them.
+    # Replication on, or started at boot, again after the host part was done: when the state store
+    # is there again too, the record (and any facts kept) are an earlier teardown's, of a fallback
+    # set up again since, and this teardown replaces them.
     again = unit is not None and (unit.active in _RUNNING or unit.enabled == "enabled")
     if record is not None and not again:
         from .setup_forms import _of_this_configuration
@@ -2342,12 +2343,13 @@ def _host_part(plan: _Plan, *, delete_clone: bool, out: TextIO, err: TextIO, run
     """Step 4 of §3.18, in order; the record last. Each step is a live line while it runs and a ✓
     line in the activity record (G11-03: the screen says the end, the record the steps), and the
     end follows what the drop did (findings F1, F2, F9, F21 and X13). ``holding``: the teardown
-    lock's holder, told each phase (``saving the final reports``, ``stopping run``, ``dropping
-    _dfr_meta``). ``begun``: ``ticks()`` at the word (the end's total); ``rows``: ``!`` rows for
-    the end (the lock not taken under --yes). The steps count on their one live line (decision A
-    of 2026-12-20): ``  ◌ stopping replication (2 of 4 done), 1m 5s``, n fixed here from
-    what the preview listed (the resync's stop, the final status and the trust report, run's
-    disable, the drop), the reports an earlier run saved counted done, one clock from here."""
+    lock's holder, told each phase (``saving the final reports``, ``stopping replication``,
+    ``dropping _dfr_meta``). ``begun``: ``ticks()`` at the word (the end's total); ``rows``: ``!``
+    rows for the end (the lock not taken under --yes). The steps count on their one live line
+    (decision A of 2026-12-20): ``  ◌ stopping replication (2 of 4 done), 1m 5s``, n fixed here
+    from what the preview listed (the resync's stop, the final status and the trust report,
+    replication's stop, the drop), the reports an earlier run saved counted done, one clock from
+    here."""
     holding = holding if holding is not None else _NoHold()
     begun = ticks() if begun is None else begun
     facts = plan.facts
@@ -2403,16 +2405,17 @@ def _host_part(plan: _Plan, *, delete_clone: bool, out: TextIO, err: TextIO, run
     if not plan.service:
         _step(out, "·", f"the service's unit is not touched: it runs only {_service_path()}")
     elif unit is not None and unit.load != "not-found":
-        holding.phase("stopping run")
+        holding.phase("stopping replication")
         with LiveLine(err, "stopping replication", ticks=ticks, color=color, steps=counted) as live:
             code, _, error = _run(runner, ["systemctl", "disable", "--now", UNIT], SECONDS["systemctl"])
         after = read_unit()
         if code != 0 or after is None or after.active in _RUNNING:
-            return _stopped(out, f"run was not disabled: {_last_line(error) or f'systemctl exit {code}'}",
-                            "the disable", cause="systemctl could not disable run", done=saved,
+            # disable --now can fail with the unit stopped (only the disable failed): say neither.
+            return _stopped(out, f"replication is not kept off: {_last_line(error) or f'systemctl exit {code}'}",
+                            "the disable", cause="systemctl could not keep replication off", done=saved,
                             to_do=f"stop replication, {rest}", delete_clone=delete_clone,
                             config_path=plan.config_path, color=color)
-        _step(out, "✓", f"run disabled: stopped, and not started at boot{took(live.elapsed)}")
+        _step(out, "✓", f"replication stopped, and kept off at boot{took(live.elapsed)}")
         counted.finished(disables)
     else:
         _step(out, "·", f"{UNIT} is not installed: nothing to disable")
@@ -2593,9 +2596,10 @@ def _owners_triggers(plan: _Plan, result: _DropResult, *, out: TextIO, done: Opt
 def _no_clone_done(plan: _Plan, *, out: TextIO, environ: Mapping[str, str], clock: Callable[[], datetime],
                    directory: Path, color: bool = False, took_s: Optional[float] = None,
                    rows: Sequence[str] = ()) -> int:
-    """The host part before the clone, after run is disabled: no _dfr_meta to drop, the record (the
-    clone kept, no final reports) and the AWS part's command, which takes the preparation down
-    (G11-03's no-clone form: ``done: the host part is taken down (no clone was made)``)."""
+    """The host part before the clone, after replication is kept off: no _dfr_meta to drop, the
+    record (the clone kept, no final reports) and the AWS part's command, which takes the
+    preparation down (G11-03's no-clone form: ``done: the host part is taken down (no clone was
+    made)``)."""
     record = plan.record(delete_clone=False, at=clock(), by=_by(activity.who(environ)))
     _write(directory / TEARDOWN_RECORD, json.dumps(record_json(record), indent=2).encode() + b"\n",
            owner=_record_owner())

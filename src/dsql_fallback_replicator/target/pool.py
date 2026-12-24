@@ -160,15 +160,15 @@ def apply_session(db: TargetDb, settings: SessionSettings) -> None:
         raise SessionSetupError(
             "cannot apply the replication session settings",
             why=str(exc).strip(),
-            action="grant the run account its privileges (on Aurora PostgreSQL they include SET on the parameter "
-                   "session_replication_role); this prints the grants",
+            action="grant the replicator's account its privileges (on Aurora PostgreSQL they include SET on the "
+                   "parameter session_replication_role); this prints the grants",
             commands=(dfr("setup", "sql"),),
         ) from None
     problems = check_session(db, settings)
     db.rollback()
     if problems:
         raise SessionSetupError("the replication session settings did not take effect", why="; ".join(problems),
-                                action="check the run account's privileges and the parameter group")
+                                action="check the privileges of the replicator's account and the parameter group")
 
 
 class PoolExhausted(ReplicatorError):

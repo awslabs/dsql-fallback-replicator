@@ -156,7 +156,7 @@ def test_in_a_terminal_as_root_it_previews_as_dfr_asks_and_starts_the_unit() -> 
     # running: line, the unit's name with --verbose only (CRIT-05); waiting is a command.
     assert text.splitlines() == [
         "resync would replace app.orders with DSQL's rows (about 1,000,004 rows);",
-        "run keeps running",
+        "replication keeps running",
         "  ! overwrites  every column takes DSQL's value, NULLs included, and the",
         "                target rows DSQL lacks are deleted: only when DSQL holds the",
         "                right data",
@@ -228,7 +228,7 @@ def test_an_active_unit_refuses_a_second_resync_with_dfr_status() -> None:
 
 def test_a_preview_that_refuses_ends_there_with_its_code() -> None:
     """Run's mapping (D42) or a resync of its own: the child printed its error; nothing is asked."""
-    error = {"ok": False, "exit_code": 1, "error": {"what": "run still replicates app.orders with an older mapping",
+    error = {"ok": False, "exit_code": 1, "error": {"what": "the replicator still replicates app.orders with an older mapping",
                                                      "why": None, "note": None, "commands": [], "kind": "runtime"}}
     runner = Runner(child=error, child_code=1)
     code, text = resync(runner=runner)
@@ -404,7 +404,7 @@ def test_without_a_terminal_the_preview_is_a_dry_run_that_exits_2(monkeypatch: p
     assert text.splitlines() == [
         "dry run: nothing changed (no terminal to ask in)",
         "resync would replace app.orders with DSQL's rows (about 4 rows);",
-        "run keeps running",
+        "replication keeps running",
         "  ! overwrites  every column takes DSQL's value, NULLs included, and the",
         "                target rows DSQL lacks are deleted: only when DSQL holds the",
         "                right data",
@@ -426,7 +426,7 @@ def test_a_pipe_on_a_terminal_s_output_says_why_and_names_the_command_that_asks(
     assert code == PREVIEWED and seen["resynced"] == 0
     assert text.splitlines()[:3] == [
         "dry run: nothing changed (stdout is a pipe, not a terminal)",
-        "resync would replace app.orders with DSQL's rows (about 4 rows);", "run keeps running"]
+        "resync would replace app.orders with DSQL's rows (about 4 rows);", "replication keeps running"]
     assert text.split("\n\n", 1)[1] == (
         "next: [host] run it without the pipe to be asked:\n"
         "    dfr admin resync --tables app.orders\n")

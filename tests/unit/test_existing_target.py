@@ -488,7 +488,7 @@ def test_the_master_user_as_run_account_is_a_warn_with_setup_sql() -> None:
         init_checks.account(facts, checks, admin_user=admin, existing="reporting-db",
                             engine="aurora-postgresql" if facts.rds_superuser else "aurora-mysql")
         (item,) = checks.items
-        assert item.state == "warn" and "run logs in as reporting-db's master user" in item.detail
+        assert item.state == "warn" and "the replicator logs in as reporting-db's master user" in item.detail
         assert [c.text for c in item.commands] == ["dfr setup sql"]
     quiet = Checklist()
     init_checks.account(AccountFacts("dfr_run"), quiet, existing="reporting-db")

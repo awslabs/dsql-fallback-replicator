@@ -112,7 +112,7 @@ def test_before_the_preparation_check_and_init_name_it_not_the_clone(tmp_path: P
                                as_json=True) == 1
     run_check = json.loads(out.getvalue())
     assert [item["code"] for item in run_check["items"]] == ["aws_missing"]
-    assert run_check["verdict"] == f"run would not start yet: {host_state.AWS_NOT_DONE}"
+    assert run_check["verdict"] == f"replication would not start yet: {host_state.AWS_NOT_DONE}"
     # init says it as it cannot run yet, with the same item and step.
     out = io.StringIO()
     assert init_cmd.run_init(cfg, Unopened(tmp_path / "state", aws=Aws(DENIED)), config_label=str(path),
@@ -211,7 +211,7 @@ def test_a_teardown_s_record_or_a_read_that_cannot_tell_sends_to_dfr(tmp_path: P
     # check's and status's layouts are their owners'; the state's words and dfr as the step are host_state's.
     text = render_text(report, title=False)
     assert aws.calls == 0 and text == (
-        "check: run would not start: a teardown is recorded on this host\n"
+        "check: replication would not start: a teardown is recorded on this host\n"
         "  ✗ prepared  no clone: a teardown is recorded on this host\n"
         "\n"
         "next: [host] see what is left of the teardown:\n"
@@ -402,7 +402,8 @@ def test_an_admin_verb_after_an_upgrade_says_an_older_version(tmp_path: Path, mo
 def test_the_words_are_host_state_s(tmp_path: Path) -> None:
     """One wording for each "not yet" (the module docstring's API)."""
     assert host_state.cannot_run_yet("init", host_state.NO_CLONE) == "init cannot run yet: no clone yet"
-    assert host_state.would_not_yet("run", host_state.NO_CLONE, "start") == "run would not start yet: no clone yet"
+    assert host_state.would_not_yet("replication", host_state.NO_CLONE, "start") == (
+        "replication would not start yet: no clone yet")
     assert host_state.would_not_yet("init", host_state.AWS_NOT_DONE) == (
         "init would not run yet: the AWS resources are not created")
     assert format_error(host_state.not_started(schema.StateStoreVersionError(MISSING)) or ReplicatorError("x"))
@@ -520,7 +521,7 @@ def test_old_tools_with_the_aws_side_there_come_first_as_dfr_says(tmp_path: Path
 
 
 def test_the_dry_run_before_the_preparation_names_it(tmp_path: Path, service: tuple[ReplicatorConfig, Path]) -> None:
-    """run --dry-run asks what dfr asks before the clone too (runbook, Why run does not start)."""
+    """run --dry-run asks what dfr asks before the clone too (runbook, Why replication does not start)."""
     from dsql_fallback_replicator.cli import shadow_cmd
 
     cfg, path = service

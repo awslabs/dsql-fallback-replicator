@@ -735,7 +735,7 @@ def _check_run_options(args: argparse.Namespace) -> None:
                   action="add --dry-run to read without writing, for example",
                   commands=(dfr("run", "--dry-run", "--duration", "2m"),))
     only_with("run --check or --dry-run only", shown,
-              action="see whether run would start, or add --dry-run to read without writing",
+              action="see whether replication would start, or add --dry-run to read without writing",
               commands=(check_command(), dfr("run", "--dry-run", "--duration", "2m")))
 
 

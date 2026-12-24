@@ -1657,18 +1657,18 @@ def test_a_forced_lag_does_not_accept_run_stopping_before_the_freeze(monkeypatch
     assert code == 1 and document["refused"] and not document["would_apply"] and document["actions"] == []
     assert checks(document, "lag") == [
         ("fail", "replication lag is at least 6.0s (threshold 5s), shards up to 1.2s behind"),
-        ("fail", "now: run is not running: changes still in Kinesis are not being applied")]
+        ("fail", "now: replication is not running: changes still in Kinesis are not being applied")]
     _, text = cutback(monkeypatch, run_stopped(), "apply", force=True)
     # The verdict says when it changed; the row says what is true now (finding F4).
     assert text == ("refused: 1 check got worse during the checks\n"
-                    "  ✗ run is not running: changes still in Kinesis are not applied\n"
+                    "  ✗ replication is not running: changes still in Kinesis are not applied\n"
                     "\n"
                     "next: [host] check again, and decide on what it finds now:\n"
                     "    dfr rollback\n")
     # The full rendering keeps the first look's failure as accepted, above the one of now.
     _, verbose = cutback(monkeypatch, run_stopped(), "apply", force=True, verbose=True)
     assert "! lag replication lag is at least 6.0s (threshold 5s), shards up to 1.2s behind " \
-           "(accepted with --force) ✗ lag now: run is not running" in flat(verbose)
+           "(accepted with --force) ✗ lag now: replication is not running" in flat(verbose)
 
 
 def test_a_lag_forced_the_same_way_stays_accepted_and_the_rpo_is_the_last_one(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1743,15 +1743,15 @@ def test_a_forced_apply_says_what_is_true_after_the_freeze(monkeypatch: pytest.M
     assert text.startswith("done: db is the application's database now\n"
                            "  ✗ accepted with force: 2 failing checks\n")
     # What is left to do: nothing that replicates (start, replay); in words, what the target needs.
-    assert "dfr start" not in text and "systemctl" not in text and "start run" not in text \
+    assert "dfr start" not in text and "systemctl" not in text and "start replication" not in text \
         and "dlq replay" not in text, text
     assert "  ! before the application writes, review the dead letters\n" in text
     assert "  ! before the application writes, check the triggers' privileges\n" in text
     _, verbose = cutback(monkeypatch, dsql_down(), "apply", force=True, verbose=True)
     assert "dfr start" not in verbose and "dlq replay" not in verbose
     # An accepted check with nothing left to do is in its own section, under what it is (F20).
-    assert "accepted with --force (recorded with the rollback): ! lag run is not running: changes still in " \
-           "Kinesis are not being applied" in flat(verbose)
+    assert "accepted with --force (recorded with the rollback): ! lag replication is not running: changes still " \
+           "in Kinesis are not being applied" in flat(verbose)
     assert "1 record was not applied (accepted with --force) → review them before the application writes: " \
            "dfr admin dlq" in flat(verbose)
     # A check about the target keeps its remedy: it still matters for the application's writes,
@@ -1821,7 +1821,8 @@ def test_writes_still_arriving_refuse_the_rollback(monkeypatch: pytest.MonkeyPat
     assert "→ passes from about " in flat(text) and "passes from about" not in raw
     [rpo] = [line for line in text.splitlines() if line.startswith("  at risk")]
     assert rpo.startswith("  at risk         up to 1.2s of DSQL changes (canary lag); the last")
-    # Stopped five minutes before run's last status: it passes, and the trust report still says when.
+    # Stopped five minutes before the replicator's last status: it passes, and the trust report
+    # still says when.
     code, raw = cutback(monkeypatch, Scenario(), as_json=True)
     assert code == 0 and checks(json.loads(raw), "writes")[0][0] == "ok"
 

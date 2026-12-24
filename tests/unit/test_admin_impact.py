@@ -167,10 +167,10 @@ def test_with_yes_it_asks_nothing_and_notes_the_reset(monkeypatch: pytest.Monkey
         "  ! changes  changes that left Kinesis before its oldest record are not",
         "             read again",
         "             → if any may be missing, make every table equal to DSQL once",
-        "               run is started:",
+        "               replication is on:",
         "    dfr admin resync --all",
         "",                                             # one blank line before next: (R-D)
-        "next: [host] start run:",
+        "next: [host] start replication:",
         "    dfr start"]
 
 
@@ -178,7 +178,7 @@ def test_a_reset_to_a_time_names_only_the_start(monkeypatch: pytest.MonkeyPatch)
     at = (NOW - timedelta(minutes=10)).isoformat()
     done = _reset(monkeypatch, PROGRESS, yes=True, to_timestamp=at)
     assert done.text.splitlines()[0].startswith("done: 3 shards reset; they start at ")
-    assert done.text.splitlines()[-2:] == ["next: [host] start run:", "    dfr start"]
+    assert done.text.splitlines()[-2:] == ["next: [host] start replication:", "    dfr start"]
     assert "admin resync" not in done.text
 
 
@@ -192,19 +192,19 @@ def test_the_preview_as_json_is_a_dry_run(monkeypatch: pytest.MonkeyPatch) -> No
                                              "where": "host", "confirmed": True}]
 
 
-def test_a_reset_is_refused_while_run_replicates(monkeypatch: pytest.MonkeyPatch) -> None:
-    with pytest.raises(ReplicatorError, match="run is replicating") as refused:
+def test_a_reset_is_refused_while_replication_is_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(ReplicatorError, match="refused: replication is on") as refused:
         _reset(monkeypatch, PROGRESS, yes=True, states=[lease(running=True)], to="trim-horizon")
     assert [c.text for c in refused.value.commands] == ["dfr stop"]
 
 
-def test_run_started_while_the_question_waited_refuses_the_reset(monkeypatch: pytest.MonkeyPatch) -> None:
-    with pytest.raises(ReplicatorError, match="run is replicating"):
+def test_replication_started_while_the_question_waited_refuses_the_reset(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(ReplicatorError, match="refused: replication is on"):
         _reset(monkeypatch, PROGRESS, yes=False, answers="yes\n", states=[lease(), lease(running=True)],
                to="trim-horizon")
 
 
-def test_after_a_stream_replacement_run_starts_then_every_table_is_reloaded_and_nothing_follows() -> None:
+def test_after_a_stream_replacement_replication_starts_then_every_table_is_reloaded_and_nothing_follows() -> None:
     """D48: no then: block (v2's alarm redeploy line) after --accept-stream-replaced --yes."""
     streams = SimpleNamespace(cdc_stream_id="abcd2345efgh6789ijkl0mnopq",
                               kinesis_arn="arn:aws:kinesis:ap-northeast-2:111122223333:stream/dfr",
@@ -214,7 +214,7 @@ def test_after_a_stream_replacement_run_starts_then_every_table_is_reloaded_and_
     assert report.verdict_line == ("reset 4 shards: they start at the oldest record Kinesis holds; the current "
                                    "streams are recorded")
     assert (report.next_note, [c.text for c in report.next]) == (
-        "start run, then make every table equal to DSQL (changes between the two streams never arrived)",
+        "start replication, then make every table equal to DSQL (changes between the two streams never arrived)",
         ["dfr start", "dfr admin resync --all"])
     text = render_text(report)
     # One next:, its first step (the 2026-12-18 skeleton); the reload after it is a row to see,
@@ -222,10 +222,10 @@ def test_after_a_stream_replacement_run_starts_then_every_table_is_reloaded_and_
     assert text.splitlines() == [
         "done: 4 shards reset; they start at the oldest record Kinesis holds",
         "  ! changes  changes between the two streams never arrived",
-        "             → make every table equal to DSQL once run is started:",
+        "             → make every table equal to DSQL once replication is on:",
         "    dfr admin resync --all",
         "",
-        "next: [host] start run:",
+        "next: [host] start replication:",
         "    dfr start"]
     assert "then:" not in text and "alarm" not in text.lower() and "More:" not in text
     # dfr start asks, so in the full rendering the resync is a block of its own under then: with

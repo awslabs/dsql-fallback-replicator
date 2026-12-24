@@ -296,7 +296,7 @@ def test_config_set_gives_an_item_for_a_time_ahead_of_the_host_s_clock(root: Pat
     assert rows[at + 1].startswith(f"  ! baseline  cutover_at {ahead:%Y-%m-%d %H:%M} UTC (in 2d ")
     # No [code] on a default screen since the 2026-12-18 redesign (the record keeps it).
     assert " ".join(preview.split()).count(
-        "is later than this host's clock: run would skip what is written before it → if it is "
+        "is later than this host's clock: the replicator would skip what is written before it → if it is "
         f"not the time the clone was made, set that time: {FILL_IN}") == 1, preview
     assert rendered_problems(preview, strict_width=True) == []
     # With --yes no preview is printed: the written screen has the item under the changes.
@@ -331,7 +331,7 @@ def test_config_set_judges_only_a_new_time_and_only_where_it_is_read(root: Path)
                       stream=_no_aws)
     assert code == 0 and ITEM not in text
     shutil.rmtree(root / "config.d")
-    # The trim horizon: cutover_at is not where run reads from.
+    # The trim horizon: cutover_at is not where the replicator reads from.
     path = _installed(root)
     code, text = _set(path, "baseline.cutover_at=2025-11-20 03:00 UTC", stream=_no_aws)
     assert code == 0 and ITEM not in text
@@ -397,15 +397,17 @@ def test_init_gives_an_item_for_a_time_ahead_of_the_host_s_clock(init: Any) -> N
                       forward_cdc_stopped=True, verbose=True)
     assert code == 0, text                                 # a look: the exit codes stay
     flat = " ".join(text.split())
-    assert text.splitlines()[1].startswith("init passed; dfr start would start run; 2 items need a look"), text
-    assert re.search(r"! baseline cutover_at (\d{4}-\d\d-\d\d )?\d\d:\d\d UTC \(in (1h \d+m|2h)\) is later than this host's clock: run "
-                     r"would skip what is written before it \[cutover_ahead\] → set the time the clone was made, "
-                     r"then check again: "
+    assert text.splitlines()[1].startswith(
+        "init passed; dfr start would start replication; 2 items need a look"), text
+    assert re.search(r"! baseline cutover_at (\d{4}-\d\d-\d\d )?\d\d:\d\d UTC \(in (1h \d+m|2h)\) is later than this host's clock: "
+                     r"the replicator would skip what is written before it \[cutover_ahead\] → set the time the clone "
+                     r"was made, then check again: "
                      # config set asks, so init is the next step's, under then: (output.steps).
                      + re.escape(f"{FILL_IN} then: [host] check and prepare the target: "
                                  "dfr init --confirm-migration-complete"), flat), text
     assert rendered_problems(text, strict_width=True) == []
-    # Within the start margin: a clock that fast still reaches AWS, and run reads from 5m before it.
+    # Within the start margin: a clock that fast still reaches AWS, and the replicator reads from 5m
+    # before it.
     code, text = init(Target(triggers=(), consumed=False), _declared(NOW + timedelta(minutes=4)),
                       forward_cdc_stopped=True, verbose=True)
     assert code == 0 and "[cutover_ahead]" not in text
@@ -431,7 +433,7 @@ def test_init_gives_one_item_for_a_time_before_the_kinesis_stream(init: Any) -> 
             f"created ({NOW - timedelta(days=10):%Y-%m-%d %H:%M} UTC): no record holds the changes in between "
             "[cutover_before_stream] → if the time is wrong, set the time the clone was made, then check again: "
             f"{FILL_IN} then: [host] check and prepare the target: dfr init --confirm-migration-complete "
-            "→ or, for a clone that old, load every table again once run is going: "
+            "→ or, for a clone that old, load every table again once replication is on: "
             "dfr admin resync --all") in flat, text
     assert "the CDC stream was created at" not in text
     assert rendered_problems(text, strict_width=True) == []
@@ -474,7 +476,8 @@ def test_check_shows_init_s_item_as_a_look(monkeypatch: pytest.MonkeyPatch, tmp_
     row = text.splitlines()[1]
     assert re.match(rf"  ! baseline: cutover_at (\d{{4}}-\d\d-\d\d )?{ahead.baseline.cutover_at:%H:%M} UTC \(in ",
                     row), text
-    assert render_json(report)["verdict"] == "check: run would start; init's checks pass; 1 item needs a look"
+    assert render_json(report)["verdict"] == ("check: replication would start; init's checks pass; 1 item "
+                                                 "needs a look")
     assert "[cutover_ahead]" not in text and rendered_problems(text, strict_width=True) == []
     assert "[cutover_ahead]" in render_text(report, verbose=True)          # --verbose's and the record's
     assert [i for i in render_json(report)["items"] if i.get("code") == "cutover_ahead"]
@@ -487,8 +490,8 @@ def test_cutover_doubt_judges_by_the_margin_and_the_mode() -> None:
     assert doubt(now + retention.START_MARGIN, stream_created_at=created, now=now) is None
     ahead = doubt(now + retention.START_MARGIN + timedelta(seconds=1), stream_created_at=created, now=now)
     assert ahead is not None and ahead.code == "cutover_ahead"
-    assert ahead.text == ("cutover_at 05:05 UTC (in 5m 1s) is later than this host's clock: run would skip what is "
-                          "written before it")
+    assert ahead.text == ("cutover_at 05:05 UTC (in 5m 1s) is later than this host's clock: the replicator would "
+                          "skip what is written before it")
     before = doubt(created - timedelta(seconds=1), stream_created_at=created, now=now)
     assert before is not None and before.code == "cutover_before_stream"
     assert doubt(created - timedelta(seconds=1), stream_created_at=created, now=now, declared=False) is None

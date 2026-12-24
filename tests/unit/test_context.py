@@ -204,11 +204,12 @@ def test_an_error_and_a_bug_name_the_context(rehearsal: Path) -> None:
                           commands=(dfr("status"), dfr("logs", "--errors"),
                                     program_command(str(rehearsal), "config", "set", "a.b=1")))
     text = output.format_error(err)
-    # The journal is the service's: a rehearsal's run logs to its terminal (D-UX-1). One next: on
-    # the screen, its first step (the 2026-12-18 skeleton); the full rendering has the rest.
+    # The journal is the service's: a rehearsal's replicator logs to its terminal (D-UX-1). One
+    # next: on the screen, its first step (the 2026-12-18 skeleton); the full rendering has the
+    # rest.
     assert printed(text) == [f"{HEAD} status"], text
     assert printed(output.format_error(err, verbose=True)) == [f"{HEAD} status", f"{HEAD} config set a.b=1"]
-    assert "(a rehearsal's run logs to its own terminal, not the service's journal):" in " ".join(text.split())
+    assert "(a rehearsal's replicator logs to its own terminal, not the service's journal):" in " ".join(text.split())
     assert context_problems(text) == []
     found = bug(ReplicatorError("unexpected internal error: a bug in dfr"), Written("/var/log/x.txt"), write=True,
                 stands=Command("dfr"))
@@ -312,10 +313,12 @@ def test_no_screen_under_the_context_prints_a_command_it_refuses(tmp_path: Path,
         for verbose in (False, True):
             text = status_cmd.render(report, verbose=verbose)
             assert refused_printed(text) == [], text
-    err = ReplicatorError("run holds the lease", action="stop run first, then reset", commands=(dfr("stop"),))
+    err = ReplicatorError("checkpoint reset refused: replication is on", action="stop replication first, then reset",
+                          commands=(dfr("stop"),))
     text = output.format_error(err)
     assert printed(text) == [] and refused_printed(text) == []
-    assert "next: stop run first, then reset; Ctrl-C in its terminal stops a rehearsal's run" in " ".join(text.split())
+    assert ("next: stop replication first, then reset; Ctrl-C in its terminal stops a rehearsal's replicator"
+            in " ".join(text.split()))
     # Its stop typed anyway says how to stop a foreground run, with no command to run.
     with pytest.raises(ReplicatorError) as refused:
         refuse_other_config("stop", str(rehearsal))

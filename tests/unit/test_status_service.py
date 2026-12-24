@@ -87,18 +87,20 @@ def process_down(result: Any) -> tuple[Optional[str], list[str]]:
 
 @pytest.mark.parametrize(("state", "last_run", "note", "commands"), [
     # exit 2: an operator must act; the check says what (dfr check, S40), then the start (it checks again).
-    (EXIT_2, LAST_RUN, "run stopped with exit 2 at 2026-11-01 14:30 UTC: init has not passed on this target; see "
-                       "what stops it, then start it", ["dfr check", "dfr start"]),
+    (EXIT_2, LAST_RUN, "the replicator stopped with exit 2 at 2026-11-01 14:30 UTC: init has not passed on this "
+                       "target; see what stops it, then start it", ["dfr check", "dfr start"]),
     # systemd restarts it after a crash: starting it again changes nothing, its errors say why.
     (CRASHING, None, "systemd restarts it after a crash; see why it stops", ["dfr logs --errors"]),
     # dfr stop --disable: on purpose; started again only on purpose.
-    (DISABLED, None, "run is disabled (it does not start at boot): start it only on purpose", ["dfr start"]),
-    (NEVER, None, "run was never started: start it (it checks first)", ["dfr start"]),
-    (STOPPED, None, "start it (it checks first); its log says why it stopped", ["dfr start", "dfr logs --errors"]),
-    # The unit runs, but run has no lease yet: it waits for something. Said without "lease" (S24).
-    (RUNNING, None, "the service is up, but run is not replicating yet: see what it logs", ["dfr logs --errors"]),
+    (DISABLED, None, "replication is off and does not start at boot: start it only on purpose", ["dfr start"]),
+    (NEVER, None, "replication was never started: start it (it checks first)", ["dfr start"]),
+    (STOPPED, None, "start it (it checks first); the replicator's log says why it stopped", ["dfr start", "dfr logs --errors"]),
+    # The unit runs, but the replicator has no lease yet: it waits for something. Said without
+    # "lease" (S24).
+    (RUNNING, None, "the service is up, but replication has not started yet: see what the replicator logs",
+     ["dfr logs --errors"]),
     # No systemd: today's text.
-    (None, None, "start it, then see what it logs", ["dfr start", "dfr logs"]),
+    (None, None, "start it, then see what the replicator logs", ["dfr start", "dfr logs"]),
 ])
 def test_process_down_says_what_to_do_for_the_way_run_stopped(state: Optional[systemd.UnitState],
                                                               last_run: Optional[activity.Entry], note: str,
@@ -124,8 +126,8 @@ def test_exit_2_on_the_screen() -> None:
     # one command; check's own screen gives the start once it passes).
     assert lines == [
         "BROKEN  replication is not running",
-        "  ✗ run stopped with exit 2 at 2026-11-01 14:30 UTC: init has not passed on",
-        "    this target",
+        "  ✗ the replicator stopped with exit 2 at 2026-11-01 14:30 UTC: init has not",
+        "    passed on this target",
         "",
         "next: [host] see what stops replication:",
         "    dfr check"]

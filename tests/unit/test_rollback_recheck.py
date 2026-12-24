@@ -82,12 +82,12 @@ def test_rollback_reports_an_infeasible_table_as_a_check(monkeypatch: pytest.Mon
     assert code == ExitCode.RUNTIME_ERROR
     tables = [c for c in document["checks"] if c["label"] == "tables"]
     assert [(c["state"], c["detail"]) for c in tables] == [
-        ("fail", "1 table cannot be replicated (mapping.on_infeasible: fail): run stops on it, and its "
-                 "changes stay in DSQL: app.legacy (target table app.legacy does not exist)"),
+        ("fail", "1 table cannot be replicated (mapping.on_infeasible: fail): the replicator stops on it, and "
+                 "its changes stay in DSQL: app.legacy (target table app.legacy does not exist)"),
         ("info", "1 table is excluded from replication: app.audit")]
     action = tables[0]["action"]
-    assert action == ("leave it out, start run and check again (or fix the target table first); or accept the "
-                      "loss with --force")
+    assert action == ("leave it out, start replication and check again (or fix the target table first); or "
+                      "accept the loss with --force")
     assert tables[0]["commands"] == ["dfr init --exclude-unsupported-tables", "dfr start", "dfr rollback"]
     assert problems_in(action) == [] and problems([Command(c) for c in tables[0]["commands"]]) == []
     code, raw = cutback(monkeypatch, with_legacy(), "apply", as_json=True, force=True)

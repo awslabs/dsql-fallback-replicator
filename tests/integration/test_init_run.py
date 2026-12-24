@@ -99,7 +99,7 @@ def test_init_prepares_an_empty_target(target: DbTarget) -> None:
     assert "✓ _dfr_meta" in out and f"created at schema version {schema.latest_version()}" in out
     assert "stream identity" in out and "recorded" in out
     # The local databases are not quite a clone (tls: require, a Kinesis fake without a record size).
-    assert out.splitlines()[1].startswith("init passed; dfr start would start run")
+    assert out.splitlines()[1].startswith("init passed; dfr start would start replication")
     assert out.splitlines()[-1] == "    dfr start" and "dfr run --dry-run" not in out   # start samples it
     db = open_db(target)
     try:
@@ -292,15 +292,16 @@ def setup(target: DbTarget) -> Any:
 
 def test_when_init_passes_run_check_passes_and_run_starts(setup: Any) -> None:
     code, document = _init(setup)
-    assert code == ExitCode.OK and document["verdict"].startswith("init passed; dfr start would start run"), document
+    assert code == ExitCode.OK and document["verdict"].startswith(
+        "init passed; dfr start would start replication"), document
     assert _check(setup.target, setup.target.config()) == (0, set())
     code, logs = run_for(setup.target, 1.0)
     assert code == ExitCode.OK and '"msg": "replicator started"' in logs, logs[-2000:]
 
 
 def test_excluded_tables_pass_both_and_run_starts(setup: Any) -> None:
-    """The exclude flag: without it init fails (infeasible) and run would not start either; with it both
-    pass, and run starts with the table left out (no crash loop)."""
+    """The exclude flag: without it init fails (infeasible) and replication would not start either;
+    with it both pass, and the replicator starts with the table left out (no crash loop)."""
     setup.dsql_sql(f'CREATE TABLE "{setup.schema}".tokens (id uuid PRIMARY KEY, v text)')
     setup.target_sql("CREATE TABLE {s}.tokens (id BIGINT PRIMARY KEY, v TEXT)")
     code, document = _init(setup)
@@ -345,6 +346,6 @@ def test_a_frozen_target_is_never_init_passed(setup: Any) -> None:
     finally:
         db.close()
     code, document = _init(setup)
-    assert document["verdict"] == "init: run would not start: replication is frozen by rollback"
+    assert document["verdict"] == "init: replication would not start: it is frozen by rollback"
     assert document["data"]["frozen"] is True and document["next"]["commands"] == []
     assert _check(setup.target, setup.target.config())[0] == ExitCode.FROZEN

@@ -94,6 +94,46 @@ def test_the_aliases_name_runbook_titles_and_change_no_other_topic(docs: dict[st
     assert topics.resolve("exclude_everything", docs) is None
 
 
+@pytest.mark.parametrize(("topic", "heading"), [
+    ("Why run does not start", "Why replication does not start"),
+    ("why RUN does  not start", "Why replication does not start"),
+    ("runbook, Why run does not start", "Why replication does not start"),
+    ("(runbook, Why run does not start)", "Why replication does not start"),
+    ("why run", "Why replication does not start"),
+    ("(d) Run is not running (process_down)", "(d) Replication is not running (process_down)"),
+    ("Run is not running (process_down)", "(d) Replication is not running (process_down)"),
+    ("(d) run is not running", "(d) Replication is not running (process_down)"),
+])
+def test_a_title_the_run_words_renamed_finds_its_section(docs: dict[str, topics.Document], topic: str,
+                                                          heading: str, capsys: pytest.CaptureFixture[str]) -> None:
+    """The run words of 2026-12-24 renamed two runbook headings (the replicator's state is
+    replication): the old title, as a bookmark, a note or an older screen cites it, or its
+    beginning as the runbook's own links gave it, still shows the section under its new title."""
+    assert _shown(topics.resolve(topic, docs)) == [(topics.RUNBOOK, heading)]
+    with pytest.raises(SystemExit) as stop:
+        main(["help", *topic.split()])
+    document, section = topics.resolve(heading, docs).sections[0]  # type: ignore[union-attr]
+    assert stop.value.code == 0 and capsys.readouterr().out == topics.section_text(document, section)
+
+
+def test_the_renamed_titles_are_no_title_of_today(docs: dict[str, topics.Document]) -> None:
+    """``RENAMED`` names today's runbook titles, and no document keeps an old one: a new heading
+    with an old title would be shown in place of the renamed one, and an old title written again
+    would hide the alias."""
+    titles = {topics._normal(section.title) for document in docs.values() for section in document.sections}
+    assert set(topics.RENAMED.values()) <= {section.title for section in docs[topics.RUNBOOK].sections}
+    assert not titles & set(topics.RENAMED) and all(topics._normal(old) == old for old in topics.RENAMED)
+    # Only the old titles and their beginnings: a title of today and a code still resolve as before.
+    assert _shown(topics.resolve("Why replication does not start", docs)) == [
+        (topics.RUNBOOK, "Why replication does not start")]
+    # A heading as written, as the runbook's contents cite it: its lead's parenthesis and its last
+    # one are two, not a citation's around the whole topic.
+    assert _shown(topics.resolve("(d) Replication is not running (process_down)", docs)) == [
+        (topics.RUNBOOK, "(d) Replication is not running (process_down)")]
+    assert topics.resolve("process_down", docs).code == "process_down"  # type: ignore[union-attr]
+    assert topics.resolve("run is not walking", docs) is None
+
+
 def test_a_code_prints_its_rows_with_the_tables_header(docs: dict[str, topics.Document],
                                                        capsys: pytest.CaptureFixture[str]) -> None:
     """The file on a line of its own (D-UX-8), then the header row and the code's row, each a line
@@ -114,7 +154,7 @@ def test_a_code_prints_its_rows_with_the_tables_header(docs: dict[str, topics.Do
     found = topics.resolve("no_clone", docs)
     assert found is not None and found.code == "no_clone"
     lines = topics.code_text(found).splitlines()
-    assert lines[:4] == ["runbook, Why run does not start", f"({DOCS / topics.RUNBOOK})", "",
+    assert lines[:4] == ["runbook, Why replication does not start", f"({DOCS / topics.RUNBOOK})", "",
                          "Code · Mark · Meaning · What to do"]
     assert lines[4].startswith("no_clone · ")
 
@@ -160,7 +200,7 @@ def test_the_codes_are_the_first_column_of_the_runbooks_code_tables(docs: dict[s
     codes = topics.codes(docs[topics.RUNBOOK])
     assert {"no_clone", "kinesis_unreachable", "kinesis_missing", "aws_missing"} <= codes
     assert {section.title for section, _ in topics.tables(docs[topics.RUNBOOK])} >= {
-        "Status reasons", "Why run does not start"}
+        "Status reasons", "Why replication does not start"}
 
 
 def test_every_status_reason_has_a_row_in_status_reasons(docs: dict[str, topics.Document]) -> None:

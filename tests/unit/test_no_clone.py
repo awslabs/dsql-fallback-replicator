@@ -201,13 +201,13 @@ def test_run_check_says_no_clone_yet_and_opens_nothing(tmp_path: Path, monkeypat
 next: [admin shell] {host_state.NO_CLONE_ACTION}:
     cd ~/dfr-setup && ./dfr-run clone
 """), out.getvalue()
-    assert "run would not start yet: no clone yet" in out.getvalue()
+    assert "replication would not start yet: no clone yet" in out.getvalue()
     assert rendered_problems(out.getvalue()) == []
     out = io.StringIO()
     assert check_cmd.run_check(cfg, Unopened(tmp_path), config_label=str(path), out=out, as_json=True) == 1
     document = json.loads(out.getvalue())
     [item] = document["items"]
-    assert item["code"] == "no_clone" and document["verdict"] == "run would not start yet: no clone yet"
+    assert item["code"] == "no_clone" and document["verdict"] == "replication would not start yet: no clone yet"
     assert item["details"] == ["target.clone_of is app and config.d/50-clone.yaml is not there"]
     # started is not known: dfr start runs no check --for-start child for it.
     assert document["data"]["started"] is None and document["data"]["no_clone"] is True
@@ -518,7 +518,7 @@ def test_run_tries_the_target_and_a_refused_open_stops_it_without_a_restart(
     services = Refused(tmp_path, ReplicatorError(SECRET_REFUSED))
     raised, lines = _run(cfg, services)
     assert services.tried == 1 and isinstance(raised, host_state.NoClone) and raised.exit_code == 2
-    stopped = [line for line in lines if line["msg"] == "run stopped; not counted as a crash"]
+    stopped = [line for line in lines if line["msg"] == "the replicator stopped; not counted as a crash"]
     assert stopped and stopped[0]["exit_code"] == 2, lines
     assert not services.sentinel(cfg).sentinel_path.exists()
     # An outage stays an outage (D44): retried, never made fatal by the file test.

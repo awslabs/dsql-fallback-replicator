@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """A connection opened while a read-only command runs is read-only at the server (design S2, §3.3):
-it reports a read-only session and the server refuses INSERT and CREATE TABLE; its commit rolls
-back and is recorded. The privilege probes still report a revoked privilege on such a session (R5),
-the run account's session settings apply with no commit and outlast a rollback (O2 B12), and the
-DSQL reads end with a rollback on a read-only session (O2 A11, B7)."""
+it reports a read-only session and the server refuses INSERT and CREATE TABLE; its commit rolls back
+and is recorded. The privilege probes still report a revoked privilege on such a session (R5), the
+replicator's account's session settings apply with no commit and outlast a rollback (O2 B12), and
+the DSQL reads end with a rollback on a read-only session (O2 A11, B7)."""
 
 from __future__ import annotations
 

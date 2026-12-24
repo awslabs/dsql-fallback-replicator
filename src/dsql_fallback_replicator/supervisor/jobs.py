@@ -273,7 +273,8 @@ class RunJobs:
             self.run.notify(f"CDC stream {status}",
                             f"The DSQL CDC stream {self.cfg.source.cdc_stream_id} is {status} "
                             f"({error or 'no reason'}). "
-                            f"run applies the records already in Kinesis and then stops. Then: {STREAM_FAILED_STEPS}")
+                            f"The replicator applies the records already in Kinesis and then stops. Then: "
+                            f"{STREAM_FAILED_STEPS}")
         elif before is not None:
             event(self.log, logging.INFO, "CDC stream status changed", status=status, before=before)
 
@@ -289,7 +290,7 @@ class RunJobs:
             why=f"{self.cfg.source.cdc_stream_id} stopped delivering at about "
                 f"{when(failed_at, datetime.now(timezone.utc), ago=False)}; changes "
                 "committed in DSQL after that are not captured",
-            action=f"{STREAM_FAILED_STEPS}; run stops so that the target is not mistaken for current",
+            action=f"{STREAM_FAILED_STEPS}; the replicator stops so that the target is not mistaken for current",
         )
 
     def job_status(self) -> None:

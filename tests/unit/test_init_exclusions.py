@@ -3,10 +3,11 @@
 
 """``init --exclude-unsupported-tables`` is recorded and honoured (whole review, finding 36).
 
-The option only relaxed init's verdict: run derived the mapping again with ``on_infeasible: fail``
-and refused to start, telling the operator to run init again, which passed again (a crash loop
-under systemd). init now records the tables it excluded in ``status_cache``, as it records
-accepted row count differences, and every mapping derived from the catalogs leaves them out."""
+The option only relaxed init's verdict: the replicator derived the mapping again with
+``on_infeasible: fail`` and refused to start, telling the operator to run init again, which passed
+again (a crash loop under systemd). init now records the tables it excluded in ``status_cache``, as
+it records accepted row count differences, and every mapping derived from the catalogs leaves them
+out."""
 
 from __future__ import annotations
 
@@ -49,13 +50,13 @@ def test_the_option_records_the_excluded_tables(monkeypatch: pytest.MonkeyPatch)
     assert stored[EXCLUDED_AT_INIT_KEY]["tables"] == {"app.orders": MISSING}
     assert stored[EXCLUDED_AT_INIT_KEY]["accepted_at"]
     items = [c for c in checks.items if c.label == "mapping"]
-    # The counts are those run will use: the table is excluded, not infeasible. The summary is a pass;
-    # the item below says what a rollback loses.
+    # The counts are those the replicator will use: the table is excluded, not infeasible. The
+    # summary is a pass; the item below says what a rollback loses.
     assert items[0].state == "ok"
     assert items[0].detail.startswith("1 replicated · 1 excluded")       # startup.tables_text's words
     assert items[1].state == "warn" and items[1].detail.splitlines() == [
-        "1 table excluded at init (--exclude-unsupported-tables): run leaves it out and a rollback loses its "
-        "changes; later inits keep it out while it cannot be replicated",
+        "1 table excluded at init (--exclude-unsupported-tables): the replicator leaves it out and a rollback "
+        "loses its changes; later inits keep it out while it cannot be replicated",
         f"app.orders: {MISSING}"]
 
 
@@ -117,8 +118,8 @@ def test_a_recorded_table_that_can_be_replicated_leaves_the_record(monkeypatch: 
     [item] = [c for c in checks.items if "no longer" in c.detail]
     assert item.state == "info"
     assert item.detail == "1 table excluded at init can be replicated now and is no longer excluded: app.orders"
-    if started:     # run started without it: a start replicates it, and its rows are behind
-        assert item.action == "they missed the changes since run started: start run, then copy them"
+    if started:     # replication started without it: a start replicates it, and its rows are behind
+        assert item.action == "they missed the changes since replication started: start replication, then copy them"
         assert [c.text for c in item.commands] == ["dfr start", "dfr admin resync --tables app.orders"]
     else:
         assert item.action is None and item.commands == ()
@@ -131,7 +132,7 @@ def test_no_table_on_the_target_fails_even_when_recorded(monkeypatch: pytest.Mon
     assert not went_on and states(checks) == [("fail", "mapping")]
 
 
-# --------------------------------------------------------------------------- run
+# --------------------------------------------------------------------------- the replicator
 
 
 DSQL = snapshot("dsql", "aurora-dsql",
@@ -151,7 +152,7 @@ def _load(monkeypatch: pytest.MonkeyPatch, recorded: tuple[str, ...]) -> Catalog
 
 
 def test_run_starts_with_the_tables_init_excluded(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The crash loop: init passed with the option, run refused the same table."""
+    """The crash loop: init passed with the option, the replicator refused the same table."""
     with pytest.raises(ReplicatorError) as refused:
         _load(monkeypatch, ())
     # The remedy's commands are in the commands field (w1-startup, 1b): see why, leave them out at init.
@@ -225,7 +226,8 @@ def test_status_lists_them_as_excluded_at_init() -> None:
 @pytest.mark.parametrize("running", [False, True])
 def test_a_running_run_is_told_to_restart_for_tables_newly_excluded(monkeypatch: pytest.MonkeyPatch,
                                                                      running: bool) -> None:
-    """run reads the record when it starts: a running one would still meet the table newly excluded."""
+    """The replicator reads the record when it starts: a running one would still meet the table newly
+    excluded."""
     dsql = snapshot("dsql", "aurora-dsql")
     tables = mapping_set(missing(), missing("app.refunds"), mapping("app.users", "app.users"))
     checks, went_on = _mapping_step(monkeypatch, config(), tables, dsql, init_cmd.InitOptions(allow_infeasible=True),
@@ -237,7 +239,8 @@ def test_a_running_run_is_told_to_restart_for_tables_newly_excluded(monkeypatch:
         return
     [note] = notes
     assert note.state == "info" and note.detail == (
-        "1 table newly excluded at init; the running run reads that record only when it starts: app.refunds")
+        "1 table newly excluded at init; the running replicator reads that record only when it starts: "
+        "app.refunds")
     assert note.action == "restart it" and [c.text for c in note.commands] == ["dfr start"]
 
 

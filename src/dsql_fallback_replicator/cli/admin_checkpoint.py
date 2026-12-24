@@ -7,7 +7,7 @@
   position, last change time, last commit, and a pending reset; ``--verbose`` each shard's
   sequence number, parents and lease owner, which only ``--json`` had (the 2026-12-07 output
   review, CRIT-08). It only reads.
-- ``reset``: where shards start reading again. Refuses while ``run`` replicates. Without
+- ``reset``: where shards start reading again. Refuses while replication is on. Without
   ``--yes`` it previews; in a terminal it then asks for ``yes`` (D14, D35), without one it exits
   2. The shards are taken
   from Kinesis (ListShards): with ``--all``, rows of shards no longer in the stream are removed.
@@ -99,7 +99,7 @@ def run_show(cfg: ReplicatorConfig, services: Services, *, out: TextIO, as_json:
         } for r in rows]}, indent=2, default=lambda v: v.isoformat() if isinstance(v, datetime) else str(v)) + "\n")
         return ExitCode.OK
     if not rows:
-        out.write(state_line("not yet", "run has not listed the shards") + "\n")
+        out.write(state_line("not yet", "the replicator has not listed the shards") + "\n")
         return ExitCode.OK
     shown = "\n".join(show_lines(rows, now, verbose=verbose)) + "\n"
     # The record keeps the full rendering (the 2026-12-18 redesign, decision 1): the sequence
@@ -217,8 +217,8 @@ def run_reset(cfg: ReplicatorConfig, services: Services, *, shards: Sequence[str
             raise ReplicatorError(
                 f"--to {to_timestamp} is older than the Kinesis retention ({info.retention_hours}h)",
                 why="records from that time may already be gone; the reset would hide the gap",
-                action="reset to the oldest record Kinesis holds instead, start run, then make every table equal "
-                       "to DSQL",
+                action="reset to the oldest record Kinesis holds instead, start replication, then make every table "
+                       "equal to DSQL",
                 commands=(reset_command(shards, all_shards, None, accept=acknowledge_stream_replaced, yes=False),
                           dfr("start"), dfr("admin", "resync", "--all")))
     by_id = {s.shard_id: s for s in listed}
@@ -283,7 +283,7 @@ def run_reset(cfg: ReplicatorConfig, services: Services, *, shards: Sequence[str
                 return _reset_previewed()
             if outcome != "go":
                 return ExitCode.OK
-            state = _not_replicating(db)      # run may have started while the question waited
+            state = _not_replicating(db)      # replication may have started while the question waited
         # Whether replication had started, before the reset makes every shard read as not consumed.
         started_before = init_record.replication_started(db)
         made_at = _db_now(db)
@@ -314,13 +314,14 @@ def run_reset(cfg: ReplicatorConfig, services: Services, *, shards: Sequence[str
 
 
 def _not_replicating(db: TargetDb) -> lease.LeaseState:
-    """The lease, read; a reset is refused while run replicates (it holds the lease)."""
+    """The lease, read; a reset is refused while replication is on (the replicator holds the
+    lease)."""
     state = lease.read_state(db)
     db.rollback()
     if state.held and state.frozen_at is None:
-        raise ReplicatorError("checkpoint reset refused: run is replicating",
+        raise ReplicatorError("checkpoint reset refused: replication is on",
                               why=f"the lease is held by {state.owner_id}",
-                              action="stop run first, then reset", commands=(dfr("stop"),))
+                              action="stop replication first, then reset", commands=(dfr("stop"),))
     return state
 
 
@@ -420,19 +421,20 @@ def done_report(targets: Sequence[Any], start: Optional[datetime], *, removed: i
         note = "nothing to start: replication is frozen by rollback (runbook, Returning to DSQL after a rollback)"
         closing = _FROZEN_CLOSING
     elif streams is not None:
-        note = "start run, then make every table equal to DSQL (changes between the two streams never arrived)"
+        note = ("start replication, then make every table equal to DSQL (changes between the two streams never "
+                "arrived)")
         following = rebuild_after_stream_replaced_commands()[1:]
         # The screen's next: is one line, its first step (the 2026-12-18 skeleton); the reload
         # after it is a row to see, with its command, as after a reset to the oldest record.
-        label = "start run"
+        label = "start replication"
         checks.append(Check("warn", "changes", "changes between the two streams never arrived",
-                            "make every table equal to DSQL once run is started", following[1:]))
+                            "make every table equal to DSQL once replication is on", following[1:]))
     else:
         if start is None:
             checks.append(Check("warn", "changes", "changes that left Kinesis before its oldest record are not read "
-                                "again", "if any may be missing, make every table equal to DSQL once run is started",
-                                (dfr("admin", "resync", "--all"),)))
-        note, following = "start run", (dfr("start"),)
+                                "again", "if any may be missing, make every table equal to DSQL once replication is "
+                                "on", (dfr("admin", "resync", "--all"),)))
+        note, following = "start replication", (dfr("start"),)
     # No More line: the command again would reset again (it previews first); --verbose still works.
     return Report(command="admin checkpoint reset", config=config, checks=checks, verdict=verdict, next_note=note,
                   next=following, verbose_option=False, closing=closing, state=state, next_label=label)
@@ -583,7 +585,7 @@ def run_replay(cfg: ReplicatorConfig, services: Services, *, shard: Optional[str
         rows.append(("in the DLQ already", f"{report['already_dead_lettered']:,} (not replayed here: dfr admin dlq "
                                            "shows them)"))
     if totals.fragments:
-        rows.append(("fragments stored", f"{totals.fragments:,} (run reassembles them)"))
+        rows.append(("fragments stored", f"{totals.fragments:,} (the replicator reassembles them)"))
     if report["chunked_skipped"]:
         rows.append(("chunked skipped", f"{report['chunked_skipped']:,} (their key is inside the fragments: replay "
                                         "the shard range instead)"))
@@ -600,7 +602,8 @@ def run_replay(cfg: ReplicatorConfig, services: Services, *, shard: Optional[str
     looks, step = [], None
     letters = totals.dead_letters + report["already_dead_lettered"]
     if totals.held:
-        looks.append(f"{count(totals.held, 'record')} held (a UNIQUE value is still taken; run retries them)")
+        # One line at "  ! " up to 100 records ("still" made it 79 columns at 1 record).
+        looks.append(f"{count(totals.held, 'record')} held (a UNIQUE value is taken; the replicator retries them)")
         step = ("see them", (dfr("status", "--verbose"),))
     if letters:
         looks.append(f"{count(letters, 'record')} in the dead-letter queue")

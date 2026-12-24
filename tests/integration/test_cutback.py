@@ -175,9 +175,9 @@ def generator(document: dict[str, Any], table: str) -> dict[str, Any]:
 def test_dry_run_reports_and_changes_nothing(cut: Cut) -> None:
     cut.seed()
     code, doc = cut.cutback()
-    assert code == ExitCode.RUNTIME_ERROR                     # run is not running: the lag check fails
+    assert code == ExitCode.RUNTIME_ERROR                     # replication is off: the lag check fails
     assert doc["mode"] == "dry-run" and not doc["would_apply"] and doc["frozen_at"] is None
-    assert checks(doc, "lag") == [("fail", "run is not running: changes still in Kinesis are not being applied")]
+    assert checks(doc, "lag") == [("fail", "replication is not running: changes still in Kinesis are not being applied")]
     assert [c["label"] for c in doc["blockers"]] == ["lag", "verified"]
     [(state, detail)] = checks(doc, "verified")            # no verification round has finished yet
     assert state == "fail" and "2 tables have never been verified against DSQL" in detail
@@ -208,7 +208,7 @@ def test_dry_run_reports_and_changes_nothing(cut: Cut) -> None:
     assert "trust report:\n" in text and f"  {cut.s}.customers " in text
     # The plan names the target (qw11 of the 2026-12-09 CLI benchmark): a local address alone; in
     # the full rendering (the log, --verbose).
-    assert "plan:\n" in text and (f"· first, freeze replication: run stops (exit code 4) and "
+    assert "plan:\n" in text and (f"· first, freeze replication: the replicator stops (exit code 4) and "
                                   f"{named_target(cut.cfg())} belongs to the application") in " ".join(text.split())
 
 
@@ -817,7 +817,7 @@ def test_drop_refuses_unrestored_triggers_and_while_run_holds_the_lease(cut: Cut
     finally:
         db.close()
     out = io.StringIO()
-    with pytest.raises(ReplicatorError, match="run is replicating"):
+    with pytest.raises(ReplicatorError, match="replication is on"):
         run_drop(cut.cfg(), cut.services(), yes=True, force=False, out=out)
     db = open_db(cut.target)
     try:

@@ -76,7 +76,7 @@ class CheckServices(Services):
         self.opened: list[Db] = []
 
     def open_target(self, cfg: ReplicatorConfig, *, admin: bool = False) -> Any:
-        assert not admin, "the plan connects as the run account; init's check phase is the fake"
+        assert not admin, "the plan connects as the replicator's account; init's check phase is the fake"
         if self.error is not None:
             raise self.error
         db = Db()
@@ -162,8 +162,8 @@ def test_not_prepared_is_one_item_with_dfr_init_and_dfr_start_next(monkeypatch: 
                               "next: [host] start replication before 2026-12-09 07:54 UTC:\n"
                               "    dfr start")
     # The document's verdict is today's, painted as a plan (re-test Q-44); the ✗ and exit 1 stay.
-    assert report.verdict_line == "check: run would not start yet: the target is not prepared"
-    assert lead_span(report.verdict_line) == (7, len("check: run would not start yet"), "planned")
+    assert report.verdict_line == "check: replication would not start yet: the target is not prepared"
+    assert lead_span(report.verdict_line) == (7, len("check: replication would not start yet"), "planned")
     [item] = [check for check in report.checks if check.state == "fail"]
     assert item.code == "not_prepared" and "dfr init alone prepares it" in item.detail
     # init's check phase, with the row counts (not prepared), and nothing asked: the start asks.
@@ -307,7 +307,7 @@ def test_no_clone_yet_waits_and_connects_to_nothing(monkeypatch: pytest.MonkeyPa
         "    cd ~/dfr-setup && ./dfr-run clone-config")
     assert "[no_clone]" in record(report, title=False)
     # --json keeps the verdict and the item with host_state's note and command.
-    assert report.verdict_line == "check: run would not start yet: no clone yet"
+    assert report.verdict_line == "check: replication would not start yet: no clone yet"
     [item] = [c for c in report.checks if c.code == "no_clone"]
     assert item.action == host_state.NO_CLONE_ACTION
     assert [c.text for c in item.commands] == ["cd ~/dfr-setup && ./dfr-run clone-config"]
@@ -334,20 +334,20 @@ def test_a_prepared_target_exits_0_and_counts_no_rows(monkeypatch: pytest.Monkey
     [call] = fake.calls
     assert call["phase"] == "check" and call["counts"] is False
     assert report.exit_code == 0 and report.data["prepared"] is True and report.data["needs_init"] is False
-    assert report.verdict_line == "check: run would start; init's checks pass"
+    assert report.verdict_line == "check: replication would start; init's checks pass"
     assert screen(report) == ("not yet: replication has not started\n"
                               "\n"
                               "next: [host] start replication before 2026-12-09 07:54 UTC:\n"
                               "    dfr start")
     verbose = record(report)
-    assert "row counts not compared again" in verbose and "dfr start would start run" in verbose
+    assert "row counts not compared again" in verbose and "dfr start would start replication" in verbose
     assert "would prepare" not in verbose and "More:" not in verbose
     screens_run(report)
 
 
 def test_running_with_dsql_out_of_reach_exits_3_with_a_look(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
     """G06-check-after-start's safety: DSQL out of reach is cannot tell (exit 3), its ! row stays,
-    and next: is the plan's (run does not need DSQL to go on)."""
+    and next: is the plan's (replication does not need DSQL to go on)."""
     cfg = mysql()
     held = lease.LeaseState("dfr@i-0aaaaaaaaaaaaaaaa:4242:1800000000", None, None, None, 3.0, 60, 0, None, None, None)
     patch_plan(monkeypatch, started(cfg, lease=held))
@@ -358,6 +358,10 @@ def test_running_with_dsql_out_of_reach_exits_3_with_a_look(monkeypatch: pytest.
     checks = [check for check in init_checks() if check.label != "DSQL"] + [dsql]
     report = full(monkeypatch, cfg, CheckServices(tmp_path=tmp_path), FakeInit(checks, changes=[]))
     assert report.exit_code == 3 and report.data["could_not_check"] == ["DSQL"]
+    # The document's and the record's verdict: replication goes on without DSQL (D28), in init's
+    # words for it (V2-01).
+    assert report.verdict_line.startswith("check: replication would start; DSQL could not be checked (replication "
+                                          "does not need it)")
     assert screen(report) == ("cannot tell: DSQL does not answer\n"
                               "  ! DSQL: cannot connect to Aurora DSQL abc.dsql.us-east-1.on.aws as admin\n"
                               "\n"
@@ -374,7 +378,7 @@ def test_frozen_exits_4_without_init(monkeypatch: pytest.MonkeyPatch, tmp_path: 
     fake = FakeInit()
     report = full(monkeypatch, cfg, CheckServices(tmp_path=tmp_path), fake)
     assert report.exit_code == 4 and fake.calls == [] and report.data["frozen"] is True
-    assert report.verdict_line == "check: run would not start: replication is frozen by rollback"
+    assert report.verdict_line == "check: replication would not start: it is frozen by rollback"
     assert screen(report).startswith("dry run: a start now would be refused (replication is frozen by rollback)\n"
                                      "  ✗ replication: frozen at ")
     screens_run(report)
@@ -385,7 +389,7 @@ def test_the_target_out_of_reach_could_not_check(monkeypatch: pytest.MonkeyPatch
     fake = FakeInit()
     report = full(monkeypatch, mysql(), CheckServices(error=error, tmp_path=tmp_path), fake)
     assert report.exit_code == 3 and fake.calls == [] and report.data["could_not_check"] == ["target"]
-    assert report.verdict_line == "check: run cannot tell: the target does not answer"   # X3
+    assert report.verdict_line == "check: cannot tell: the target does not answer"   # X3
     assert screen(report).splitlines()[0] == "cannot tell: the target does not answer (timeout)"
     assert set(check_cmd.DATA_KEYS) <= set(report.data)
 
@@ -419,19 +423,19 @@ def test_kinesis_out_of_reach_could_not_check(monkeypatch: pytest.MonkeyPatch, t
     report = full(monkeypatch, cfg, CheckServices(tmp_path=tmp_path, aws=Aws(error)), FakeInit(init_items))
     fails = [check for check in report.checks if check.state == "fail"]
     assert [check.code for check in fails] == ["kinesis_unreachable"] and report.exit_code == 3
-    assert report.verdict_line.startswith("check: run cannot tell: cannot read Kinesis stream x")
+    assert report.verdict_line.startswith("check: cannot tell: cannot read Kinesis stream x")
     assert screen(report).startswith("cannot tell: the Kinesis stream does not answer")
 
 
 def test_a_refused_run_account_leaves_the_judgement_to_init(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
     error = ReplicatorError("cannot connect to the target as dfr_run", why="password authentication failed")
-    account = Check("fail", "run account", "cannot connect to the target as dfr_run")
+    account = Check("fail", "account", "cannot connect to the target as dfr_run")
     fake = FakeInit([*init_checks(), account])
     report = full(monkeypatch, mysql(), CheckServices(error=error, tmp_path=tmp_path), fake)
     assert report.exit_code == 1 and fake.calls[0]["counts"] is True and report.data["plan"] is None
     assert report.data["prepared"] is None
     assert screen(report).startswith("dry run: a start now would be refused\n"
-                                     "  ✗ run account: cannot connect to the target as dfr_run\n")
+                                     "  ✗ account: cannot connect to the target as dfr_run\n")
 
 
 def test_the_plan_s_items_init_added_as_if_are_not_repeated(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
@@ -446,7 +450,7 @@ def test_the_plan_s_items_init_added_as_if_are_not_repeated(monkeypatch: pytest.
     fake = FakeInit([*init_checks(), *plan_checks(as_if, skip_codes=init_cmd.PLAN_SKIP)], changes=[])
     report = full(monkeypatch, cfg, CheckServices(tmp_path=tmp_path), fake)
     labels = [check.label for check in report.checks]
-    # F17: the plan's passed start item is "dfr start would start run" itself, once.
+    # F17: the plan's passed start item is "dfr start would start replication" itself, once.
     assert labels.count("dead letters") == 1 and labels.count("start") == 1
     assert [check.detail for check in report.checks].count(init_cmd.START_WOULD) == 1
 
@@ -464,7 +468,7 @@ def test_a_config_change_after_the_start_is_a_look_and_counts_again(monkeypatch:
     looks = [check for check in report.checks if check.state == "warn"]
     assert [check.code for check in looks] == ["config_not_checked"] and [c.text for c in looks[0].commands] == [
         "dfr start"]
-    assert report.verdict_line == "check: run would start; init's checks pass; 1 item needs a look"
+    assert report.verdict_line == "check: replication would start; init's checks pass; 1 item needs a look"
     assert report.data["needs_init"] is True and report.data["migration_needed"] is False
     assert screen(report) == ("stopped: replication is off; 1 check needs a look\n"
                               "  ! configuration: changed since init passed at\n"
@@ -514,7 +518,8 @@ next: [host] rebuild it from DSQL:
     # The rest of the rebuild is the record's (and --json's), each step in its order.
     kept = record(report)
     assert kept.index("    dfr init\n") < kept.index("    dfr start\n") < kept.index("    dfr admin resync --all\n")
-    assert report.verdict_line.startswith("check: run would not start: the replication state of this target")
+    assert report.verdict_line.startswith("check: replication would not start: its state on this target was "
+                                          "dropped at")
     assert report.data["dropped"] == {"dropped_at": "2026-12-02T08:00:00Z", "by": "ops", "frozen": False}
     screens_run(report)
 

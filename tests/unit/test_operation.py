@@ -150,6 +150,32 @@ def test_end_leaves_a_row_another_session_wrote(server: Server) -> None:
     assert json.loads(server.rows["in_progress:rollback"])["by"] == "bob" and server.locks == {}
 
 
+def test_a_row_an_earlier_version_wrote_reads_in_todays_words(server: Server) -> None:
+    """The run words of 2026-12-24: a teardown of an earlier version wrote ``stopping run`` (a row
+    it left, or one it holds while this version is installed). It reads as ``stopping replication``
+    on every screen and in the JSON, live or stale; the row stays as it was written, and the hold
+    child takes only today's words (``PHASES``)."""
+    assert "stopping run" not in operation.PHASES and "stopping replication" in operation.PHASES
+    db = server.session()
+    db.fetchone(operation.lock_sql(db, "teardown"))
+    server.rows["in_progress:teardown"] = json.dumps({"kind": "teardown", "command": "teardown", "by": "carol",
+                                                      "session": db.id, "phase": "stopping run",
+                                                      "since": NOW.isoformat()})
+    [found] = operation.read(server.session())
+    assert not found.stale and found.phase == "stopping replication"
+    assert found.text(NOW) == "dfr teardown by carol since 10:04 UTC, stopping replication"
+    assert found.as_json()["phase"] == "stopping replication"
+    assert json.loads(server.rows["in_progress:teardown"])["phase"] == "stopping run"      # the row as written
+    db.die()
+    [left] = operation.read(server.session())
+    assert left.stale and left.text(NOW).endswith("; it was stopping replication and may have changed something "
+                                                  "(this screen shows what is left)")
+    # The JSON's entries (dfr's and status's documents) read the same way; another phase as it is.
+    back = operation.entries([{**left.as_json(), "phase": "stopping run"}, {"kind": "resync", "by": "dave",
+                                                                           "phase": "reloading"}])
+    assert [entry.phase for entry in back] == ["stopping replication", "reloading"]
+
+
 def test_an_older_store_reads_as_nothing_recorded() -> None:
     """A store without status_cache (an older one): ``read`` says what the locks say."""
     server = Server(cache=False)
@@ -182,10 +208,10 @@ def test_the_json_entries_read_back() -> None:
 
 
 def test_the_refusals_name_why() -> None:
-    teardown = operation.InProgress("teardown", by="carol", phase="stopping run", since=NOW)
+    teardown = operation.InProgress("teardown", by="carol", phase="stopping replication", since=NOW)
     error = operation.refusal("rollback", teardown, why=operation.WHY[("rollback", "teardown")], now=NOW)
     assert error.what == ("rollback refused: dfr teardown by carol is in progress (since 10:04 UTC, "
-                          "stopping run); nothing changed")
+                          "stopping replication); nothing changed")
     assert error.why == "the teardown drops _dfr_meta, where the rollback records its freeze"
     assert operation.WHY[("resync", "rollback")] == "a resync now would change tables the rollback is about to freeze"
 
@@ -198,11 +224,11 @@ def test_a_left_over_row_says_whether_it_changed_anything() -> None:
         assert replace_phase(left, phase).text(NOW + timedelta(minutes=5)) == (
             f"dfr rollback by alice (10:04 UTC) ended without finishing; it was {phase} and changed nothing")
     for phase in ("rolling back", "finishing", "reloading", "stopping the resync", "saving the final reports",
-                  "stopping run", "dropping _dfr_meta"):
+                  "stopping replication", "dropping _dfr_meta"):
         assert replace_phase(left, phase).text(NOW).endswith(
             f"; it was {phase} and may have changed something (this screen shows what is left)")
     assert set(operation.UNCHANGED) | {"rolling back", "finishing", "reloading", "stopping the resync",
-                                       "saving the final reports", "stopping run",
+                                       "saving the final reports", "stopping replication",
                                        "dropping _dfr_meta"} == set(operation.PHASES)
     # No phase written: no claim either way.
     assert replace_phase(left, None).text(NOW) == "dfr rollback by alice (10:04 UTC) ended without finishing"
@@ -241,7 +267,7 @@ def test_a_refusal_says_how_it_ends() -> None:
     teardown = operation.InProgress("teardown", by="carol", phase="at its question", since=NOW)
     assert operation.way_out(teardown) == ("it waits for an answer and has changed nothing: ask carol to answer "
                                            "it or press Ctrl-C in its terminal; then see where it stands")
-    later = operation.InProgress("teardown", by="carol", phase="stopping run", since=NOW)
+    later = operation.InProgress("teardown", by="carol", phase="stopping replication", since=NOW)
     error = operation.refusal("rollback", later, why="w", now=NOW, then_note="once it has finished, roll back",
                               then=(dfr("rollback"),))
     assert error.action == operation.FINISH_NOTE == "let it finish; see when it ends (it changes nothing)"
@@ -254,7 +280,7 @@ def test_blocking_names_the_command_the_matrix_refuses() -> None:
     """``dfr``'s step waits for the command in progress that would refuse it (B-UX-1, D4)."""
     rollback = operation.InProgress("rollback", by="alice", phase="at its questions", since=NOW)
     resync = operation.InProgress("resync", by="carol", phase="reloading", since=NOW)
-    stale = operation.InProgress("teardown", by="dave", phase="stopping run", since=NOW, stale=True)
+    stale = operation.InProgress("teardown", by="dave", phase="stopping replication", since=NOW, stale=True)
     other = "/home/ops/rehearsal.yaml"
     for command in (dfr("rollback"), dfr("rollback", "--apply"), dfr("rollback", "--apply", "--json"),
                     dfr("teardown"), dfr("admin", "resync", "--all"), program_command(other, "rollback"),

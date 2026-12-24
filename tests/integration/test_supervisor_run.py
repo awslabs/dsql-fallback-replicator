@@ -310,7 +310,7 @@ def test_failed_cdc_stream_is_drained_then_run_stops(target: DbTarget, monkeypat
         assert "every record it delivered has been applied" in error.what
         assert target_state(target, schema) == stream.present()
         assert [s for s, _ in sns.messages][:1] == [f"dfr {CDC_STREAM_ID}: CDC stream FAILED"]
-        assert any(s.endswith("run stopped (not restarted)") for s, _ in sns.messages)
+        assert any(s.endswith("replication stopped (not restarted)") for s, _ in sns.messages)
     finally:
         drop(target, schema)
 
@@ -369,7 +369,7 @@ def test_watchdog_exits_a_stalled_run(target: DbTarget) -> None:
         code, error, logs = run_with(cfg, services, lambda: bool(exits), timeout=20)
         assert exits == [1], (code, error, logs[-2000:])
         assert time.monotonic() - started < 15
-        assert '"msg": "progress stalled: run exits now"' in logs
+        assert '"msg": "progress stalled: the replicator exits now"' in logs
         assert '"operation": "apply shardId-000000000000"' in logs
         assert fatal_counts == [1]
     finally:

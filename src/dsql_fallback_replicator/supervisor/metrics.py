@@ -266,17 +266,18 @@ def sns_subject(subject: str) -> str:
 def page(cfg: "ReplicatorConfig", owner_id: str, subject: str, message: str) -> tuple[str, str]:
     """The subject and body of a notification, naming the fallback it is about: several can
     share one SNS topic, and "replication BROKEN" alone does not say which one to look at. The
-    subject starts with the CDC stream id; the body says where run is and what it replicates
-    into, and ends with where to look."""
+    subject starts with the CDC stream id; the body says where the replicator is and what it
+    replicates into, and ends with where to look."""
     instance = parse_owner_id(owner_id)[0]
     target = cfg.target
     into = f"{target.engine} {target.host}:{target.effective_port}"
     if target.engine == "aurora-postgresql":
         into += f"/{target.database}"
-    # Before run has read the recorded stream, a file that leaves the id out has none to name.
+    # Before the replicator has read the recorded stream, a file that leaves the id out has none to
+    # name.
     stream = cfg.source.cdc_stream_id
-    where = (f"run on {instance}: DSQL cluster {cfg.source.cluster_id}" + (f" (CDC stream {stream})" if stream else "")
-             + f" into {into}")
+    where = (f"the replicator on {instance}: DSQL cluster {cfg.source.cluster_id}"
+             + (f" (CDC stream {stream})" if stream else "") + f" into {into}")
     return f"dfr {stream or cfg.source.cluster_id}: {subject}", f"{where}\n\n{message}\n\nDetails: dfr status on {instance}"
 
 

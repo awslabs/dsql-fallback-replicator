@@ -95,7 +95,7 @@ def test_done_takes_a_live_line_away_and_leaves_a_stream_of_lines_alone() -> Non
 def test_a_code_after_a_word_too_wide_goes_on_a_line_of_its_own() -> None:
     item = Check("fail", "target", f"cannot read secret {ARN}", "check that the secret exists", (), "target_secret")
     # The [code] is --verbose's and the record's (the 2026-12-18 redesign): there it is laid out.
-    text = render_text(Report(command="run --check", config="x", checks=[item], verdict="run would not start",
+    text = render_text(Report(command="run --check", config="x", checks=[item], verdict="replication would not start",
                               exit_code=1), more=False, facts=False, width=76, verbose=True)
     lines = text.splitlines()
     # The ARN too long for the text column: alone at indent 4 (G06-F10); the code at the column.
@@ -133,9 +133,9 @@ def test_once_run_has_run_the_target_out_of_reach_is_run_reconnecting(monkeypatc
                               why="connection refused")
     code, text = check(config(), CheckServices(error=error, tmp_path=tmp_path))
     assert code == 3
-    assert text.splitlines()[:2] == ["run cannot tell: the target does not answer",
+    assert text.splitlines()[:2] == ["cannot tell: the target does not answer",
                                      "  ✗ target  cannot connect to the target as dfr_run (refused):"]
-    assert "run reconnects by itself once the target answers" in " ".join(text.split())
+    assert "the replicator reconnects by itself once the target answers" in " ".join(text.split())
     assert "    dfr status\n" in text and "security groups" not in text
 
 
@@ -174,14 +174,19 @@ def unit(active: str, sub: str, **changes: Any) -> UnitState:
 
 
 @pytest.mark.parametrize("state, words", [
-    (unit("active", "running", main_pid=41234, since=SINCE), "run is running (pid 41234, since 05:12 UTC)"),
+    (unit("active", "running", main_pid=41234, since=SINCE), "replication is on (pid 41234, since 05:12 UTC)"),
     (unit("activating", "auto-restart", result="exit-code", exit_code=1, restarts=2, exited_at=NOW),
-     "run exited with code 1; systemd restarts it (2 restarts so far)"),
-    (unit("inactive", "dead"), "run is stopped"),
+     "the replicator exited with code 1; systemd restarts it (2 restarts so far)"),
+    (unit("inactive", "dead"), "replication is off"),
     (unit("failed", "failed", result="exit-code", exit_code=2, exited_at=NOW),
-     "run exited with code 2 (an operator must act: not restarted)"),
+     "the replicator exited with code 2 (an operator must act: not restarted)"),
+    (unit("activating", "start"), "replication is starting"),
+    (unit("deactivating", "stop-sigterm"), "replication is stopping"),
+    (unit("reloading", "reload"), "the service is reloading"),
 ])
-def test_the_service_verbs_say_what_run_does_not_systemds_states(state: UnitState, words: str) -> None:
+def test_the_service_verbs_say_what_the_replicator_does_not_systemds_states(state: UnitState, words: str) -> None:
+    """The state is replication's, an exit the replicator's, any other unit state the service's (the
+    run words of 2026-12-24)."""
     assert run_state(state, NOW) == words
 
 

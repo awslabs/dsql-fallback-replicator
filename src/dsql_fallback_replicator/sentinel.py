@@ -112,7 +112,7 @@ class Sentinel:
                                      action=AS_SERVICE_USER) from None
         since = last_fatal_at(detail)
         raise SentinelError(
-            "run is suppressed after repeated fatal errors",
+            "restarts are suppressed after repeated fatal errors",
             why=f"{detail} (sentinel {self.sentinel_path})",
             # One line under its tag (the 2026-12-18 skeleton): the log is the first step; the start
             # after the fix is the next one (then:, in the full rendering and the notice).

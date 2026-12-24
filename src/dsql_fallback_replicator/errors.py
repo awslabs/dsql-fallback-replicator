@@ -40,13 +40,13 @@ from typing import Optional
 from .exit_codes import ExitCode
 from .runnable import Command
 
-# Added to the action of an outage that ends run (an AWS or Kinesis call at start), and only
-# there: an admin command or init is not restarted, and does not count crashes. A fragment, joined
-# to the note before it with "; " (``with_restarts``; STYLE rule 2).
-RUN_RESTARTS = "under systemd run is restarted, and an outage is not counted as a crash"
+# Added to the action of an outage that ends the replicator (an AWS or Kinesis call at start), and
+# only there: an admin command or init is not restarted, and does not count crashes. A fragment,
+# joined to the note before it with "; " (``with_restarts``; STYLE rule 2).
+RUN_RESTARTS = "under systemd the replicator is restarted, and an outage is not counted as a crash"
 # What a credential outage's note says in every command (the target's secret, an IAM token: D44,
-# E5): run copes. run's own journal says how instead (``with_restarts``), never both.
-RUN_RETRIES = "run itself retries this on its own"
+# E5): the replicator copes. Its own journal says how instead (``with_restarts``), never both.
+RUN_RETRIES = "the replicator retries this on its own"
 
 # What kind of "no" an error is, for the reports and their JSON: an invalid configuration, an
 # outage (could not check), a refusal by design (the sentinel, a freeze), or anything else.

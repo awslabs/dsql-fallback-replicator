@@ -1,12 +1,12 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""init's screen (D34) and its judgement (§3.1, §3.2, §3.9 of the P1 design): what the default screen
-shows (the verdict, what needs a look with its commands, next:) and what --verbose adds (the title,
-the passed checks, the notes, the facts); zero items that need a look on a clean clone; run's start
-judgement at the end, as the run account and as if this init's record were written; one check's SQL
-error not hiding the others; the migration question before the long checks; after the start, DSQL out
-of reach not asking for fixes (D28).
+"""init's screen (D34) and its judgement (§3.1, §3.2, §3.9 of the P1 design): what the default
+screen shows (the verdict, what needs a look with its commands, next:) and what --verbose adds (the
+title, the passed checks, the notes, the facts); zero items that need a look on a clean clone; the
+start judgement at the end, as the replicator's account and as if this init's record were written;
+one check's SQL error not hiding the others; the migration question before the long checks; after
+the start, DSQL out of reach not asking for fixes (D28).
 
 init runs for real through ``test_init_frozen``'s harness: only what it reads and writes is replaced.
 """
@@ -93,7 +93,7 @@ def test_a_clean_first_init_by_default(init: Any, monkeypatch: pytest.MonkeyPatc
     # The 2026-12-18 redesign: a note (·) and the passed checks are the record's and --verbose's; no
     # More: line.
     assert text.splitlines() == [
-        "init passed; dfr start would start run",
+        "init passed; dfr start would start replication",
         "",                                 # one blank line before next: (R-D)
         f"next: [host] start replication before {DEADLINE} (in 6d 23h); it",
         "tries the conversion first:",
@@ -107,7 +107,7 @@ def test_a_clean_first_init_with_verbose(init: Any) -> None:
                       verbose=True)
     assert code == 0
     screen = text.splitlines()
-    assert screen[0] == "init passed; dfr start would start run"      # no title: the service's configuration
+    assert screen[0] == "init passed; dfr start would start replication"      # no title: the service's configuration
     # F17, X15 (the 2026-12-07 output review): real plurals, one Kinesis line in the setup
     # script's units, and no "sentinel".
     assert "  ✓ configuration   aurora-mysql target, 0 warnings" in screen
@@ -115,7 +115,7 @@ def test_a_clean_first_init_with_verbose(init: Any) -> None:
     assert "  ✓ Kinesis stream  dfr (ACTIVE): kept 168h, records up to 10 MiB" in screen
     assert "  ✓ DSQL catalog    1 table read" in screen
     assert "  ✓ restarts        no restart stop" in screen          # the tool's name for it (re-test Q-50)
-    assert [line for line in screen if line.startswith("  ✓ start")] == ["  ✓ start           dfr start would start run"]
+    assert [line for line in screen if line.startswith("  ✓ start")] == ["  ✓ start           dfr start would start replication"]
     assert screen[screen.index("") - 3].startswith("  · notices")          # the notes last (X5)
     facts = screen[screen.index("") + 1:screen.index(next_lines(text)[0])]
     # Each thing once (re-test Q-46, Q-48, Q-49): the fact knows no writer or original here, so it
@@ -216,17 +216,17 @@ def test_a_cdc_stream_found_by_its_kinesis_stream_says_it_in_one_parenthesis(ini
 
 
 def test_a_look_is_shown_with_its_commands(init: Any) -> None:
-    """A run account that is a superuser and not the cluster's admin user needs a look (D26)."""
+    """An account that is a superuser and not the cluster's admin user needs a look (D26)."""
     code, text = init(Target(triggers=(), consumed=False), clean(observability={"sns_topic_arn": TOPIC}),
                       label=HOST_CONFIG, forward_cdc_stopped=True, account=AccountFacts("dfr_run", superuser=True))
     assert code == 0
     assert text.splitlines() == [
-        "init passed; dfr start would start run; 1 item needs a look",
-        "  ! run account  dfr_run is a superuser: run needs only DML on the mapped",
-        "                 tables and _dfr_meta",
-        "                 → expected with the admin user (the default setup); a",
-        "                   least-privilege account (runbook, Database accounts)",
-        "                   needs these grants:",
+        "init passed; dfr start would start replication; 1 item needs a look",
+        "  ! account  dfr_run is a superuser: the replicator needs only DML on the",
+        "             mapped tables and _dfr_meta",
+        "             → expected with the admin user (the default setup); a",
+        "               least-privilege account (runbook, Database accounts) needs",
+        "               these grants:",
         "    dfr setup sql",
         "",
         f"next: [host] start replication before {DEADLINE} (in 6d 23h); it",
@@ -285,7 +285,7 @@ def test_a_target_secret_out_of_reach_names_secrets_manager_not_the_target_s_por
     assert "[target_unreachable]" not in flat and says in flat, text        # the [code] is --verbose's
     assert "[target_unreachable]" in init(Target(triggers=(), consumed=False), clean(), label=HOST_CONFIG,
                                           forward_cdc_stopped=True, open_target=refuse, verbose=True)[1]
-    assert "target's port" not in flat and "security groups" not in flat and "run itself retries" not in flat, text
+    assert "target's port" not in flat and "security groups" not in flat and "retries this on its own" not in flat, text
     assert rendered_problems(text, strict_width=True) == [], text
 
 
@@ -312,7 +312,7 @@ def test_a_failed_init_names_what_blocks_and_init_with_its_options(init: Any) ->
     # The plan's own pass is as if this init passed: a failed init does not show it.
     _, text = init(Target(triggers=(), consumed=False), clean(observability={"sns_topic_arn": TOPIC}),
                    label=HOST_CONFIG, accept_baseline_mismatch=True, strict=True, verbose=True)
-    assert "dfr start would start run" not in text
+    assert "dfr start would start" not in text
 
 
 def test_a_frozen_target(init: Any) -> None:
@@ -322,7 +322,7 @@ def test_a_frozen_target(init: Any) -> None:
     # check's words for the state, with init's lead (V2-01); nothing to run, so a closing sentence
     # in next:'s place and no next: (V2-10 a); the JSON keeps next.note.
     assert text.splitlines() == [
-        "init: run would not start: replication is frozen by rollback",
+        "init: replication would not start: it is frozen by rollback",
         "",
         "the target belongs to the application now",
         "(runbook, Returning to DSQL after a rollback)"]
@@ -335,22 +335,24 @@ def test_a_frozen_target(init: Any) -> None:
 
 
 def test_dsql_out_of_reach_after_the_start_asks_for_no_fix(init: Any) -> None:
-    """D28: run reads Kinesis, not DSQL: init exits 3 ("could not check"), the record stays, and next is
-    the plan's."""
+    """D28: the replicator reads Kinesis, not DSQL: init exits 3 ("could not check"), the record
+    stays, and next is the plan's."""
     target = Target(triggers=())
     code, text = init(target, clean(observability={"sns_topic_arn": TOPIC}), label=HOST_CONFIG, dsql_down=True)
     assert code == 3
     screen = text.splitlines()
-    assert screen[0] == "init: DSQL could not be checked; run does not need it to start"       # X3
+    assert screen[0] == "init: DSQL could not be checked; replication does not need it"       # X3
     assert [line.split()[:2] for line in screen if line.startswith("  ✗")] == [["✗", "DSQL"]]
-    assert next_lines(text) == ["next: [host] start run: it reads Kinesis, not DSQL:", "    dfr start"]
+    assert next_lines(text) == ["next: [host] start replication: the replicator reads Kinesis, not DSQL:",
+                                "    dfr start"]
     assert target.outcomes[-1]["started"] is True and target.outcomes[-1]["passed"] is False
     # Running: nothing to do, so a closing sentence and no next: (V2-10 a); the JSON keeps next.note.
     code, text = init(Target(states=[lease(running=True)], triggers=()), dsql_down=True)
     assert code == 3 and "next:" not in text
-    assert text.splitlines()[-2:] == ["", "run is running; it reads Kinesis, not DSQL"]     # no More: line
+    assert text.splitlines()[-2:] == ["", "replication is on; the replicator reads Kinesis, not DSQL"]  # no More: line
     _, document = init(Target(states=[lease(running=True)], triggers=()), dsql_down=True, as_json=True)
-    assert json.loads(document)["next"] == {"note": "run is running; it reads Kinesis, not DSQL", "commands": []}
+    assert json.loads(document)["next"] == {"note": "replication is on; the replicator reads Kinesis, not DSQL",
+                                                 "commands": []}
     # Before the start a DSQL failure is a failure (the first init needs DSQL).
     code, _ = init(Target(triggers=(), consumed=False), forward_cdc_stopped=True, dsql_down=True)
     assert code == 1
@@ -452,9 +454,9 @@ def test_the_iam_hint_is_in_the_failed_connection_s_note(init: Any) -> None:
     creds = cfg.target.credentials.model_copy(update={"iam_auth": True, "username": "dfr_run"})
     cfg = cfg.model_copy(update={"target": cfg.target.model_copy(update={"credentials": creds})})
     checks = Checklist()
-    checks.add_error("run account", ReplicatorError("cannot connect to the target as dfr_run", why="PAM failed",
+    checks.add_error("account", ReplicatorError("cannot connect to the target as dfr_run", why="PAM failed",
                                                     action="Check the token."))
-    init_cmd._iam_hint(cfg, cfg.target.credentials, "run account", checks)
+    init_cmd._iam_hint(cfg, cfg.target.credentials, "account", checks)
     [item] = checks.items
     assert item.state == "fail" and item.action.startswith("Check the token; IAM authentication needs")
     assert "GRANT rds_iam TO dfr_run;" in item.action
@@ -465,7 +467,7 @@ def test_json_has_everything(init: Any) -> None:
                       as_json=True)
     document = json_of(text)
     assert code == 0 and document["command"] == "init" and document["exit_code"] == 0 and document["ok"] is True
-    assert document["verdict"] == "init passed; dfr start would start run"
+    assert document["verdict"] == "init passed; dfr start would start replication"
     assert {"first", "started", "frozen", "baseline", "would_change", "digest", "blocked", "phase",
             "migration_needed", "applied"} <= set(document["data"])
     assert document["data"]["phase"] == "all" and document["data"]["blocked"] is False
@@ -540,8 +542,9 @@ def _aurora(monkeypatch: pytest.MonkeyPatch, loaded: layers.LoadedConfig, writer
 
 def test_the_aurora_fakes_of_a_clean_clone_have_nothing_that_needs_a_look(init: Any, tmp_path: Path,
                                                                           monkeypatch: pytest.MonkeyPatch) -> None:
-    """Writer app-fallback-1 of the clone dfr setup clone made, an rds_superuser run account whose secret is
-    RDS-managed, target.host and the secret from 50-clone.yaml: no item needs a look (D26, OP20)."""
+    """Writer app-fallback-1 of the clone dfr setup clone made, an rds_superuser account for the
+    replicator whose secret is RDS-managed, target.host and the secret from 50-clone.yaml: no item
+    needs a look (D26, OP20)."""
     loaded = _clone_files(tmp_path)
     _aurora(monkeypatch, loaded)
     target = Target(triggers=(), consumed=False)
@@ -552,7 +555,7 @@ def test_the_aurora_fakes_of_a_clean_clone_have_nothing_that_needs_a_look(init: 
     document = json_of(text)
     assert code == 0, document
     assert [item for item in document["items"] if item["mark"] in ("warn", "fail")] == []
-    [admin] = [item for item in document["items"] if item["label"] == "run account" and item["mark"] == "info"]
+    [admin] = [item for item in document["items"] if item["label"] == "account" and item["mark"] == "info"]
     assert admin["verbose"] is True and "the cluster's admin user" in admin["text"]
     facts = {fact["label"]: fact["value"] for fact in document["facts"]}
     # Connected: the target item names host:port, the fact does not (re-test Q-46).
@@ -640,8 +643,8 @@ def test_the_last_load_is_used_only_for_its_own_configuration(monkeypatch: pytes
 
 
 def test_the_end_of_init_is_run_s_judgement_as_the_run_account_as_if_recorded(init: Any) -> None:
-    """FE1: the plan runs on a connection of the run account (not the admin one), judged as if this
-    init's record were written: the digests of the configuration as configured."""
+    """FE1: the plan runs on a connection of the replicator's account (not the admin one), judged as
+    if this init's record were written: the digests of the configuration as configured."""
     target = Target(triggers=(), consumed=False)
     opened: list[bool] = []
     from .test_init_frozen import FakeDb
@@ -685,7 +688,7 @@ def test_the_plan_is_not_asked_when_the_run_account_cannot_connect(init: Any) ->
         return FakeDb(target)
 
     code, text = init(target, clean(), open_target=open_target, forward_cdc_stopped=True)
-    assert code == 1 and target.plans == [] and "✗ run account" in text
+    assert code == 1 and target.plans == [] and "✗ account" in text
 
 
 def test_one_sql_error_does_not_hide_the_others(init: Any, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -747,8 +750,12 @@ def test_a_running_run_with_another_configuration_is_told_to_restart(init: Any) 
     other = InitRecord(datetime(2026, 12, 1, 5, 20, tzinfo=timezone.utc), "0.1.0", None, {"mapping": "x"})
     code, text = init(Target(states=[lease(running=True)], triggers=(), record=other), clean())
     assert code == 0 and text.splitlines()[0 if "init passed" in text.splitlines()[0] else 1].startswith(
-        "init passed; run is running")
-    assert next_lines(text)[-1] == "    dfr start"              # it restarts a running run (S8)
+        "init passed; replication is on")
+    # It restarts replication when it is on (S8), with this configuration.
+    assert next_lines(text) == [
+        "next: [host] replication runs with the configuration it started with; dfr",
+        "start restarts it with this one (it shows what changes, then asks):",
+        "    dfr start"]
 
 
 def test_unreachable_target_for_the_plan_is_reported_once(init: Any, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -828,8 +835,8 @@ def test_a_dsql_column_the_target_lacks_needs_a_look_with_both_remedies(monkeypa
     # block of its own: one block of all five commands, pasted whole, ran both ways at once (add the
     # column and copy the table, then leave it out). The JSON's fields are as before, its one note
     # naming where each remedy's commands are (the review of the visual style v2, SAFE-1).
-    report = Report(command="check", config=HOST_CONFIG, checks=[look], verdict="check: run would start; 1 item "
-                    "needs a look")
+    report = Report(command="check", config=HOST_CONFIG, checks=[look], verdict="check: replication would start; "
+                    "1 item needs a look")
     document = render_json(report)
     item = document["items"][0]
     assert item["note"] == ("to keep its values, add it on the target, then map and copy the table (the first 3 "

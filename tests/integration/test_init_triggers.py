@@ -1,7 +1,7 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""``init``: target triggers, the run account and the Aurora checks against real databases
+"""``init``: target triggers, the replicator's account and the Aurora checks against real databases
 (tasks 11.1, 11.2; requirements 15-4, 20-3, 20-13~15; design §18.2, D17)."""
 
 from __future__ import annotations
@@ -216,7 +216,7 @@ def test_mysql_run_account_privileges(mysql_setup: Setup) -> None:
     run = mysql_user(mysql_setup, "dfr_run")
     code, text = mysql_setup.init(**as_user(mysql_setup.target, run))
     assert code == ExitCode.RUNTIME_ERROR, text
-    assert f"{run}@% lacks privileges that run needs" in text
+    assert f"{run}@% lacks privileges that the replicator needs" in text
     # _dfr_meta does not exist yet: the check phase creates nothing, and its part is checked once the
     # apply phase has created it (S14).
     assert "_dfr_meta: SELECT" not in text
@@ -225,7 +225,7 @@ def test_mysql_run_account_privileges(mysql_setup: Setup) -> None:
         f"GRANT SELECT, INSERT, UPDATE ON `{s}`.* TO '{run}'@'%'", f"GRANT DELETE ON `{s}`.users TO '{run}'@'%'")
     code, text = mysql_setup.init(**as_user(mysql_setup.target, run))
     assert code == ExitCode.RUNTIME_ERROR
-    listed = text.split("lacks privileges that run needs:")[1].split("→")[0]
+    listed = text.split("lacks privileges that the replicator needs:")[1].split("→")[0]
     assert f"{s}.orders: DELETE" in listed and f"{s}.pairs: DELETE" in listed
     assert "users" not in listed and "_dfr_meta" not in listed
     sql(mysql_setup.target, f"GRANT DELETE ON `{s}`.* TO '{run}'@'%'")
@@ -273,8 +273,8 @@ def test_postgresql_triggers_that_fire_for_replicated_changes_warn(pg_setup: Set
 
 
 def test_postgresql_run_account_privileges(pg_setup: Setup) -> None:
-    """init, as the admin that creates _dfr_meta, grants the run account DML on it from the first
-    init on: only the grants on the replicated tables are the operator's (`setup sql`)."""
+    """init, as the admin that creates _dfr_meta, grants the replicator's account DML on it from the
+    first init on: only the grants on the replicated tables are the operator's (`setup sql`)."""
     s = pg_setup.schema
     role = pg_role(pg_setup)
     config = as_user(pg_setup.target, role)
@@ -288,7 +288,7 @@ def test_postgresql_run_account_privileges(pg_setup: Setup) -> None:
     code, text = pg_setup.init(**config)
     assert code == ExitCode.RUNTIME_ERROR
     assert f"{role} applies the replication session settings" in text
-    listed = text.split("lacks privileges that run needs:")[1].split("→")[0]
+    listed = text.split("lacks privileges that the replicator needs:")[1].split("→")[0]
     assert f"{s}: SELECT, INSERT, UPDATE, DELETE on every table (3)" in listed
     assert "_dfr_meta" not in listed                    # the tables and the dlq_id sequence
 
@@ -313,10 +313,10 @@ def test_postgresql_run_account_privileges(pg_setup: Setup) -> None:
 
 def test_meta_grants_by_an_admin_that_does_not_own_dfr_meta_print_the_statements(pg_setup: Setup) -> None:
     """An admin with DML on _dfr_meta but not its owner: PostgreSQL only warns that its GRANTs
-    granted nothing. init says so and prints the statements for the owner, and they work. What
-    the run account holds afterwards decides, so a run account that kept schema USAGE but lost a
-    table privilege gets no false "granted". And one that has it all is not failed by an admin
-    whose GRANT would raise: init grants only what is missing."""
+    granted nothing. init says so and prints the statements for the owner, and they work. What the
+    replicator's account holds afterwards decides, so one that kept schema USAGE but lost a table
+    privilege gets no false "granted". And one that has it all is not failed by an admin whose GRANT
+    would raise: init grants only what is missing."""
     run, admin = pg_role(pg_setup), pg_role(pg_setup)
     pg_setup.target_sql(f"GRANT SET ON PARAMETER session_replication_role TO {run}",
                         f"GRANT USAGE ON SCHEMA {{s}} TO {run}, {admin}",
@@ -328,7 +328,7 @@ def test_meta_grants_by_an_admin_that_does_not_own_dfr_meta_print_the_statements
     config = {"target": {"credentials": {"username": run, "password_env": PASSWORD_ENV},
                          "admin_credentials": {"username": admin, "password_env": PASSWORD_ENV}}}
     # An admin with only part of _dfr_meta: its GRANT ... ON ALL TABLES raises (permission denied
-    # for table dlq). The run account has it all, so nothing is granted and nothing fails.
+    # for table dlq). The replicator's account has it all, so nothing is granted and nothing fails.
     pg_setup.target_sql(f"GRANT USAGE ON SCHEMA _dfr_meta TO {admin}",
                         f"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA _dfr_meta TO {admin}",
                         f"GRANT USAGE ON ALL SEQUENCES IN SCHEMA _dfr_meta TO {admin}",
@@ -348,10 +348,11 @@ def test_meta_grants_by_an_admin_that_does_not_own_dfr_meta_print_the_statements
                 "it all") in text
         assert f"as {pg_setup.target.user} run GRANT USAGE ON SCHEMA _dfr_meta TO {run};" in text
         # The GRANTs are a step of the apply phase: it stops there, before the privilege probe.
-        assert "init stopped: run account" in text and "written before it stopped:" in text
+        assert "init stopped: account" in text and "written before it stopped:" in text
         assert text.count(f"as {pg_setup.target.user} run") == 1
         # The first stop withdraws the pass of the init before it; the second finds none to withdraw.
-        assert ("is withdrawn: run does not start until init passes" in text) is revoke.startswith("REVOKE DELETE")
+        withdrawn = "is withdrawn: replication does not start until init passes" in text
+        assert withdrawn is revoke.startswith("REVOKE DELETE")
     pg_setup.target_sql(*init_cmd.meta_grants(run))
     code, text = pg_setup.init(**config)
     assert code == ExitCode.OK, text

@@ -889,24 +889,36 @@ def test_the_docs_name_no_alarm(path: Path) -> None:
 
 
 LIMITATION = (
-    "Nothing alerts you when `run` or the host stops: the tool sets up no monitoring outside `run`. Check `dfr status` "
-    "regularly, or watch the host with your own monitoring (for example the systemd unit `dsql-fallback-replicator`, "
-    "or the EC2 instance's status checks). `run`'s SNS notices (`observability.sns_topic_arn`) cover verdict changes "
-    "while `run` is alive. If `run` stays down longer than the Kinesis retention (7 days by default), the changes in "
-    "between are lost and the clone is no longer a way back.")
+    "Nothing alerts you when the replicator or the host stops: the tool sets up no monitoring outside the replicator. "
+    "Check `dfr status` regularly, or watch the host with your own monitoring (for example the systemd unit "
+    "`dsql-fallback-replicator`, or the EC2 instance's status checks). The replicator's SNS notices "
+    "(`observability.sns_topic_arn`) cover verdict changes while it is alive. If replication or the target stays down "
+    "longer than the Kinesis retention (7 days by default), the changes in between are lost and the clone is no longer "
+    "a way back.")
 LIMITATION_KO = (
-    "`run`이나 호스트가 멈춰도 알려 주는 것이 없다. 도구는 `run` 밖의 감시를 만들지 않는다. `dfr status`를 정기적으로 보거나, "
-    "자체 모니터링(예: systemd 유닛 `dsql-fallback-replicator`, EC2 인스턴스의 상태 검사)으로 호스트를 지켜본다. `run`의 SNS "
-    "알림(`observability.sns_topic_arn`)은 `run`이 살아 있는 동안의 판정 변화를 알린다. `run`이 Kinesis 보관 기간(기본 7일)보다 "
+    "복제기나 호스트가 멈춰도 알려 주는 것이 없다. 도구는 복제기 밖의 감시를 만들지 않는다. `dfr status`를 정기적으로 보거나, "
+    "자체 모니터링(예: systemd 유닛 `dsql-fallback-replicator`, EC2 인스턴스의 상태 검사)으로 호스트를 지켜본다. 복제기의 SNS "
+    "알림(`observability.sns_topic_arn`)은 복제기가 살아 있는 동안의 판정 변화를 알린다. 복제나 타깃이 Kinesis 보관 기간(기본 7일)보다 "
     "오래 멈춰 있으면 그 사이의 변경을 잃고, 클론은 더 이상 돌아갈 곳이 아니다.")
+# The sentences the runbook's Known limitations words as the guide does (the run words of
+# 2026-12-24: the process is the replicator, its state replication).
+LIMITATION_SHARED = ("when the replicator or the host stops", "no monitoring outside the replicator",
+                     "The replicator's SNS notices", "If replication or the target stays down longer than the Kinesis "
+                     "retention")
 
 
 def test_both_guides_state_the_accepted_risk() -> None:
-    """D48: written once in each guide, in its limitations; the other passages point there."""
+    """D48: written once in each guide, in its limitations; the other passages point there. The
+    runbook's Known limitations says the same with the same words for the replicator and for
+    replication."""
     assert LIMITATION in flat(section(read(GUIDE), "## Limitations worth knowing"))
     assert LIMITATION_KO in flat(section(read(KOREAN), "## 알아 둘 한계"))
-    assert flat(read(GUIDE)).count("Nothing alerts you when `run` or the host stops") == 1
-    assert flat(read(KOREAN)).count("`run`이나 호스트가 멈춰도 알려 주는 것이 없다") == 1
+    assert flat(read(GUIDE)).count("Nothing alerts you when the replicator or the host stops") == 1
+    assert flat(read(KOREAN)).count("복제기나 호스트가 멈춰도 알려 주는 것이 없다") == 1
+    known = flat(section(read(RUNBOOK), "## Known limitations"))
+    for said in LIMITATION_SHARED:
+        assert said in LIMITATION and known.count(said) == 1, said
+    assert "`run`" not in LIMITATION + LIMITATION_KO + known
 
 
 # --------------------------------------------------------------------------- batch D, G2
@@ -928,7 +940,7 @@ def test_a_code_table_row_is_one_short_line_for_one_code() -> None:
     from dsql_fallback_replicator.cli import topics
 
     found = topics.tables(topics.read(str(RUNBOOK.parent))[topics.RUNBOOK])
-    assert {"Status reasons", "Why run does not start", "Exit codes"} <= {section.title for section, _ in found}
+    assert {"Status reasons", "Why replication does not start", "Exit codes"} <= {section.title for section, _ in found}
     assert [row for _, rows in found for row in rows[2:] if len(row) > 280] == []
     assert [row for section, rows in found if section.title != "Exit codes" for row in rows[2:]
             if len(topics._row_codes(row)) != 1] == []

@@ -211,7 +211,7 @@ def test_verbose_shows_the_items_the_facts_and_every_value_with_its_origin(tmp_p
         "config OK: config.yaml and 1 drop-in (50-clone.yaml)\n"
         "  · clone   target.host (config.yaml:7) is the clone's value from\n"
         "            config.d/50-clone.yaml:5\n"
-        "  ✓ values  every value passes the checks run makes when it starts\n"
+        "  ✓ values  every value passes the checks the replicator makes as it starts\n"
         "\n"
         "  files   config.yaml · config.d/50-clone.yaml (written by dfr setup clone\n"
         "          on 2026-12-01 05:02 UTC)\n"
@@ -380,7 +380,7 @@ def test_an_invalid_configuration_exits_2_and_names_each_problem_with_its_file(t
     assert code == ExitCode.CONFIG_ERROR
     assert _screen(text, tmp_path) == (
         TITLE +
-        "config invalid: 2 problems; run would not start with it\n"
+        "config invalid: 2 problems; replication would not start with it\n"
         "  ✗ mapping.exclude_tabels\n"
         "                    unknown key; did you mean mapping.exclude_tables?\n"
         "                    (config.d/90-local.yaml:6)\n"                 # no [code] (decision 1)
@@ -755,7 +755,8 @@ def test_key_equals_with_nothing_to_take_out_exits_2_with_key_null(tmp_path: Pat
 
 
 def test_a_value_a_later_layer_replaces_is_refused_before_the_question(tmp_path: Path) -> None:
-    """D11, with the env file the wrapper names: what run would read decides; nothing is asked."""
+    """D11, with the env file the wrapper names: what the replicator would read decides; nothing is
+    asked."""
     path = _installed(tmp_path)
     env = tmp_path / "env"
     env.write_text("DFR__CONCURRENCY__WORKERS=8\n")
@@ -838,8 +839,8 @@ _BEFORE = "replication uses it when it starts, on the cut over day; to see what 
 ])
 def test_the_next_step_follows_the_section_the_phase_and_whether_replication_started(
         key: str, phase: str, started: bool, note: str, texts: list[str], tmp_path: Path) -> None:
-    """FE5, OP5, S29: the target asked only for what init checks; dfr start (it restarts an active
-    run, joining init when needed) once replication started, dfr check before."""
+    """FE5, OP5, S29: the target asked only for what init checks; dfr start (it restarts
+    replication if it is on, joining init when needed) once replication started, dfr check before."""
     cfg = load_layers(_installed(tmp_path), environ={}).config
     change = config_write.Change(key, 1, 2, *(load_layers(tmp_path / "config.yaml", environ={}).origin(key),) * 2)
     asked: list[bool] = []

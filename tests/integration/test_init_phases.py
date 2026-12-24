@@ -39,7 +39,8 @@ pytestmark = pytest.mark.integration
 
 FIRST = InitOptions(forward_cdc_stopped=True)
 DROP = {"policy": {"triggers": "drop-and-restore"}}
-# What the check phase may send: reads, and the run account's session settings (apply_session).
+# What the check phase may send: reads, and the replicator's account's session settings
+# (apply_session).
 READS = frozenset({"SELECT", "WITH", "SHOW", "EXPLAIN", "TABLE", "VALUES", "DESCRIBE", "DESC", "SET"})
 _FIRST_WORD = re.compile(r"[\s(]*([A-Za-z]+)")
 
@@ -228,7 +229,7 @@ def test_the_check_phase_writes_nothing(setup: Setup, recorder: Recorder, state:
 
 def test_the_check_phase_in_the_read_only_mode_refuses_nothing(setup: Setup) -> None:
     """dfr check runs init's check phase in the read-only mode (S2): read-only sessions, and nothing
-    of it is refused, the run account's session settings included (O2 B12)."""
+    of it is refused, the replicator's account's session settings included (O2 B12)."""
     dsql = FakeDsql(standin=setup.dsql)
     services = _services(setup, dsql)
     version.build_id()                          # main does this before the mode (O2 A1)

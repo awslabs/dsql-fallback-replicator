@@ -267,7 +267,7 @@ def test_a_wait_ends_when_a_failure_no_longer_heals(monkeypatch: pytest.MonkeyPa
     code, text, clock = waiting(monkeypatch, s, "DSQL incident INC-1\n\n", looks=later)
     assert code == 1 and clock.slept == [10.0]
     assert "the wait ended after 10s: the writes check no longer passes by waiting\n(not measured)\n" in text
-    assert "  ✗ the application's writes are not measured (run's status is late)\n" in text
+    assert "  ✗ application writes are not measured (the replicator's status is late)\n" in text
     assert text.endswith(FORCE + cancelled("", "force") + again())
 
 

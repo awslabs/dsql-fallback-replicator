@@ -1,8 +1,8 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""status when the target does not answer (§3.10 item 2, F57): run writes its status document
-to the state directory too, and status shows what run last saw from it, says what to do, and
+"""status when the target does not answer (§3.10 item 2, F57): the replicator writes its status
+document to the state directory too, and status shows what it last saw from it, says what to do, and
 exits 3. ``--json`` gives the error document with ``last_seen``; ``--watch --json`` an error as a
 JSON line (F100)."""
 
@@ -85,13 +85,13 @@ def test_with_run_s_copy_status_says_what_run_last_saw(tmp_path: Path) -> None:
     code, text = status(Unreachable(tmp_path))
     assert code == StatusExitCode.UNAVAILABLE
     # The 2026-12-18 redesign: line 1 what did not answer, its error a ✗ row (the moment at the
-    # minute, STYLE rule 4), one next:; what run last saw is --verbose's rows.
+    # minute, STYLE rule 4), one next:; what the replicator last saw is --verbose's rows.
     assert text.splitlines() == [
         "UNAVAILABLE  the target does not answer",
         "  ✗ cannot connect to the target app-fallback.cluster-x:5432/app as dfr_run:",
         "    connection to server failed: timeout expired (12:40 UTC)",
         "",
-        "next: [host] see the errors replication logs while it retries:",
+        "next: [host] see the errors the replicator logs while it retries:",
         "    dfr logs --errors"]
     assert rendered_problems(text, strict_width=True, tolerate=()) == []
     code, verbose = status(Unreachable(tmp_path), verbose=True)
@@ -100,8 +100,8 @@ def test_with_run_s_copy_status_says_what_run_last_saw(tmp_path: Path) -> None:
     assert verbose.splitlines()[4:12] == [
         "  Service             active (running), pid 41234,",
         "                      since 05:12:00 UTC (7h 28m ago) ·",
-        "                      run retries the target",
-        "  Last seen by run    12:39 UTC (31s ago): lag 1.8s · 0 held ·",
+        "                      the replicator retries the target",
+        "  Last seen           12:39 UTC (31s ago): lag 1.8s · 0 held ·",
         "                      0 dead letters",
         "  Safety margin       6d 23h until unapplied changes expire, as of",
         "                      12:39 UTC (31s ago)",
@@ -145,13 +145,13 @@ def test_a_secrets_manager_outage_is_not_called_the_target_s(tmp_path: Path) -> 
         "  ✗ secret dfr (ap-northeast-2): Could not connect to the endpoint URL:",
         '    "https://secretsmanager.ap-northeast-2.amazonaws.com/" (12:40 UTC)',
         "",
-        "next: [host] see the errors replication logs while it retries:",
+        "next: [host] see the errors the replicator logs while it retries:",
         "    dfr logs --errors"]
     assert rendered_problems(text, strict_width=True, tolerate=()) == []
-    # What run retries, in the Service row, is Secrets Manager too.
+    # What the replicator retries, in the Service row, is Secrets Manager too.
     verbose = status(Unreachable(tmp_path, error), verbose=True)[1]
     joined = " ".join(verbose.split())        # the verdict names the target's credentials; the row, not the target
-    assert " · run retries Secrets Manager" in joined and "retries the target" not in joined
+    assert " · the replicator retries Secrets Manager" in joined and "retries the target" not in joined
     assert rendered_problems(verbose, strict_width=True, tolerate=()) == []
     # The document is the error's, as before (its schema unchanged): the resolver's compact what
     # (STYLE rule 6, built once in credentials.secret_error).
@@ -174,7 +174,7 @@ def test_without_the_host_s_aws_credentials_neither_the_target_nor_secrets_manag
         "UNAVAILABLE  the host's AWS credentials cannot be read",
         "  ✗ secret dfr (ap-northeast-2): Unable to locate credentials (12:40 UTC)",
         "",
-        "next: [host] see the errors replication logs while it retries:",
+        "next: [host] see the errors the replicator logs while it retries:",
         "    dfr logs --errors"]
     assert rendered_problems(text, strict_width=True, tolerate=()) == []
     # With iam_auth: the IAM token is signed on this host, from the same credentials.
@@ -190,13 +190,13 @@ def test_without_the_host_s_aws_credentials_neither_the_target_nor_secrets_manag
         "    credentials (12:40 UTC)",
         "",
         "  Service             active (running), pid 41234,"]
-    assert " · run retries the AWS credentials" in " ".join(out.getvalue().split())
+    assert " · the replicator retries the AWS credentials" in " ".join(out.getvalue().split())
     assert rendered_problems(out.getvalue(), strict_width=True, tolerate=()) == []
 
 
 def test_without_a_copy_it_says_so(tmp_path: Path) -> None:
     code, text = status(Unreachable(tmp_path), verbose=True)
-    assert code == 3 and "  Last seen by run    no copy of run's status on this host" in text.splitlines()
+    assert code == 3 and "  Last seen           no copy of the replicator's status on this host" in text.splitlines()
     write_copy(tmp_path, {"version": 7})          # another version's: not read
     assert read_copy(CFG, tmp_path) is None
     (tmp_path / "x").write_text("")

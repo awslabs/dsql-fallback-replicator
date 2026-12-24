@@ -255,10 +255,10 @@ def test_the_holder_child_holds_writes_its_phases_and_ends_at_eof(meta: TargetDb
         with pytest.raises(ReplicatorError):
             admin_tables._hold(meta, by="dave", now=datetime.now(timezone.utc))
         assert child.stdin is not None
-        child.stdin.write("stopping run\n")
+        child.stdin.write("stopping replication\n")
         child.stdin.flush()
         assert _line(child) == {"ok": True}
-        assert [entry.phase for entry in operation.read(meta)] == ["stopping run"]
+        assert [entry.phase for entry in operation.read(meta)] == ["stopping replication"]
         # A second holder is refused and holds nothing.
         second = _holder_child(target, config_file, by="dave")
         try:

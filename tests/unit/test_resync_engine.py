@@ -216,7 +216,7 @@ def test_each_chunk_is_applied_in_pieces_of_1000_with_the_progress_on_the_last(s
 
 
 def test_held_rows_are_counted_and_never_kept(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A4: a row a UNIQUE value blocks is not "kept (run changed them later)"."""
+    """A4: a row a UNIQUE value blocks is not "kept (the replicator changed them later)"."""
     source(monkeypatch, dsql_ids=[1, 2, 3], target_ids=[])
 
     def decide(batch: Batch) -> ApplyResult:
@@ -521,7 +521,7 @@ def published(prints: dict[str, str], owner: str = "o1") -> Any:
     return SimpleNamespace(owner=owner, fingerprints=prints)
 
 
-def test_a_resync_waits_for_run_to_take_its_mapping(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_resync_waits_for_the_replicator_to_take_its_mapping(monkeypatch: pytest.MonkeyPatch) -> None:
     import io
 
     mine = table_fingerprint(MAPPING)
@@ -532,7 +532,9 @@ def test_a_resync_waits_for_run_to_take_its_mapping(monkeypatch: pytest.MonkeyPa
     admin_tables.await_run_mapping(session, [MAPPING], Words("app.orders"), out=out, clock=clock,
                                    sleep=clock.sleep, by="ssm-user")
     assert asked == ["ssm-user"] and clock.now == 10.0
-    assert out.getvalue() == "waiting for run to take the new mapping of app.orders (asked at 12:00 UTC)\n"
+    # Wrapped at 76 columns (prose_lines), as a longer table name always was.
+    assert out.getvalue() == ("waiting for the replicator to take the new mapping of app.orders (asked at\n"
+                              "12:00 UTC)\n")
 
 
 def test_the_same_mapping_asks_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -558,7 +560,7 @@ def test_a_run_that_never_takes_the_mapping_is_refused_with_dfr_start(monkeypatc
         session: Any = PlanSession()
         admin_tables.await_run_mapping(session, [MAPPING], Words(None, chunk_rows=500), out=io.StringIO(),
                                        clock=clock, sleep=clock.sleep, by="x")
-    assert refused.value.what == "run still replicates app.orders with an older mapping"
+    assert refused.value.what == "the replicator still replicates app.orders with an older mapping"
     assert [c.text for c in refused.value.commands] == [
         "dfr stop", "dfr start", "dfr admin resync --tables app.orders --chunk-rows 500"]
     assert clock.now >= admin_tables.MAPPING_WAIT_SECONDS and problems(refused.value.commands, tolerate=()) == []

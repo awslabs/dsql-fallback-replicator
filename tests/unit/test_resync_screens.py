@@ -49,7 +49,7 @@ def screen(report: Any, *, verbose: bool = False) -> list[str]:
 def test_a_table_line_keeps_held_rows_and_dead_letters_apart_from_kept() -> None:
     done = TableResult("app.orders", upserted=575, written=573, deleted=2, delete_skipped=1, kept=3, seconds=3.2)
     assert admin_tables.resync_line(done) == (
-        "  app.orders  573 rows copied · 2 deleted · 3 kept (run changed them later) · 3s")
+        "  app.orders  573 rows copied · 2 deleted · 3 kept (the replicator changed them later) · 3s")
     # A5: three rows a UNIQUE value still blocks are held, never "kept"; a tombstone that failed is a dead letter.
     held = TableResult("app.users", upserted=10, written=7, held=3, delete_dead_letters=1, seconds=1)
     assert admin_tables.resync_line(held) == (
@@ -72,10 +72,11 @@ def test_the_end_screen_shows_only_the_tables_with_rows_not_on_the_target() -> N
         "    dfr status --verbose"]
     assert screen(report, verbose=True) == [
         "done: 1 of 2 tables has rows not on the target yet",
-        "  ✓ app.orders  1,000,004 rows copied · 0 deleted · 12 kept (run changed",
-        "                them later) · 3m 2s",
+        "  ✓ app.orders  1,000,004 rows copied · 0 deleted · 12 kept (the",
+        "                replicator changed them later) · 3m 2s",
         "  ! app.users   3 rows held (a UNIQUE value is still taken on the target;",
-        "                run retries them) · 1 dead letter [resync_incomplete]",
+        "                the replicator retries them) · 1 dead letter",
+        "                [resync_incomplete]",
         "                7 rows copied · 0 deleted · 1s",
         "                → see them, fix the cause, then replay the dead letter:",
         copy_marker(2, indent=2),
@@ -83,7 +84,7 @@ def test_the_end_screen_shows_only_the_tables_with_rows_not_on_the_target() -> N
         "    dfr admin dlq",
         copy_marker(None, indent=2),
         "",
-        "  meanwhile  run applies the changes made after each table's read"]
+        "  meanwhile  the replicator applies the changes made after each table's read"]
     # No ✓ verdict with a held row (D45), and no next: verify while rows are missing.
     assert report.next == () and "equal DSQL" not in report.verdict_line.split(";")[1]
 
@@ -104,7 +105,7 @@ def test_the_end_screen_of_equal_tables_names_the_verification() -> None:
 
 
 @pytest.mark.parametrize(("result", "note", "commands"), [
-    (TableResult("app.u", held=2), "see them; run writes them once the value is free", ["dfr status --verbose"]),
+    (TableResult("app.u", held=2), "see them; the replicator writes them once the value is free", ["dfr status --verbose"]),
     (TableResult("app.u", delete_dead_letters=2), "see them and fix the cause, then replay the dead letters",
      ["dfr admin dlq"]),
 ])
@@ -138,7 +139,7 @@ def test_the_preview_of_one_table_says_what_it_replaces_and_hides_the_counts() -
     # counts and the guide's section with --verbose (no citation on a default screen).
     assert screen(report) == [
         "resync would replace app.orders with DSQL's rows (about 1,000,004 rows);",
-        "run keeps running",
+        "replication keeps running",
         "  ! overwrites  every column takes DSQL's value, NULLs included, and the",
         "                target rows DSQL lacks are deleted: only when DSQL holds the",
         "                right data",
@@ -162,7 +163,7 @@ def test_a_table_of_one_row_is_about_1_row() -> None:
     the table's counts."""
     one = TablePlan(ORDERS, MAPPINGS.tables["app.orders"], None, dsql_count=1, target_count=1)
     report = admin_tables.preview_report(plan(one), Words("app.orders"), config="")
-    assert screen(report)[:2] == ["resync would replace app.orders with DSQL's rows (about 1 row);", "run keeps running"]
+    assert screen(report)[:2] == ["resync would replace app.orders with DSQL's rows (about 1 row);", "replication keeps running"]
     assert any(line.endswith("DSQL 1 row · target 1 row") for line in screen(report, verbose=True))
 
 
@@ -175,7 +176,7 @@ def test_the_preview_re_types_every_option_given() -> None:
         "dfr admin resync --tables app.orders,app.audit --chunk-rows 1000 --restart --verbose")
     every = admin_tables.preview_report(plan(orders(), live=False), Words(None), config="")
     assert every.next[0].text == "dfr admin resync --all --yes"
-    assert every.verdict_line.endswith("run is not running: it applies the changes made meanwhile when it starts")
+    assert every.verdict_line.endswith("replication is not running: the replicator applies the changes made meanwhile when it starts")
 
 
 def test_a_table_it_resumes_is_an_item_with_the_command_to_start_it_over() -> None:

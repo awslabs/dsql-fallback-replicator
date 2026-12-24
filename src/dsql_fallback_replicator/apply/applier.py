@@ -593,9 +593,9 @@ class Applier:
         check_dlq_threshold(threshold, pending, recent, self._received.total())
 
 
-# The remedy of too many dead letters: see them, fix the cause, replay them, then start run.
-DLQ_THRESHOLD_ACTION = ("see them and fix the cause, then replay them and start run (runbook, Dead letters); "
-                        "raise policy.dlq_threshold only once the cause is understood")
+# The remedy of too many dead letters: see them, fix the cause, replay them, then start replication.
+DLQ_THRESHOLD_ACTION = ("see them and fix the cause, then replay them and start replication (runbook, Dead "
+                        "letters); raise policy.dlq_threshold only once the cause is understood")
 DLQ_THRESHOLD_COMMANDS = (dlq_list_command(), dfr("admin", "dlq", "replay", "--all"), *start_commands())
 _DLQ_WHY = "records that cannot be applied keep arriving; continuing would let the target drift silently"
 

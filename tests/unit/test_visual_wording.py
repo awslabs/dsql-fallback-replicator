@@ -168,7 +168,7 @@ def test_a_leftover_is_a_look_item_within_76_columns() -> None:
 
 def _report(*checks: Check, **fields: Any) -> Report:
     return Report(command="check", config=host_state.HOST_CONFIG, checks=list(checks),
-                  verdict="check: run would not start yet: no clone yet", exit_code=1, **fields)
+                  verdict="check: replication would not start yet: no clone yet", exit_code=1, **fields)
 
 
 CLONE = (Command("cd ~/dfr-setup && ./dfr-run clone", "admin shell"),)

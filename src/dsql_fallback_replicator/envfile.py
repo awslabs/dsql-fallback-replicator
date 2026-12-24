@@ -254,7 +254,7 @@ def load(environ: MutableMapping[str, str]) -> Optional[Path]:
     except UnicodeDecodeError:
         raise ConfigError(f"the environment file {path} is not UTF-8 text",
                           why="systemd then skips the whole file (the unit's leading -) and logs the bad value: "
-                              "run starts without any of its variables",
+                              "the replicator starts without any of its variables",
                           action=f"write it again as {FORMAT}") from None
     except EnvFileSyntax as exc:
         raise ConfigError(

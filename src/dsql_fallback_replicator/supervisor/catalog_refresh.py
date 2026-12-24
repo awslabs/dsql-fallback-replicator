@@ -54,9 +54,9 @@ KNOWN_TABLES = "known_tables"
 EXCLUDED_AT_INIT_KEY = "excluded_at_init"   # status_cache: {"accepted_at": ..., "tables": {key: reasons}}
 EXCLUDED_AT_INIT = "excluded at init (--exclude-unsupported-tables)"
 _MAX_LOGGED_CHANGES = 50
-# Before the start action of an infeasible table found while run runs.
-RESTART_FIRST = ("Under systemd run restarts in 10 seconds: a table being reloaded (DROP, then CREATE) is usually "
-                 "back by then. If run stops with this error again as it starts: ")
+# Before the start action of an infeasible table found while replication is on.
+RESTART_FIRST = ("Under systemd the replicator restarts in 10 seconds: a table being reloaded (DROP, then CREATE) "
+                 "is usually back by then. If the replicator stops with this error again as it starts: ")
 
 
 EXCLUDE_TABLES, INCLUDE_SCHEMAS = "mapping.exclude_tables", "mapping.include_schemas"
@@ -150,8 +150,9 @@ class InfeasibleTables(ConfigError):
 
 def infeasible_commands(tables: Sequence[str], *, started: bool = True) -> tuple[Command, ...]:
     """See why the first table cannot be replicated (``dfr status --tables T``, S19), then leave the
-    tables out at init and start run. Before the first start init asks in a terminal whether the
-    migration finished (S28), so ``started`` changes nothing: it stays for the callers (O4)."""
+    tables out at init and start replication. Before the first start init asks in a terminal
+    whether the migration finished (S28), so ``started`` changes nothing: it stays for the callers
+    (O4)."""
     del started
     first = (tables_command([tables[0]]),) if tables else ()
     return (*first, dfr("init", "--exclude-unsupported-tables"), dfr("start"))
@@ -159,7 +160,7 @@ def infeasible_commands(tables: Sequence[str], *, started: bool = True) -> tuple
 
 # The remedy of infeasible tables, before the commands of infeasible_commands.
 INFEASIBLE_ACTION = ("see why; fix the target tables or leave them out (mapping.exclude_tables, or "
-                     "mapping.on_infeasible: exclude-table), or leave them out at init; then start run")
+                     "mapping.on_infeasible: exclude-table), or leave them out at init; then start replication")
 
 
 def enforce_infeasible_policy(mappings: MappingSet, policy: str, *, already_excluded: Iterable[str] = ()

@@ -11,11 +11,11 @@ argument or a pipe, so it is in no shell history and no process list, and there 
 The file keeps its other lines and comments (``envfile.set_value``), and is read back as systemd
 reads it.
 
-What to do next follows the unit (S29): run reads the password only when it starts, so ``dfr
-start`` once replication has started (it restarts a running run after checking and asking);
-before the first start, dfr start uses it on the cut over day. Its verdict is ``password
-written: NAME in FILE`` with the owner and mode on a line of their own, the words of dfr
-configure's line (the 2026-12-07 output review, finding X12).
+What to do next follows the unit (S29): the replicator reads the password only when it starts, so
+``dfr start`` once replication has started (it restarts replication that is on after checking and
+asking); before the first start, dfr start uses it on the cut over day. Its verdict is ``password
+written: NAME in FILE`` with the owner and mode on a line of their own, the words of dfr configure's
+line (the 2026-12-07 output review, finding X12).
 """
 
 from __future__ import annotations
@@ -79,7 +79,7 @@ def _names(cfg: Any) -> dict[str, str]:
     target = getattr(cfg, "target", None)
     found: dict[str, str] = {}
     for creds, whose in ((getattr(target, "admin_credentials", None), "the admin user's"),
-                         (getattr(target, "credentials", None), "the run account's")):
+                         (getattr(target, "credentials", None), "the replicator's")):
         name = getattr(creds, "password_env", None)
         if name:
             found[name] = whose
@@ -143,9 +143,9 @@ def has_value(path: Path, name: str) -> bool:
 
 
 def next_step(phase: systemd.Phase, *, existing: Optional[str] = None) -> tuple[str, tuple[Command, ...]]:
-    """What to do once it is written, by the unit's phase (S29): ``dfr start`` once run has run,
-    said as ``runnable.after_config_change`` says it (CFG-SET-3). ``existing`` (target.existing):
-    no cut over day is named (NC-33)."""
+    """What to do once it is written, by the unit's phase (S29): ``dfr start`` once replication has
+    started, said as ``runnable.after_config_change`` says it (CFG-SET-3). ``existing``
+    (target.existing): no cut over day is named (NC-33)."""
     if phase == "never":
         return ("replication uses it when it starts" if existing else
                 "replication uses it when it starts, on the cut over day"), ()
@@ -165,7 +165,7 @@ def _preview(path: Path, name: str, cfg: Any) -> str:
 
 
 def service_reads(name: str, service: str = HOST_CONFIG, environ: Optional[dict[str, str]] = None) -> Optional[str]:
-    """Whose password the service's configuration reads from ``name`` (``the run account's``), or
+    """Whose password the service's configuration reads from ``name`` (``the replicator's``), or
     None when it reads none from it or is not there. A configuration that does not load is read as
     text: a word ``name`` in config.yaml or a drop-in counts (it errs toward refusing)."""
     from ..config import load_config
@@ -201,7 +201,7 @@ def _shared_refusal(name: str, config_path: str, service: str, whose: str, cfg: 
 
     stem = Path(config_path).stem
     own = rehearsal_variable(name, stem) if runnable.context_name(stem) else f"{name}_REHEARSAL"
-    key = {"the admin user's": "admin_credentials", "the run account's": "credentials"}.get(
+    key = {"the admin user's": "admin_credentials", "the replicator's": "credentials"}.get(
         _names(cfg).get(name, "") if cfg is not None else "")
     commands: tuple[Command, ...] = ((config_set(f"target.{key}.password_env={own}"),) if key else ())
     commands += (set_password_command(own),)
@@ -252,7 +252,7 @@ def run_password_set(name: str, *, config_path: str, env_path: str, out: TextIO,
     if cfg is not None and name not in _names(cfg):
         names = ", ".join(sorted(_names(cfg))) or "none"
         checks.append(Check("warn", "configuration", f"the configuration does not read {name} (its password_env: "
-                                                     f"{names})", "to have the run account use it",
+                                                     f"{names})", "to have the replicator use it",
                             (config_set(f"target.credentials.password_env={name}"),), "password_unused"))
     note, commands = next_step(systemd.phase(read_unit(), activity.last("run")),
                                existing=getattr(getattr(cfg, "target", None), "existing", None))

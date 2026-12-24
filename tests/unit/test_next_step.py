@@ -1454,7 +1454,7 @@ def test_a_command_in_progress_and_one_left_over_are_rows_under_line_1(world: Wo
 
     rollback = operation.InProgress("rollback", command="rollback", by="alice", pid=4242, host="ip-10-0-1-5",
                                     session=7, phase="at its questions", since=NOW - timedelta(minutes=3))
-    left = operation.InProgress("teardown", command="teardown", by="carol", session=8, phase="stopping run",
+    left = operation.InProgress("teardown", command="teardown", by="carol", session=8, phase="stopping replication",
                                 since=NOW - timedelta(hours=2), stale=True)
     old = replace(left, kind="resync", since=NOW - operation.LEFT_OVER)          # a day old: the JSON only
     world.unit = _unit("active", pid=41234, since=NOW - timedelta(minutes=48))
@@ -1546,7 +1546,7 @@ def _teardown_in(world: World, phase: str, *, unit: systemd.UnitState, facts: bo
 
 @pytest.mark.parametrize("phase, active, facts", [
     ("saving the final reports", "active", False), ("saving the final reports", "active", True),
-    ("stopping run", "inactive", True), ("dropping _dfr_meta", "inactive", False),
+    ("stopping replication", "inactive", True), ("dropping _dfr_meta", "inactive", False),
     ("dropping _dfr_meta", "inactive", True)])
 def test_a_teardown_that_runs_is_the_state_whatever_the_host_says(world: World, phase: str, active: str,
                                                                     facts: bool) -> None:
@@ -1586,7 +1586,7 @@ def test_a_teardown_past_the_drop_still_holds_its_lock(world: World) -> None:
     text = world.run()[1]
     assert text.startswith("stopped at the teardown's host part\n") and _command_lines(text) == ["dfr teardown"], text
     # Stopped before the drop: its own row left over adds no row to the stop.
-    left = operation.InProgress("teardown", command="teardown", by="ssm-user", session=8, phase="stopping run",
+    left = operation.InProgress("teardown", command="teardown", by="ssm-user", session=8, phase="stopping replication",
                                 since=NOW - timedelta(minutes=1), stale=True)
     world.target = prepared(world_cfg(world), started=True, in_progress=(left,))
     assert world.run()[1] == ("stopped at the teardown's host part\n\n"

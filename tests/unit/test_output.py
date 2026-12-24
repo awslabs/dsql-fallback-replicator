@@ -618,8 +618,8 @@ def test_a_refusal_in_older_words_says_refused_once() -> None:
                            kind="refused", action="wait for it to end", commands=(dfr("status"),))
     assert format_error(held).splitlines()[0] == "refused: dfr rollback by alice is in progress (since 10:04 UTC)"
     assert held.what.startswith("teardown refused: ")
-    worded = ReplicatorError("checkpoint reset refused: run is replicating", action="stop it", commands=(dfr("stop"),))
-    assert format_error(worded).splitlines()[0] == "refused: run is replicating"
+    worded = ReplicatorError("checkpoint reset refused: replication is on", action="stop it", commands=(dfr("stop"),))
+    assert format_error(worded).splitlines()[0] == "refused: replication is on"
     assert format_error(ReplicatorError("--delete-clone refused: the clone stays")).splitlines()[0] == \
         "error: --delete-clone refused: the clone stays"
     assert format_error(ReplicatorError("the service is running; nothing changed", kind="refused")) == \

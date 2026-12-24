@@ -379,7 +379,7 @@ def test_a_failed_canary_statement_is_reported_and_meta_still_goes(drop: Any) ->
 def test_refusals_change_nothing_on_dsql(drop: Any) -> None:
     dsql = Dsql()
     refused, _, statements = drop(Meta(running=True), dsql)
-    assert isinstance(refused, ReplicatorError) and "run is replicating" in refused.what
+    assert isinstance(refused, ReplicatorError) and "refused: replication is on" in refused.what
     refused, _, _ = drop(Meta(frozen=True), dsql)
     assert isinstance(refused, ReplicatorError) and "frozen by rollback" in refused.what
     saved = [SavedTrigger("app.orders_audit", "app.orders", AUDIT, "", NOW, None)]
@@ -399,7 +399,7 @@ def test_a_rollback_in_progress_refuses_the_drop_and_the_reset(drop: Any, monkey
 
     rollback = operation.InProgress("rollback", command="rollback", by="alice", pid=4242, host="ip-10-0-1-5",
                                     session=7, phase="at its questions", since=NOW)
-    teardown = operation.InProgress("teardown", command="teardown", by="carol", session=8, phase="stopping run",
+    teardown = operation.InProgress("teardown", command="teardown", by="carol", session=8, phase="stopping replication",
                                     since=NOW)
     found: list[Any] = [rollback]
     monkeypatch.setattr(admin_meta.operation, "read", lambda db: list(found))

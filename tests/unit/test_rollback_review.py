@@ -311,7 +311,7 @@ def test_who_froze_it_is_said_once_without_the_pid(monkeypatch: pytest.MonkeyPat
 
 @pytest.mark.parametrize(("enabled", "commands"), [
     ("enabled", ["dfr stop --disable", "dfr teardown"]), ("disabled", ["dfr teardown"]), (None, ["dfr teardown"])])
-def test_a_finished_rollback_names_the_teardown_and_the_stop_while_run_starts_at_boot(
+def test_a_finished_rollback_names_the_teardown_and_the_stop_while_replication_starts_at_boot(
         monkeypatch: pytest.MonkeyPatch, enabled: Any, commands: list[str]) -> None:
     unit = None if enabled is None else SimpleNamespace(load="loaded", enabled=enabled)
     monkeypatch.setattr(cutback_cmd.systemd, "read_unit", lambda name: unit)
@@ -319,7 +319,7 @@ def test_a_finished_rollback_names_the_teardown_and_the_stop_while_run_starts_at
         _, raw = cutback(monkeypatch, completed(), mode, as_json=True)
         document = json.loads(raw)
         assert [c["text"] for c in document["next"]["commands"]] == commands, mode
-        take = "keep the replicator off at boot and take it down" if enabled == "enabled" else "take it down"
+        take = "keep replication off at boot and take it down" if enabled == "enabled" else "take it down"
         assert document["next"]["note"] == (
             "nothing to do now; to replicate into it again, see (runbook, Returning to DSQL after a rollback); "
             f"once the fallback is no longer needed, {take} (it shows what it removes, then asks)")

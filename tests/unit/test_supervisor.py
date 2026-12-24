@@ -250,7 +250,7 @@ def test_headroom_thresholds() -> None:
 
 def test_a_frozen_target_is_reported_alone_with_what_was_left_at_the_freeze() -> None:
     """D95: the target belongs to the application. Every other rule is about replication, and its
-    action (start run, snapshot, a rollback dry run, replay dead letters) is refused there or would replay DSQL
+    action (start replication, snapshot, a rollback dry run, replay dead letters) is refused there or would replay DSQL
     over the application's writes. Records left unapplied at the freeze are named in the reason."""
     doc = healthy(frozen_at="2026-11-01T11:00:00+00:00", frozen_by="dba@i-0abc:4123:1", frozen_reason="DSQL incident 7",
                   counts__hold=2, counts__dlq_pending=1, sentinel=True, process__alive=False, dry_run__days_ago=40)
@@ -258,10 +258,10 @@ def test_a_frozen_target_is_reported_alone_with_what_was_left_at_the_freeze() ->
     assert result.verdict is Verdict.FROZEN and result.codes == ("frozen",)
     # The owner as a person reads it (user, host, pid); the raw id with its start time is in --json.
     assert result.reasons[0].message == (
-        "the target belongs to the application; do not start run (frozen by dba on i-0abc (pid 4123); reason: DSQL "
-        "incident 7); left at the freeze: 2 holds, 1 dead letter, listed with --verbose")
+        "the target belongs to the application; do not start replication (frozen by dba on i-0abc (pid 4123); "
+        "reason: DSQL incident 7); left at the freeze: 2 holds, 1 dead letter, listed with --verbose")
     plain = evaluate(healthy(frozen_at="2026-11-01T11:00:00+00:00"), now=NOW)
-    assert [r.message for r in plain.reasons] == ["the target belongs to the application; do not start run"]
+    assert [r.message for r in plain.reasons] == ["the target belongs to the application; do not start replication"]
 
 
 def test_a_cutback_that_stopped_after_the_freeze_comes_first() -> None:
@@ -285,11 +285,12 @@ def test_rule_order_puts_the_sentinel_before_process_down() -> None:
     detailed = evaluate(healthy(sentinel=True, sentinel_detail="3 consecutive fatal exits, the last at 2026-11-01 "
                                                                "11:58:00 UTC: KeyError: 'x'"), now=NOW)
     # No "(sentinel)": the [sentinel] code ends the reason on the screen (S7, the 2026-12-07 output review).
-    assert detailed.reasons[0].message == ("run refuses to start: 3 consecutive fatal exits, the last at "
-                                           "2026-11-01 11:58:00 UTC: KeyError: 'x'")
+    assert detailed.reasons[0].message == ("the replicator refuses to start: 3 consecutive fatal exits, the last "
+                                           "at 2026-11-01 11:58:00 UTC: KeyError: 'x'")
     # Not readable by this user: no time above the action, so it says who can read it.
     assert evaluate(healthy(sentinel=True), now=NOW).reasons[0].message == (
-        "run refuses to start after repeated fatal errors; dfr status, as the service user, shows when and why")
+        "the replicator refuses to start after repeated fatal errors; dfr status, as the service user, shows "
+        "when and why")
     # A word longer than half a line is cut: status keeps to 80 columns.
     long = evaluate(healthy(sentinel=True, sentinel_detail="3 fatal exits: OSError: /var/lib/" + "x" * 60), now=NOW)
     assert max(map(len, long.reasons[0].message.split())) == 40 and long.reasons[0].message.endswith("…")
@@ -327,11 +328,11 @@ def test_a_failing_canary_writer_says_what_the_decision_rests_on() -> None:
     bare = healthy(lag__canary_writer_ok=False, lag__canary_seconds=None)
     assert evaluate(bare, now=NOW).reasons[0].message == ("the canary cannot be written to DSQL: lag not measured; "
                                                           "no shard lag is known")
-    # run down: the document's shard figure is run's last one, not the lag now.
+    # replication down: the document's shard figure is the replicator's last one, not the lag now.
     down = healthy(lag__canary_writer_ok=False, lag__max_millis_behind=0, process__alive=False)
     [message] = [r.message for r in evaluate(down, now=NOW).reasons if r.code == "canary_writer"]
-    assert message == ("the canary cannot be written to DSQL: lag not measured (last 1.2s); run is not running, so "
-                       "no shard lag is current")
+    assert message == ("the canary cannot be written to DSQL: lag not measured (last 1.2s); replication is not "
+                       "running, so no shard lag is current")
 
 
 def test_within_degraded_what_a_rollback_would_lose_comes_first() -> None:
@@ -947,26 +948,27 @@ def test_a_page_names_its_fallback() -> None:
     subject, body = page(STATUS_CFG, "i-0abc123def4567890:4242:1800000000", "replication BROKEN", "Verdict changed.")
     assert subject == "dfr str-1: replication BROKEN"
     lines = body.splitlines()
-    assert lines[0] == ("run on i-0abc123def4567890: DSQL cluster abc (CDC stream str-1) into aurora-postgresql "
-                        "db.cluster-x.ap-northeast-2.rds.amazonaws.com:5432/app")
+    assert lines[0] == ("the replicator on i-0abc123def4567890: DSQL cluster abc (CDC stream str-1) into "
+                        "aurora-postgresql db.cluster-x.ap-northeast-2.rds.amazonaws.com:5432/app")
     assert "Verdict changed." in lines and lines[-1] == "Details: dfr status on i-0abc123def4567890"
     assert sns_subject("dfr str-1: lag → 5s\n" + "x" * 200) == ("dfr str-1: lag ? 5s?" + "x" * 200)[:99]
 
 
 def test_run_sends_its_notifications_as_pages() -> None:
-    """Every notification run sends (verdict changes, a failed CDC stream, run stopping) goes
-    through Replication.notify: it is what names the fallback."""
+    """Every notification the replicator sends (verdict changes, a failed CDC stream, replication
+    stopping) goes through Replication.notify: it is what names the fallback."""
     from dsql_fallback_replicator.apply.replication import Replication
 
     sent: list[tuple[str, str]] = []
     run = SimpleNamespace(cfg=STATUS_CFG, owner_id="i-0abc123def4567890:4242:1800000000",
                           notifications=SimpleNamespace(send=lambda subject, body: sent.append((subject, body))))
-    Replication.notify(run, "run stopped", "run on i-0abc123def4567890 stopped: lease lost")  # type: ignore[arg-type]
+    Replication.notify(run, "replication stopped",  # type: ignore[arg-type]
+                       "the replicator on i-0abc123def4567890 stopped: lease lost")
     [(subject, body)] = sent
-    assert subject == "dfr str-1: run stopped"
+    assert subject == "dfr str-1: replication stopped"
     lines = body.splitlines()
-    assert lines[0].startswith("run on i-0abc123def4567890: DSQL cluster abc (CDC stream str-1) into ")
-    assert "run on i-0abc123def4567890 stopped: lease lost" in lines
+    assert lines[0].startswith("the replicator on i-0abc123def4567890: DSQL cluster abc (CDC stream str-1) into ")
+    assert "the replicator on i-0abc123def4567890 stopped: lease lost" in lines
     assert lines[-1] == "Details: dfr status on i-0abc123def4567890"
 
 

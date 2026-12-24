@@ -383,12 +383,12 @@ def _refused(argv: list[str], capsys: pytest.CaptureFixture[str]) -> str:
          "next: [host] add --dry-run"),
         # A block of 2 lines stands between the copy markers (R-A of the 2026-12-08 output batch).
         (["run", "--json"], "--json applies to run --check or --dry-run only",
-         "next: [host] see whether run would start, or add --dry-run to read without writing:\n"
+         "next: [host] see whether replication would start, or add --dry-run to read without writing:\n"
          f"  -- copy from here: 2 lines {'-' * 47}\n"
          "    dfr check\n    dfr run --dry-run --duration 2m\n"
          f"  -- to here {'-' * 63}"),
         (["run", "--verbose"], "--verbose applies to run --check or --dry-run only",
-         "next: [host] see whether run would"),
+         "next: [host] see whether replication would"),
         (["run", "--check", "--duration", "5", "--max-records", "3"],
          "--duration and --max-records apply to run --dry-run only",
          "next: leave them out: the check reads no records"),
@@ -1466,7 +1466,7 @@ def test_kinesis_failures_name_their_commands_on_lines_of_their_own() -> None:
             assert problems(err.commands) == []
             assert rendered_problems(format_error(err)) == []
             assert "dfr " not in (err.action or ""), err.action
-    restarts = "under systemd run is restarted"
+    restarts = "under systemd the replicator is restarted"
     assert restarts in (kinesis_failure(cases[2][0], run=True).action or "")
     assert restarts not in (kinesis_failure(cases[2][0], run=False).action or "")
 

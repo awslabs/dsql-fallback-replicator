@@ -129,7 +129,7 @@ class SourceConfig(_Section):
         default=None,
         min_length=1,
         description="DSQL CDC stream identifier. Leave it out: init finds the CDC stream of cluster_id that "
-        "delivers to kinesis_stream_arn (dsql:ListStreams) and records it; run uses the one recorded.",
+        "delivers to kinesis_stream_arn (dsql:ListStreams) and records it; the replicator uses the one recorded.",
     )
     kinesis_stream_arn: str = Field(
         description="ARN of the Kinesis data stream the CDC stream delivers to. "
@@ -147,7 +147,7 @@ class SourceConfig(_Section):
     database_role: str = Field(
         default="dfr_replicator",
         min_length=1,
-        description="DSQL database role run and init connect as (IAM authentication). The dedicated role "
+        description="DSQL database role the replicator and init connect as (IAM authentication). The dedicated role "
         "needs SELECT on the replicated tables, which decides what is replicated, and USAGE and CREATE on "
         "canary_schema. admin also works: it sees every schema (leave the rest out with mapping.exclude_tables) and "
         "the instance role needs dsql:DbConnectAdmin.",
@@ -260,8 +260,8 @@ class CredentialsConfig(_Section):
         description="For when Secrets Manager is not available: the name of an environment variable holding the "
         "password, in capitals, digits and _ (e.g. DFR_TARGET_PASSWORD), never the password itself. Set it in "
         "/etc/dsql-fallback-replicator/env (owner root, group dfr, mode 0640): the systemd unit and the dfr "
-        "wrapper read that file, so the password stays out of this file and off command lines. run reads it "
-        "when it starts: after a password change, dfr start restarts it.",
+        "wrapper read that file, so the password stays out of this file and off command lines. The replicator "
+        "reads it when it starts: after a password change, dfr start restarts it.",
     )
 
     @field_validator("secret_arn")
@@ -401,7 +401,8 @@ class TargetConfig(_Section):
         "replicator (Aurora and RDS in commercial Regions); set it for other partitions or a newer bundle.",
     )
     credentials: CredentialsConfig = Field(
-        description="Run account used by every command. Set exactly one of secret_arn, iam_auth, password_env.")
+        description="The replicator's account, used by every command. Set exactly one of secret_arn, iam_auth, "
+        "password_env.")
     admin_credentials: Optional[CredentialsConfig] = Field(
         default=None,
         description="Optional higher-privilege account for init DDL and rollback --apply. "
@@ -754,12 +755,13 @@ class BaselineConfig(_Section):
         default="declared",
         description="declared: the target matched DSQL at cut over and the CDC stream was ACTIVE before it (a "
         "clone; init compares row counts). snapshot: the target is loaded from DSQL with dfr admin resync while "
-        "run applies the changes (a recovery, or a target that is not a clone, such as a continuous replica).",
+        "the replicator applies the changes (a recovery, or a target that is not a clone, such as a continuous "
+        "replica).",
     )
     start: Literal["trim-horizon", "at-timestamp"] = Field(
         default="trim-horizon",
         description="Where a shard with no checkpoint starts reading. at-timestamp uses cutover_at. With mode "
-        "declared the first init requires at-timestamp: from the trim horizon run would apply again every "
+        "declared the first init requires at-timestamp: from the trim horizon the replicator would apply again every "
         "record from before the cut over.",
     )
     cutover_at: Optional[CutoverTime] = Field(
@@ -790,14 +792,14 @@ class BaselineConfig(_Section):
 
 
 class DlqThresholdConfig(_Section):
-    """Dead-letter volume at which run stops instead of quietly accumulating damage (8-6)."""
+    """Dead-letter volume that stops replication instead of quietly accumulating damage (8-6)."""
 
-    count: int = Field(default=10, ge=1, description="Pending dead-letter records that stop run.")
+    count: int = Field(default=10, ge=1, description="Pending dead-letter records that stop replication.")
     ratio_1h: float = Field(
         default=0.001,
         gt=0,
         le=1,
-        description="Share of the last hour's records sent to the dead-letter queue that stops run.",
+        description="Share of the last hour's records sent to the dead-letter queue that stops replication.",
     )
 
 
@@ -844,7 +846,7 @@ class PolicyConfig(_Section):
                              "effects a second time. Use drop-and-restore (the default) or leave policy.triggers out")
         return value
     dlq_threshold: DlqThresholdConfig = Field(
-        default_factory=DlqThresholdConfig, description="When dead-letter volume stops run."
+        default_factory=DlqThresholdConfig, description="When dead-letter volume stops replication."
     )
     hold_timeout_seconds: int = Field(
         default=3600,
@@ -855,7 +857,7 @@ class PolicyConfig(_Section):
         default=5,
         ge=1,
         le=100,
-        description="Consecutive fatal exits of run before run refuses to start (exit code 3) until "
+        description="Consecutive fatal exits of the replicator before it refuses to start (exit code 3) until "
         "dfr start, which shows why and clears the stop. Stops a systemd restart loop from hiding a persistent fault.",
     )
     fragment_warn_seconds: int = Field(
@@ -886,8 +888,8 @@ class ConcurrencyConfig(_Section):
 
     workers: int = Field(
         default=4, ge=1, le=64,
-        description="Maximum shard worker threads: run starts one per shard, up to this, and starts more when the "
-        "stream splits.",
+        description="Maximum shard worker threads: the replicator starts one per shard, up to this, and starts more "
+        "when the stream splits.",
     )
     batch_rows: int = Field(default=500, ge=1, le=10_000, description="Records per target transaction.")
     batch_bytes: int = Field(
@@ -905,8 +907,8 @@ class ConcurrencyConfig(_Section):
         default=300,
         ge=60,
         le=3600,
-        description="run exits (code 1, systemd restarts it) when a worker or the supervisor has been inside one "
-        "Kinesis read, batch or job this long without a retry wait or backpressure pause.",
+        description="The replicator exits (code 1, systemd restarts it) when a worker or the supervisor has been "
+        "inside one Kinesis read, batch or job this long without a retry wait or backpressure pause.",
     )
     background_pause_lag_seconds: int = Field(
         default=300,
@@ -966,8 +968,8 @@ class ObservabilityConfig(_Section):
     )
     sns_topic_arn: Optional[str] = Field(
         default=None, description="SNS topic for verdict changes, data a rollback would lose (rows that differ, "
-        "tables or columns not replicated), a failed CDC stream and run stopping. Leave empty to send none: then "
-        "nobody is told, and only dfr status shows the verdict."
+        "tables or columns not replicated), a failed CDC stream and replication stopping. Leave empty to send none: "
+        "then nobody is told, and only dfr status shows the verdict."
     )
     activity_log: Optional[str] = Field(
         default="/var/log/dsql-fallback-replicator/activity.log",
@@ -980,7 +982,7 @@ class ObservabilityConfig(_Section):
         default=None,
         description="The full rendering (what --verbose prints) under each command's line. null (the default) "
         "or true: every command's but the views' (status, logs, a shell, --version and help); false: the lines "
-        "only. Never run's (the journal has it) or config set-password's. dfr logs --activity -n 1 --output "
+        "only. Never dfr run's (the journal has it) or config set-password's. dfr logs --activity -n 1 --output "
         "shows the last one.",
     )
 
@@ -1008,14 +1010,15 @@ class ObservabilityConfig(_Section):
 class VerifyConfig(_Section):
     """Continuous verification while DSQL is healthy (19-11)."""
 
-    enabled: bool = Field(default=True, description="Re-verify every replicated table while run runs.")
+    enabled: bool = Field(default=True, description="Re-verify every replicated table while replication is on.")
     interval_seconds: int = Field(default=3600, ge=300, description="How often each table is re-verified.")
     chunk_rows: int = Field(default=10_000, ge=100, le=1_000_000, description="Rows compared per chunk.")
     source_rps: float = Field(default=5, gt=0, le=1000, description="Maximum verification queries per second against DSQL.")
     isolation: Literal["process", "thread"] = Field(
         default="process",
-        description="process: verify in a child process of run with an interpreter of its own, so comparing "
-        "rows does not take CPU (the GIL) from applying changes. thread: inside run's process.",
+        description="process: verify in a child process of the replicator with an interpreter of its own, so "
+        "comparing rows does not take CPU (the GIL) from applying changes. thread: inside the replicator's "
+        "process.",
     )
 
 

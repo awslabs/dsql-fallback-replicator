@@ -223,7 +223,7 @@ def test_later_init_skips_the_baseline_and_survives_a_dsql_outage(setup: Setup) 
     down = FakeDsql()
     down.fail = "connection timed out"
     code, text = setup.init(InitOptions(), dsql=down)
-    # After the start run does not need DSQL to start: "could not be checked", not "fix it" (D28).
+    # After the start replication does not need DSQL: "could not be checked", not "fix it" (D28).
     assert code == 3 and "cannot connect to Aurora DSQL" in text
-    assert setup.raw.splitlines()[1] == "init: DSQL could not be checked; run does not need it to start"
+    assert setup.raw.splitlines()[1] == "init: DSQL could not be checked; replication does not need it"
     assert "keeping the DSQL catalog cached at" in text      # the mapping step still ran with the cache

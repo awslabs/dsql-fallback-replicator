@@ -99,7 +99,7 @@ def check_run(engine: str, mappings: MappingSet, target: CatalogSnapshot) -> Non
             f"{count(len(found), 'trigger')} {'exists' if len(found) == 1 else 'exist'} on replicated tables: "
             f"{_names(found)}",
             why="MySQL cannot skip triggers per session; these were created after init saved and dropped the others",
-            action="init saves and drops them (a rollback creates them again); then start run",
+            action="init saves and drops them (a rollback creates them again); then start replication",
             commands=(dfr("init"), dfr("start")))
 
 

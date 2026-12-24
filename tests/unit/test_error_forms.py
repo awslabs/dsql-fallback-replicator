@@ -291,7 +291,7 @@ def test_a_secrets_manager_outage_is_retried_not_counted() -> None:
     assert err.what == "cannot read the target's secret: Secrets Manager is limiting the calls"
     assert err.why == "ThrottlingException: Rate exceeded"
     assert "An error occurred" in (err.detail or "")
-    assert (err.action or "").endswith("; run itself retries this on its own")
+    assert (err.action or "").endswith("; the replicator retries this on its own")
 
 
 @pytest.mark.parametrize("exc, what, why", [
@@ -312,7 +312,7 @@ def test_a_secret_outage_that_is_no_client_error_reads_whole(exc: Exception, wha
     err = secret_error(exc, SECRET, SecretPlace(clone=True))
     assert isinstance(err, TargetUnavailable) and err.code == SECRET_UNREACHABLE and not err.counts_as_crash
     assert (err.what, err.why, err.detail) == (what, why, None)
-    assert (err.action or "").endswith("then run it again; run itself retries this on its own")
+    assert (err.action or "").endswith("then run it again; the replicator retries this on its own")
     text = format_error(err, verbose=True)
     assert "why: :" not in text and "detail" not in text
     fits(text)
@@ -371,7 +371,7 @@ def test_a_target_name_that_does_not_resolve_names_target_host() -> None:
 def test_only_run_says_how_it_retries_and_says_it_once() -> None:
     """connect.py's notes say what this command can check (init and the admin commands are not
     retried); run's caller adds that systemd restarts it, in place of a credential outage's
-    ``run itself retries this on its own`` (E6, the review of K1: never both)."""
+    ``the replicator retries this on its own`` (E6, the review of K1: never both)."""
     from dsql_fallback_replicator.errors import RUN_RESTARTS, RUN_RETRIES, with_restarts
 
     class ReadOnly:

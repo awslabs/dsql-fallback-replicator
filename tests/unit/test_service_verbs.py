@@ -54,8 +54,8 @@ NEVER = unit(enabled="disabled")
 
 def check_document(code: int = 0, *, started: bool = True) -> str:
     report = Report(command="run --check", config=CONFIG, checks=[Check("ok", "restarts", "no sentinel")],
-                    verdict="run would start" if code == 0 else "run would not start: 1 item blocks it",
-                    subject="run", exit_code=code, data={"started": started})
+                    verdict="replication would start" if code == 0 else "replication would not start: 1 item blocks it",
+                    subject="replication", exit_code=code, data={"started": started})
     return json.dumps(render_json(report))
 
 
@@ -144,13 +144,13 @@ def test_stop_shows_what_it_stops_and_asks() -> None:
     runner = Runner()
     code, screen = stop(runner, Units(RUNNING, STOPPED), gate="ask")
     assert code == 0
-    assert screen == ("stop: run is running (pid 41234, since 2026-11-29 03:12 UTC, 3d 2h);\n"
+    assert screen == ("stop: replication is on (pid 41234, since 2026-11-29 03:12 UTC, 3d 2h);\n"
                       "it starts again at the next boot (dfr stop --disable keeps it off)\n"
                       "while it is stopped, changes wait in Kinesis (dfr status shows how long\n"
                       "they keep)\n"
                       "\n"
                       "Type yes to stop replication, or press Enter to keep it running: yes\n"
-                      "stopped: run is not running; it starts again at the next boot\n")
+                      "stopped: replication is off; it starts again at the next boot\n")
     assert runner.systemctl_calls == [["systemctl", "stop", UNIT]]
     assert activity._notes == ["stopped"]
 
@@ -171,7 +171,7 @@ def test_stop_without_a_terminal_previews_and_exits_2() -> None:
     assert code == ExitCode.CONFIG_ERROR and runner.calls == []
     # "since <day> HH:MM UTC" stays on one line (batch B's review, B-UX-12).
     assert screen.startswith("dry run: nothing changed (no terminal to ask in)\n"
-                             "stop: run is running (pid 41234, since 2026-11-29 03:12 UTC, 3d 2h);\n")
+                             "stop: replication is on (pid 41234, since 2026-11-29 03:12 UTC, 3d 2h);\n")
     assert screen.endswith("next: [host] stop replication:\n    dfr stop --yes\n")
     assert rendered_problems(screen, strict_width=True) == []
     assert activity._notes == ["previewed (no terminal)"]
@@ -181,7 +181,7 @@ def test_stop_with_yes_stops_without_asking() -> None:
     runner = Runner()
     code, screen = stop(runner, Units(RUNNING, STOPPED))
     assert code == 0 and "Type" not in screen
-    assert screen == "stopped: run is not running; it starts again at the next boot\n"
+    assert screen == "stopped: replication is off; it starts again at the next boot\n"
 
 
 def test_stop_on_a_stopped_unit_has_nothing_to_stop() -> None:
@@ -197,7 +197,7 @@ def test_disable_on_a_stopped_enabled_unit_asks_to_keep_it_off_at_boot() -> None
     code, screen = stop(runner, Units(STOPPED, replace(STOPPED, enabled="disabled")), disable=True, gate="ask")
     assert code == 0
     assert "Type yes to keep it off at boot, or press Enter to leave it as it is: " in screen
-    assert screen.endswith("disabled: run is stopped and does not start at boot\n")
+    assert screen.endswith("disabled: replication is off and does not start at boot\n")
     assert runner.calls == [["systemctl", "disable", "--now", UNIT]]
     assert activity._notes == ["disabled"]
     _, preview = stop(Runner(), Units(STOPPED), disable=True, gate="preview")
@@ -223,7 +223,7 @@ def test_disable_that_leaves_it_enabled_says_so() -> None:
     code, screen = stop(Runner(systemctl=1), Units(STOPPED, STOPPED), disable=True)
     assert code == 1
     # F15 (the 2026-12-07 output review): what is still so, in words, and where to look next.
-    assert screen == ("not disabled: run is stopped but still starts at boot\n"
+    assert screen == ("not disabled: replication is off but still starts at boot\n"
                       "\n"
                       "next: [host] see what systemd says:\n"
                       "    sudo systemctl status dsql-fallback-replicator\n")
@@ -232,22 +232,22 @@ def test_disable_that_leaves_it_enabled_says_so() -> None:
 
 @pytest.mark.parametrize("disable", [False, True])
 def test_a_stop_whose_systemctl_times_out_says_it_did_not_stop_in_time(disable: bool) -> None:
-    """systemctl that did not finish refused nothing (review R1-START-C): the verdict says run did
-    not stop in time, and the systemctl line says what happened, once."""
+    """systemctl that did not finish refused nothing (review R1-START-C): the verdict says replication
+    did not stop in time, and the systemctl line says what happened, once."""
     timeout = subprocess.TimeoutExpired(["systemctl"], service_cmd.SYSTEMCTL_SECONDS)
     code, screen = stop(Runner(systemctl_error=timeout), Units(RUNNING, RUNNING), disable=disable)
     assert code == 1
     word = "not disabled" if disable else "not stopped"
     # One blank line between the systemctl line and next: (R-D).
     verdict, said = screen.split("\nsystemctl did not finish within 2m\n\nnext: ")[0], screen
-    assert " ".join(verdict.split()) == (f"{word}: run is still running (pid 41234, since 2026-11-29 03:12 UTC): "
+    assert " ".join(verdict.split()) == (f"{word}: replication is still on (pid 41234, since 2026-11-29 03:12 UTC): "
                                          "it did not stop in time"), said
     assert "refused" not in screen
     assert rendered_problems(screen, strict_width=True) == []
 
 
 def test_a_start_whose_systemctl_times_out_still_prints_systemctl_s_line() -> None:
-    """A start still waiting for run's READY when systemctl gives up: line 1 says so (G06: stopped
+    """A start still waiting for the replicator's READY when systemctl gives up: line 1 says so (G06: stopped
     at starting replication), and the record keeps systemctl's line."""
     out = io.StringIO()
     timeout = subprocess.TimeoutExpired(["systemctl"], service_cmd.SYSTEMCTL_SECONDS)
@@ -279,8 +279,8 @@ def test_another_configuration_is_refused_with_the_foreground_command() -> None:
         stop(runner, Units(RUNNING), config="/home/ssm-user/rehearsal.yaml")
     assert refused.value.exit_code == ExitCode.CONFIG_ERROR and runner.calls == []
     assert "runs only /etc/dsql-fallback-replicator/config.yaml" in refused.value.what
-    # A rehearsal's run is in the foreground: stop's next is Ctrl-C, not a command to run it (the
-    # review of batch D, D-UX-1); start's is its foreground run.
+    # A rehearsal's replicator runs in the foreground: stop's next is Ctrl-C, not a command to run it
+    # (the review of batch D, D-UX-1); start's is its foreground dfr run.
     from dsql_fallback_replicator.runnable import FOREGROUND_STOP
 
     assert refused.value.commands == () and refused.value.action == FOREGROUND_STOP
@@ -327,7 +327,7 @@ def test_a_child_that_hangs_could_not_check() -> None:
     assert result.code == 3 and result.report is None
     # X3 (the 2026-12-07 output review): "cannot tell", and the step and the time in words.
     assert service_cmd.could_not_check(result) == ("cannot tell (the check did not finish within 2m); starting "
-                                                   "anyway: run retries until it answers")
+                                                   "anyway: the replicator retries until it answers")
 
 
 def test_a_child_that_prints_no_document_names_dfr_check() -> None:
@@ -343,7 +343,7 @@ def test_a_childs_document_is_kept() -> None:
     result = service_cmd.run_child(CONFIG, ["run", "--check", "--json"], runner=Runner((0, check_document())),
                                    timeout=120.0)
     assert result.code == 0 and result.data == {"started": True}
-    assert result.document is not None and result.document["verdict"] == "run would start"
+    assert result.document is not None and result.document["verdict"] == "replication would start"
 
 
 # --------------------------------------------------------------------------- through main: one activity line

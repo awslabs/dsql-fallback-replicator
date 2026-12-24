@@ -244,7 +244,8 @@ def explain(exc: BaseException, *, account: Optional[str] = None) -> Optional[Re
     if driver or isinstance(exc, ConnectionError):
         classified = classify(exc)
         if classified.code in PRIVILEGE_CODES:
-            return ReplicatorError(f"{account or 'the run account'} lacks a privilege: {_driver_text(exc)}",
+            who = account or "the replicator's account"
+            return ReplicatorError(f"{who} lacks a privilege: {_driver_text(exc)}",
                                    action="grant it; this prints the grants", commands=(dfr("setup", "sql"),))
         if classified.connection:
             errno = getattr(exc, "errno", None) if isinstance(exc, mysql.connector.Error) else None

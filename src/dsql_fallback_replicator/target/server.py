@@ -1,7 +1,7 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""What ``init`` needs to know about the target server and the run account
+"""What ``init`` needs to know about the target server and the replicator's account
 (requirements 1-9, 2-2, 9-3-2, 11-4, 20-3; design §18).
 
 Read-only queries. Everything that may be missing on a non-Aurora server (the local test
@@ -186,7 +186,7 @@ def foreign_key_children(db: TargetDb, replicated: Iterable[tuple[str, str]]) ->
     return sorted(found, key=lambda fk: (fk.child, fk.parent, fk.on_delete))
 
 
-# --------------------------------------------------------------------------- run account privileges
+# ------------------------------------------------------------------- the replicator's account privileges
 
 _PG_DENIED = "42501"
 _MYSQL_DENIED = {1142, 1143, 1044}          # table, column, database access denied

@@ -1,7 +1,7 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""``run --dry-run`` (``shadow_cmd.run_shadow``): run's start judgement first, then the read and the
+"""``run --dry-run`` (``shadow_cmd.run_shadow``): the start judgement first, then the read and the
 conversion, with nothing written.
 
 The plan's reads are patched as ``test_startup_plan.py`` patches them (``patch_plan``); the records
@@ -65,7 +65,7 @@ def order(pk: int, qty: Any, *, ts: int = 500) -> bytes:
 
 
 class ReadDb(Db):
-    """The run account's connection: the plan's reads are patched; the dry run reads the
+    """The replicator's account's connection: the plan's reads are patched; the dry run reads the
     checkpoints and the watermarks (none here), and must never write or commit."""
 
     dialect = POSTGRESQL
@@ -92,7 +92,7 @@ class DryServices(Services):
         self.opened: list[ReadDb] = []
 
     def open_target(self, cfg: ReplicatorConfig, *, admin: bool = False) -> Any:
-        assert not admin, "the dry run connects as the run account"
+        assert not admin, "the dry run connects as the replicator's account"
         if self.error is not None:
             raise self.error
         db = ReadDb()
@@ -172,7 +172,7 @@ dry run passed;
                     passes records it [target_unrecorded]
   ✓ mapping         1 replicated · 0 excluded
   ✓ dead letters    0 pending (threshold 10)
-  ✓ start           dfr start would start run
+  ✓ start           dfr start would start replication
 
   table                          converted failed skipped would apply  older
   app.orders                             2      0       0           2      0
@@ -203,7 +203,7 @@ def test_what_the_read_found_is_on_the_default_screen_and_the_samples_with_verbo
 dry run failed: 2 items block it;
 4 records from 1 shard in 0s (stopped: caught up), nothing was written
   ✗ 1 record did not convert in app.orders (decode_failed 1)
-  ✗ 1 record is not a CDC record run can read
+  ✗ 1 record is not a CDC record the replicator can read
   ! records of 1 table the DSQL catalog cache does not know (other.table 1)
 
 next: [host] read what to do:
@@ -255,11 +255,12 @@ def test_records_that_are_not_cdc_records_block(monkeypatch: pytest.MonkeyPatch,
     patch_plan(monkeypatch, stored(cfg), catalog=(catalog(), []))
     code, default, verbose = screens(cfg, (order(1, 10), b"{not json"), tmp_path)
     assert code == 1
-    assert default.splitlines()[2:] == ["  ✗ 1 record is not a CDC record run can read", "",
+    assert default.splitlines()[2:] == ["  ✗ 1 record is not a CDC record the replicator can read", "",
                                         "next: [host] read what to do:", "    dfr help unparseable"]
     # The guide's section is the full rendering's (--verbose, the record), not the screen's.
     assert "runbook" not in default and "(runbook, Dead letters)" in " ".join(verbose.split())
-    assert "  ✗ records         1 record is not a CDC record run can read [unparseable]" in verbose.splitlines()
+    at = verbose.splitlines().index("  ✗ records         1 record is not a CDC record the replicator can read")
+    assert verbose.splitlines()[at + 1] == "                    [unparseable]"
 
 
 def test_records_of_tables_the_catalog_cache_does_not_know_need_a_look(monkeypatch: pytest.MonkeyPatch,
@@ -372,7 +373,7 @@ def test_kinesis_out_of_reach_in_the_plan_could_not_check(monkeypatch: pytest.Mo
     code, text = dry_run(cfg, DryServices(stream, tmp_path=tmp_path, aws=throttled), verbose=True)  # its [code]
     assert code == 3 and stream.calls == {}
     assert text.startswith("dry run cannot tell: ") and "[kinesis_unreachable]" in text
-    # The remedy is the dry run again, not run's state.
+    # The remedy is the dry run again, not replication's state.
     assert "    dfr run --dry-run --duration 2m" in text and "dfr status" not in text
     assert "try the dry run again in a minute" in " ".join(text.split())
 
@@ -381,7 +382,8 @@ def test_no_catalog_stops_before_reading(monkeypatch: pytest.MonkeyPatch, tmp_pa
     from dsql_fallback_replicator.apply import replication
 
     cfg = config()
-    empty = replication.CatalogCacheEmpty("the DSQL catalog cache is empty", action="init stores it; then start run")
+    empty = replication.CatalogCacheEmpty("the DSQL catalog cache is empty",
+                                          action="init stores it; then start replication")
     patch_plan(monkeypatch, stored(cfg), catalog=(None, [empty]))
     stream = kinesis(order(1, 10))
     code, text = dry_run(cfg, DryServices(stream, tmp_path=tmp_path), verbose=True)     # with its [code]
@@ -392,7 +394,7 @@ def test_no_catalog_stops_before_reading(monkeypatch: pytest.MonkeyPatch, tmp_pa
 
 def test_a_plan_that_blocks_still_reads_and_shows_the_same_judgement(monkeypatch: pytest.MonkeyPatch,
                                                                      tmp_path: Any) -> None:
-    """Dead letters at the threshold (10 by default) block run's start: the dry run still reads, and
+    """Dead letters at the threshold (10 by default) block the start: the dry run still reads, and
     ends with the item ``dfr run --check`` shows, its commands included."""
     cfg = config()
     patch_plan(monkeypatch, started(cfg, dead_letters=12), catalog=(catalog(), []))
@@ -403,7 +405,7 @@ dry run failed: 1 item blocks it;
 1 record from 1 shard in 0s (stopped: caught up), nothing was written
   ✗ dead letters  12 dead-letter records are pending (threshold 10)
                   → list them, fix the cause, then replay them and start
-                    run (runbook, Dead letters):
+                    replication (runbook, Dead letters):
     dfr admin dlq
 """
     assert "  ✓ conversion      1 record of 1 table converted, none failed" in verbose

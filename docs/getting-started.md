@@ -31,9 +31,9 @@ application ──writes──▶ Aurora DSQL ──CDC stream──▶ Kinesis 
 ```
 
 It writes to a **copy-on-write clone** taken at the cut over. The Aurora you cut over from ("the
-original") stays as it was: a second way back. The replicator is one process on the host, `run`.
-Every `dfr` command runs there, and `dfr` alone says what to do next. One host runs one replicator:
-for more DSQL clusters or targets, set up one host each
+original") stays as it was: a second way back. The replicator is one process on the host, which
+systemd runs. Every `dfr` command runs there, and `dfr` alone says what to do next. One host runs
+one replicator: for more DSQL clusters or targets, set up one host each
 ([runbook, More than one replicator](runbook.md#more-than-one-replicator)).
 
 ### Three things to know
@@ -376,8 +376,8 @@ Details: [runbook, (b) Start order around the cut over](runbook.md#b-start-order
 
 ### Step 6. Move the application to DSQL
 
-Do it as planned. Its writes to DSQL wait in the CDC stream, and `run` applies them from step 7.
-If the application can wait a few minutes, run step 7 first: with nothing written yet,
+Do it as planned. Its writes to DSQL wait in the CDC stream, and the replicator applies them from
+step 7. If the application can wait a few minutes, run step 7 first: with nothing written yet,
 `dfr start`'s row counts match exactly.
 
 ### Step 7. Start replication [host]
@@ -416,7 +416,7 @@ tables differ, each by a few rows more in DSQL: run the command under `next:`,
 `dfr start --accept-row-count-mismatch`. When the 30-second sample finds records that do not
 convert, it stops: read `dfr help conversion_failed`, and run `dfr start --force` only to accept
 those records as dead letters.
-Details: [runbook, Why run does not start](runbook.md#why-run-does-not-start).
+Details: [runbook, Why replication does not start](runbook.md#why-replication-does-not-start).
 
 ### Step 8. Wait until a rollback is possible [host]
 
@@ -462,8 +462,9 @@ next: [host] decide which side is right; read how:
 For scripts and your own monitoring, the exit code is the verdict:
 [Exit codes of `status`](#exit-codes-of-status).
 
-`run` recovers by itself from an EC2 restart or a crash, a target failover or short outage, a
-rotated secret, a DSQL outage, and Kinesis throttling or resharding: these need nothing from you.
+The replicator recovers by itself from an EC2 restart or a crash, a target failover or short
+outage, a rotated secret, a DSQL outage, and Kinesis throttling or resharding: these need nothing
+from you.
 
 **If it is not READY:** do what its `next:` says. `dfr status --verbose` adds the figures and
 every reason's code; `dfr help process_down` shows a code's row in the runbook. The most common
@@ -472,7 +473,7 @@ reasons:
 | Reason | Verdict | First action |
 |---|---|---|
 | `process_down` | BROKEN | `dfr start`, then `dfr logs`; `dfr check` says what stops it |
-| `starting` | DEGRADED | `replication is starting`: `run` has just started; `dfr status --wait` waits until every table is compared |
+| `starting` | DEGRADED | `replication is starting`: the replicator has just started; `dfr status --wait` waits until every table is compared |
 | `verify_mismatch` | DEGRADED | see "When verification reports differences" below |
 | `dry_run_overdue` | note (READY) | no rollback dry run for 30 days: `dfr rollback --dry-run` |
 
@@ -533,7 +534,7 @@ DSQL after the freeze stays there.
 **2. Wait for the lag to drop** [host]: `dfr status --wait --verbose` ends once every table is
 compared; its `Lag` row says how far replication is behind. If DSQL is down, `Lag` reads
 `not measured` and `READY` never comes: watch `dfr status --watch --verbose` instead until every
-open shard shows `behind 0.0s`, with `run` running. The rollback then needs `force`.
+open shard shows `behind 0.0s`, with replication on. The rollback then needs `force`.
 
 **3. Roll back** [host]:
 
@@ -583,7 +584,7 @@ that.
 `rollback not finished`, a step after the freeze failed: run `dfr rollback` again before you move
 the application. It shows what is left, asks, and skips the completed steps.
 
-**5. Keep `run` off at boot** [host]:
+**5. Keep replication off at boot** [host]:
 
 ```bash
 dfr stop --disable
@@ -593,8 +594,8 @@ dfr stop --disable
 (`target.host`): do what the `!` row of the rollback's last screen says, then point the application
 at the endpoint under its `next:`.
 
-Keep `_dfr_meta`: its freeze record stops a `run` started by mistake from writing DSQL's changes
-over the application's data. To go back to DSQL later:
+Keep `_dfr_meta`: its freeze record stops a replicator started by mistake from writing DSQL's
+changes over the application's data. To go back to DSQL later:
 [runbook, Returning to DSQL after a rollback](runbook.md#returning-to-dsql-after-a-rollback).
 Details: [runbook, (k) Rolling back to Aurora](runbook.md#k-rolling-back-to-aurora).
 
@@ -693,7 +694,7 @@ Details: [runbook, (m) Taking the fallback down](runbook.md#m-taking-the-fallbac
 - dfr on the host, once the AWS part in the admin shell ended with
   `done: the fallback is taken down`
   ([runbook (m), step 5](runbook.md#m-taking-the-fallback-down)), or the host itself;
-- the SNS topic of `run`'s notices, if you made one;
+- the SNS topic of the replicator's notices, if you made one;
 - the database roles and accounts you made for dfr
   ([runbook (m), step 4](runbook.md#m-taking-the-fallback-down));
 - the DSQL canary, if the host part did not drop it: do what `dfr help m` says.
@@ -729,12 +730,12 @@ It asks as in step 2 and ends with the block of step 3: go on from there.
 
 ## Limitations worth knowing
 
-- Nothing alerts you when `run` or the host stops: the tool sets up no monitoring outside `run`.
-  Check `dfr status` regularly, or watch the host with your own monitoring (for example the
-  systemd unit `dsql-fallback-replicator`, or the EC2 instance's status checks). `run`'s SNS
-  notices (`observability.sns_topic_arn`) cover verdict changes while `run` is alive. If `run`
-  stays down longer than the Kinesis retention (7 days by default), the changes in between are
-  lost and the clone is no longer a way back.
+- Nothing alerts you when the replicator or the host stops: the tool sets up no monitoring outside
+  the replicator. Check `dfr status` regularly, or watch the host with your own monitoring (for
+  example the systemd unit `dsql-fallback-replicator`, or the EC2 instance's status checks). The
+  replicator's SNS notices (`observability.sns_topic_arn`) cover verdict changes while it is
+  alive. If replication or the target stays down longer than the Kinesis retention (7 days by
+  default), the changes in between are lost and the clone is no longer a way back.
 - The target is not transactionally consistent: per row, the latest change wins
   (last-writer-wins). A transaction in flight at the rollback may be partly applied; the trust
   report names it.

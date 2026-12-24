@@ -103,8 +103,8 @@ def catalog_state(cfg: ReplicatorConfig, db: TargetDb, *, check_triggers: bool =
     if dsql is None:
         return None, [CatalogCacheEmpty(
             "the DSQL catalog cache is empty",
-            why="run decodes CDC records with the DSQL column types that init stores in _dfr_meta",
-            action="init stores it; then start run",
+            why="the replicator decodes CDC records with the DSQL column types that init stores in _dfr_meta",
+            action="init stores it; then start replication",
             commands=(init_command(), *start_commands()),
         )]
     cluster = dsql.server.get("cluster_id")
@@ -151,9 +151,9 @@ def load_catalogs(cfg: ReplicatorConfig, db: TargetDb, *, check_triggers: bool =
     return state
 
 
-# The remedy of dead letters at or over the threshold when run starts: see them, fix the cause,
-# replay them, then start run (runbook, Dead letters).
-DLQ_AT_START_ACTION = "list them, fix the cause, then replay them and start run (runbook, Dead letters)"
+# The remedy of dead letters at or over the threshold when the replicator starts: see them, fix the
+# cause, replay them, then start replication (runbook, Dead letters).
+DLQ_AT_START_ACTION = "list them, fix the cause, then replay them and start replication (runbook, Dead letters)"
 DLQ_AT_START_COMMANDS = (dlq_list_command(), dfr("admin", "dlq", "replay", "--all"), *start_commands())
 
 
@@ -489,9 +489,9 @@ class Replication:
             raise failure
 
     def _stalled(self, stall: Stall) -> None:
-        # Not "so systemd restarts run": the exit that follows can be the one that writes the
-        # sentinel. run's next event says which.
-        event(self.log, logging.CRITICAL, "progress stalled: run exits now",
+        # Not "so systemd restarts the replicator": the exit that follows can be the one that writes
+        # the sentinel. Its next event says which.
+        event(self.log, logging.CRITICAL, "progress stalled: the replicator exits now",
               thread=stall.thread, operation=stall.operation, seconds=int(stall.seconds),
               limit_seconds=self.cfg.concurrency.watchdog_seconds)
         if self._on_stall is not None:

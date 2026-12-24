@@ -423,7 +423,7 @@ def _fix(path: Path, mode: str) -> dict[str, Any]:
 
 def _not_readable(path: Path, mode: str) -> ConfigError:
     return ConfigError(f"{path} is not readable by the service user dfr",
-                       why="run reads the configuration as dfr: it would not start", **_fix(path, mode))
+                       why="the replicator reads the configuration as dfr: it would not start", **_fix(path, mode))
 
 
 def _check_writers(path: Path, info: os.stat_result, *, directory: bool = False) -> None:

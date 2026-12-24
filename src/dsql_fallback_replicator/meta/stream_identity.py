@@ -111,7 +111,7 @@ def mismatch_error(stored: StreamIdentity, expected: StreamIdentity, *,
     return ConfigError(
         "the CDC or Kinesis stream was replaced since init",
         why=why + "\nExisting checkpoints belong to the old stream; changes in between may be missing",
-        action="accept the new stream and read all it holds, start run, then load every table again "
+        action="accept the new stream and read all it holds, start replication, then load every table again "
                "(runbook, CDC stream FAILED)",
         commands=rebuild_after_stream_replaced_commands(),
     )
@@ -160,12 +160,12 @@ def record_identity(db: TargetDb, identity: StreamIdentity) -> None:
 
 def require_identity_for_run(stored: Optional[StreamIdentity], expected: StreamIdentity) -> None:
     if stored is None:
-        # A configuration error, exit 2: restarting run cannot record it (init does), and as a
-        # crash it wrote the sentinel within a minute.
+        # A configuration error, exit 2: restarting the replicator cannot record it (init does), and
+        # as a crash it wrote the sentinel within a minute.
         raise ConfigError(
             "init has not recorded the stream identity",
-            why="run reads only the Kinesis stream init recorded for this _dfr_meta",
-            action="init records it; then start run",
+            why="the replicator reads only the Kinesis stream init recorded for this _dfr_meta",
+            action="init records it; then start replication",
             commands=(dfr("init"), dfr("start")),
         )
     error = mismatch_error(stored, expected)

@@ -3,16 +3,16 @@
 
 """``dfr config`` (S18) and ``dfr config set`` (S17, §7.2).
 
-``dfr config`` only reads, as the service user (the wrapper's ``as_dfr``): what run reads, the
-main file, its drop-ins in ``config.d`` and the env file's ``DFR__`` variables. It checks and
-shows in one: by default the verdict and what needs a look (D34: a key of ``config.yaml`` that a
+``dfr config`` only reads, as the service user (the wrapper's ``as_dfr``): what the replicator
+reads, the main file, its drop-ins in ``config.d`` and the env file's ``DFR__`` variables. It checks
+and shows in one: by default the verdict and what needs a look (D34: a key of ``config.yaml`` that a
 later layer replaces, where an edit of ``config.yaml`` would do nothing); ``--verbose`` adds every
 value with the file and line that set it and what it replaced; ``KEY …`` and ``--changed`` show
 those values under the verdict; ``--json`` holds the check's document and the values. ``--file
 FILE`` (``-``: standard input, ``--label`` naming the file it came from, D33) checks a candidate
-with the installed drop-ins over it, its owner and mode unjudged (run never reads it from there).
-It exits 0, or 2 when run would not start with the configuration. A word with ``=`` is a change:
-refused with the ``dfr config set`` that makes it.
+with the installed drop-ins over it, its owner and mode unjudged (the replicator never reads it from
+there). It exits 0, or 2 when replication would not start with the configuration. A word with ``=``
+is a change: refused with the ``dfr config set`` that makes it.
 
 ``dfr config set`` runs as root through the wrapper. ``KEY=VALUE``, ``KEY+=ITEM``, ``KEY-=ITEM``
 and ``KEY=`` merge into ``config.d/90-local.yaml``; ``--by setup-clone`` replaces
@@ -133,11 +133,11 @@ def run_config(action: str, *, config_path: str, file: Optional[str], label: Opt
         _refuse_changes(keys)
     env = dict(environ)
     try:
-        envfile.load(env)               # the env file's DFR__ variables, as run gets them from systemd
+        envfile.load(env)               # the env file's DFR__ variables, as the replicator gets them from systemd
     except ConfigError as exc:
         if action != "view":
             raise
-        # dfr config reports what run would not start with, the env file it cannot read too.
+        # dfr config reports what replication would not start with, the env file it cannot read too.
         report = _error_report(exc, config=config_path)
         return _print(report, None, out, keys=keys, changed=changed, as_json=as_json, verbose=verbose,
                       color=color_enabled(out, environ=environ, no_color=no_color))
@@ -235,7 +235,7 @@ def view(config_path: str, *, file: Optional[str], label: Optional[str], keys: S
          environ: Mapping[str, str], stdin: TextIO, out: TextIO, as_json: bool = False, verbose: bool = False,
          color: bool = False) -> int:
     """``dfr config [KEY …] [--changed] [--verbose] [--json] [--file FILE]``: the report, then the
-    values asked for; its exit code (0, or 2: run would not start with it). A key no setting
+    values asked for; its exit code (0, or 2: replication would not start with it). A key no setting
     has is refused (ConfigError, with the closest one)."""
     report, loaded = _report(config_path, file=file, label=label, environ=environ, stdin=stdin)
     return _print(report, loaded, out, keys=keys, changed=changed, as_json=as_json, verbose=verbose, color=color)
@@ -342,7 +342,7 @@ def _invalid_report(exc: ConfigInvalid, *, config: str, base: Path, main: Path, 
         action, commands = _problem_remedy(problem, base=base, main=main, candidate=candidate)
         checks.append(Check("fail", problem.dotted, problem.message + _origins_text(problem.origins, base), action,
                             commands, "config_invalid"))
-    verdict = f"config invalid: {count(len(checks), 'problem')}; run would not start with it"
+    verdict = f"config invalid: {count(len(checks), 'problem')}; replication would not start with it"
     return Report(command=VIEW, config=config, checks=checks, verdict=verdict, subject="config",
                   next_note="every setting, explained", next=(dfr("configure", "--example"),),
                   exit_code=int(ExitCode.CONFIG_ERROR), data={"files": []})
@@ -374,16 +374,17 @@ def _syntax_remedy(exc: ConfigSyntax, *, base: Optional[Path], candidate: Option
 
 def _error_report(exc: ConfigError, *, config: str, base: Optional[Path] = None,
                   candidate: Optional[Path] = None) -> Report:
-    """A configuration that does not load at all (no file, not YAML, a file run cannot read): one
-    item with the error's note and commands. A file that is not YAML: the item says where (``line 3,
-    column 38: …``, the snippet with --verbose) and the edit of that file (``_syntax_remedy``), as
-    an invalid key's item does (E11). The service's file not there yet: ``_NotThere``."""
+    """A configuration that does not load at all (no file, not YAML, a file the replicator cannot
+    read): one item with the error's note and commands. A file that is not YAML: the item says where
+    (``line 3, column 38: …``, the snippet with --verbose) and the edit of that file
+    (``_syntax_remedy``), as an invalid key's item does (E11). The service's file not there yet:
+    ``_NotThere``."""
     note = exc.action.rstrip().removesuffix(":") if exc.action else None
     if isinstance(exc, ConfigSyntax):
         item = Check("fail", "configuration", exc.why or exc.where,
                      *_syntax_remedy(exc, base=base, candidate=candidate), kind=exc.kind)
     else:
-        item = Check("fail", "configuration", exc.why or "run would not start with it", note, exc.commands,
+        item = Check("fail", "configuration", exc.why or "replication would not start with it", note, exc.commands,
                      kind=exc.kind)
     if isinstance(exc, ConfigMissing) and exc.host:
         return _NotThere(command=VIEW, config=config, checks=[item], verdict=exc.what, subject="config",
@@ -520,7 +521,7 @@ def _ok_report(loaded: LoadedConfig, *, config_path: str, config: str, candidate
     cfg, base = loaded.config, loaded.base
     checks = [_warning_item(text) for text in cfg.warnings()]
     checks += [_replaced_item(found, loaded) for found in loaded.replaced()]
-    checks.append(Check("ok", "values", "every value passes the checks run makes when it starts"))
+    checks.append(Check("ok", "values", "every value passes the checks the replicator makes as it starts"))
     looks = sum(1 for item in checks if item.state == "warn")
     verdict = f"config OK: {count(looks, 'item')} {'needs' if looks == 1 else 'need'} a look" if looks else \
         f"config OK: {_files(loaded, candidate, long=True)}"

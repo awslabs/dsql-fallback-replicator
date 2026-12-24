@@ -50,7 +50,7 @@ def test_a_json_command_writes_its_error_as_json(words: list[str], command: str,
     assert err.startswith("error: ") and "does not exist" in err
     # dfr start reads run --check's document back (service_cmd).
     if command == "run --check":
-        assert from_json(document).verdict_line.startswith("run would not start: ")
+        assert from_json(document).verdict_line.startswith("replication would not start: ")
 
 
 def test_without_json_nothing_goes_to_stdout(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -128,7 +128,7 @@ def test_a_missing_privilege_is_explained(exc: BaseException) -> None:
     assert found is not None and found.what.startswith("dfr_run lacks a privilege: ")
     assert found.action == "grant it; this prints the grants"
     assert [c.text for c in found.commands] == ["dfr setup sql"] and problems(found.commands) == []
-    assert explain(exc).what.startswith("the run account lacks a privilege: ")  # type: ignore[union-attr]
+    assert explain(exc).what.startswith("the replicator's account lacks a privilege: ")  # type: ignore[union-attr]
 
 
 def test_a_file_error_is_explained(tmp_path: Path) -> None:

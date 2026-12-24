@@ -280,8 +280,8 @@ def test_status_before_run_ever_ran() -> None:
     result = report(cache=None, alive=False, progress={})
     text = render(result, verbose=True)
     assert result.assessment.codes == ("process_down",)
-    assert "unknown (run has not read the Kinesis retention yet)" in text
-    assert "not yet (run has not written its status)" in text
+    assert "unknown (Kinesis retention not read yet)" in text
+    assert "not yet (the replicator has not written its status)" in text
 
 
 def test_frozen_wins_and_exits_4() -> None:
@@ -699,16 +699,16 @@ def test_dsql_columns_without_a_target_column_degrade_without_a_grace_period() -
     # Counted as output.count does, no "(s)" (STYLE rule 3; the 2026-12-07 output review, X15).
     assert "2 DSQL columns in 1 table have no target column" in result.assessment.reasons[0].message
     assert action_for("columns_not_replicated", result.doc) == (
-        "add the columns to the target, then have run take the new mapping and reload the table")
+        "add the columns to the target, then have the replicator take the new mapping and reload the table")
 
 
 @pytest.mark.parametrize("changes, code, message, note", [
     ({"tables__unmapped_new": 2, "tables__unmapped_new_tables": ["app.a", "app.b"]}, "unmapped_new",
      "2 tables exist in DSQL but are not replicated — rollback would lose them",
-     "create them on the target, then have run take the new mapping and load the tables"),
+     "create them on the target, then have the replicator take the new mapping and load the tables"),
     ({"tables__unmapped_new": 1, "tables__unmapped_new_tables": ["app.a"]}, "unmapped_new",
      "1 table exists in DSQL but is not replicated — rollback would lose it",
-     "create it on the target, then have run take the new mapping and load the table"),
+     "create it on the target, then have the replicator take the new mapping and load the table"),
     ({"aurora__inactive_slots": ["slot1"]}, "inactive_slots", "an inactive replication slot retains WAL: slot1",
      "it keeps WAL on the target: drop it once the forward CDC is gone"),
     ({"aurora__inactive_slots": ["slot1", "slot2"]}, "inactive_slots",
@@ -716,10 +716,10 @@ def test_dsql_columns_without_a_target_column_degrade_without_a_grace_period() -
      "they keep WAL on the target: drop each once the forward CDC is gone"),
     ({"tables__columns_not_replicated": {"app.a": ["x"]}}, "columns_not_replicated",
      "1 DSQL column in 1 table has no target column (e.g. app.a: x) — rollback would lose its values",
-     "add the column to the target, then have run take the new mapping and reload the table"),
+     "add the column to the target, then have the replicator take the new mapping and reload the table"),
     ({"tables__columns_not_replicated": {"app.a": ["x"], "app.b": ["y"]}}, "columns_not_replicated",
      "2 DSQL columns in 2 tables have no target column (e.g. app.a: x) — rollback would lose their values",
-     "add the columns to the target, then have run take the new mapping and reload the tables"),
+     "add the columns to the target, then have the replicator take the new mapping and reload the tables"),
 ])
 def test_a_note_agrees_with_the_count_of_its_reason(changes: dict[str, Any], code: str, message: str,
                                                     note: str) -> None:
@@ -1109,7 +1109,7 @@ def test_a_sentinel_comes_first_with_its_cause_and_the_steps_that_work() -> None
     text = render(result)
     assert text.splitlines() == [
         "BROKEN  replication is not running: it stopped after repeated errors",
-        "  ✗ run refuses to start: 5 consecutive fatal exits, the last at",
+        "  ✗ the replicator refuses to start: 5 consecutive fatal exits, the last at",
         "    2026-11-01 14:02:11 UTC: FatalApplyError: the target rejected a batch:",
         "    mysql:1142 — INSERT command denied to user 'dfr_run'@'10.0.1.5' for",
         "    table 'orders'",
@@ -1481,18 +1481,18 @@ def test_the_code_ends_the_reason_and_the_command_has_a_line_of_its_own() -> Non
 
 
 def test_shard_lag_is_not_shown_as_current_while_run_is_down() -> None:
-    """The runbook decides a rollback during a DSQL outage on every open shard showing behind
-    0.0s; with run down that figure is run's last, from before it stopped."""
+    """The runbook decides a rollback during a DSQL outage on every open shard showing behind 0.0s;
+    with replication down that figure is the replicator's last, from before it stopped."""
     text = render(report(alive=False), verbose=True)
-    assert "    shardId-000000000001  not measured (run down)" in text.splitlines()
+    assert "    shardId-000000000001  not measured (replication down)" in text.splitlines()
     assert "behind 0.0s" not in text and "behind 1.2s" not in text
 
 
 def test_the_lag_and_changes_rows_are_not_run_s_last_figures_while_it_is_down() -> None:
-    """S4 (the 2026-12-07 output review): with run stopped an hour ago the Lag row, what a
-    rollback now could lose, still read run's last canary (1.8s), and Changes applied showed
-    1,204 changes "in the last minute": the shard rows on the same screen said "not measured (run
-    down)". --json keeps the figures; a running run's rows stay as they are."""
+    """S4 (the 2026-12-07 output review): with replication stopped an hour ago the Lag row, what a
+    rollback now could lose, still read the replicator's last canary (1.8s), and Changes applied
+    showed 1,204 changes "in the last minute": the shard rows on the same screen said "not measured
+    (run down)". --json keeps the figures; while replication is on the rows stay as they are."""
     cache = copy.deepcopy(CACHE)
     cache["updated_at"] = (NOW - timedelta(hours=1)).isoformat()
     cache["lag"]["last_applied_at"] = (NOW - timedelta(hours=1, seconds=3)).isoformat()
@@ -1500,14 +1500,14 @@ def test_the_lag_and_changes_rows_are_not_run_s_last_figures_while_it_is_down() 
     lines = render(result, verbose=True).splitlines()
     lag = next(i for i, line in enumerate(lines) if line.startswith("  Lag "))
     assert lines[lag:lag + 4] == [
-        "  Lag                 not measured (run down) · last change applied",
+        "  Lag                 not measured (replication down) · last change applied",
         "                      13:32 UTC (1h 3s ago)",
         # "(to 13:32 UTC)" whole: "(to" ended a line and the time began the next.
-        "  Changes applied     none since run stopped; 61,330 in its last hour",
-        "                      (to 13:32 UTC)"]
+        "  Changes applied     none since replication stopped; 61,330 in its last",
+        "                      hour (to 13:32 UTC)"]
     assert result.doc["lag"]["canary_seconds"] == 1.8 and to_json(result)["lag"]["canary_seconds"] == 1.8
     assert "  Changes applied     61,330 in the last hour" in render(report(), verbose=True).splitlines()
-    # A frozen target says n/a (frozen) with run down too: the freeze stopped it.
+    # A frozen target says n/a (frozen) with replication down too: the freeze stopped it.
     assert "  Lag                 n/a (frozen)" in render(report(frozen=True, alive=False), verbose=True)
 
 

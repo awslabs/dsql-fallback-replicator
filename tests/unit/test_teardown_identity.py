@@ -97,9 +97,9 @@ def test_a_rehearsal_s_host_part_as_root_never_stops_the_service(tmp_path: Path,
     code, out, err = rehearsal_teardown(tmp_path, host, monkeypatch, yes=True, delete_clone=True)
     assert code == 0, out + err
     assert systemctl_calls(host) == [] and host.active
-    assert "run disabled" not in out and "run is off" not in out
+    assert "kept off at boot" not in out and "replication is off" not in out
     record_text = kept()
-    assert "run disabled" not in record_text and "run is off" not in record_text
+    assert "kept off at boot" not in record_text and "replication is off" not in record_text
     assert f"  · the service's unit is not touched: it runs only\n    {SERVICE_CONFIG}\n" in record_text
     assert out.startswith("done: the host part is taken down\n") and rehearsal_next(out), out
     # Its own children still ran, as dfr, with its own file: the reports, then the drop.
@@ -134,7 +134,8 @@ def test_the_preview_says_the_service_is_not_touched_and_what_is_kept(tmp_path: 
     host = no_rollback_host()
     code, out, _ = rehearsal_teardown(tmp_path, host, monkeypatch)
     assert code == 2 and host.calls[1:] == [] and systemctl_calls(host) == []     # the facts only
-    # Its title, line 1, no stop row (nothing here stops this file's run), then the look that says so.
+    # Its title, line 1, no stop row (nothing here stops this file's replicator), then the look that
+    # says so: 76 columns, the screen's width.
     assert out.splitlines()[:7] == [f"dfr 0.1.0 teardown: {REHEARSAL}",
                                     "dry run: nothing changed (no terminal to ask in)",
                                     "  drop    _dfr_meta on the clone",
@@ -142,13 +143,14 @@ def test_the_preview_says_the_service_is_not_touched_and_what_is_kept(tmp_path: 
                                     "  stays   the clone app-rehearsal",
                                     "  stays   the original app, the DSQL cluster",
                                     ""], out
-    assert "  ! stop this file's run first, if it runs (Ctrl-C in its terminal)\n" in out
-    assert "stop and disable run" not in out and "  stop  " not in out
+    assert "  ! stop this file's replication first, if it is on (Ctrl-C in its terminal)\n" in out
+    assert output.cells("  ! " + teardown_cmd.OTHER_RUN) == 76
+    assert "stop replication" not in out and "  stop  " not in out
     # The service's fact, where in AWS (qw11 of the 2026-12-09 CLI benchmark) and what is kept for
     # it: the record's (G11-02's code_changes).
     record_text = kept()
-    assert (f"not touched: its unit runs only {SERVICE_CONFIG}; stop this file's run first, if it runs (Ctrl-C "
-            "in its terminal)") in flat(record_text)
+    assert (f"not touched: its unit runs only {SERVICE_CONFIG}; stop this file's replication first, if it is on "
+            "(Ctrl-C in its terminal)") in flat(record_text)
     # G11-01: the security group only if the clone's script made one (it reuses one that fits).
     assert ("in AWS, after: the clone's security group, if the clone script made one (ap-northeast-2, "
             "account 111122223333)") in flat(record_text)

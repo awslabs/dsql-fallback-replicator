@@ -6,7 +6,7 @@ which DSQL produces changes.
 
 ## `bench_apply.py`
 
-Measures the apply path of `run`: parsing, decoding, last-writer-wins watermark upserts and row
+Measures the replicator's apply path: parsing, decoding, last-writer-wins watermark upserts and row
 writes on a real target, with the configured workers and batch size. The records come from an
 in-memory Kinesis stream, so Kinesis read limits (2 MiB/s and five `GetRecords` calls per second
 per shard) and the network to Kinesis are not part of the result. At the end the script checks
@@ -30,13 +30,13 @@ uv run python bench/bench_apply.py --target-dsn ... --workers 8 --batch-rows 100
 ```
 
 `max_rss_mib` includes the generated records held in memory by the benchmark itself, so it is
-higher than `run` alone would use.
+higher than the replicator alone would use.
 
 ## `verify_isolation_ab.py`
 
 How much continuous verification takes from apply: the same backlog applied with verification
-off, in a thread of `run`, and in its own process (`verify.isolation`), while a large table
-is compared. Local PostgreSQL only (`DFR_TEST_PG_DSN`, the integration-test harness).
+off, in a thread of the replicator, and in its own process (`verify.isolation`), while a large
+table is compared. Local PostgreSQL only (`DFR_TEST_PG_DSN`, the integration-test harness).
 
 ```bash
 for m in off thread process; do uv run python bench/verify_isolation_ab.py $m; done

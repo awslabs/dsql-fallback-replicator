@@ -362,8 +362,8 @@ def test_meta_drop_on_an_unfrozen_target_is_unchanged(monkeypatch: pytest.Monkey
 
 
 @pytest.mark.parametrize("frozen", [True, False])
-def test_checkpoint_reset_on_a_frozen_target_does_not_say_start_run(monkeypatch: pytest.MonkeyPatch,
-                                                                    frozen: bool) -> None:
+def test_checkpoint_reset_on_a_frozen_target_does_not_say_start_replication(monkeypatch: pytest.MonkeyPatch,
+                                                                            frozen: bool) -> None:
     """It used to print a note that the target is frozen, then "next: start run" and, from the trim
     horizon, "rebuild the baseline after starting run: admin resync"."""
     from dsql_fallback_replicator.cli import admin_checkpoint
@@ -394,6 +394,6 @@ def test_checkpoint_reset_on_a_frozen_target_does_not_say_start_run(monkeypatch:
                                      "nothing to start while replication is frozen by rollback"]
         assert "next:" not in text
     else:
-        assert text.splitlines()[-2:] == ["next: [host] start run:", "    dfr start"]
+        assert text.splitlines()[-2:] == ["next: [host] start replication:", "    dfr start"]
     # The reset is noted, with whether replication had started (init and the start judgement read it).
     assert any(s.startswith("INSERT INTO `_dfr_meta`.`status_cache`") for s in target.sql)

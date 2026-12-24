@@ -20,15 +20,18 @@ What a topic names, tried in this order:
    names is read first. A Korean title (``클론 만들기``, the Korean guide's heading before its
    English title in brackets) is the Korean guide's section (``korean``).
 2. A runbook letter: ``m``, ``(m)``, ``runbook (m)``.
-3. A code of the runbook's tables (``codes``: the first column of "Status reasons", "Why run
-   does not start" and the configuration files' codes): the runbook's paragraph for it when it
-   has one (``paragraphs``: the paragraph that opens with the code, ``**`verify_mismatch`**
-   (DEGRADED): …``, which says what to do), else its rows. A screen whose blocker no command
-   clears gives ``dfr help <code>`` (the 2026-12-18 redesign: ``dfr help verify_mismatch``).
+3. A code of the runbook's tables (``codes``: the first column of "Status reasons", "Why
+   replication does not start" and the configuration files' codes): the runbook's paragraph for
+   it when it has one (``paragraphs``: the paragraph that opens with the code,
+   ``**`verify_mismatch`** (DEGRADED): …``, which says what to do), else its rows. A screen whose
+   blocker no command clears gives ``dfr help <code>`` (the 2026-12-18 redesign: ``dfr help
+   verify_mismatch``).
 4. A key of the mapping that has no heading of its own (``include_schemas``, ``exclude_tables``,
    ``exclude_columns``, bare or with ``mapping.``): the runbook's section that sets it
-   (``ALIASES``, re-test P-24).
-5. The beginning of exactly one title.
+   (``ALIASES``, re-test P-24); or a runbook title as it was before the run words of 2026-12-24
+   (``Why run does not start``, ``(d) Run is not running (process_down)``), as a bookmark or an
+   older screen cites it: the section under its new title (``RENAMED``).
+5. The beginning of exactly one title, else of one renamed title (``RENAMED``).
 
 A title or a letter shows its section, from below its heading down to the next heading of its
 level or a higher one: through ``less`` in a terminal (``PAGER_ENV``: no shell escape, no editor,
@@ -82,6 +85,11 @@ CODE_HEADERS = frozenset({"Code", "Reason code"})
 # The mapping's keys a screen names (`add them to mapping.exclude_tables`), which have no heading of
 # their own: the section that says how to set them (re-test P-24).
 ALIASES = {key: "Adding and excluding tables" for key in ("include_schemas", "exclude_tables", "exclude_columns")}
+# The runbook's titles the run words of 2026-12-24 renamed (the replicator's state is replication),
+# as ``_normal`` gives them: their old title still finds the section, from a bookmark, a note or an
+# older dfr's screen.
+RENAMED = {"why run does not start": "Why replication does not start",
+           "run is not running (process_down)": "Replication is not running (process_down)"}
 CLOSEST = 3
 CUTOFF = 0.6                            # difflib's own default: a title this close is named in why:
 INSTALL = Command("sudo sh ~/dfr/deploy/install.sh")
@@ -282,14 +290,25 @@ def _normal(text: str) -> str:
     return " ".join(text.split()).casefold()
 
 
+def _enclosed(text: str) -> bool:
+    """Whether the parenthesis that opens ``text`` closes at its end, not before."""
+    depth = 0
+    for number, char in enumerate(text):
+        depth += {"(": 1, ")": -1}.get(char, 0)
+        if depth == 0:
+            return number == len(text) - 1
+    return False
+
+
 def _query(topic: str) -> tuple[Optional[str], str]:
     """The document a citation names, if any, and the title: ``(runbook, CDC stream FAILED)``. The
     title as the headings' are matched (``title_of``): without a heading's lead (``Step 5. ``,
     ``Part F. ``, ``(m) ``, ``5단계. ``) or its tags (``[admin shell]``), so that a citation copied
     with them finds its section (the review of batch D, D-UX-3); a letter's lead names the runbook,
-    whose procedures have them."""
+    whose procedures have them. Only parentheses around the whole topic are a citation's: a heading
+    as written, ``(d) Replication is not running (process_down)``, keeps both of its own."""
     text = " ".join(topic.split())
-    if text.startswith("(") and text.endswith(")"):
+    if text.startswith("(") and text.endswith(")") and _enclosed(text):
         text = text[1:-1].strip()
     cited = _CITED.match(text)
     doc, title = (cited.group("doc"), cited.group("title")) if cited else (None, text)
@@ -351,7 +370,7 @@ def resolve(topic: str, documents: dict[str, Document]) -> Optional[Found]:
                      for section, table in tables(runbook) if any(title in _row_codes(row) for row in table[2:]))
         if rows:
             return Found(code=title, rows=rows)
-    alias = ALIASES.get(_normal(title).removeprefix("mapping."))
+    alias = ALIASES.get(_normal(title).removeprefix("mapping.")) or RENAMED.get(_normal(title))
     if alias and RUNBOOK in documents:
         found = _titled([documents[RUNBOOK]], alias)
         if found:
@@ -362,6 +381,13 @@ def resolve(topic: str, documents: dict[str, Document]) -> Optional[Found]:
     names = {_normal(section.title) for _, section in begun}
     if len(names) == 1:
         return Found(sections=tuple(_distinct(begun)))
+    # The beginning of a renamed title, as the runbook's own links cited it (``(d) run is not
+    # running``), once no title of today begins so.
+    renamed = {new for old, new in RENAMED.items() if old.startswith(want) and len(want) >= 3}
+    if not names and len(renamed) == 1 and RUNBOOK in documents:
+        found = _titled([documents[RUNBOOK]], renamed.pop())
+        if found:
+            return Found(sections=tuple(found))
     return None
 
 
@@ -611,7 +637,7 @@ def show(topic: str, *, out: Optional[TextIO] = None, directory: Optional[str] =
     page(section_text(document, section), out)
 
 
-__all__ = ["CODE_HEADERS", "DOCS", "FILES", "GUIDE", "KOREAN_GUIDE", "PAGER", "PAGER_ENV", "RUNBOOK", "Document",
-           "Found", "Section", "code_text", "codes", "inline", "korean", "page", "pager_environ", "paragraph_text",
-           "paragraphs", "plain", "read", "refusal", "resolve", "section_text", "sections", "show", "tables",
-           "title_of"]
+__all__ = ["CODE_HEADERS", "DOCS", "FILES", "GUIDE", "KOREAN_GUIDE", "PAGER", "PAGER_ENV", "RENAMED", "RUNBOOK",
+           "Document", "Found", "Section", "code_text", "codes", "inline", "korean", "page", "pager_environ",
+           "paragraph_text", "paragraphs", "plain", "read", "refusal", "resolve", "section_text", "sections", "show",
+           "tables", "title_of"]

@@ -5,15 +5,17 @@
 items, facts, data and ``next:`` ``dfr check`` merges with init's check phase (S15), and the items
 init, the dry run and the service verbs add to their own reports.
 
-By default the screen shows the verdict, what blocks run or needs a look (each with its commands)
-and ``next:``; the passed checks and the facts (where run reads from, until when it can start, the
-tables) need ``--verbose`` (D34). The deadline of a first start is in the ``next:`` note.
+By default the screen shows the verdict (``replication would start``), what blocks replication or
+needs a look (each with its commands) and ``next:``; the passed checks and the facts (where the
+replicator reads from, until when it can start, the tables) need ``--verbose`` (D34). The deadline
+of a first start is in the ``next:`` note.
 
-Exit 3 reads ``run cannot tell: <why>`` (X3, STYLE rule 5; the 2026-12-07 output review). A target
-that does not answer names its cause on the default screen (``timed out``, ``refused``) and, before
-run's first start (no ``run`` line in the activity log, as ``dfr start`` tells it), the network
-check, not run's own reconnecting: there is no run yet to reconnect (F9). A plan that blocks ends
-with ``next: fix the item above, then check again`` (X18).
+Exit 3 reads ``cannot tell: <why>`` (X3, STYLE rule 5; the 2026-12-07 output review; no subject:
+replication tells nothing itself, ``report.cannot_tell``). A target that does not answer names its
+cause on the default screen (``timed out``, ``refused``) and, before the replicator's first start
+(no ``run`` line in the activity log, as ``dfr start`` tells it), the network check, not the
+replicator's own reconnecting: there is no replicator yet to reconnect (F9). A plan that blocks
+ends with ``next: fix the item above, then check again`` (X18).
 """
 
 from __future__ import annotations
@@ -29,9 +31,9 @@ from ..runnable import HOST_CONFIG, Command, dfr, program_command, start_command
 from ..startup import START_WOULD, StartupItem, StartupPlan, deadline_note, tables_text
 from ..target.credentials import ORIGIN_SUBJECT
 from .output import Check, count, when
-from .report import Fact, Report, cannot_tell, verdict_text
+from .report import REPLICATION, Fact, Report, cannot_tell, verdict_text
 
-SUBJECT = "run"
+SUBJECT = REPLICATION
 PASSED, FAILED = "would start", "would not start"
 NO_ANSWER = "the target does not answer"
 # connect.py's words for a target that did not answer: the place and the account, then the cause.
@@ -40,16 +42,17 @@ _CONNECT = re.compile(r"^cannot connect to the target (?P<where>\S+) as (?P<user
 _CAUSES = (("timed out", ("timed out", "timeout")), ("refused", ("refused",)),
            ("unknown host", ("name or service not known", "nodename nor servname", "could not translate host name",
                              "unknown mysql server host", "name resolution")))
-# Before run's first start (F9): the network, which the clone's script checks too.
+# Before the replicator's first start (F9): the network, which the clone's script checks too.
 REACH_NOTE = ("check that this host reaches the target's port (security groups, DNS, the writer endpoint; "
               "the clone's script checks this), then {again}")
-RECONNECTS = "run reconnects by itself once the target answers; to see run's state"
+RECONNECTS = "the replicator reconnects by itself once the target answers; to see how it is doing"
 # A remedy that checks again itself: no second "check again" under it.
 _AGAIN = ("dfr init", "dfr check", "dfr start")
 
 
 def ran_before() -> bool:
-    """run has run on this host: its activity log has a ``run`` line (``dfr start``'s own test)."""
+    """The replicator has run on this host: its activity log has a ``run`` line (``dfr start``'s own
+    test)."""
     try:
         return activity.last("run") is not None
     except Exception:  # noqa: BLE001 - a record, never what decides: as before the first start
@@ -86,8 +89,8 @@ def reach_note(again: str = "check again", *, cfg: Any = None) -> str:
 
 def item_check(item: StartupItem) -> Check:
     """One plan item as a report item: the text and its why as the detail lines, the note and the
-    commands as the remedy. A passed check carries no code: the codes name what stops run or needs a
-    look (the runbook's "Why run does not start")."""
+    commands as the remedy. A passed check carries no code: the codes name what stops replication or
+    needs a look (the runbook's "Why replication does not start")."""
     detail = item.text + (f"\n{item.why}" if item.why else "")
     kind = getattr(item.error, "kind", None) if isinstance(item.error, ReplicatorError) else None
     return Check(item.mark, item.label, detail, item.note, item.commands,
@@ -96,8 +99,8 @@ def item_check(item: StartupItem) -> Check:
 
 def plan_checks(plan: StartupPlan, *, skip_codes: Collection[str] = ()) -> list[Check]:
     """For init and the dry run: the plan's items, without the codes the caller reported itself, and
-    one passed item ``start  dfr start would start run`` (shown with --verbose only) when nothing
-    blocks."""
+    one passed item ``start  dfr start would start replication`` (shown with --verbose only) when
+    nothing blocks."""
     checks = [item_check(item) for item in plan.items if item.code not in skip_codes]
     if not plan.blocked and not any(check.detail == START_WOULD for check in checks):
         checks.append(Check("ok", "start", START_WOULD))
@@ -120,15 +123,15 @@ def plan_facts(plan: StartupPlan, now: datetime) -> list[Fact]:
 
 
 def next_step(plan: StartupPlan, now: datetime) -> tuple[Optional[str], tuple[Command, ...]]:
-    """What to do once nothing blocks: start replication (before its deadline), or, while run is
-    running, see how it is doing."""
+    """What to do once nothing blocks: start replication (before its deadline), or, while it is on,
+    see how it is doing."""
     if plan.blocked:
         return None, ()
     if plan.running:
         return "see how it is doing", (dfr("status"),)
     if plan.start_before is not None:
         return deadline_note(plan.start_before, now), start_commands()
-    return ("start replication" if not plan.started else "start run"), start_commands()
+    return "start replication", start_commands()
 
 
 def _shard_json(plan: StartupPlan) -> list[dict[str, Any]]:
@@ -152,7 +155,7 @@ def plan_report(plan: StartupPlan, *, config_label: str, command: str = "run --c
     fails = [item for item in plan.items if item.mark == "fail"]
     verdict = None
     if fails and all(item.unchecked for item in fails):
-        verdict = cannot_tell(SUBJECT, fails[0].text)
+        verdict = cannot_tell(None, fails[0].text)
     note, commands = next_step(plan, now)
     # X18: the check again, unless an item's remedy already ends in one (``check it again: dfr init``).
     again = any(c.text.startswith(_AGAIN) for item in fails for c in item.commands)
@@ -182,8 +185,9 @@ def again_step(fails: int, config_label: str) -> tuple[str, tuple[Command, ...]]
 def unreachable_report(err: ReplicatorError, *, config_label: str, command: str = "run --check",
                        cfg: Any = None) -> Report:
     """``target_unreachable`` (the target does not answer) or ``kinesis_unreachable``: the verdict
-    ``run cannot tell: <what>`` (X3), exit 3. The target's item names the cause; before run's first
-    start its remedy is the network's, with ``dfr check`` (F9), after it run's own reconnecting."""
+    ``cannot tell: <what>`` (X3), exit 3. The target's item names the cause; before the replicator's
+    first start its remedy is the network's, with ``dfr check`` (F9), after it the replicator's own
+    reconnecting."""
     target = isinstance(err, TargetUnavailable)
     code, label = ("target_unreachable", "target") if target else ("kinesis_unreachable", "Kinesis stream")
     origin = getattr(err, "origin", None) if target else None
@@ -191,7 +195,7 @@ def unreachable_report(err: ReplicatorError, *, config_label: str, command: str 
     if origin in ORIGIN_SUBJECT:
         # Secrets Manager or this host's AWS credentials did not answer, not the target (S8; the
         # review of 2026-12-08, R3-1/R5-A): the resolver's own note, chosen by the kind of failure,
-        # never the target's port; "run retries" only once there is a run to retry (F9).
+        # never the target's port; "the replicator retries" only once it has run (F9).
         note = (err.action or "") if ran_before() else (err.action or "").removesuffix(f"; {RUN_RETRIES}")
         note, commands = note or reach_note(cfg=cfg), (host_command(config_label, "check"),)
     elif target and not ran_before():
@@ -199,13 +203,13 @@ def unreachable_report(err: ReplicatorError, *, config_label: str, command: str 
     elif target:
         note, commands = RECONNECTS, (host_command(config_label, "status"),)
     else:
-        note = err.action or "run retries once Kinesis answers; to see run's state"
+        note = err.action or "the replicator retries once Kinesis answers; to see how it is doing"
         commands = (host_command(config_label, "status"),)
     first = unreachable_text(err) if target else err.what
     detail = first + (f"\n{err.why}" if err.why else "")
     check = Check("fail", label, detail, note, commands, code, kind=err.kind)
     subject = ORIGIN_SUBJECT.get(origin or "") or (NO_ANSWER if target else "Kinesis does not answer")
-    return Report(command=command, config=config_label, checks=[check], verdict=cannot_tell(SUBJECT, subject),
+    return Report(command=command, config=config_label, checks=[check], verdict=cannot_tell(None, subject),
                   subject=SUBJECT, exit_code=3, data={"started": None, "frozen": None, "running": None,
                                                       "start_before": None, "tables": None, "shards": []})
 

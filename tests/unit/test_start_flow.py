@@ -78,8 +78,8 @@ def run_check(code: int = 0, *, checks: Optional[list[Check]] = None, started: O
               start_before: Optional[datetime] = None) -> tuple[int, str]:
     facts = [Fact("reads from", reads_from)] if reads_from else []
     report = Report(command="run --check", config=CONFIG, checks=checks or [Check("ok", "restarts", "no sentinel")],
-                    facts=facts, verdict=verdict or ("run would start" if code == 0 else
-                                                     "run would not start: 1 item blocks it"),
+                    facts=facts, verdict=verdict or ("replication would start" if code == 0 else
+                                                     "replication would not start: 1 item blocks it"),
                     subject="run", exit_code=code,
                     data={"started": started, "frozen": frozen, "running": None,
                           "start_before": start_before.isoformat() if start_before else None})
@@ -87,7 +87,7 @@ def run_check(code: int = 0, *, checks: Optional[list[Check]] = None, started: O
 
 
 NOT_PREPARED_RUN = run_check(1, started=False, checks=[
-    Check("fail", "_dfr_meta", "_dfr_meta does not exist on the target", "init creates it; then start run",
+    Check("fail", "_dfr_meta", "_dfr_meta does not exist on the target", "init creates it; then start replication",
           (dfr("init"), dfr("start")), "state_store")])
 
 # schema.trigger, as init names them (re-test P-27).
@@ -139,8 +139,8 @@ def full_check(code: int = 1, *, checks: Optional[list[Check]] = None, would_cha
                facts: Optional[list[Fact]] = None) -> tuple[int, str]:
     report = Report(command="check", config=CONFIG, checks=checks if checks is not None else [NOT_PREPARED],
                     facts=facts or [],
-                    verdict=verdict or ("check: run would not start: the target is not prepared" if code else
-                                        "check: run would start; init's checks pass"),
+                    verdict=verdict or ("check: replication would not start: the target is not prepared" if code
+                                        else "check: replication would start; init's checks pass"),
                     subject="check", exit_code=code,
                     data={"prepared": not needs_init, "needs_init": needs_init, "first_init": needs_init,
                           "started": started, "frozen": False, "dropped": None,
@@ -328,7 +328,7 @@ def test_a_not_prepared_first_start_asks_once_then_prepares_checks_samples_and_s
             "  ✓ init passed (0s)\n"
             "  ✓ the check passed (0s)\n"
             "  ✓ the 30s sample: 1,204 records of 12 tables converted, none failed (0s)\n"
-            "  ✓ started: run is running (pid 41234, since 05:12 UTC), enabled at boot\n") in record
+            "  ✓ started: replication is on (pid 41234, since 05:12 UTC), enabled at boot\n") in record
     [init] = runner.words("init")
     # The clone's confirmation is the migration's: init's child gets the flag (canonical 7).
     assert init == ["init", "--yes", "--json", "--expect", DIGEST, "--again", "start", "--confirm-migration-complete"]
@@ -668,7 +668,7 @@ def test_b_a_prepared_first_start_samples_before_the_question() -> None:
         assert ("steps:\n"
                 "  ✓ the 30s sample: 1,204 records of 12 tables converted, none failed (0s)\n"
                 "  · reads from 5m before cutover_at 2026-12-03 04:59:00 UTC\n"
-                "  ✓ started: run is running (pid 41234, since 05:12 UTC), enabled at boot\n") in record, record
+                "  ✓ started: replication is on (pid 41234, since 05:12 UTC), enabled at boot\n") in record, record
     assert runner.words("init") == []
 
 
@@ -765,7 +765,7 @@ def test_c_a_changed_configuration_is_the_restart_path_and_restarts_only_after_t
     assert runner.systemctl_calls == [["systemctl", "restart", UNIT]]
     assert screen.endswith("yes\ndone: replication restarted with the changed configuration\n\n"
                            "next: [host] wait until every table is compared:\n    dfr status --wait\n")
-    assert "  ✓ restarted: run is running (pid 41300, since 05:12 UTC), enabled at boot\n" in kept()
+    assert "  ✓ restarted: replication is on (pid 41300, since 05:12 UTC), enabled\n    at boot\n" in kept()
     assert runner.words("sample") == []
 
 
@@ -776,7 +776,7 @@ def test_a_changed_env_file_restarts_without_init(monkeypatch: pytest.MonkeyPatc
     code, screen = start(runner, Units(replace(RUNNING, enabled="disabled"), RUNNING), typed="")
     assert code == 0 and "Type" not in screen
     assert screen.startswith("done: replication restarted with the changed configuration\n")
-    assert "  · the configuration changed since run started (in the env file)\n" in kept()
+    assert "  · the configuration changed since the replicator started (in the\n    env file)\n" in kept()
     assert runner.words("check") == [] and runner.words("init") == []
     assert runner.systemctl_calls == [["systemctl", "enable", UNIT], ["systemctl", "restart", UNIT]]
 
@@ -814,7 +814,7 @@ def test_d_frozen_refuses_with_exit_4() -> None:
     assert code == ExitCode.FROZEN
     assert screen == ("refused: replication is frozen by rollback (2026-12-04 10:03 UTC, jdoe)\n"
                       "\n"
-                      "next: [host] keep run off at boot:\n"
+                      "next: [host] keep replication off at boot:\n"
                       "    dfr stop --disable\n")
     # The reason (DSQL incident INC-1234) is the record's, with the plan's item.
     assert "DSQL incident INC-1234" in " ".join(kept().split())
@@ -982,7 +982,7 @@ def test_yes_starts_without_asking() -> None:
     assert code == 0 and "Type" not in screen
     assert screen == DONE
     # The pid is the record's and the activity note's (G06-start-after-stop).
-    assert "  ✓ started: run is running (pid 41234, since 05:12 UTC), enabled at boot\n" in kept()
+    assert "  ✓ started: replication is on (pid 41234, since 05:12 UTC), enabled at boot\n" in kept()
     assert activity._notes[-1] == "running, pid 41234"
     assert runner.systemctl_calls == [["systemctl", "enable", "--now", UNIT]]
 
@@ -1111,7 +1111,7 @@ OUTAGE = Check("fail", "target", "connection refused", "run reconnects", (dfr("s
 
 def test_could_not_check_before_the_first_start_refuses_with_exit_3() -> None:
     runner = Runner(run=run_check(3, checks=[OUTAGE], started=None,
-                                  verdict="run cannot tell: the target does not answer"))
+                                  verdict="cannot tell: the target does not answer"))
     code, screen = start(runner, Units(NEVER))
     assert code == 3 and runner.systemctl_calls == []
     # Line 1 names who does not answer and why; no row says it again; its step is next:.
@@ -1125,7 +1125,7 @@ def test_could_not_check_before_the_first_start_refuses_with_exit_3() -> None:
 def test_could_not_check_after_the_first_start_starts_anyway(host: Path) -> None:
     host.write_text("2026-12-02T05:12:27Z  systemd  run  → exit 1 · 1.2s · error: lost\n")
     runner = Runner(run=run_check(3, checks=[OUTAGE], started=None,
-                                  verdict="run cannot tell: the target does not answer"))
+                                  verdict="cannot tell: the target does not answer"))
     code, screen = start(runner, Units(STOPPED, RUNNING), gate="go")
     assert code == 0
     assert runner.systemctl_calls == [["systemctl", "enable", "--now", UNIT]]
@@ -1178,8 +1178,8 @@ def test_a_freeze_the_check_after_init_finds_is_the_frozen_refusal() -> None:
     """A rollback froze the target while init ran: the check after it exits 4, and start refuses as
     a freeze refuses (exit 4), with what init made and nothing to do (never "start again")."""
     frozen = Check("fail", "replication", "frozen at 2026-12-03 05:10 UTC by jdoe: DSQL incident; the "
-                   "application writes to the target now", "do not start run; to return to DSQL, follow its "
-                   "steps (runbook, Returning to DSQL after a rollback)", (), "frozen")
+                   "application writes to the target now", "do not start replication; to return to DSQL, "
+                   "follow its steps (runbook, Returning to DSQL after a rollback)", (), "frozen")
     runner = Runner(run=[NOT_PREPARED_RUN, run_check(int(ExitCode.FROZEN), started=False, checks=[frozen],
                                                      frozen=True)],
                     check=full_check(), init=init_result(), sample=sample())
@@ -1199,23 +1199,24 @@ def test_an_init_child_that_cannot_reach_dsql_after_the_first_start_starts_with_
                       "init checks the change", (dfr("start"),), "config_not_checked")
     dsql = Check("fail", "DSQL", "cannot connect to Aurora DSQL", None, (), "dsql_unreachable", kind="unavailable")
     runner = Runner(run=run_check(0, started=True, checks=[unchecked]),
-                    check=full_check(3, checks=[dsql], started=True, verdict="check: run cannot tell: DSQL"))
+                    check=full_check(3, checks=[dsql], started=True, verdict="check: cannot tell: DSQL"))
     code, screen = start(runner, Units(STOPPED, RUNNING), typed="yes\n")
     assert code == 0 and screen == DONE
-    assert "  ! init cannot tell whether the change is right: DSQL is out of reach; run\n" in kept()
+    assert ("  ! init cannot tell whether the change is right: DSQL is out of reach;\n"
+            "    replication starts with it unchecked") in kept()
     assert runner.words("init") == []
     assert runner.systemctl_calls == [["systemctl", "enable", "--now", UNIT]]
 
 
 def test_a_prepared_target_with_dsql_out_of_reach_before_the_first_start_names_dsql() -> None:
     """check's own dsql_down verdict has no ``cannot tell: `` part: start says what could not be
-    checked, never "run would start" inside a "cannot tell" (review R1-START-A)."""
+    checked, never "replication would start" inside a "cannot tell" (review R1-START-A)."""
     ok = Check("ok", "prepared", "init passed", None, (), None)
     dsql = Check("warn", "DSQL", "cannot connect to Aurora DSQL", None, (), "dsql_unreachable", kind="unavailable")
     runner = Runner(run=run_check(0, started=False, checks=[ok]),
                     check=full_check(3, checks=[ok, dsql], started=False, needs_init=False,
-                                     verdict="check: run would start; DSQL could not be checked (run does not "
-                                             "need it to start)", could_not_check=["DSQL"]))
+                                     verdict="check: replication would start; DSQL could not be checked "
+                                             "(replication does not need it)", could_not_check=["DSQL"]))
     code, screen = start(runner, Units(NEVER))
     assert code == ExitCode.RUNTIME_ERROR and runner.systemctl_calls == []
     assert screen == ("cannot tell: DSQL could not be checked\n"
@@ -1228,7 +1229,7 @@ def test_a_prepared_target_with_dsql_out_of_reach_before_the_first_start_names_d
 
 def test_the_check_child_out_of_reach_before_the_first_start_blocks() -> None:
     dsql = Check("fail", "DSQL", "cannot connect to Aurora DSQL", None, (), "dsql_unreachable", kind="unavailable")
-    runner = Runner(run=NOT_PREPARED_RUN, check=full_check(3, checks=[dsql], verdict="check: run cannot tell: DSQL"))
+    runner = Runner(run=NOT_PREPARED_RUN, check=full_check(3, checks=[dsql], verdict="check: cannot tell: DSQL"))
     code, screen = start(runner, Units(NEVER))
     assert code == ExitCode.RUNTIME_ERROR and runner.systemctl_calls == []
     assert screen == ("cannot tell: DSQL does not answer (cannot connect to Aurora DSQL)\n"
@@ -1238,18 +1239,19 @@ def test_the_check_child_out_of_reach_before_the_first_start_blocks() -> None:
 
 
 def test_a_start_that_systemd_fails_points_at_dfr_check() -> None:
-    """G06: line 1 'stopped at starting replication: run exited with code 2 (config error)' (the
-    exit's own meaning does not fit), then dfr check (exit 1)."""
+    """G06: line 1 'stopped at starting replication: exit code 2 (config error)' (the replicator's
+    exit with its own meaning does not fit), then dfr check (exit 1); the record's row says it
+    whole."""
     failed = UnitState(load="loaded", active="failed", sub="failed", result="exit-code", exit_code=2, main_pid=None,
                        restarts=0, since=None, exited_at=NOW, enabled="enabled")
     runner = Runner(run=run_check(started=True))
     code, screen = start(runner, Units(STOPPED, failed), gate="go")
     assert code == 1
-    assert screen == ("stopped at starting replication: run exited with code 2 (config error)\n"
+    assert screen == ("stopped at starting replication: exit code 2 (config error)\n"
                       "\n"
                       "next: [host] see what stops it:\n"
                       "    dfr check\n")
-    assert "  ✗ not started: run exited with code 2 (an operator must act:\n" in kept()
+    assert "  ✗ not started: the replicator exited with code 2 (an operator must act:\n" in kept()
     no_problems(screen)
 
 
@@ -1606,7 +1608,7 @@ def test_a_restart_whose_init_only_records_asks_nothing(monkeypatch: pytest.Monk
     assert screen == ("done: replication restarted with the changed configuration\n\n"
                       "next: [host] wait until every table is compared:\n    dfr status --wait\n")
     assert runner.systemctl_calls == [["systemctl", "restart", UNIT]]
-    assert "  ✓ restarted: run is running" in kept()
+    assert "  ✓ restarted: replication is on" in kept()
 
 
 def test_f_without_a_terminal_a_later_start_just_runs() -> None:
@@ -1636,7 +1638,8 @@ def test_g_a_failed_sample_refuses_in_a_terminal_too() -> None:
     assert "Type" not in screen and "force" not in screen
     record = kept()
     assert "\nthe 30s sample:\n  37 record(s) did not convert in app.orders (bad_value 37)\n" in record
-    assert ("to start although they do not convert (run sets them aside as dead letters):\n"
+    assert ("to start although they do not convert (the replicator sets them aside as\n"
+            "dead letters):\n"
             "    dfr start --force\n") in record
     assert "  ✗ conversion  37 record(s) did not convert in app.orders (bad_value\n" \
            "                37) [conversion_failed]\n" in record
@@ -1756,17 +1759,18 @@ def test_k_verbose_has_the_passed_checks_and_the_steps() -> None:
 
 
 def test_a_cannot_tell_start_after_the_first_goes_on_and_keeps_why(host: Path) -> None:
-    """A start after the first goes on past a check that could not tell (run waits for the target);
-    done is green, and the record says why it went on."""
+    """A start after the first goes on past a check that could not tell (the replicator waits for
+    the target); done is green, and the record says why it went on."""
     host.write_text("2026-12-02T05:12:27Z  systemd  run  → exit 1 · 1.2s · error: lost\n")
     runner = Runner(run=run_check(3, checks=[OUTAGE], started=None,
-                                  verdict="run cannot tell: the target does not answer"))
+                                  verdict="cannot tell: the target does not answer"))
     code, screen = start(runner, Units(STOPPED, RUNNING), color=True)
     assert code == 0 and runner.systemctl_calls == [["systemctl", "enable", "--now", UNIT]]
     assert screen.startswith("\x1b[32mdone:\x1b[0m replication is on\n") and "Type" not in screen
-    assert "  ! cannot tell (the target does not answer); starting anyway: run waits for\n" in kept()
+    assert ("  ! cannot tell (the target does not answer); starting anyway: the\n"
+            "    replicator waits for the target") in kept()
     assert plain(screen) == start(Runner(run=run_check(3, checks=[OUTAGE], started=None,
-                                                       verdict="run cannot tell: the target does not answer")),
+                                                       verdict="cannot tell: the target does not answer")),
                                   Units(STOPPED, RUNNING))[1]
 
 

@@ -1,12 +1,12 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""``dfr check`` and ``dfr run --check``: whether run would start now, and if not, why and what to
-do (design D3, S15). Both change nothing.
+"""``dfr check`` and ``dfr run --check``: whether replication would start now, and if not, why and
+what to do (design D3, S15). Both change nothing.
 
-``dfr run --check`` (``run_check``, the machine's form with ``--json``) opens the target as the run
-account, as run does, then makes run's start judgement (``startup_plan``) without taking the lease
-or writing anything.
+``dfr run --check`` (``run_check``, the machine's form with ``--json``) opens the target as the
+replicator's account, as the replicator does, then makes its start judgement (``startup_plan``)
+without taking the lease or writing anything.
 
 ``dfr check`` (``run_full_check``, S15) is init's check phase (``init_report(phase="check")``,
 which writes nothing, §3.5) and the start judgement on the stored state, merged into one report:
@@ -18,7 +18,7 @@ which writes nothing, §3.5) and the start judgement on the stored state, merged
   as the section ``init would change:`` and ``next: dfr start``. ``dfr init``, which prepares without starting, is a ``--verbose`` line of the item: one
   command for one problem (S29; the 2026-12-07 output review, finding F5);
 - with ``target.clone_of`` set and no ``<stem>.d/50-clone.yaml`` (``host_state.before_clone``), the
-  target's checks wait: ``check: run would not start yet: no clone yet`` and ``✗ prepared``
+  target's checks wait: ``check: replication would not start yet: no clone yet`` and ``✗ prepared``
   ``[no_clone]`` with ``./dfr-run clone``, and no connection is made. Before the AWS preparation
   dfr's AWS step says so instead (``[aws_missing]`` or ``[cdc_not_active]`` with the preparation's
   step, the bootstrap block when none was printed; the 2026-12-07 output review, finding NS1).
@@ -32,17 +32,17 @@ which writes nothing, §3.5) and the start judgement on the stored state, merged
 
 Exit codes, as ``run --check``'s (D3):
 
-- 0: run would start;
+- 0: replication would start;
 - 1: a check says no (a block, AccessDenied, a missing stream, a refused login, TLS, the sentinel,
   not prepared); ``next:`` is to fix the items and check again (F4, X18), or ``dfr start`` when the
   target is not prepared;
-- 3: it cannot tell (``check: run cannot tell: <why>``, X3: the target or Kinesis out of reach,
-  throttled or timed out), and for ``dfr check`` also when only DSQL could not be checked (run does
-  not need it to start, D28): those items are then a look (``!``);
+- 3: it cannot tell (``check: cannot tell: <why>``, X3: the target or Kinesis out of reach,
+  throttled or timed out), and for ``dfr check`` also when only DSQL could not be checked
+  (replication does not need it, D28): those items are then a look (``!``);
 - 4: replication is frozen by rollback.
 
-The credentials of the run account that could not be got before any connection (the secret, an
-IAM token, the password variable) are their own item, ``[target_secret]`` or
+The credentials of the replicator's account that could not be got before any connection (the secret,
+an IAM token, the password variable) are their own item, ``[target_secret]`` or
 ``[target_credentials]`` with the resolver's remedy, not a refused login (E14). A target that does
 not open leaves its own checks unrun, and the More line says so (F7). The notes come last (X5).
 
@@ -97,8 +97,8 @@ _UNKNOWN_DATABASE = re.compile(r'database "[^"]*" does not exist|unknown databas
 NOT_PREPARED = ("state_store", "init_not_passed", "stream_identity", "config_not_checked")
 # The plan's items dfr check shows although init reports the rest of PLAN_SKIP itself: the
 # configuration init checked and its pass (init records a new one), Kinesis' answer (an outage is
-# "could not check", exit 3, which init's item does not carry), and the triggers run would refuse
-# (on a prepared target; before, init's would-change list names them).
+# "could not check", exit 3, which init's item does not carry), and the triggers the replicator
+# would refuse (on a prepared target; before, init's would-change list names them).
 _SHOWN_FROM_PLAN = frozenset({"config_not_checked", "config_unrecorded", "config_checked", "init_passed",
                               "kinesis_unreachable", "kinesis_denied", "kinesis_missing", "kinesis_error",
                               "triggers"})
@@ -124,8 +124,8 @@ def _show(key: str) -> Command:
 
 
 def _login_commands(cfg: ReplicatorConfig, err: ReplicatorError) -> tuple[str, tuple[Command, ...]]:
-    """What to look at after the target refused run's connection: TLS, an unknown database, the
-    password variable, or the secret (or the IAM user)."""
+    """What to look at after the target refused the replicator's connection: TLS, an unknown
+    database, the password variable, or the secret (or the IAM user)."""
     text = f"{err.what}\n{err.why or ''}".lower()
     if any(word in text for word in _TLS_WORDS):
         return "check the TLS settings: which file sets them", (_show("target.tls"),)
@@ -137,12 +137,12 @@ def _login_commands(cfg: ReplicatorConfig, err: ReplicatorError) -> tuple[str, t
         name = creds.password_env
         return (f"the password in {name} was refused: set it again (it goes in the env file)",
                 (set_password_command(name),))
-    return ("check the run account's credentials: which file sets them",
+    return ("check the credentials of the replicator's account: which file sets them",
             (_show("target.credentials"),))
 
 
 def resolving(err: BaseException) -> bool:
-    """The error came before any connection: this host could not get the run account's credentials
+    """The error came before any connection: this host could not get the replicator's credentials
     (the secret, an IAM token, the password variable), raised by the resolver (E14). The target
     was never asked, so it is no refused login."""
     trace = err.__traceback__
@@ -159,14 +159,14 @@ def resolving(err: BaseException) -> bool:
 
 
 def login_report(cfg: ReplicatorConfig, err: ReplicatorError, *, config_label: str) -> Report:
-    """``target_login``: the target answered and refused run's connection (credentials, TLS, an
-    unknown database): a "no", exit 1. Credentials this host could not get before connecting are
-    ``target_secret`` (the host could not read the target's secret, credentials.SECRET_CODE) or
+    """``target_login``: the target answered and refused the replicator's connection (credentials,
+    TLS, an unknown database): a "no", exit 1. Credentials this host could not get before connecting
+    are ``target_secret`` (the host could not read the target's secret, credentials.SECRET_CODE) or
     ``target_credentials`` (an IAM token, the password variable), with the resolver's own note and
-    commands (E14): the clone's script for a denied secret, so the credentials are not to blame
-    (the 2026-12-07 output review, F2). A secret's why is on the default screen, as init's item
-    has it (Checklist.add_error): the role, the action and the secret's name (the review of K1).
-    AWS's whole answer is a further line, shown with --verbose."""
+    commands (E14): the clone's script for a denied secret, so the credentials are not to blame (the
+    2026-12-07 output review, F2). A secret's why is on the default screen, as init's item has it
+    (Checklist.add_error): the role, the action and the secret's name (the review of K1). AWS's
+    whole answer is a further line, shown with --verbose."""
     from ..target.credentials import SECRET_CODE
 
     secret = getattr(err, "code", None) == SECRET_CODE
@@ -291,11 +291,11 @@ def _write(report: Report, out: TextIO, *, as_json: bool, verbose: bool, color: 
 def run_check(cfg: ReplicatorConfig, services: Services, *, config_label: str, out: TextIO,
               as_json: bool = False, color: bool = False, verbose: bool = False,
               now: Optional[datetime] = None) -> int:
-    """Open the target as the run account (``TargetUnavailable``: ``target_unreachable``, exit 3;
-    another error of ``open_target``: ``target_login``, exit 1), then the sentinel check and the plan.
-    Before the clone, no connection: ``[no_clone]``, exit 1 (S15). Prints the report (``--json``:
-    the document) and returns its exit code. ``now``: the plan's clock (default: the current time),
-    as ``full_check_report``'s."""
+    """Open the target as the replicator's account (``TargetUnavailable``: ``target_unreachable``,
+    exit 3; another error of ``open_target``: ``target_login``, exit 1), then the sentinel check and
+    the plan. Before the clone, no connection: ``[no_clone]``, exit 1 (S15). Prints the report
+    (``--json``: the document) and returns its exit code. ``now``: the plan's clock (default: the
+    current time), as ``full_check_report``'s."""
     now = now or datetime.now(timezone.utc)
     missing = host_state.before_clone(cfg, config_label, aws=getattr(services, "aws", None),
                                       state_dir=getattr(services, "state_dir", None))
@@ -615,8 +615,8 @@ def _no_clone_report(cfg: ReplicatorConfig, config_label: str, missing: host_sta
                      command: str = CHECK) -> Report:
     """Before the clone (S15): one ``✗ prepared`` item (``[no_clone]``, or the AWS step's code
     before the preparation, NS1), exit 1, no connection made. The verdict carries the "not yet"
-    (STYLE rule 1): ``check: run would not start yet: no clone yet``. ``run --check``'s data says
-    ``started`` None (not known), so that ``dfr start`` runs no ``check --for-start`` child and
+    (STYLE rule 1): ``check: replication would not start yet: no clone yet``. ``run --check``'s data
+    says ``started`` None (not known), so that ``dfr start`` runs no ``check --for-start`` child and
     refuses with this screen (``check_said_no``)."""
     check = no_clone_check(missing)
     sections = not_yet_sections(missing)
@@ -694,7 +694,7 @@ def _dropped_report(marker: Any, config_label: str, plan: Optional[StartupPlan],
     check = Check("fail", "prepared", "a start does not prepare a target again after a drop",
                   "rebuild it from DSQL (runbook, Returning to DSQL after a rollback)",
                   return_to_dsql_steps(unfrozen_at=_zulu(marker.dropped_at)), "state_dropped")
-    verdict = (f"check: run would not start: the replication state of this target was dropped at "
+    verdict = (f"check: replication would not start: its state on this target was dropped at "
                f"{when(marker.dropped_at, now, ago=False)} ({marker.by}, dfr admin state drop)")
     report = _base(config_label=config_label, checks=[_rebuild_row(check)], verdict=verdict, exit_code=1,
                    data={"prepared": False, "needs_init": True, "first_init": True,
@@ -730,7 +730,7 @@ def _frozen_report(plan: StartupPlan, config_label: str, now: datetime) -> Repor
     checks = [item_check(item) for item in plan.items]
     report = _base(config_label=config_label, checks=screen_rows(checks), exit_code=plan.exit_code,
                    facts=margin_facts(plan_facts(plan, now)),
-                   verdict="check: run would not start: replication is frozen by rollback",
+                   verdict="check: replication would not start: it is frozen by rollback",
                    data={"prepared": None, "needs_init": False, "started": plan.started, "frozen": True,
                          "dropped": _drop_json(plan.dropped), "plan": plan_data(plan)})
     report.state = _dry_run("replication is frozen by rollback")
@@ -789,9 +789,9 @@ def full_check_report(cfg: ReplicatorConfig, services: Services, *, config_label
             return _no_clone_report(cfg, config_label, access)
         if isinstance(err, TargetUnavailable):
             return _unreachable(err, config_label)
-        db = None                               # init's run account item says why
+        db = None                               # init's account item says why
     if db is not None:
-        _say(progress, "checking as run would…")
+        _say(progress, "checking as the replicator would…")
         try:
             plan = startup_plan(cfg, services, db, now=now, config_path=config_label)
         except TargetUnavailable as err:
@@ -826,7 +826,7 @@ def full_check_report(cfg: ReplicatorConfig, services: Services, *, config_label
 
 
 def _unreachable(err: ReplicatorError, config_label: str) -> Report:
-    """``check: run cannot tell: the target does not answer`` (X3), exit 3, no next."""
+    """``check: cannot tell: the target does not answer`` (X3), exit 3, no next."""
     from .output import state_line
 
     report = unreachable_report(err, config_label=config_label, command=CHECK)
@@ -877,7 +877,7 @@ def _merged(cfg: ReplicatorConfig, plan: Optional[StartupPlan], init: Report, *,
     checks = ([_prepared_check(folded)] if folded else []) + extra + init_items + plan_items + notices
 
     fails = [check for check in checks if check.state == "fail"]
-    # DSQL out of reach alone: a look, exit 3 (run does not need DSQL to start, D28).
+    # DSQL out of reach alone: a look, exit 3 (replication does not need DSQL, D28).
     dsql_down = bool(fails) and all(_out_of_reach(check) for check in fails)
     looks = sum(1 for check in checks if check.state == "warn")
     if dsql_down:
@@ -896,7 +896,7 @@ def _merged(cfg: ReplicatorConfig, plan: Optional[StartupPlan], init: Report, *,
         elif fails == checks[:1] and folded:
             # Not yet, not a failure (STYLE rule 1; re-test Q-44): "yet" with the outcome, so it is
             # painted as a plan. The ✗ and exit 1 stay: dfr start reads needs_init, not the words.
-            verdict = "check: run would not start yet: the target is not prepared"
+            verdict = "check: replication would not start yet: the target is not prepared"
             # A clone is made once the migration's replication has stopped, so its step needs no "on
             # the cut over day" (re-test Q-43, as dfr alone says it: next_cmd's clone_at); a target
             # of your own keeps the cut over day's timing (batch C's review, C-REV-1).
@@ -911,12 +911,13 @@ def _merged(cfg: ReplicatorConfig, plan: Optional[StartupPlan], init: Report, *,
             else:
                 when = (f"once nothing replicates from {cfg.target.existing} into DSQL, " if cfg.target.existing
                         else cut_over)
-                note = ("prepare the target and restart run" if started
+                note = ("prepare the target and restart replication" if started
                         else f"{when}prepare the target and start replication")
             commands = (dfr("start"),)
             if in_context(config_label) and not _older_schema(folded):
-                # A rehearsal's: init prepares its target, then its foreground run (D-UX-1 of batch
-                # D's review: dfr start drives the service; no cut over day before a rehearsal).
+                # A rehearsal's: init prepares its target, then its foreground replicator (D-UX-1 of
+                # batch D's review: dfr start drives the service; no cut over day before a
+                # rehearsal).
                 note, commands = "prepare its target (it shows what init changes, then asks)", (
                     file_command(config_label, "init"),)
         else:
@@ -926,9 +927,9 @@ def _merged(cfg: ReplicatorConfig, plan: Optional[StartupPlan], init: Report, *,
         exit_code = 3 if dsql_down else 0
         if dsql_down:
             could_not = ["DSQL"]
-            verdict = "check: run would start; DSQL could not be checked (run does not need it to start)"
+            verdict = "check: replication would start; DSQL could not be checked (replication does not need it)"
         else:
-            verdict = "check: run would start; init's checks pass"
+            verdict = "check: replication would start; init's checks pass"
         if looks:
             verdict += f"; {looks} item{'s need' if looks != 1 else ' needs'} a look"
         if plan is not None:
@@ -1017,7 +1018,7 @@ def _preview(cfg: ReplicatorConfig, changes: Sequence[Any], *, first: bool) -> O
 
 
 def _fact(text: str) -> str:
-    """An item's first line as line 1's fact: ``(the run account cannot read 3 tables)``."""
+    """An item's first line as line 1's fact: ``(dfr_run cannot read 3 tables)``."""
     return (text.splitlines() or [""])[0].rstrip(".")
 
 
@@ -1101,11 +1102,12 @@ def _fix_then(fails: Sequence[Check], *, folded: bool, older: bool = False) -> t
 def run_full_check(cfg: ReplicatorConfig, services: Services, *, config_label: str, out: TextIO,
                    as_json: bool = False, color: bool = False, verbose: bool = False, options: Any = None,
                    for_start: bool = False, again: str = "init") -> int:
-    """``dfr check`` (S15): init's check phase and run's start judgement, read-only. ``options``:
-    init's ``InitOptions`` (the accept flags, S41); ``for_start`` and ``again``: start's child
-    (§5.6: no row count, the remedies name ``dfr start``). Prints the report (``--json``: the
-    document, with §5.6's data) and returns its exit code. The progress goes to stderr when it is a
-    terminal (never with ``--json``): one live line, taken away before the screen (STYLE rule 7)."""
+    """``dfr check`` (S15): init's check phase and the replicator's start judgement, read-only.
+    ``options``: init's ``InitOptions`` (the accept flags, S41); ``for_start`` and ``again``:
+    start's child (§5.6: no row count, the remedies name ``dfr start``). Prints the report
+    (``--json``: the document, with §5.6's data) and returns its exit code. The progress goes to
+    stderr when it is a terminal (never with ``--json``): one live line, taken away before the
+    screen (STYLE rule 7)."""
     progress = live.progress_stream(sys.stderr, color=color) if not as_json else None
     try:
         report = full_check_report(cfg, services, config_label=config_label, options=options, for_start=for_start,

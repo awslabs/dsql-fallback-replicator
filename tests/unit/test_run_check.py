@@ -1,7 +1,8 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""``dfr run --check`` (``check_cmd.run_check``): the run account's connection first, then the plan.
+"""``dfr run --check`` (``check_cmd.run_check``): a connection as the replicator's account first,
+then the plan.
 
 The target out of reach could not check (exit 3, ``target_unreachable``); a login the target
 refused is a "no" (exit 1, ``target_login``), with the command that fits the cause. The plan's own
@@ -39,7 +40,7 @@ class CheckServices(Services):
         self.opened: list[Db] = []
 
     def open_target(self, cfg: ReplicatorConfig, *, admin: bool = False) -> Any:
-        assert not admin, "run --check connects as the run account"
+        assert not admin, "run --check connects as the replicator's account"
         if self.error is not None:
             raise self.error
         db = Db()
@@ -63,7 +64,7 @@ def test_a_plan_that_passes_exits_0_and_closes_its_connection(monkeypatch: pytes
     patch_plan(monkeypatch, stored(cfg))
     services = CheckServices(tmp_path=tmp_path)
     code, text = check(cfg, services)
-    assert code == 0 and text.startswith("run would start\n\nnext: [host] start replication before ")
+    assert code == 0 and text.startswith("replication would start\n\nnext: [host] start replication before ")
     assert [db.closed for db in services.opened] == [True]
     assert runnable(rendered_problems(text)) == []
 
@@ -92,7 +93,7 @@ def test_a_block_exits_1(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None
     cfg = config()
     patch_plan(monkeypatch, stored(cfg, init=None))
     code, text = check(cfg, CheckServices(tmp_path=tmp_path))
-    assert code == 1 and text.startswith("run would not start: 1 item blocks it")
+    assert code == 1 and text.startswith("replication would not start: 1 item blocks it")
 
 
 def test_the_target_out_of_reach_could_not_check(tmp_path: Any) -> None:
@@ -101,8 +102,8 @@ def test_the_target_out_of_reach_could_not_check(tmp_path: Any) -> None:
     code, text = check(config(), CheckServices(error=error, tmp_path=tmp_path))
     assert code == 3
     # X3 and F9 (the 2026-12-07 output review): "cannot tell", the cause on the first line, and
-    # before run's first start the network to check, then dfr check (no run yet to reconnect).
-    assert text.splitlines()[:2] == ["run cannot tell: the target does not answer",
+    # before the first start the network to check, then dfr check (no replicator yet to reconnect).
+    assert text.splitlines()[:2] == ["cannot tell: the target does not answer",
                                      "  ✗ target  cannot connect to the target as dfr_run (timed out):"]
     assert "    dfr check" in text and "security groups" in " ".join(text.split())
     _, verbose = check(config(), CheckServices(error=error, tmp_path=tmp_path), verbose=True)
@@ -140,7 +141,7 @@ def test_a_refused_login_is_a_no_with_the_command_that_fits(tmp_path: Any, crede
                                                            why: str, command: str) -> None:
     cfg = config(target={"credentials": credentials}) if credentials else config()
     code, text = login(cfg, why, tmp_path)
-    assert code == 1 and text.startswith("run would not start: 1 item blocks it")
+    assert code == 1 and text.startswith("replication would not start: 1 item blocks it")
     assert "[target_login]" in text and f"    {command}" in text.splitlines()
     assert runnable(rendered_problems(text)) == []
 
@@ -153,12 +154,12 @@ def test_the_json_and_its_round_trip(monkeypatch: pytest.MonkeyPatch, tmp_path: 
     assert code == 0 and document["command"] == "run --check" and document["exit_code"] == 0
     assert document["next"]["commands"] == [{"text": "dfr start", "where": "host"}]
     report = from_json(document)
-    assert report.exit_code == 0 and report.verdict == "run would start"
+    assert report.exit_code == 0 and report.verdict == "replication would start"
     assert runnable(problems([c for item in report.checks for c in item.commands] + list(report.next))) == []
     # The unreachable report's JSON too.
     error = TargetUnavailable("cannot connect", why="timeout")
     code, raw = check(cfg, CheckServices(error=error, tmp_path=tmp_path), as_json=True)
-    assert code == 3 and from_json(json.loads(raw)).verdict == "run cannot tell: the target does not answer"
+    assert code == 3 and from_json(json.loads(raw)).verdict == "cannot tell: the target does not answer"
 
 
 def test_an_error_document_reads_back_as_a_report() -> None:
@@ -166,7 +167,7 @@ def test_an_error_document_reads_back_as_a_report() -> None:
     the one item of it."""
     error = TargetUnavailable("cannot connect to the target", why="timeout")
     report = from_json(error_json(error, command="run --check", config=SERVICE))
-    assert report.verdict == "run cannot tell: cannot connect to the target" and report.exit_code == 1
+    assert report.verdict == "cannot tell: cannot connect to the target" and report.exit_code == 1
     # E14: the error's kind stays the item's kind, not a code no runbook row names.
     assert [(c.code, c.kind) for c in report.checks] == [(None, "unavailable")]
-    assert render_text(report).startswith("run cannot tell: cannot connect to the target\n  ✗ target")
+    assert render_text(report).startswith("cannot tell: cannot connect to the target\n  ✗ target")

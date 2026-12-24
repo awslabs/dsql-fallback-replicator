@@ -4,13 +4,13 @@
 """``status --tables | admin mapping refresh | admin mapping export`` (requirements 17-10~12, 17-11-4).
 
 - ``show`` (``dfr status --tables``, S19; ``dfr tables`` its old name): the mapping derived from
-  the cached DSQL catalog and the live target catalog, as ``run`` would derive it, infeasible
+  the cached DSQL catalog and the live target catalog, as the replicator would derive it, infeasible
   tables included. By default the summary and the tables that need a look, each with its
   commands; ``--verbose`` every table, ``--tables T1,T2`` those (D34). It only reads.
 - ``refresh``: read the DSQL catalog now, show what changed, ask (``Type yes to cache them and
-  have run adopt the mapping``, §7.5), then store both catalogs. The set of tables known at
-  the first init is kept (17-11-4). It also asks run to refresh its mapping
-  (``meta/run_mapping.py``): run's status job does, within a minute (D42). ``--yes`` (and an
+  apply the new mapping``, §7.5), then store both catalogs. The set of tables known at the first
+  init is kept (17-11-4). It also asks the replicator to refresh its mapping
+  (``meta/run_mapping.py``): its status job does, within a minute (D42). ``--yes`` (and an
   in-process caller, ``GO``) asks nothing; without a terminal and without ``--yes`` it shows
   what would change and exits 2 (S5).
 - ``export``: the mapping as ``mapping:`` configuration (17-12), every table pinned explicitly,
@@ -18,7 +18,8 @@
   (include_schemas and exclude_columns as configured), so replacing the section with it keeps
   what was excluded.
 
-All three leave out the tables init excluded (``--exclude-unsupported-tables``), as run does.
+All three leave out the tables init excluded (``--exclude-unsupported-tables``), as the replicator
+does.
 """
 
 from __future__ import annotations
@@ -341,9 +342,10 @@ def _field(label: str, text: str) -> list[str]:
 
 
 def _refresh_ask(frozen: bool) -> prompt.Ask:
-    """The question of a refresh (§7.5). On a frozen target run is not asked (D42, D95)."""
+    """The question of a refresh (§7.5). On a frozen target the replicator is not asked (D42,
+    D95)."""
     # The question one line of at most 70 cells with its colon (conventions §4).
-    offer = "cache them" if frozen else "cache them and have run adopt the mapping"
+    offer = "cache them" if frozen else "cache them and apply the new mapping"
     return prompt.Ask("yes", confirm_question("yes", offer), (dfr("admin", "mapping", "refresh", "--yes"),),
                       again=(dfr("admin", "mapping", "refresh"),))
 
@@ -361,9 +363,9 @@ def _moved(before: Optional[MappingSet], after: MappingSet) -> list[dict[str, An
 
 def run_refresh(cfg: ReplicatorConfig, services: Services, *, out: TextIO, as_json: bool = False,
                 verbose: bool = False, gate: Gate = GO) -> int:
-    """Read both catalogs, show what changed, then (``gate``) store them and ask run to adopt the
-    mapping (D42). ``GO`` (``--yes``, in-process callers): no question. A terminal: the preview
-    and ``Type yes …``; declined: nothing written, exit 0. Without one (or with ``--json``,
+    """Read both catalogs, show what changed, then (``gate``) store them and ask the replicator to
+    adopt the mapping (D42). ``GO`` (``--yes``, in-process callers): no question. A terminal: the
+    preview and ``Type yes …``; declined: nothing written, exit 0. Without one (or with ``--json``,
     which is never asked): the preview, nothing written, exit 2 (S5)."""
     db = services.open_target(cfg, admin=True)
     requested: Optional[datetime] = None
@@ -414,7 +416,8 @@ def run_refresh(cfg: ReplicatorConfig, services: Services, *, out: TextIO, as_js
                 return ExitCode.OK
             if outcome == "previewed":
                 return _previewed()
-            # A rollback may have frozen the target while the question waited: run is not asked then.
+            # A rollback may have frozen the target while the question waited: the replicator is not
+            # asked then.
             state = lease.read_state(db)
             frozen = state.frozen_at is not None
             db.rollback()
@@ -422,7 +425,7 @@ def run_refresh(cfg: ReplicatorConfig, services: Services, *, out: TextIO, as_js
         save_catalog(db, target)
         db.commit()
         if not frozen:
-            # run's status job answers it with a forced refresh, within a minute (D42).
+            # The replicator's status job answers it with a forced refresh, within a minute (D42).
             requested = run_mapping.request_refresh(db, by=activity.who())
     finally:
         db.close()
@@ -460,8 +463,8 @@ LISTED_CHANGES = 100
 def refresh_report(changes: list[str], moved: list[dict[str, Any]], after: MappingSet, *, frozen: bool,
                    running: bool = False, config: str = "", preview: bool = False,
                    existing: Optional[str] = None) -> Report:
-    """The verdict says how many tables changed and when run takes the new mapping; each table
-    whose classification changed is an item with what to run (C21, D108, D34). On a frozen
+    """The verdict says how many tables changed and when the replicator takes the new mapping; each
+    table whose classification changed is an item with what to run (C21, D108, D34). On a frozen
     target nothing is to be replicated: no command (D95). ``preview``: before the catalogs are
     stored (the question's screen): the verdict says what the refresh would do. ``existing``
     (target.existing): a change of the target's tables is its owner's."""
@@ -540,18 +543,19 @@ def refresh_report(changes: list[str], moved: list[dict[str, Any]], after: Mappi
     next_note: Optional[str] = None
     closing: Optional[str] = None
     if frozen:
-        # A resync is refused on a frozen target, and run is not to start (D95): nothing to run, so
-        # a closing sentence and no next: (V2-10 a); the document's next.note is as it was.
+        # A resync is refused on a frozen target, and replication is not to start (D95): nothing to
+        # run, so a closing sentence and no next: (V2-10 a); the document's next.note is as it was.
         next_note = ("nothing to start: replication is frozen by rollback (runbook, Returning to DSQL after a "
                      "rollback)")
         closing = _FROZEN_CLOSING
     when_run = ""
     if not frozen and (moved or changes):
         if preview:
-            when_run = "; run would take the new mapping within a minute" if running else \
-                "; run reads it when it starts"
+            when_run = "; the replicator would take the new mapping within a minute" if running else \
+                "; the replicator reads it when it starts"
         else:
-            when_run = "; run takes the new mapping within a minute" if running else "; run reads it when it starts"
+            when_run = ("; the replicator takes the new mapping within a minute" if running
+                        else "; the replicator reads it when it starts")
     verdict += when_run
     # After the refresh, line 1 is a lead with no command name (the 2026-12-18 redesign; the verdict
     # stays the JSON's); a preview keeps its verdict, which says what it would do.

@@ -178,7 +178,7 @@ def test_the_plan_s_start_items_are_init_s(init: Any) -> None:  # noqa: F811
     from dsql_fallback_replicator.startup import StartupItem
 
     trim = StartupItem("fail", "declared_trim_horizon", "start",
-                       "the baseline is declared (a clone) but run would read from the trim horizon",
+                       "the baseline is declared (a clone) but the replicator would read from the trim horizon",
                        note="set the time the clone was made, then check it with init",
                        commands=(dfr("config", "set", "baseline.start=at-timestamp",
                                      "baseline.cutover_at=<cut over time>"),

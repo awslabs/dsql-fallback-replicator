@@ -496,7 +496,7 @@ def test_without_a_measured_lag_the_shard_check_is_named_as_status_prints_it(
 
 
 def _writes(minimal: dict[str, Any], doc: dict[str, Any], **evidence: Any) -> tuple[str | None, Check]:
-    """The writes check on run's status document as ``status_cmd.assemble`` leaves it."""
+    """The writes check on the replicator's status document as ``status_cmd.assemble`` leaves it."""
     cfg = ReplicatorConfig.model_validate({**minimal, "evidence": evidence})
     checks = Checklist()
     kind, found = cutback_cmd._check_writes(cfg, SimpleNamespace(doc=doc, now=NOW), checks)
@@ -507,8 +507,8 @@ def _writes(minimal: dict[str, Any], doc: dict[str, Any], **evidence: Any) -> tu
 
 def status_doc(quiet: float | None, *, rows: int = 1204, age: float = 12.0, alive: bool = True,
                present: bool = True) -> dict[str, Any]:
-    """run's last status, ``age`` seconds old; its newest application change ``quiet`` seconds
-    before it (None: none since run started)."""
+    """The replicator's last status, ``age`` seconds old; its newest application change ``quiet``
+    seconds before it (None: none since the replicator started)."""
     updated = NOW - timedelta(seconds=age)
     last = None if quiet is None else (updated - timedelta(seconds=quiet)).isoformat()
     return {"updated_at": updated.isoformat() if present else None,
@@ -519,57 +519,58 @@ def status_doc(quiet: float | None, *, rows: int = 1204, age: float = 12.0, aliv
 
 def test_writes_that_still_arrive_fail_the_check(minimal: dict[str, Any]) -> None:
     """A healthy DSQL taking 1,204 rows a minute passed every check with a 1.2s lag, and every
-    commit after the freeze was lost. Within 2 x canary_interval_seconds (20 s) of run's last
-    status an application change was applied: the application still writes."""
+    commit after the freeze was lost. Within 2 x canary_interval_seconds (20 s) of the replicator's
+    last status an application change was applied: the application still writes."""
     kind, check = _writes(minimal, status_doc(4.0))
     assert kind == "flowing" and check.state == "fail"
     assert check.detail == ("the application still writes to DSQL: last application change applied at "
-                            "11:59 UTC (16s ago), 4s before run's last status; 1,204 rows applied in the last "
-                            "minute")
+                            "11:59 UTC (16s ago), 4s before the replicator's last status; 1,204 rows applied in "
+                            "the last minute")
     assert check.action == ("stop the application's writes to DSQL (getting started, Rolling back to Aurora) and "
                             "check again once it passes, or accept them with --force (changes committed in DSQL "
                             "after the freeze stay there)")
-    # When it passes (D11): run's status 11:59:48, the change 11:59:44, applied in the minute of
-    # 11:59; the first status after 12:00:04 that counts no row of that minute is 12:01:48.
+    # When it passes (D11): the replicator's status 11:59:48, the change 11:59:44, applied in the
+    # minute of 11:59; the first status after 12:00:04 that counts no row of it is 12:01:48.
     assert check.hint == "passes from about 12:01 UTC if no write arrives"
     assert [c.text for c in check.commands] == ["dfr rollback"]
     assert _writes(minimal, status_doc(20.0))[0] == "flowing"          # the window's end is in it
     assert _writes(minimal, status_doc(-2.0))[0] == "flowing"          # DSQL's clock ahead of the host's
     kind, check = _writes(minimal, status_doc(21.0, rows=0))
     assert (kind, check.state) == (None, "ok")
-    assert check.detail == ("no application change applied in the 20s before run's last status, and no row in the "
-                            "minute before it; the last at 11:59 UTC (33s ago)")
+    assert check.detail == ("no application change applied in the 20s before the replicator's last status, and no "
+                            "row in the minute before it; the last at 11:59 UTC (33s ago)")
     # The window follows the canary interval.
     assert _writes(minimal, status_doc(50.0), canary_interval_seconds=30)[0] == "flowing"
     assert _writes(minimal, status_doc(61.0, rows=0), canary_interval_seconds=30)[0] is None
 
 
 def test_an_application_that_writes_less_often_than_the_window_still_writes(minimal: dict[str, Any]) -> None:
-    """One change every 30-60 s: the last one is often more than 20 s before run's status, but
-    run applied its rows in the minute before it. The check fails until that minute is empty."""
+    """One change every 30-60 s: the last one is often more than 20 s before the replicator's
+    status, but it applied its rows in the minute before it. The check fails until that minute is
+    empty."""
     kind, check = _writes(minimal, status_doc(25.0, rows=2))
     assert (kind, check.state) == ("flowing", "fail")
-    assert check.detail.endswith("25s before run's last status; 2 rows applied in the last minute")
+    assert check.detail.endswith("25s before the replicator's last status; 2 rows applied in the last minute")
     assert check.action == cutback_cmd.WRITES_ACTION
     assert _writes(minimal, status_doc(61.0, rows=1204), canary_interval_seconds=30)[0] == "flowing"
     assert _writes(minimal, status_doc(25.0, rows=0))[0] is None
 
 
 def test_writes_applied_late_count_from_when_they_were_applied(minimal: dict[str, Any]) -> None:
-    """last_applied_at is when the change was committed in DSQL; run applied it the canary lag
-    later. With a lag of 45 s accepted with --force, a change committed 50 s before run's last
-    status was applied 5 s before it: the application still writes."""
+    """last_applied_at is when the change was committed in DSQL; the replicator applied it the
+    canary lag later. With a lag of 45 s accepted with --force, a change committed 50 s before the
+    replicator's last status was applied 5 s before it: the application still writes."""
     doc = status_doc(50.0)
     doc["lag"]["canary_seconds"] = 45.0
     kind, check = _writes(minimal, doc)
     assert (kind, check.state) == ("flowing", "fail")
-    assert check.detail.endswith("50s before run's last status; 1,204 rows applied in the last minute")
+    assert check.detail.endswith("50s before the replicator's last status; 1,204 rows applied in the last minute")
     doc = status_doc(50.0, rows=0)
     doc["lag"]["canary_seconds"] = 29.0              # applied 21 s before: outside the window
     assert _writes(minimal, doc)[0] is None
     # The canary lag not measured (evidence.canary off, the canary writer failing): the shards'
-    # lag behind the stream says how late run applied it. A backlog draining under --force does
-    # not make an old commit time look quiet.
+    # lag behind the stream says how late the replicator applied it. A backlog draining under
+    # --force does not make an old commit time look quiet.
     doc["lag"]["canary_seconds"] = None
     assert _writes(minimal, doc)[0] is None
     doc["lag"]["max_millis_behind"] = 45_000
@@ -582,19 +583,22 @@ def test_writes_applied_late_count_from_when_they_were_applied(minimal: dict[str
 
 
 def test_the_writes_check_without_a_measure(minimal: dict[str, Any]) -> None:
-    """Run down: the lag check fails for it, so this one only says so. Run up but its status
-    document missing or stale: nothing says the writes stopped, so it fails, and --force accepts it."""
+    """Replication down: the lag check fails for it, so this one only says so. Replication on but
+    the replicator's status document missing or stale: nothing says the writes stopped, so it fails,
+    and --force accepts it."""
     assert _writes(minimal, status_doc(4.0, alive=False)) == (
-        "not_running", Check("info", "writes", "not measured: run is not running"))
-    for doc, detail in ((status_doc(300.0, age=200.0), "not measured: run has not written its status for 3m 20s"),
-                        (status_doc(None, present=False), "not measured: run has not written its status yet")):
+        "not_running", Check("info", "writes", "not measured: replication is not running"))
+    for doc, detail in ((status_doc(300.0, age=200.0),
+                         "not measured: the replicator has not written its status for 3m 20s"),
+                        (status_doc(None, present=False), "not measured: the replicator has not written its status yet")):
         kind, check = _writes(minimal, doc)
         assert (kind, check.state, check.detail) == ("unknown", "fail", detail)
         assert "--force" in (check.action or "") and "check again" in (check.action or "")
         assert [c.text for c in check.commands] == ["dfr status", "dfr rollback"]
     kind, check = _writes(minimal, status_doc(None))
     assert (kind, check.state) == (None, "ok")
-    assert check.detail == "no application change applied since run started at 2026-10-29 12:00 UTC (3d ago)"
+    assert check.detail == ("no application change applied since the replicator started at 2026-10-29 12:00 UTC "
+                            "(3d ago)")
 
 
 @pytest.mark.parametrize(("first", "now", "worse"), [
@@ -617,7 +621,8 @@ def _looked(writes: str | None, last_change_at: datetime | None) -> cutback_cmd.
 
 def test_a_change_applied_between_two_quiet_looks_is_worse() -> None:
     """Both looks pass on their own (each saw its last change more than the window back), but
-    run applied a change between them: the application still writes, and the freeze refuses."""
+    the replicator applied a change between them: the application still writes, and the freeze
+    refuses."""
     first = _looked(None, NOW - timedelta(minutes=5))
     assert _looked(None, NOW - timedelta(minutes=4)).worse_than(first) == {"writes"}
     assert _looked(None, NOW - timedelta(minutes=5)).worse_than(first) == set()      # the same document

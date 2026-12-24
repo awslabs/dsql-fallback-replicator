@@ -151,8 +151,9 @@ class Names:
 
 
 def table_names(cfg: ReplicatorConfig, db: TargetDb) -> Names:
-    """From the catalogs init and run keep in _dfr_meta, without DSQL: dead letters are listed
-    while DSQL is down too. Empty when a catalog is missing; the target names are shown then."""
+    """From the catalogs init and the replicator keep in _dfr_meta, without DSQL: dead letters are
+    listed while DSQL is down too. Empty when a catalog is missing; the target names are shown
+    then."""
     dsql, target = load_catalog(db, "dsql"), load_catalog(db, "target")
     db.rollback()
     if dsql is None or target is None:
@@ -460,7 +461,7 @@ def _outcome(before: Totals, after: Totals) -> str:
     if after.held > before.held:
         return "held: waits on a UNIQUE conflict (dfr status --verbose shows holds)"
     if after.fragments > before.fragments:
-        return "fragment stored; run reassembles the record"
+        return "fragment stored; the replicator reassembles the record"
     return "nothing to apply (the table is not replicated, or a canary record)"
 
 
@@ -584,10 +585,11 @@ def run_purge(cfg: ReplicatorConfig, services: Services, *, ids: Sequence[int], 
             stopped = _settled(preview_then_ask(report, ask, yes=False, out=out, stdin=stdin, color=color), "purge")
             if stopped is not None:
                 return stopped
-            # The ones shown and confirmed: a dead letter run adds meanwhile is not deleted.
+            # The ones shown and confirmed: a dead letter the replicator adds meanwhile is not
+            # deleted.
             where, params = f" WHERE id IN ({', '.join(['%s'] * len(found))})", [i for i, _ in found]
         # The rows deleted are the rows counted and recorded: locked in the same transaction, so a
-        # dead letter run adds meanwhile is neither deleted nor miscounted.
+        # dead letter the replicator adds meanwhile is neither deleted nor miscounted.
         rows = db.fetchall(f"SELECT id, status, table_key, ts_ns FROM {table}{where} FOR UPDATE", params)
         letters = [(r[2], int(r[3]) if r[3] is not None else None) for r in rows if r[1] == "pending"]
         done = len(rows) - len(letters)

@@ -1101,11 +1101,12 @@ def _accept_arguments(cmd: argparse.ArgumentParser) -> None:
                      "they are reported as baseline not verified.")
     cmd.add_argument("--exclude-unsupported-tables", action="store_true",
                      help="Exclude tables that cannot be replicated instead of failing. init records them: "
-                     "run leaves them out, and later inits keep them out while they cannot be replicated.")
+                     "the replicator leaves them out, and later inits keep them out while they cannot be "
+                     "replicated.")
     cmd.add_argument("--accept-inactive-slots", action="store_true",
                      help="PostgreSQL: report inactive replication slots as a warning instead of a failure.")
     cmd.add_argument("--accept-rds-superuser", action="store_true",
-                     help="PostgreSQL 14 or earlier: accept a run account with rds_superuser, which those "
+                     help="PostgreSQL 14 or earlier: accept the replicator's account with rds_superuser, which those "
                      "versions need to set session_replication_role.")
     cmd.add_argument("--accept-target-rows", action="store_true",
                      help="With target.existing: accept replicated tables that hold rows before the first init "
@@ -1323,7 +1324,8 @@ def _run_arguments(cmd: argparse.ArgumentParser, name: str = "run") -> None:
     # Each does something else entirely; together one would be skipped without a word.
     what = cmd.add_mutually_exclusive_group()
     what.add_argument("--check", action="store_true",
-                      help="Say whether run would start now, as dfr start checks it, and change nothing: exit 0 "
+                      help="Say whether replication would start now, as dfr start checks it, and change nothing: "
+                      "exit 0 "
                       "it would, 1 it would not, 2 invalid configuration, 3 cannot tell, 4 frozen.")
     what.add_argument(
         "--reset-crash-limit", action="store_true",
@@ -1332,7 +1334,7 @@ def _run_arguments(cmd: argparse.ArgumentParser, name: str = "run") -> None:
     )
     what.add_argument("--dry-run", action="store_true",
                       help="Read and convert real CDC records without writing anything (no target rows, "
-                      "checkpoints or lease); print per-table results. Safe next to a running run.")
+                      "checkpoints or lease); print per-table results. Safe while replication is on.")
     # Default None: cmd_run refuses them without --dry-run and fills in the defaults.
     cmd.add_argument("--duration", type=_duration, default=None, metavar="TIME",
                      help=f"--dry-run: stop after this long, e.g. 30s, 2m, 1h "
@@ -1521,8 +1523,8 @@ def _epilog(*paragraphs: str) -> str:
 EXITS = {
     "status": "Exit: 0 READY, 1 DEGRADED, 2 BROKEN, 3 unavailable (or a usage error, or a bug in dfr), 4 FROZEN; "
               "with --tables, 0, or 3.",
-    "check": "Exit: 0 run would start, 1 a check says no, 2 the configuration is invalid, 3 it cannot tell, "
-             "4 frozen.",
+    "check": "Exit: 0 replication would start, 1 a check says no, 2 the configuration is invalid, 3 it cannot "
+             "tell, 4 frozen.",
     "verify": "Exit: 0 every table matches, 1 a difference was found, 3 a table could not be compared and none "
               "differed, or a bug in dfr.",
     # No 4: a rollback on a frozen target says so with 0 or 1; 4 is run's. 3 is a bug in its dry
@@ -1949,8 +1951,9 @@ _STREAM_CALLS = frozenset({"ListShards", "DescribeStreamSummary", "ListStreamCon
 def kinesis_failure(exc: "KinesisError", *, run: bool = False) -> ReplicatorError:
     """A Kinesis failure that reached the command line, as an error the operator can act on.
 
-    Kinesis errors are not ``ReplicatorError``s on purpose (run retries them without a limit), so
-    without this an outage during an admin command, or at run's start, read as an internal bug.
+    Kinesis errors are not ``ReplicatorError``s on purpose (the replicator retries them without a
+    limit), so without this an outage during an admin command, or at the replicator's start, read
+    as an internal bug.
     ``run``: the command was run (not ``--dry-run``), which systemd restarts without counting an
     outage; nothing else is restarted.
 
@@ -1992,7 +1995,7 @@ def kinesis_failure(exc: "KinesisError", *, run: bool = False) -> ReplicatorErro
                 "Kinesis limited the calls")
         return ReplicatorError(f"Kinesis stream {name} is limiting the calls ({exc.call or 'Kinesis'})",
                                why=said or type(exc).__name__, detail=detail, code=code,
-                               action=with_restarts(note) if outage else note)  # the exits run does not count
+                               action=with_restarts(note) if outage else note)  # exits the replicator does not count
     if getattr(exc, "server", False):
         # An HTTP 5xx or a server-side code: AWS's side, try again (STYLE rule 6, E8; R3-2), as
         # aws_error says for the same codes; never this host's network path.

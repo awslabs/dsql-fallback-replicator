@@ -4,26 +4,27 @@
 """``status``: is it safe to roll back now, and if not, why and what to do
 (requirements 8-12-1, 14-6, 21-1~10; design §3.12, §9).
 
-``status`` reads ``_dfr_meta`` only, so it works while ``run`` is down, which is exactly when
-it matters. Sources:
+``status`` reads ``_dfr_meta`` only, so it works while the replicator is down, which is exactly
+when it matters. Sources:
 
-- ``status_cache('run')``: the document ``run`` writes every 60 seconds (design §9.1);
-- ``lease``: whether ``run`` is alive (heartbeat younger than the TTL) and whether rollback
+- ``status_cache('run')``: the document the replicator writes every 60 seconds (design §9.1);
+- ``lease``: whether the replicator is alive (heartbeat younger than the TTL) and whether rollback
   froze replication;
 - live counts of small tables: holds, pending dead letters, the transaction ledger;
 - ``checkpoint`` and ``stream_identity``: the time left before unapplied changes expire,
-  computed now, so it shrinks visibly while ``run`` is stopped (§3.12); the checkpoint rows
+  computed now, so it shrinks visibly while replication is off (§3.12); the checkpoint rows
   also bring the cached per-shard lag up to date (shards caught up or closed since);
 - the reload records, read now (D44): which replicated tables are verified since their last
   reload and the last checkpoint reset, the newest resync, and an unfreeze after a rollback;
 - the target's identity (D5): the cluster the first init recorded against the one ``target.host``
   reaches now, as the rollback compares them (``target.identity``), read now with SQL only;
 - the local sentinel file of this host (8-11), with its line: the time of the last fatal exit
-  and its error; the service's systemd unit and run's last line in the activity log, for what
-  to do when run is down;
-- when the target does not answer, the copy of run's last document in the state directory.
+  and its error; the service's systemd unit and the replicator's last line in the activity log,
+  for what to do when replication is down;
+- when the target does not answer, the copy of the replicator's last document in the state
+  directory.
 
-The verdict comes from the same rules ``run`` uses (``supervisor/health.py``). Exit codes:
+The verdict comes from the same rules the replicator uses (``supervisor/health.py``). Exit codes:
 READY 0, DEGRADED 1, BROKEN 2, FROZEN 4, status unavailable 3 (21-7).
 
 By default the screen is the 2026-12-18 redesign's skeleton (G07): line 1 is the verdict word and
@@ -68,6 +69,7 @@ from ..supervisor.catalog_refresh import EXCLUDED_AT_INIT, excluded_on_purpose
 from ..source.retention import Retention, ShardHeadroom, ShardProgress, stream_floor, stream_headroom
 from ..supervisor.health import (
     ACTIONS,
+    STOPPED_WITH_EXIT,
     action_for,
     Assessment,
     commands_for,
@@ -125,12 +127,12 @@ _HOLD_GUIDANCE = ("one older than a few minutes with no lag is usually a value D
 _FROZEN_HOLDS = ("left at the freeze, no change applies them any more: review these keys by hand before the "
                  "application relies on them (runbook, Holds); keys are cut at 30 characters")
 _FROZEN = "n/a (frozen)"
-RUN_DOWN = "not measured (run down)"
+RUN_DOWN = "not measured (replication down)"
 
 # The verdict word's role (V2-02 of the 2026-12-09 visual style v2; output.ROLE_COLORS): READY ok
 # (green), DEGRADED look (yellow), BROKEN fail (bold red), FROZEN fail while the rollback is not
-# finished. A planned state is bold with no hue (_verdict_role): READY with tables not verified
-# yet, DEGRADED while run is starting, FROZEN after the rollback completed; UNAVAILABLE is fail
+# finished. A planned state is bold with no hue (_verdict_role): READY with tables not verified yet,
+# DEGRADED while replication is starting, FROZEN after the rollback completed; UNAVAILABLE is fail
 # when the target does not answer and planned before the clone (render_not_yet).
 _TINT: dict[Verdict, Role] = {Verdict.READY: "ok", Verdict.DEGRADED: "look", Verdict.BROKEN: "fail",
                               Verdict.FROZEN: "fail"}
@@ -140,8 +142,9 @@ _LIFTED = ("starting",)
 # The screen's next: of each reason (the 2026-12-18 redesign, G07; conventions §3): the imperative
 # phrase for the reason's first command (``health.commands_for``'s first), one line with ``next:
 # [host] ``, no citation and no second step: the next screen gives that. ``health.ACTIONS`` stays
-# the notes of --json and run's notices. ``_step`` fills in what depends on the document, waits on
-# ``dfr status --wait`` (``_WAITS``) and sends a reason no command clears to ``dfr help <code>``.
+# the notes of --json and the replicator's notices. ``_step`` fills in what depends on the document,
+# waits on ``dfr status --wait`` (``_WAITS``) and sends a reason no command clears to ``dfr help
+# <code>``.
 STEPS: dict[str, str] = {
     "frozen": "once the application is back on DSQL, read how to return",
     "cutback_unfinished": "finish the rollback before the application writes",
@@ -150,7 +153,7 @@ STEPS: dict[str, str] = {
     "stream_failed": "create a new CDC stream",
     "incomplete_tx": "see which transactions miss records",
     "dlq_threshold": "see the dead letters",
-    "canary_stalled": "see what run logs",
+    "canary_stalled": "see what the replicator logs",
     "record_balance": "keep the errors for a bug report",
     "infeasible": "see which tables cannot be replicated and why",
     "headroom_expired": "read again from the oldest record",
@@ -174,7 +177,7 @@ STEPS: dict[str, str] = {
     "table_warnings": "see each table's warnings",
     "lww_anomaly": "see what ran on this host",
     "inactive_slots": "once the forward CDC is gone, drop the slot",
-    "status_stale": "see what run logs",
+    "status_stale": "see what the replicator logs",
     "starting": "wait until every table is compared",
     "baseline_not_loaded": "load every table from DSQL",
     "resync_running": "wait until every table is compared",
@@ -205,7 +208,7 @@ _SHORT: dict[str, str] = {
     "lww_anomaly": "more records than usual were skipped as older",
     "inactive_slots": "inactive replication slots retain WAL",
     "verify_stale": "a table's last verification is too old",
-    "status_stale": "run has not refreshed its status",
+    "status_stale": "the replicator has not refreshed its status",
 }
 
 # --verbose's Notices row without a topic (D48): the row alone, a choice made at configure (G07);
@@ -228,8 +231,9 @@ class StatusReport:
     shards: dict[str, ShardProgress]
     headroom: list[ShardHeadroom]
     details: dict[str, Any] = field(default_factory=dict)
-    # The configuration's verify.enabled, for a document of run's without its verify block (its
-    # first): READY's next: then still says whether continuous verification compares the tables (S6).
+    # The configuration's verify.enabled, for a document of the replicator's without its verify
+    # block (its first): READY's next: then still says whether continuous verification compares the
+    # tables (S6).
     verify_enabled: bool = True
     # target.existing: the notes addressed to the database's owner (the screen only; NC-33).
     existing: Optional[str] = None
@@ -272,11 +276,11 @@ class Inputs:
     # freeze can have failed, and then the target is not ready for the application yet.
     last_apply: Optional[tuple[datetime, Optional[datetime]]] = None
     sentinel_detail: Optional[str] = None       # the sentinel's line, when it could be read
-    # The reload records read now (``jobs.reloads``): fresher than run's document, and there while
-    # run is down. None: not read (run's document has the last ones).
+    # The reload records read now (``jobs.reloads``): fresher than the replicator's document, and
+    # there while it is down. None: not read (its document has the last ones).
     reloads: Optional[dict[str, Any]] = None
     unit: Optional[systemd.UnitState] = None    # the service's unit; None without systemd
-    last_run: Optional[activity.Entry] = None   # run's newest line in the activity log
+    last_run: Optional[activity.Entry] = None   # the replicator's newest line in the activity log
     # The target's identity as the rollback judges it (``target_inputs``): state, code and text.
     # None: not read (rollback's own look reads it, as its target check).
     target: Optional[dict[str, Any]] = None
@@ -294,8 +298,9 @@ def sentinel_inputs(services: Services, cfg: ReplicatorConfig) -> dict[str, Any]
 
 
 def host_inputs() -> dict[str, Any]:
-    """The service's unit (systemd) and run's last line in the activity log: what process_down
-    tells the operator to do depends on how run stopped. Neither is ever what decides the verdict."""
+    """The service's unit (systemd) and the replicator's last line in the activity log: what
+    process_down tells the operator to do depends on how it stopped. Neither is ever what decides
+    the verdict."""
     try:
         unit = systemd.read_unit()
     except Exception:  # noqa: BLE001 - systemd's view is a hint
@@ -380,13 +385,13 @@ def read_inputs(db: TargetDb, *, sentinel_present: bool = False, verbose: bool =
 
 
 def _reloads(db: TargetDb) -> Optional[dict[str, Any]]:
-    """The reload records of the tables run replicates (its published mapping); without one (run
-    never held the lease), the resync and the unfreeze only. Read last: one that fails (a target
-    whose records an earlier version wrote) leaves run's document to say what it knew."""
+    """The reload records of the tables the replicator replicates (its published mapping); without
+    one (it never held the lease), the resync and the unfreeze only. Read last: one that fails (a
+    target whose records an earlier version wrote) leaves its document to say what it knew."""
     try:
         published = run_mapping.published(db)
         return reloads(db, sorted(published.fingerprints) if published is not None else None)
-    except Exception:  # noqa: BLE001 - status still answers from run's document
+    except Exception:  # noqa: BLE001 - status still answers from the replicator's document
         db.rollback()
         return None
 
@@ -437,7 +442,8 @@ def assemble(cfg: ReplicatorConfig, inputs: Inputs, *, config_label: str, now: d
         doc["target"] = dict(inputs.target)
     loaded = doc.get("config") if isinstance(doc.get("config"), dict) else {}
     recorded = loaded.get("digests") if isinstance(loaded.get("digests"), dict) else {}
-    # What changed in the files since run loaded them (D21): only run that is up runs the old ones.
+    # What changed in the files since the replicator loaded them (D21): only one that is up runs the
+    # old ones.
     doc["config"] = {**loaded, "changed": changed_sections(recorded, all_digests(cfg)) if alive and recorded else []}
     doc["notifications"] = {"sns_topic_arn": cfg.observability.sns_topic_arn}
     doc["service"] = _unit_doc(inputs.unit, now)
@@ -611,9 +617,9 @@ def _lag_text(doc: dict[str, Any]) -> Optional[str]:
 
 
 def headline(report: StatusReport) -> str:
-    """What follows the verdict word: the first reason decides it when it says more than a count
-    (a resync, a baseline not loaded, run starting), and READY says ``safe to roll back`` only when
-    every replicated table is verified since its last reload (D44, H20)."""
+    """What follows the verdict word: the first reason decides it when it says more than a count (a
+    resync, a baseline not loaded, replication starting), and READY says ``safe to roll back`` only
+    when every replicated table is verified since its last reload (D44, H20)."""
     verdict, reasons = report.assessment.verdict, report.assessment.reasons
     first = reasons[0].code if reasons else None
     if verdict is Verdict.FROZEN:
@@ -674,7 +680,7 @@ def _verdict_role(report: StatusReport) -> Role:
     if verdict is Verdict.READY and _unverified(report):
         return "planned"            # tables not verified yet: a first round, as planned
     if verdict is Verdict.DEGRADED and _lifted(report) is not None:
-        return "planned"            # run is starting
+        return "planned"            # replication is starting
     if verdict is Verdict.FROZEN and (report.doc.get("cutback") or {}).get("finished_at"):
         return "planned"            # the rollback completed
     return _TINT[verdict]
@@ -698,8 +704,9 @@ def _lifted(report: StatusReport) -> Optional[Reason]:
 
 def _problems(report: StatusReport) -> list[Reason]:
     """The reasons that are not notes (a note leaves the verdict READY), in the verdict's order,
-    except that changes that may have expired come before run being down: started again, run stops
-    on them (exit 2), so the step that clears the first is the read from the oldest record."""
+    except that changes that may have expired come before replication being down: started again, the
+    replicator stops on them (exit 2), so the step that clears the first is the read from the oldest
+    record."""
     found = [r for r in report.assessment.reasons if r.verdict is not Verdict.READY]
     codes = [r.code for r in found]
     if "headroom_expired" in codes and "process_down" in codes and codes.index("process_down") < codes.index(
@@ -719,8 +726,8 @@ def _number(value: Any) -> int:
 
 
 def _verification_on(report: StatusReport) -> bool:
-    """Continuous verification compares the tables: run's word when its document says, else the
-    configuration's (run's first document has no verify block)."""
+    """Continuous verification compares the tables: the replicator's word when its document says,
+    else the configuration's (its first document has no verify block)."""
     enabled = _verify(report).get("enabled")
     return (report.verify_enabled if enabled is None else enabled) is not False
 
@@ -915,7 +922,7 @@ def screen_state(report: StatusReport, *, verbose: bool = True) -> tuple[str, li
         forms = ["replication is not running"]
         # The cause of a stop systemd does not restart (exit 2): its row, as the sentinel's.
         note = action_for("process_down", report.doc) or ""
-        if note.startswith("run stopped with exit "):
+        if note.startswith(STOPPED_WITH_EXIT):
             facts = [note.split("; see what stops it", 1)[0]]
     elif first.code == "starting":
         forms = ["replication is starting"]
@@ -1094,7 +1101,8 @@ def _reason_step(report: StatusReport, code: str) -> tuple[str, Command]:
 
 
 def _down_label(note: str, command: Command) -> str:
-    """process_down's label, by its command (``health._process_down`` picks it by how run stopped)."""
+    """process_down's label, by its command (``health._process_down`` picks it by how the replicator
+    stopped)."""
     words = shown(command.text).split()
     if words[-1:] == ["run"]:           # a rehearsal's: in the foreground, its log on its terminal
         return "start replication in a terminal of its own"
@@ -1113,9 +1121,9 @@ def _next(report: StatusReport, *, color: bool = False, watch: bool = False, wai
 
 
 def round_left(doc: Mapping[str, Any], now: datetime) -> Optional[float]:
-    """The seconds the verification round has left now: the document's ``round_eta_seconds`` (run
-    writes it, up to a minute before) less the time since it was written; None without one, or
-    once it has run out."""
+    """The seconds the verification round has left now: the document's ``round_eta_seconds`` (the
+    replicator writes it, up to a minute before) less the time since it was written; None without
+    one, or once it has run out."""
     verify = doc.get("verify") or {}
     seconds = verify.get("round_eta_seconds")
     if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
@@ -1212,11 +1220,12 @@ def _figures(report: StatusReport, *, color: bool = False) -> list[str]:
     lines: list[str] = _row("Reasons", " · ".join(codes)) if codes else []
     lag, counts, tables = doc.get("lag") or {}, doc["counts"], doc.get("tables") or {}
     frozen = bool(doc.get("frozen_at"))
-    # run's last figures, from before it stopped, are not now's: the Lag row is what a rollback now
-    # could lose, and the shard rows already say so (the 2026-12-07 output review, finding S4).
+    # The replicator's last figures, from before it stopped, are not now's: the Lag row is what a
+    # rollback now could lose, and the shard rows already say so (the 2026-12-07 output review,
+    # finding S4).
     down = not frozen and not (doc.get("process") or {}).get("alive")
     if frozen:
-        canary = _FROZEN            # run's last document, from before the freeze
+        canary = _FROZEN            # the replicator's last document, from before the freeze
     elif lag.get("canary_enabled") is False:
         canary = "off"
     elif down:
@@ -1234,12 +1243,13 @@ def _figures(report: StatusReport, *, color: bool = False) -> list[str]:
     if down:
         # "(to 13:32 UTC)" is one word to the wrap: "(to" ended a line, the time began the next.
         until = _when(doc.get("updated_at"), now, ago=False)
-        lines += _row("Changes applied", "none since run stopped" + (
+        lines += _row("Changes applied", "none since replication stopped" + (
             f"; {throughput.get('rows_1h', 0):,} in its last hour" + (f" (to{GLUE}{until})" if until else "")
             if throughput else ""))
     elif not frozen:
-        # The hour only: the minute's figure is the whole minute before run's last document, up to two
-        # minutes old, and read beside "last change applied … ago" as false (the hands-on re-test, Q-63).
+        # The hour only: the minute's figure is the whole minute before the replicator's last
+        # document, up to two minutes old, and read beside "last change applied … ago" as false (the
+        # hands-on re-test, Q-63).
         lines += _row("Changes applied", f"{throughput.get('rows_1h', 0):,} in the last hour" if throughput else "-")
     oldest = counts.get("hold_oldest_seconds")
     hold_age = f" (oldest {format_duration(oldest)})" if counts["hold"] and oldest is not None else ""
@@ -1273,13 +1283,14 @@ def _figures(report: StatusReport, *, color: bool = False) -> list[str]:
         lines += _notices_row(doc)
     cache = doc["cache"]
     lines += _row("Updated", (_when(cache.get("updated_at"), now) or "-") if cache.get("present")
-                  else "not yet (run has not written its status)")
+                  else "not yet (the replicator has not written its status)")
     lines += _verbose(report, color=color)
     return lines
 
 
 def _service_text(report: StatusReport) -> str:
-    """The unit as systemd sees it (the Service line, §3.3); without systemd, run's own figures."""
+    """The unit as systemd sees it (the Service line, §3.3); without systemd, the replicator's own
+    figures."""
     doc, now = report.doc, report.now
     unit = doc.get("service") or {}
     process = doc["process"]
@@ -1299,8 +1310,8 @@ def _service_text(report: StatusReport) -> str:
 
 
 def _notices_row(doc: dict[str, Any]) -> list[str]:
-    """Where run's notices of a verdict change go, or that none is set (a choice made at configure:
-    the row alone, G07)."""
+    """Where the replicator's notices of a verdict change go, or that none is set (a choice made at
+    configure: the row alone, G07)."""
     topic = (doc.get("notifications") or {}).get("sns_topic_arn")
     if topic:
         parts = str(topic).split(":")
@@ -1475,10 +1486,10 @@ def _parse_moment(value: Any) -> Optional[datetime]:
 def _headroom_text(report: StatusReport) -> str:
     if report.doc.get("frozen_at"):
         # Nothing is applied any more, so nothing is lost when Kinesis drops the records: a
-        # countdown here would only push towards starting run (the JSON keeps the figures).
+        # countdown here would only push towards starting replication (the JSON keeps the figures).
         return "n/a: replication is frozen"
     if report.retention is None:
-        return "unknown (run has not read the Kinesis retention yet)"
+        return "unknown (Kinesis retention not read yet)"
     # In hours, the AWS and configuration unit (STYLE rule 4): `168h`, not `7d`.
     retention = f"{int(report.retention.total_seconds() // 3600)}h"
     if not report.headroom:
@@ -1498,9 +1509,9 @@ def _heading(text: str, *, color: bool) -> list[str]:
 
 def _verbose(report: StatusReport, *, color: bool = False) -> list[str]:
     doc, now = report.doc, report.now
-    # Kinesis's: "behind" is how far run's reading of each is (the Lag row is the canary's). The time
-    # left is the Safety margin row's alone, the least of the shards' (the hands-on re-test, Q-65).
-    # How many are active is said once, in the heading (G07).
+    # Kinesis's: "behind" is how far the replicator's reading of each is (the Lag row is the
+    # canary's). The time left is the Safety margin row's alone, the least of the shards' (the
+    # hands-on re-test, Q-65). How many are active is said once, in the heading (G07).
     shards = doc.get("shards") or {}
     lines = _heading(f"Kinesis shards ({shards.get('active', 0)} of {shards.get('total', 0)} active)", color=color)
     lag = (doc.get("lag") or {}).get("shard_millis_behind") or {}
@@ -1512,10 +1523,11 @@ def _verbose(report: StatusReport, *, color: bool = False) -> list[str]:
                 p in report.shards and not report.shards[p].closed for p in state.parent_shard_ids):
             where = "waiting for parent"
         elif not frozen and not doc["process"].get("alive"):
-            # run's last figure, from before it stopped: "behind 0.0s" read as all applied.
+            # The replicator's last figure, from before it stopped: "behind 0.0s" read as all
+            # applied.
             where = RUN_DOWN
         else:
-            behind = None if frozen else lag.get(shard_id)      # run's figure from before the freeze
+            behind = None if frozen else lag.get(shard_id)      # its figure from before the freeze
             where = f"behind {seconds_text(behind / 1000)}" if behind is not None else "open"
         arrival = _when(state.last_arrival_at, now)
         line = f"    {padded(shard_id, 22)}{where}"
@@ -1665,7 +1677,8 @@ def to_json(report: StatusReport) -> dict[str, Any]:
     if isinstance(verify, dict) and "mismatching_unwritten" in verify:
         # The screen's alone (canonical 4's claim, ``_never_wrote``): the schema does not change.
         result["verify"] = {key: value for key, value in verify.items() if key != "mismatching_unwritten"}
-    # "config" is the configuration's label: what run loaded, and what changed since, is this.
+    # "config" is the configuration's label: what the replicator loaded, and what changed since, is
+    # this.
     result["configuration"] = doc.get("config")
     result["shards"] = {**doc["shards"], "list": shards}
     if report.details:
@@ -1677,8 +1690,8 @@ def to_json(report: StatusReport) -> dict[str, Any]:
 
 
 def read_copy(cfg: ReplicatorConfig, directory: Optional[Path] = None) -> Optional[dict[str, Any]]:
-    """run's last status document, from its copy in the state directory (``jobs._write_copy``);
-    None when there is none or it cannot be read."""
+    """The replicator's last status document, from its copy in the state directory
+    (``jobs._write_copy``); None when there is none or it cannot be read."""
     folder = directory or state_dir()
     path = status_copy_path(cfg, {"DFR_STATE_DIR": str(folder)})
     try:
@@ -1689,7 +1702,8 @@ def read_copy(cfg: ReplicatorConfig, directory: Optional[Path] = None) -> Option
 
 
 def _last_seen(copy: Optional[dict[str, Any]], now: datetime) -> Optional[dict[str, Any]]:
-    """What run last saw, from its copy: the JSON's ``last_seen`` and the screen's lines."""
+    """What the replicator last saw, from its copy: the JSON's ``last_seen`` and the screen's
+    lines."""
     if copy is None:
         return None
     lag, counts = copy.get("lag") or {}, copy.get("counts") or {}
@@ -1715,26 +1729,26 @@ def _seen_text(seen: dict[str, Any], now: datetime) -> str:
 # credentials (the instance metadata service), which the secret's read and an IAM token both need.
 # The first line said "the target does not answer: status cannot read _dfr_meta" for each, and the
 # error's own remedy was dropped (the 2026-12-07 output review, finding S8). For each: the first
-# line, the next: note, and what run retries (the --verbose Service row).
+# line, the next: note, and what the replicator retries (the --verbose Service row).
 TARGET_OUT = "the target does not answer: status cannot read the replication state"
-TARGET_NOTE = "run retries the target without a limit; if it stays out of reach, see what run logs"
+TARGET_NOTE = "the replicator retries the target without a limit; if it stays out of reach, see what it logs"
 SECRET_OUT = f"{ORIGIN_SUBJECT[SECRETS_MANAGER]}: status cannot read the target's credentials"
-SECRET_NOTE = ("run retries it without a limit; if it lasts, check the network path to Secrets Manager and the "
-               "instance metadata service, and see what run logs")
+SECRET_NOTE = ("the replicator retries it without a limit; if it lasts, check the network path to Secrets Manager "
+               "and the instance metadata service, and see what it logs")
 HOST_OUT = f"{ORIGIN_SUBJECT[HOST_CREDENTIALS]}: status cannot sign in to the target"
-HOST_NOTE = ("run retries them without a limit; if it lasts, check the instance metadata service and the "
-             "host's instance role, and see what run logs")
+HOST_NOTE = ("the replicator retries them without a limit; if it lasts, check the instance metadata service and "
+             "the host's instance role, and see what it logs")
 _OUT: dict[Optional[str], tuple[str, str, str]] = {
     None: (TARGET_OUT, TARGET_NOTE, "the target"),
     SECRETS_MANAGER: (SECRET_OUT, SECRET_NOTE, "Secrets Manager"),
     HOST_CREDENTIALS: (HOST_OUT, HOST_NOTE, "the AWS credentials"),
 }
-# Line 1 within 76 cells (the long forms pass it with UNAVAILABLE), and the one next: of each: run
-# retries without a limit, so the step is to see what it logs (G07's skeleton).
+# Line 1 within 76 cells (the long forms pass it with UNAVAILABLE), and the one next: of each: the
+# replicator retries without a limit, so the step is to see what it logs (G07's skeleton).
 _OUT_SHORT: dict[Optional[str], str] = {None: "the target does not answer",
                                         SECRETS_MANAGER: ORIGIN_SUBJECT[SECRETS_MANAGER],
                                         HOST_CREDENTIALS: ORIGIN_SUBJECT[HOST_CREDENTIALS]}
-UNAVAILABLE_STEP = "see the errors replication logs while it retries"
+UNAVAILABLE_STEP = "see the errors the replicator logs while it retries"
 
 
 def _origin(err: ReplicatorError) -> Optional[str]:
@@ -1790,8 +1804,9 @@ def render_unavailable(err: ReplicatorError, *, config_label: str, now: datetime
                        cfg: Optional[ReplicatorConfig] = None) -> str:
     """The target does not answer (F57): line 1 says what did not answer (the target, Secrets
     Manager or the host's AWS credentials: ``_origin``; S8), a ✗ row what that read said, and next:
-    the errors run logs while it retries. ``--verbose`` adds the service, what run last saw (its
-    copy on this host) and the safety margin it saw. Exit 3. ``cfg`` names the secret on the row."""
+    the errors the replicator logs while it retries. ``--verbose`` adds the service, what it last
+    saw (its copy on this host: ``Last seen``, the JSON's ``last_seen``) and the safety margin it
+    saw. Exit 3. ``cfg`` names the secret on the row."""
     lines = _title(config_label, color=color) if config_label != HOST_CONFIG else []
     origin = _origin(err)
     retried = _OUT[origin][2]
@@ -1805,9 +1820,10 @@ def render_unavailable(err: ReplicatorError, *, config_label: str, now: datetime
         seen = _last_seen(copy, now)
         service = systemd.describe(unit, now) if unit is not None and unit.load == "loaded" else "not known"
         if unit is not None and unit.active == "active":
-            service += " · " + _items([f"run retries {retried}"])
+            service += " · " + _items([f"the replicator retries {retried}"])
         lines += ["", *_row("Service", service),
-                  *_row("Last seen by run", _seen_text(seen, now) if seen else "no copy of run's status on this host")]
+                  *_row("Last seen", _seen_text(seen, now) if seen
+                        else "no copy of the replicator's status on this host")]
         headroom = seen.get("headroom_seconds") if seen else None
         if headroom is not None:
             lines += _row("Safety margin", f"{format_duration(headroom)} until unapplied changes expire, as of "
@@ -1818,7 +1834,7 @@ def render_unavailable(err: ReplicatorError, *, config_label: str, now: datetime
 
 def unavailable_json(err: ReplicatorError, *, config_label: str, now: datetime,
                      copy: Optional[dict[str, Any]]) -> dict[str, Any]:
-    """The error document, with what run last saw (F57)."""
+    """The error document, with what the replicator last saw (F57)."""
     document = error_json(err, command="status", config=config_label)
     return {**document, "exit_code": int(StatusExitCode.UNAVAILABLE), "last_seen": _last_seen(copy, now)}
 
@@ -2273,11 +2289,11 @@ def run_status(cfg: ReplicatorConfig, services: Services, *, config_label: str, 
 # status --wait (D13 of batch B): how often it looks (``wait_ended`` says when it ends).
 WAIT_EVERY = 10.0
 # The reasons no wait heals: each needs a person's action first (batch B's review, B-UX-8). A
-# verdict whose every reason (notes aside) is one of them ends the wait at once, with its screen
-# and its next:; so does the sentinel with any other: run stopped after a fatal error and does not
-# start again by itself, and nothing else heals without it. Run down without the sentinel stays
-# waited for (systemd may start it again). A reason missing here keeps the wait going, as before:
-# waiting is never a wrong answer, only a slow one.
+# verdict whose every reason (notes aside) is one of them ends the wait at once, with its screen and
+# its next:; so does the sentinel with any other: the replicator stopped after a fatal error and
+# does not start again by itself, and nothing else heals without it. Replication down without the
+# sentinel stays waited for (systemd may start it again). A reason missing here keeps the wait
+# going, as before: waiting is never a wrong answer, only a slow one.
 WAIT_NEEDS_ACTION = frozenset({"sentinel", "resync_unfinished", "resync_required", "baseline_not_loaded",
                                "target_changed", "infeasible", "stream_failed", "headroom_expired",
                                "dlq_threshold", "columns_not_replicated", "inactive_slots"})
@@ -2297,13 +2313,15 @@ def wait_ended(report: StatusReport) -> bool:
     verification result) or can wait no more: FROZEN; a verdict no wait heals (``needs_action``);
     READY with every table verified; tables unverified with verification off (nothing compares
     them); or nothing left to compare (every unverified table differs, or no pass can record a match
-    for it: ``_left``). Any other verdict is waited for, as before: a lag, a hold, run restarting."""
+    for it: ``_left``). Any other verdict is waited for, as before: a lag, a hold, replication
+    restarting."""
     verdict = report.assessment.verdict
     if verdict is Verdict.FROZEN or needs_action(report):
         return True
     verify = _verify(report)
     if not isinstance(verify.get("tables"), int):
-        # No figures yet: run's first document, or none with verification off (nothing will).
+        # No figures yet: the replicator's first document, or none with verification off (nothing
+        # will).
         return verdict is Verdict.READY and not _verification_on(report)
     unverified = _number(verify.get("unverified"))
     if not unverified:

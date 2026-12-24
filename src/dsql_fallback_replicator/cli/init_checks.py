@@ -189,7 +189,7 @@ def server(cfg: ReplicatorConfig, facts: ServerFacts, checks: Checklist, options
         checks.add(state, label, f"PostgreSQL {facts.version}{aurora}: 15 or later is required; earlier versions "
                    "cannot grant session_replication_role without rds_superuser",
                    "accepted with --accept-rds-superuser; upgrade the cluster to drop rds_superuser" if accepted
-                   else "upgrade the cluster, or accept rds_superuser for the run account",
+                   else "upgrade the cluster, or accept rds_superuser for the replicator's account",
                    commands=() if accepted else (options.again("--accept-rds-superuser"),))
     else:
         checks.add("ok", label, f"PostgreSQL {facts.version}{aurora}")
@@ -277,25 +277,26 @@ def log_bin_note(existing: str) -> str:
 
 def account(facts: AccountFacts, checks: Checklist, *, admin_user: bool = False,
             existing: Optional[str] = None, engine: str = "aurora-mysql") -> None:
-    """A superuser or ``rds_superuser`` member as the run account. ``admin_user``: it is the cluster's
-    admin user (an RDS-managed secret, or the one ``dfr setup clone`` wrote), as the default setup has
-    it. PostgreSQL cannot tell ``rds_superuser`` members apart, so that is a note, shown with
-    --verbose (D26); any other such account needs a look. ``existing`` (target.existing): on a
-    database others use, the master user as the run account is a warn (NC-40)."""
+    """A superuser or ``rds_superuser`` member as the replicator's account (label ``account``,
+    decision 1 of the run words of 2026-12-24). ``admin_user``: it is the cluster's admin user (an
+    RDS-managed secret, or the one ``dfr setup clone`` wrote), as the default setup has it.
+    PostgreSQL cannot tell ``rds_superuser`` members apart, so that is a note, shown with --verbose
+    (D26); any other such account needs a look. ``existing`` (target.existing): on a database others
+    use, the master user as the replicator's account is a warn (NC-40)."""
     if existing and (admin_user or facts.user == MASTER_NAMES.get(engine)
                      or (engine == "aurora-postgresql" and facts.rds_superuser)):
-        checks.add("warn", "run account", f"run logs in as {existing}'s master user: on a database others use, a "
-                   "dedicated account limits what run can change", "these are the grants it needs",
+        checks.add("warn", "account", f"the replicator logs in as {existing}'s master user: on a database others "
+                   "use, a dedicated account limits what it can change", "these are the grants it needs",
                    commands=(dfr("setup", "sql"),))
         return
     if facts.superuser or facts.rds_superuser:
         role = "a superuser" if facts.superuser else "a member of rds_superuser"
         if admin_user:
-            checks.add("info", "run account", f"{facts.user} is the cluster's admin user ({role}), as the default "
-                       "setup has it; run needs only DML on the mapped tables and _dfr_meta", verbose=True)
+            checks.add("info", "account", f"{facts.user} is the cluster's admin user ({role}), as the default "
+                       "setup has it; the replicator needs only DML on the mapped tables and _dfr_meta", verbose=True)
             return
-        checks.add("warn", "run account", f"{facts.user} is {role}: run needs only DML on the mapped tables and "
-                   "_dfr_meta", "expected with the admin user (the default setup); a least-privilege account "
+        checks.add("warn", "account", f"{facts.user} is {role}: the replicator needs only DML on the mapped tables "
+                   "and _dfr_meta", "expected with the admin user (the default setup); a least-privilege account "
                    "(runbook, Database accounts) needs these grants", commands=(dfr("setup", "sql"),))
 
 
@@ -344,10 +345,10 @@ def fractional_seconds(cfg: ReplicatorConfig, mappings: MappingSet, dsql_tables:
                        options: Optional[CheckOptions] = None) -> None:
     """One warning for the mapped columns that keep fewer fractional second digits than DSQL.
 
-    DSQL ``now()`` fills all 6 digits, and a MySQL DATETIME declared without (n) keeps none, so
-    with ``policy.fractional_seconds: fail`` nearly every change to such a column is dead-lettered
-    and run soon stops at the dead-letter threshold. The mapping's own warning for it is one of
-    many, shown for the first tables only. Key columns are listed apart: they never round, so the
+    DSQL ``now()`` fills all 6 digits, and a MySQL DATETIME declared without (n) keeps none, so with
+    ``policy.fractional_seconds: fail`` nearly every change to such a column is dead-lettered and
+    the replicator soon stops at the dead-letter threshold. The mapping's own warning for it is one
+    of many, shown for the first tables only. Key columns are listed apart: they never round, so the
     column type is the only fix. ``dsql_tables``: the DSQL catalog's tables by "schema.table"."""
     options = options or CheckOptions()
     mysql = cfg.target.engine == "aurora-mysql"

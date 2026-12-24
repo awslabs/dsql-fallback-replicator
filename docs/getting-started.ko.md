@@ -23,7 +23,7 @@ application ──writes──▶ Aurora DSQL ──CDC stream──▶ Kinesis 
             clone of the original Aurora ◀──applies── replicator (EC2)
 ```
 
-복제기는 cut over 때 만든 **copy-on-write 클론**에 쓴다. cut over하기 전의 Aurora("원래 클러스터", the original)는 그대로 남아 두 번째 되돌아갈 곳이 된다. 복제기는 호스트의 프로세스 하나(`run`)다. `dfr` 명령은 모두 호스트에서 실행한다. `dfr`만 실행하면 다음에 할 일을 알려 준다. 호스트 하나는 복제기 하나를 돌린다. DSQL 클러스터나 타깃이 더 있으면 호스트를 하나씩 따로 준비한다([runbook, More than one replicator](runbook.md#more-than-one-replicator)).
+복제기는 cut over 때 만든 **copy-on-write 클론**에 쓴다. cut over하기 전의 Aurora("원래 클러스터", the original)는 그대로 남아 두 번째 되돌아갈 곳이 된다. 복제기는 호스트의 프로세스 하나이고, systemd가 돌린다. `dfr` 명령은 모두 호스트에서 실행한다. `dfr`만 실행하면 다음에 할 일을 알려 준다. 호스트 하나는 복제기 하나를 돌린다. DSQL 클러스터나 타깃이 더 있으면 호스트를 하나씩 따로 준비한다([runbook, More than one replicator](runbook.md#more-than-one-replicator)).
 
 ### 꼭 알아 둘 세 가지
 
@@ -306,7 +306,7 @@ next: [host] start replication before 2026-12-10 04:53 UTC:
 
 ### 6단계. 애플리케이션을 DSQL로 옮기기
 
-계획대로 옮긴다. 애플리케이션이 DSQL에 쓴 것은 CDC 스트림에 쌓이고, 7단계부터 `run`이 적용한다. 애플리케이션이 몇 분 기다릴 수 있으면 7단계를 먼저 실행한다. 아직 아무것도 쓰지 않았으므로 `dfr start`의 행 수가 정확히 맞는다.
+계획대로 옮긴다. 애플리케이션이 DSQL에 쓴 것은 CDC 스트림에 쌓이고, 7단계부터 복제기가 적용한다. 애플리케이션이 몇 분 기다릴 수 있으면 7단계를 먼저 실행한다. 아직 아무것도 쓰지 않았으므로 `dfr start`의 행 수가 정확히 맞는다.
 
 ### 7단계. 복제 시작 (Start replication) [host]
 
@@ -336,7 +336,7 @@ next: [host] wait until every table is compared:
 ```
 
 **실패하면:** 막는 것마다 `✗` 줄이 있고, `next:`가 그것을 푸는 명령을 준다. 그대로 한 뒤 `dfr start`를 다시 실행한다. 애플리케이션이 DSQL에 쓰기 시작한 뒤라면(6단계) M개 중 N개 테이블이 저마다 DSQL 쪽에 몇 행 더 있어 다르다는 `✗` 줄이 나온다. `next:` 아래의 명령 `dfr start --accept-row-count-mismatch`를 실행한다. 30초 샘플에서 변환되지 않는 레코드가 나오면 멈춘다. `dfr help conversion_failed`를 읽는다. `dfr start --force`는 그 레코드가 적용하지 못한 레코드(dead letter)로 남는 것을 받아들일 때만 실행한다.
-자세히: [runbook, Why run does not start](runbook.md#why-run-does-not-start).
+자세히: [runbook, Why replication does not start](runbook.md#why-replication-does-not-start).
 
 ### 8단계. 롤백이 가능할 때까지 기다리기 [host]
 
@@ -374,14 +374,14 @@ next: [host] decide which side is right; read how:
 
 스크립트와 자체 모니터링에는 판정을 뜻하는 종료 코드를 쓴다: [`status`의 종료 코드](#status의-종료-코드).
 
-`run`은 EC2 재시작이나 crash, 타깃 failover나 짧은 장애, 회전된 시크릿, DSQL 장애, Kinesis 스로틀이나 resharding에서 저절로 복구된다. 이때는 아무것도 하지 않아도 된다.
+복제기는 EC2 재시작이나 crash, 타깃 failover나 짧은 장애, 회전된 시크릿, DSQL 장애, Kinesis 스로틀이나 resharding에서 저절로 복구된다. 이때는 아무것도 하지 않아도 된다.
 
 **READY가 아니면:** `next:`가 말하는 대로 한다. `dfr status --verbose`는 수치와 모든 사유의 코드를 더 보여 준다. `dfr help process_down`은 그 코드의 runbook 행을 보여 준다. 가장 자주 보게 될 사유:
 
 | 사유 | 판정 | 첫 조치 |
 |---|---|---|
 | `process_down` | BROKEN | `dfr start`, 그다음 `dfr logs`. `dfr check`가 무엇이 막는지 알려 준다 |
-| `starting` | DEGRADED | `replication is starting`: `run`이 막 시작했다. `dfr status --wait`는 모든 테이블이 비교될 때까지 기다린다 |
+| `starting` | DEGRADED | `replication is starting`: 복제기가 막 시작했다. `dfr status --wait`는 모든 테이블이 비교될 때까지 기다린다 |
 | `verify_mismatch` | DEGRADED | 아래 "검증이 차이를 보고할 때"를 본다 |
 | `dry_run_overdue` | 참고(READY) | 30일 동안 롤백 시험 실행이 없었다. `dfr rollback --dry-run` |
 
@@ -426,7 +426,7 @@ dfr rollback --dry-run
 
 **1. 애플리케이션의 DSQL 쓰기를 멈춘다**(DSQL이 아직 쓰기를 받는다면). 동결 뒤 DSQL에 커밋된 변경은 모두 DSQL에만 남는다.
 
-**2. 지연이 줄어들기를 기다린다** [host]: `dfr status --wait --verbose`는 모든 테이블이 비교되면 끝나고, 그 `Lag` 줄이 복제가 얼마나 뒤처졌는지 보여 준다. DSQL이 죽어 있으면 `Lag`는 `not measured`로 나오고 `READY`는 오지 않는다. 이때는 `run`이 도는 상태에서, 열린 shard가 모두 `behind 0.0s`를 보일 때까지 `dfr status --watch --verbose`로 지켜본다. 이 경우 롤백에는 `force`가 필요하다.
+**2. 지연이 줄어들기를 기다린다** [host]: `dfr status --wait --verbose`는 모든 테이블이 비교되면 끝나고, 그 `Lag` 줄이 복제가 얼마나 뒤처졌는지 보여 준다. DSQL이 죽어 있으면 `Lag`는 `not measured`로 나오고 `READY`는 오지 않는다. 이때는 복제가 켜진 상태에서, 열린 shard가 모두 `behind 0.0s`를 보일 때까지 `dfr status --watch --verbose`로 지켜본다. 이 경우 롤백에는 `force`가 필요하다.
 
 **3. 롤백한다** [host].
 
@@ -470,7 +470,7 @@ next: once it is ready, point the application at this writer endpoint:
 
 **4. 확인한다** [host]: `dfr status`가 `FROZEN  rollback completed at <time>`을 보여 준다. `rollback not finished`가 보이면 동결 뒤 단계가 실패한 것이다. 애플리케이션을 옮기기 전에 `dfr rollback`을 다시 실행한다. 남은 것을 보여 주고, 묻고, 끝난 단계는 건너뛴다.
 
-**5. 부팅 때 `run`이 켜지지 않게 한다** [host].
+**5. 부팅 때 복제가 켜지지 않게 한다** [host].
 
 ```bash
 dfr stop --disable
@@ -478,7 +478,7 @@ dfr stop --disable
 
 **6. 타깃을 운영에 맞게 갖춘 뒤, 애플리케이션을 그 writer 엔드포인트로 옮긴다**(`target.host`). 롤백의 마지막 화면에 있는 `!` 줄이 말하는 대로 한 뒤, 애플리케이션을 그 `next:` 아래의 엔드포인트로 향하게 한다.
 
-`_dfr_meta`는 남겨 둔다. 그 안의 동결 기록이 있어야 실수로 시작한 `run`이 DSQL의 변경을 애플리케이션의 데이터 위에 덮어쓰지 않는다. 나중에 다시 DSQL로 가려면 [runbook, Returning to DSQL after a rollback](runbook.md#returning-to-dsql-after-a-rollback)을 따른다.
+`_dfr_meta`는 남겨 둔다. 그 안의 동결 기록이 있어야 실수로 시작한 복제기가 DSQL의 변경을 애플리케이션의 데이터 위에 덮어쓰지 않는다. 나중에 다시 DSQL로 가려면 [runbook, Returning to DSQL after a rollback](runbook.md#returning-to-dsql-after-a-rollback)을 따른다.
 자세히: [runbook, (k) Rolling back to Aurora](runbook.md#k-rolling-back-to-aurora).
 
 ---
@@ -560,7 +560,7 @@ done: the fallback is taken down (7 deleted, 14m 47s)
 - AWS 부분이 지운 클론의 마지막 스냅숏 `<clone>-dfr-final-<yyyymmdd>`: 지울 때까지 저장 요금이 든다(`aws rds delete-db-cluster-snapshot --db-cluster-snapshot-identifier <clone>-dfr-final-<yyyymmdd> --region <region>`, RDS 인스턴스의 것은 `aws rds delete-db-snapshot --db-snapshot-identifier <clone>-dfr-final-<yyyymmdd> --region <region>`).
 - 관리용 셸의 `~/dfr-setup`
 - 호스트의 dfr(관리용 셸의 AWS 부분이 `done: the fallback is taken down`으로 끝난 뒤, [runbook (m)의 5단계](runbook.md#m-taking-the-fallback-down)), 또는 호스트 자체
-- `run` 알림용 SNS 토픽(만들었다면)
+- 복제기 알림용 SNS 토픽(만들었다면)
 - dfr을 위해 만든 데이터베이스 역할과 계정([runbook (m)의 4단계](runbook.md#m-taking-the-fallback-down))
 - DSQL canary(호스트 부분이 지우지 않았다면): `dfr help m`이 말하는 대로 한다.
 
@@ -591,7 +591,7 @@ next: [host] for a new fallback, move its files away and configure again:
 
 ## 알아 둘 한계
 
-- `run`이나 호스트가 멈춰도 알려 주는 것이 없다. 도구는 `run` 밖의 감시를 만들지 않는다. `dfr status`를 정기적으로 보거나, 자체 모니터링(예: systemd 유닛 `dsql-fallback-replicator`, EC2 인스턴스의 상태 검사)으로 호스트를 지켜본다. `run`의 SNS 알림(`observability.sns_topic_arn`)은 `run`이 살아 있는 동안의 판정 변화를 알린다. `run`이 Kinesis 보관 기간(기본 7일)보다 오래 멈춰 있으면 그 사이의 변경을 잃고, 클론은 더 이상 돌아갈 곳이 아니다.
+- 복제기나 호스트가 멈춰도 알려 주는 것이 없다. 도구는 복제기 밖의 감시를 만들지 않는다. `dfr status`를 정기적으로 보거나, 자체 모니터링(예: systemd 유닛 `dsql-fallback-replicator`, EC2 인스턴스의 상태 검사)으로 호스트를 지켜본다. 복제기의 SNS 알림(`observability.sns_topic_arn`)은 복제기가 살아 있는 동안의 판정 변화를 알린다. 복제나 타깃이 Kinesis 보관 기간(기본 7일)보다 오래 멈춰 있으면 그 사이의 변경을 잃고, 클론은 더 이상 돌아갈 곳이 아니다.
 - 타깃은 트랜잭션 단위로 일관되지 않다. 행마다 가장 늦은 변경이 이긴다(last-writer-wins). 롤백 순간 진행 중이던 트랜잭션은 일부만 적용되었을 수 있고, 신뢰 리포트가 그 트랜잭션을 알려 준다.
 - DDL은 복제하지 않는다. DSQL의 스키마를 바꿀 때마다 타깃에서도 같게 바꾸고(`dfr shell target --write`), 그다음 `dfr admin mapping refresh`를 실행한다.
 

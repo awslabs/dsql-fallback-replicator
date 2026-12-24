@@ -11,8 +11,8 @@ source:  # REQUIRED
   # Aurora DSQL cluster identifier.
   cluster_id:  # REQUIRED
   # DSQL CDC stream identifier. Leave it out: init finds the CDC stream of cluster_id that
-  # delivers to kinesis_stream_arn (dsql:ListStreams) and records it; run uses the one
-  # recorded.
+  # delivers to kinesis_stream_arn (dsql:ListStreams) and records it; the replicator uses
+  # the one recorded.
   cdc_stream_id: null
   # ARN of the Kinesis data stream the CDC stream delivers to. The stream must be dedicated
   # to this replicator.
@@ -22,10 +22,10 @@ source:  # REQUIRED
   region: null
   # DSQL endpoint host. Leave empty to use <cluster_id>.dsql.<region>.on.aws.
   endpoint: null
-  # DSQL database role run and init connect as (IAM authentication). The dedicated role
-  # needs SELECT on the replicated tables, which decides what is replicated, and USAGE and
-  # CREATE on canary_schema. admin also works: it sees every schema (leave the rest out with
-  # mapping.exclude_tables) and the instance role needs dsql:DbConnectAdmin.
+  # DSQL database role the replicator and init connect as (IAM authentication). The
+  # dedicated role needs SELECT on the replicated tables, which decides what is replicated,
+  # and USAGE and CREATE on canary_schema. admin also works: it sees every schema (leave the
+  # rest out with mapping.exclude_tables) and the instance role needs dsql:DbConnectAdmin.
   database_role: dfr_replicator
   # DSQL schema of the canary table _dfr_canary. An admin creates it and grants USAGE and
   # CREATE to database_role; DSQL lets non-admin roles create objects only in such schemas.
@@ -79,8 +79,8 @@ target:  # REQUIRED
   # replicator (Aurora and RDS in commercial Regions); set it for other partitions or a
   # newer bundle.
   tls_ca_file: null
-  # Run account used by every command. Set exactly one of secret_arn, iam_auth,
-  # password_env.
+  # The replicator's account, used by every command. Set exactly one of secret_arn,
+  # iam_auth, password_env.
   credentials:  # REQUIRED
     # Secrets Manager secret holding username and password. Recommended: nothing is stored
     # on the host, and a rotated password is read again without a restart.
@@ -95,8 +95,8 @@ target:  # REQUIRED
     # the password, in capitals, digits and _ (e.g. DFR_TARGET_PASSWORD), never the password
     # itself. Set it in /etc/dsql-fallback-replicator/env (owner root, group dfr, mode
     # 0640): the systemd unit and the dfr wrapper read that file, so the password stays out
-    # of this file and off command lines. run reads it when it starts: after a password
-    # change, dfr start restarts it.
+    # of this file and off command lines. The replicator reads it when it starts: after a
+    # password change, dfr start restarts it.
     password_env: null
   # Optional higher-privilege account for init DDL and rollback --apply. Leave empty to use
   # credentials for everything. Same rule as credentials.
@@ -144,13 +144,13 @@ mapping:
 # baseline:
 #   # declared: the target matched DSQL at cut over and the CDC stream was ACTIVE before it (a
 #   # clone; init compares row counts). snapshot: the target is loaded from DSQL with dfr
-#   # admin resync while run applies the changes (a recovery, or a target that is not a clone,
-#   # such as a continuous replica).
+#   # admin resync while the replicator applies the changes (a recovery, or a target that is
+#   # not a clone, such as a continuous replica).
 #   # one of: declared | snapshot
 #   mode: declared
 #   # Where a shard with no checkpoint starts reading. at-timestamp uses cutover_at. With mode
-#   # declared the first init requires at-timestamp: from the trim horizon run would apply
-#   # again every record from before the cut over.
+#   # declared the first init requires at-timestamp: from the trim horizon the replicator
+#   # would apply again every record from before the cut over.
 #   # one of: trim-horizon | at-timestamp
 #   start: trim-horizon
 #   # Cut over time with a timezone, e.g. 2026-12-03T04:59:00Z. Required for start: at-
@@ -186,18 +186,18 @@ policy:
   # instead.
   # one of: drop-and-restore
   triggers: drop-and-restore
-  # When dead-letter volume stops run.
+  # When dead-letter volume stops replication.
   dlq_threshold:
-    # Pending dead-letter records that stop run.
+    # Pending dead-letter records that stop replication.
     count: 10
-    # Share of the last hour's records sent to the dead-letter queue that stops run.
+    # Share of the last hour's records sent to the dead-letter queue that stops replication.
     ratio_1h: 0.001
   # How long a record blocked by a non-PK UNIQUE conflict waits before the dead-letter
   # queue.
   hold_timeout_seconds: 3600
-  # Consecutive fatal exits of run before run refuses to start (exit code 3) until dfr
-  # start, which shows why and clears the stop. Stops a systemd restart loop from hiding a
-  # persistent fault.
+  # Consecutive fatal exits of the replicator before it refuses to start (exit code 3) until
+  # dfr start, which shows why and clears the stop. Stops a systemd restart loop from hiding
+  # a persistent fault.
   crash_loop_limit: 5
   # A chunked record still missing fragments this long after it arrived is logged as a
   # warning. Measured in stream time: only once every shard has been read that far.
@@ -208,8 +208,8 @@ policy:
 
 # Workers and batches.
 concurrency:
-  # Maximum shard worker threads: run starts one per shard, up to this, and starts more when
-  # the stream splits.
+  # Maximum shard worker threads: the replicator starts one per shard, up to this, and
+  # starts more when the stream splits.
   workers: 4
   # Records per target transaction.
   batch_rows: 500
@@ -219,8 +219,9 @@ concurrency:
   batch_wait_seconds: 1.0
   # Process memory budget (1 GiB). Reading slows at 70% and pauses at 90%.
   memory_limit_bytes: 1073741824
-  # run exits (code 1, systemd restarts it) when a worker or the supervisor has been inside
-  # one Kinesis read, batch or job this long without a retry wait or backpressure pause.
+  # The replicator exits (code 1, systemd restarts it) when a worker or the supervisor has
+  # been inside one Kinesis read, batch or job this long without a retry wait or
+  # backpressure pause.
   watchdog_seconds: 300
   # While any shard is this far behind the stream tip, cleanup jobs (watermark, ledger and
   # GC) are skipped so the apply path gets the target's capacity. Continuous verification
@@ -251,8 +252,8 @@ observability:
   # CloudWatch metric namespace.
   cloudwatch_namespace: DsqlFallbackReplicator
   # SNS topic for verdict changes, data a rollback would lose (rows that differ, tables or
-  # columns not replicated), a failed CDC stream and run stopping. Leave empty to send none:
-  # then nobody is told, and only dfr status shows the verdict.
+  # columns not replicated), a failed CDC stream and replication stopping. Leave empty to
+  # send none: then nobody is told, and only dfr status shows the verdict.
   sns_topic_arn: null
   # One record per command run on this host: the time (UTC), who ran it, the command
   # (secrets masked), its exit code, how long it took and its screen's first line. dfr logs
@@ -261,13 +262,13 @@ observability:
   activity_log: /var/log/dsql-fallback-replicator/activity.log
   # The full rendering (what --verbose prints) under each command's line. null (the default)
   # or true: every command's but the views' (status, logs, a shell, --version and help);
-  # false: the lines only. Never run's (the journal has it) or config set-password's. dfr
-  # logs --activity -n 1 --output shows the last one.
+  # false: the lines only. Never dfr run's (the journal has it) or config set-password's.
+  # dfr logs --activity -n 1 --output shows the last one.
   activity_log_verbose: null
 
 # Continuous verification.
 verify:
-  # Re-verify every replicated table while run runs.
+  # Re-verify every replicated table while replication is on.
   enabled: true
   # How often each table is re-verified.
   interval_seconds: 3600
@@ -275,8 +276,9 @@ verify:
   chunk_rows: 10000
   # Maximum verification queries per second against DSQL.
   source_rps: 5
-  # process: verify in a child process of run with an interpreter of its own, so comparing
-  # rows does not take CPU (the GIL) from applying changes. thread: inside run's process.
+  # process: verify in a child process of the replicator with an interpreter of its own, so
+  # comparing rows does not take CPU (the GIL) from applying changes. thread: inside the
+  # replicator's process.
   # one of: process | thread
   isolation: process
 

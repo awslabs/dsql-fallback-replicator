@@ -75,7 +75,7 @@ def test_another_cluster_is_broken_and_comes_first() -> None:
         "BROKEN  target.host reaches another cluster",
         "  ✗ not the cluster the first init recorded: recorded db (db-1), now",
         "    app-1, app-2",
-        "  ✗ run is not running, last heartbeat 1h ago",
+        "  ✗ replication is not running, last heartbeat 1h ago",
         "  ✗ 2 records wait on a UNIQUE conflict",
         "",
         "next: [host] see which file sets target.host:",

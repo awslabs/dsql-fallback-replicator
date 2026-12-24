@@ -23,8 +23,8 @@ from typing import Any, Iterator, Optional
 import pytest
 
 from dsql_fallback_replicator import activity
-from dsql_fallback_replicator.cli import admin_dlq, admin_meta, ledger_cmd
-from dsql_fallback_replicator.cli.output import NO_TERMINAL, copy_marker
+from dsql_fallback_replicator.cli import admin_dlq, admin_mapping, admin_meta, ledger_cmd
+from dsql_fallback_replicator.cli.output import NO_TERMINAL, cells, copy_marker
 from dsql_fallback_replicator.cli.side_writer import Totals
 from dsql_fallback_replicator.exit_codes import ExitCode
 from dsql_fallback_replicator.meta.ledger import LedgerRow
@@ -515,15 +515,15 @@ def test_state_reset_in_a_terminal_empties_once_yes_is_typed(reset: Any) -> None
     assert code == ExitCode.OK and truncated and text.startswith("done: the replication state is empty\n")
 
 
-def test_state_reset_refuses_a_running_run_before_any_preview(reset: Any) -> None:
+def test_state_reset_refuses_while_replication_is_on_before_any_preview(reset: Any) -> None:
     refused, text, truncated = reset(terminal("yes\n"), running=True)
-    assert "run is replicating" in refused.what and text == "" and truncated == []
+    assert "refused: replication is on" in refused.what and text == "" and truncated == []
 
 
-@pytest.mark.parametrize(("after", "refusal"), [(lease(running=True), "run is replicating"),
+@pytest.mark.parametrize(("after", "refusal"), [(lease(running=True), "refused: replication is on"),
                                                 (lease(frozen=True), "the freeze changed while you were asked")])
-def test_state_reset_refuses_when_run_started_or_a_rollback_froze_it_while_asked(reset: Any, after: Any,
-                                                                                refusal: str) -> None:
+def test_state_reset_refuses_when_replication_started_or_a_rollback_froze_it_while_asked(reset: Any, after: Any,
+                                                                                        refusal: str) -> None:
     """The lease is read again after yes: a terminal can wait at the question for minutes."""
     refused, text, truncated = reset(terminal("yes\n"), states=[lease(), after])
     assert refusal in refused.what and truncated == [] and "Type yes to empty it (Enter cancels): " in text
@@ -570,12 +570,12 @@ def test_state_drop_in_a_terminal_changes_nothing_without_the_word(drop: Any, ty
     assert text.endswith(cancelled(got(typed), "yes", "dfr admin state drop"))
 
 
-def test_state_drop_refuses_when_run_started_while_asked(drop: Any) -> None:
-    """As reset: the lease is read again after yes, here run holds it by then."""
+def test_state_drop_refuses_when_replication_started_while_asked(drop: Any) -> None:
+    """As reset: the lease is read again after yes, here the replicator holds it by then."""
     meta, dsql = Meta(), Dsql()
     refused, text, statements = drop(meta, dsql, terminal("yes\n"), yes=False,
                                      states=[lease(), lease(running=True)])
-    assert "run is replicating" in refused.what and statements == [] and dsql.sql == [] and meta.exists
+    assert "refused: replication is on" in refused.what and statements == [] and dsql.sql == [] and meta.exists
     assert "Type yes to drop them (Enter cancels): " in text
 
 
@@ -738,10 +738,10 @@ def test_mapping_refresh_without_a_terminal_shows_what_would_change_and_writes_n
     """S5: it cached the catalogs at once before this change; now the preview, exit 2."""
     code, text, seen = refresh(monkeypatch, pipe())
     assert code == 2 and seen.saved == [] and not _asked_run(seen)
-    _checked(text, verdict="mapping refresh would cache the catalogs: 1 table changed; run reads it when it "
-                           "starts", with_yes="dfr admin mapping refresh --yes")
+    _checked(text, verdict="mapping refresh would cache the catalogs: 1 table changed; the replicator reads it "
+                           "when it starts", with_yes="dfr admin mapping refresh --yes")
     # The question's offer alone (G06): line 1 already says it is a dry run.
-    assert "\nnext: [host] cache them and have run adopt the mapping:\n" in text and ", confirmed" not in text
+    assert "\nnext: [host] cache them and apply the new mapping:\n" in text and ", confirmed" not in text
     assert rendered_problems(text, strict_width=True, tolerate=()) == []
 
 
@@ -749,14 +749,17 @@ def test_mapping_refresh_in_a_terminal_caches_them_once_yes_is_typed(monkeypatch
                                                                      _notes: list[str]) -> None:
     code, text, seen = refresh(monkeypatch, terminal("no\n"))
     assert code == ExitCode.OK and seen.saved == [] and not _asked_run(seen)
-    assert "Type yes to cache them and have run adopt the mapping (Enter cancels): " in text
+    # The question one line of at most 70 cells with its colon (conventions §4): 65 here.
+    assert "Type yes to cache them and apply the new mapping (Enter cancels): " in text
+    assert cells(admin_mapping._refresh_ask(False).question + ":") == 65
     assert text.endswith(cancelled('got "no"', "yes", "dfr admin mapping refresh"))
     assert _notes == ["declined at the prompt"]
     code, text, seen = refresh(monkeypatch, terminal("yes\n"))
     assert code == ExitCode.OK and seen.saved == ["dsql", "target"] and _asked_run(seen)
     assert text.startswith("mapping refresh would cache the catalogs: 1 table changed")
     # The keyboard does not echo here: the result follows the question on its line.
-    assert ("adopt the mapping (Enter cancels): done: 1 table changed; run reads it when it starts\n") in text, text
+    assert ("the new mapping (Enter cancels): done: 1 table changed; the replicator reads it when it starts\n"
+            in text), text
 
 
 def test_mapping_refresh_with_yes_asks_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -778,7 +781,7 @@ def test_mapping_refresh_json_without_yes_is_the_preview(monkeypatch: pytest.Mon
 def test_mapping_refresh_on_a_frozen_target_asks_only_to_cache_them(monkeypatch: pytest.MonkeyPatch) -> None:
     code, text, seen = refresh(monkeypatch, terminal("yes\n"), states=[lease(frozen=True)])
     assert code == ExitCode.OK and seen.saved == ["dsql", "target"] and not _asked_run(seen)
-    assert "Type yes to cache them (Enter cancels): " in text and "adopt" not in text
+    assert "Type yes to cache them (Enter cancels): " in text and "new mapping" not in text
 
 
 def test_mapping_refresh_does_not_ask_run_once_a_rollback_froze_it_while_asked(
@@ -889,7 +892,7 @@ def test_checkpoint_replay_s_end_screen_is_its_line_and_what_needs_a_look(monkey
     code, text, seen = checkpoint_replay(monkeypatch, terminal(""), yes=True, held=1, dead=1)
     assert code == ExitCode.OK
     assert text == ("done: 1 record applied again of 3 read; checkpoints unchanged\n"
-                    "  ! 1 record held (a UNIQUE value is still taken; run retries them)\n"
+                    "  ! 1 record held (a UNIQUE value is taken; the replicator retries them)\n"
                     "  ! 1 record in the dead-letter queue\n"
                     "\n"
                     "next: [host] see them:\n"

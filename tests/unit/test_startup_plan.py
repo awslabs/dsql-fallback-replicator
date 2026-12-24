@@ -263,7 +263,7 @@ def test_state_store_ends_the_plan(monkeypatch: pytest.MonkeyPatch, version: int
     raised = result.error()
     assert isinstance(raised, ConfigError) and raised.exit_code == ExitCode.CONFIG_ERROR
     if version != 99:
-        assert "systemd does not restart run" in (raised.action or "")
+        assert "systemd does not restart the replicator" in (raised.action or "")
 
 
 def test_frozen_ends_the_plan_and_exits_4(monkeypatch: pytest.MonkeyPatch) -> None:

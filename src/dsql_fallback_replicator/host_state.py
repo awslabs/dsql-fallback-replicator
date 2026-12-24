@@ -52,7 +52,7 @@ the other commands use:
   shell's lines) under ``block_note``, then ``then_note`` with ``then``. ``next_lines(width=)``
   renders that step at column 0 as ``dfr`` alone prints it (``output.next_lines``);
   ``cannot_run(subject)`` and ``would_not(subject, verb)`` make the verdicts (``init cannot run
-  yet: no clone yet``, ``run would not start yet: ...``). The why's first line is the default
+  yet: no clone yet``, ``replication would not start yet: ...``). The why's first line is the default
   screen's; its further lines (the files, the schema numbers) are for ``--verbose``, and the error
   form prints them all.
 - ``NoClone`` (code ``no_clone``, or ``aws_missing`` / ``cdc_not_active`` from ``before_clone``)
@@ -421,7 +421,7 @@ NOT_YET = "not yet"
 # The AWS part's next: label between a teardown's two parts: bare dfr's (next_cmd, G11-04) and the
 # host part's end (teardown_cmd, G11-03) read this one constant, so the two screens say it alike.
 AWS_PART_NOTE = "delete the AWS resources"
-# The verdicts' reason (``run would not start yet: no clone yet``); a command may give its error
+# The verdicts' reason (``replication would not start yet: no clone yet``); a command may give its error
 # words of its own (``no clone yet: nothing to drop``).
 NO_CLONE = "no clone yet"
 # Line 1 of every screen before the clone (the 2026-12-18 redesign, G02/G05: one wording per
@@ -562,7 +562,8 @@ def cannot_run_yet(subject: str, reason: str) -> str:
 
 
 def would_not_yet(subject: str, reason: str, verb: str = "run") -> str:
-    """``init would not run yet: no clone yet``, ``run would not start yet: ...``: a check's verdict."""
+    """``init would not run yet: no clone yet``, ``replication would not start yet: ...``: a check's
+    verdict."""
     return f"{subject} would not {verb} yet: {reason}"
 
 
@@ -607,7 +608,7 @@ class NotYet(ReplicatorError):
         return cannot_run_yet(subject, self.reason) if self.yet else f"{subject} cannot run: {self.reason}"
 
     def would_not(self, subject: str, verb: str = "run") -> str:
-        """A check's verdict: ``init would not run yet: ...``, ``run would not start yet: ...``."""
+        """A check's verdict: ``init would not run yet: ...``, ``replication would not start yet: ...``."""
         return would_not_yet(subject, self.reason, verb) if self.yet else f"{subject} would not {verb}: {self.reason}"
 
 

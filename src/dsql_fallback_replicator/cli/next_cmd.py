@@ -12,7 +12,7 @@ It reads, each read bounded (``Probes.timeout``, 5 seconds):
    record and the drop marker, each unless superseded; ``<stem>.d/50-clone.yaml``;
 4. the activity log: the newest ``setup`` lines (their ``tools N`` notes, S35);
 5. AWS, in a thread of its own: the Kinesis stream's summary and the CDC streams that deliver to it;
-6. the target as the run account, in another thread: ``_dfr_meta``'s schema version, the lease
+6. the target as the replicator's account, in another thread: ``_dfr_meta``'s schema version, the lease
    (held, frozen), the newest unfinished rollback apply, INIT_KEY and its digests, whether
    replication started, the stream identity, the return-to-DSQL marker (D6);
 7. for an active unit: the configuration files' and the env file's modification times against the
@@ -176,7 +176,7 @@ class UnfinishedApply:
 
 @dataclass(frozen=True)
 class TargetFacts:
-    """What ``_dfr_meta`` says, as the run account reads it."""
+    """What ``_dfr_meta`` says, as the replicator's account reads it."""
 
     schema_version: int                        # 0: _dfr_meta does not exist
     latest_version: int                        # what this build needs
@@ -319,7 +319,7 @@ def _left(actions: Any) -> tuple[str, ...]:
 
 
 def read_target(cfg: ReplicatorConfig) -> TargetFacts:
-    """``_dfr_meta`` as the run account reads it, every read ended with a rollback. The commands
+    """``_dfr_meta`` as the replicator's account reads it, every read ended with a rollback. The commands
     in progress are read at any schema version: a teardown holds its lock past the drop of
     ``_dfr_meta`` (``operation.read`` reads the lock without the table)."""
     from ..meta import checkpoint, cutback_log, init_record, lease, markers, operation, schema, stream_identity

@@ -649,7 +649,7 @@ def test_a_printed_command_uses_the_new_names() -> None:
     assert problems([dfr("admin", "dlq")], tolerate=()) == []
     assert problems([dfr("admin", "transactions"), dfr("admin", "checkpoint")], tolerate=()) == []
     assert problems([dfr("restart")], tolerate=()) == [
-        "'dfr restart': an old name: dfr restart is now dfr start (it restarts a running run)"]
+        "'dfr restart': an old name: dfr restart is now dfr start (it restarts replication if it is on)"]
     assert problems([dfr("config", "add", "tables.exclude=app.x")], tolerate=()) == [
         "'dfr config add tables.exclude=app.x': an old name: dfr config add KEY=ITEM is now dfr config set KEY+=ITEM"]
     assert problems([dfr("service", "start")], tolerate=()) == []

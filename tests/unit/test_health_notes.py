@@ -48,9 +48,9 @@ def test_the_columns_note_is_at_most_2_lines(columns: dict[str, list[str]]) -> N
 
 
 @pytest.mark.parametrize("code", ["headroom_critical", "headroom_low"])
-def test_run_is_behind_is_one_line(code: str) -> None:
+def test_replication_is_behind_is_one_line(code: str) -> None:
     doc = {"process": {"alive": True}}
-    assert health.action_for(code, doc) == "run is behind: see what slows it"
+    assert health.action_for(code, doc) == "replication is behind: see what slows it"
     assert len(note_lines(health.action_for(code, doc), code, doc)) == 1
 
 

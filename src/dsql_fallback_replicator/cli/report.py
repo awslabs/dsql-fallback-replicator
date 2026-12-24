@@ -18,7 +18,9 @@ On the start path's failure screens (``NOTES_WAIT``: init, check, ``run --check`
 start), the notes wait for ``--verbose`` and the More line counts them: the first item of a screen
 with a ``✗`` is what blocks (R6's exception; the 2026-12-07 output review, findings NS12, X5 and
 F3). An error document read back (``from_json``) is one item with no code: the error's kind is no
-runbook code (E14). Exit 3 reads ``<subject> cannot tell: <why>`` (X3, STYLE rule 5).
+runbook code (E14). Exit 3 reads ``<subject> cannot tell: <why>`` (X3, STYLE rule 5), or ``cannot
+tell: <why>`` where the thing judged is replication, which tells nothing itself (the run words of
+2026-12-24, decision 2).
 """
 
 from __future__ import annotations
@@ -53,14 +55,18 @@ _ERROR_LABELS = {"config": "configuration", "unavailable": "target"}
 # The commands whose failure screens leave the notes to --verbose (R6's exception, NS12): the start
 # path's, where the first item of a screen with a ✗ must be what blocks.
 NOTES_WAIT = frozenset({"init", "check", "run --check", "dry run", "start", "run"})
-# Exit 3's words (X3, STYLE rule 5): "run cannot tell: the target does not answer", after the thing
-# judged. service_cmd.could_not_check and dfr start take the reason after them (told_why).
+# Exit 3's words (X3, STYLE rule 5): "verify cannot tell: …" after the command that judges, alone
+# where replication is judged ("check: cannot tell: the target does not answer").
+# service_cmd.could_not_check and dfr start take the reason after them (told_why).
 CANNOT_TELL = "cannot tell"
+# The state run --check and the start path judge (startup_report.SUBJECT): "replication would
+# start". Replication tells nothing itself, so exit 3 says "cannot tell: <why>" without it.
+REPLICATION = "replication"
 # The "not yet" items (STYLE rule 1): when one is the only item that blocks, its step is the
 # screen's next:, as status lifts its own (V2-10 b). The document keeps the item's commands.
 LIFTED = frozenset({"no_clone", "no_access", "aws_missing", "cdc_not_active", "state_store"})
-# The codes a runbook table explains (the first column of "Status reasons", "Why run does not
-# start", and the code tables of the configuration files, Access and sudo, and Reloading tables;
+# The codes a runbook table explains (the first column of "Status reasons", "Why replication does
+# not start", and the code tables of the configuration files, Access and sudo, and Reloading tables;
 # test_docs reads them there): the only codes an error document carries, as its optional
 # ``error.code`` (other25 of the 2026-12-09 CLI benchmark, STYLE rule 42). No new vocabulary: a
 # code no row explains helps no one, and is left out.
@@ -110,7 +116,7 @@ class Report:
     then_note: Optional[str] = None         # a following step on the other machine (R8)
     then: tuple[Command, ...] = ()
     verdict: Optional[str] = None           # None: verdict_text(subject, checks)
-    subject: Optional[str] = None           # word of the verdict ("init", "run"); default: command
+    subject: Optional[str] = None           # word of the verdict ("init", "replication"); default: command
     exit_code: int = 0
     data: dict[str, Any] = field(default_factory=dict)   # command-specific JSON fields
     sections: list[tuple[str, list[str]]] = field(default_factory=list)   # extra blocks (rollback Plan)
@@ -168,8 +174,11 @@ def _count(n: int, one: str, many: str) -> str:
     return count(n, one, many)
 
 
-def cannot_tell(subject: str, why: str) -> str:
-    """Exit 3's verdict (X3): ``run cannot tell: the target does not answer``."""
+def cannot_tell(subject: Optional[str], why: str) -> str:
+    """Exit 3's verdict (X3): ``verify cannot tell: <why>``; without a subject (None, or
+    ``REPLICATION``, which tells nothing itself) ``cannot tell: the target does not answer``."""
+    if subject is None or subject == REPLICATION:
+        return f"{CANNOT_TELL}: {why}"
     return f"{subject} {CANNOT_TELL}: {why}"
 
 
@@ -690,8 +699,11 @@ def error_json(err: ReplicatorError, *, command: str, config: Optional[str]) -> 
 
 
 def _subject(command: str) -> str:
-    """The verdict's word for a command: ``run --check`` -> ``run``."""
-    return command.split(" --", 1)[0]
+    """The verdict's word for a command: ``rollback --dry-run`` -> ``rollback``; ``run --check``
+    and ``run --dry-run`` (start's check and sample) -> ``replication``, which they judge
+    (startup_report.SUBJECT; an error document has no ``subject``)."""
+    word = command.split(" --", 1)[0]
+    return REPLICATION if word == "run" else word
 
 
 def _item_check(item: Mapping[str, Any]) -> Check:
@@ -713,9 +725,10 @@ def from_json(document: Mapping[str, Any]) -> Report:
     """A report from its document (``render_json``), or from an error document (``error_json``):
     one failed item (label ``configuration`` for kind config, ``target`` for unavailable, else
     ``error``) with the error's note and commands, and the verdict ``<subject> cannot tell:
-    <what>`` for unavailable (X3), else ``<subject> would not start: <what>``. The kind stays the
-    item's ``kind`` and is no ``[code]``: the runbook's tables have no row for it (E14). An
-    ``error.code`` of the runbook's is kept as ``Report.error_code`` (other25), never as the
+    <what>`` for unavailable (X3; ``cannot tell: <what>`` for replication, ``cannot_tell``), else
+    ``<subject> would not start: <what>`` (``replication would not start: …`` for run's). The kind
+    stays the item's ``kind`` and is no ``[code]``: the runbook's tables have no row for it (E14).
+    An ``error.code`` of the runbook's is kept as ``Report.error_code`` (other25), never as the
     item's code."""
     command, config = document.get("command") or "", document.get("config") or ""
     subject = document.get("subject")
@@ -776,6 +789,6 @@ def question_lines(question: str, *, width: int = WIDTH, color: bool = False) ->
     return "\n".join(lines) + " "
 
 
-__all__ = ["CANNOT_TELL", "LIFTED", "NOTES_WAIT", "RUNBOOK_CODES", "SCHEMA_VERSION", "Fact", "Report", "cannot_tell", "command_lines",
-           "error_json", "from_json", "json_header", "looks", "more_line", "more_lines", "print_report",
-           "question_lines", "render_json", "render_text", "told_why", "verdict_text"]
+__all__ = ["CANNOT_TELL", "LIFTED", "NOTES_WAIT", "REPLICATION", "RUNBOOK_CODES", "SCHEMA_VERSION", "Fact", "Report",
+           "cannot_tell", "command_lines", "error_json", "from_json", "json_header", "looks", "more_line", "more_lines",
+           "print_report", "question_lines", "render_json", "render_text", "told_why", "verdict_text"]

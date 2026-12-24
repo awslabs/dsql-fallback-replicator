@@ -5,7 +5,7 @@
 
 It says first what it would change; the password typed twice is the confirmation, and Enter at
 the first question changes nothing. It never takes one from an argument or a pipe. The next step
-follows the unit's phase (S29): dfr start once run has run.
+follows the unit's phase (S29): dfr start once replication has started.
 """
 
 from __future__ import annotations
@@ -97,7 +97,7 @@ def test_the_password_is_written_and_next_follows_the_phase(state: Optional[Unit
     assert parse(env.read_text()) == {"OTHER": "kept", "DFR_TARGET_PASSWORD": SECRET}
     assert env.read_text().startswith("# the service's variables\n")
     assert screen.splitlines() == [
-        f"would change {env}: DFR_TARGET_PASSWORD (the run account's password_env; it",
+        f"would change {env}: DFR_TARGET_PASSWORD (the replicator's password_env; it",
         "replaces the one there)",
         "",                                             # one blank line before the question (V2-04)
         f"password written: DFR_TARGET_PASSWORD in {env}", f"({password_cmd._owner(env)})",       # X12
@@ -116,7 +116,7 @@ def test_a_mismatch_is_asked_again(tmp_path: Path) -> None:
     assert err == "the two answers differ: type it again\n"
     assert parse(env.read_text()) == {"DFR_TARGET_PASSWORD": "right"}
     assert len(typed.prompts) == 4
-    assert " ".join(screen.split()).startswith(f"would change {env}: DFR_TARGET_PASSWORD (the run account's "
+    assert " ".join(screen.split()).startswith(f"would change {env}: DFR_TARGET_PASSWORD (the replicator's "
                                                "password_env; a new variable there)")
 
 
@@ -169,7 +169,7 @@ def test_a_name_the_configuration_does_not_use_needs_a_look(tmp_path: Path) -> N
     # default screen has the row, its remedy and one next:.
     assert lines[5:12] == ["  ! configuration  the configuration does not read DFR_OTHER_PASSWORD (its",
                            "                   password_env: DFR_TARGET_PASSWORD)",
-                           "                   → to have the run account use it:",
+                           "                   → to have the replicator use it:",
                            "    dfr config set target.credentials.password_env=DFR_OTHER_PASSWORD",
                            "",
                            "next: [host] restart replication to apply it:",
@@ -265,8 +265,8 @@ def test_through_the_command_line_the_wrappers_env_file_gets_it(tmp_path: Path, 
 
 
 def service_file(tmp_path: Path, variable: str = "DFR_TARGET_PASSWORD", *, loads: bool = True) -> Path:
-    """The service's config.yaml, whose run account reads ``variable``; ``loads=False``: a file
-    that does not load (its variable still named in it)."""
+    """The service's config.yaml, whose account for the replicator reads ``variable``;
+    ``loads=False``: a file that does not load (its variable still named in it)."""
     import copy
 
     import yaml
@@ -306,7 +306,7 @@ def test_a_rehearsal_s_file_never_writes_the_service_s_variable(tmp_path: Path, 
     assert error.what == (f"DFR_TARGET_PASSWORD is the service's password variable too: written for "
                           f"{service.with_name('rehearsal.yaml')}, it would change the password the service logs "
                           "in with")
-    whose = "the run account's" if loads else "a password"
+    whose = "the replicator's" if loads else "a password"
     assert error.why == f"{service} reads it ({whose} password_env), from the same environment file"
     assert [c.text for c in error.commands] == [
         "dfr config set target.credentials.password_env=DFR_TARGET_PASSWORD_REHEARSAL",
@@ -332,6 +332,6 @@ def test_the_service_s_own_file_writes_its_variable(tmp_path: Path) -> None:
                                          out=out, err=io.StringIO(), stdin=Terminal(), getpass=Typed("pw", "pw"),
                                          read_unit=lambda: None, service=str(service))
     assert code == 0 and parse(env.read_text()) == {"DFR_TARGET_PASSWORD": "pw"}
-    assert password_cmd.service_reads("DFR_TARGET_PASSWORD", str(service)) == "the run account's"
+    assert password_cmd.service_reads("DFR_TARGET_PASSWORD", str(service)) == "the replicator's"
     assert password_cmd.service_reads("DFR_TARGET_PASSWORD_REHEARSAL", str(service)) is None
     assert password_cmd.service_reads("DFR_TARGET_PASSWORD", str(tmp_path / "missing.yaml")) is None

@@ -69,7 +69,8 @@ CASES: list[tuple[list[str], str, dict[str, Any], str | None]] = [
      {"config_action": "set", "assignments": ["target.host=", "baseline.mode="], "if_set": True},
      "note: dfr config unset KEY is now dfr config set KEY="),
     (["disable"], "cmd_stop", {"disable": True}, "note: dfr disable is now dfr stop --disable"),
-    (["restart"], "cmd_start", {"force": False}, "note: dfr restart is now dfr start (it restarts a running run)"),
+    (["restart"], "cmd_start", {"force": False},
+     "note: dfr restart is now dfr start (it restarts replication if it is on)"),
     (["admin", "dlq", "list", "--limit", "5"], "cmd_dlq_list", {"limit": 5},
      "note: dfr admin dlq list is now dfr admin dlq"),
     (["admin", "checkpoint", "show"], "cmd_checkpoint_show", {},
@@ -159,7 +160,7 @@ def test_dfr_restart_runs_dfr_start_with_its_notice(monkeypatch: pytest.MonkeyPa
     calls: list[dict[str, Any]] = []
     monkeypatch.setattr(start_cmd, "run_start", lambda **kwargs: calls.append(kwargs) or 0)
     assert main([CONFIG, "restart"]) == 0
-    assert capsys.readouterr().err == "note: dfr restart is now dfr start (it restarts a running run)\n"
+    assert capsys.readouterr().err == "note: dfr restart is now dfr start (it restarts replication if it is on)\n"
     assert calls and calls[0]["config_path"] == CONFIG
 
 

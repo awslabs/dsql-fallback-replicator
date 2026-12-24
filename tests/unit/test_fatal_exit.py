@@ -46,7 +46,7 @@ ME = ProcessIdentity("i-0aaaaaaaaaaaaaaaa", 4242, 1_800_000_000)
 DENIED = ReplicatorError("the target rejected a batch: mysql:1142",
                          why="INSERT command denied to user 'dfr_run'@'10.0.1.5' for table 'orders'\n"
                              "batch of 120 records on shardId-000000000000",
-                         action="Grant the run account INSERT, UPDATE and DELETE on the replicated tables.")
+                         action="Grant the replicator's account INSERT, UPDATE and DELETE on the replicated tables.")
 
 
 class Db:
@@ -146,7 +146,7 @@ def test_each_fatal_exit_is_one_error_event_and_the_refusal_after_is_logged(
         monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cfg: ReplicatorConfig) -> None:
     start_checks_pass(monkeypatch, cfg, error=DENIED)
     _, logs = run(cfg, services(tmp_path))
-    [stopped] = [e for e in logs if e["msg"] == "run stopped after a fatal error"]
+    [stopped] = [e for e in logs if e["msg"] == "the replicator stopped after a fatal error"]
     assert stopped["level"] == "ERROR"
     assert {k: stopped[k] for k in ("kind", "error", "why", "action", "consecutive_fatal", "limit")} == {
         "kind": "ReplicatorError", "error": DENIED.what, "why": DENIED.why, "action": DENIED.action,
@@ -154,12 +154,13 @@ def test_each_fatal_exit_is_one_error_event_and_the_refusal_after_is_logged(
     assert "traceback" not in stopped                       # only at DEBUG
     _, logs = run(cfg, services(tmp_path))
     _, logs = run(cfg, services(tmp_path))
-    assert [e["msg"] for e in logs if e["level"] == "ERROR"] == ["run stopped after a fatal error",
+    assert [e["msg"] for e in logs if e["level"] == "ERROR"] == ["the replicator stopped after a fatal error",
                                                                  "restart suppressed: sentinel written"]
     raised, logs = run(cfg, services(tmp_path))
     assert isinstance(raised, SentinelError)
     [refused] = logs
-    assert refused["level"] == "ERROR" and refused["msg"] == "run refused: restarts are suppressed by the sentinel"
+    assert refused["level"] == "ERROR" and refused["msg"] == \
+        "the replicator refuses to start: restarts are suppressed by the sentinel"
     assert "INSERT command denied" in refused["why"] and "--reset-crash-limit" not in refused["action"]
     assert refused["commands"].startswith("dfr logs --since '")
     assert refused["commands"].endswith("', then dfr start")          # S30: dfr start clears the sentinel
@@ -170,7 +171,7 @@ def test_an_internal_error_keeps_its_traceback_in_the_log_at_debug(monkeypatch: 
     """Under systemd run has no --debug: the traceback of an internal bug was lost."""
     start_checks_pass(monkeypatch, cfg, error=KeyError("shardId-000000000007"))
     _, logs = run(cfg, services(tmp_path), level="DEBUG")
-    [stopped] = [e for e in logs if e["msg"] == "run stopped after a fatal error"]
+    [stopped] = [e for e in logs if e["msg"] == "the replicator stopped after a fatal error"]
     assert stopped["kind"] == "KeyError" and stopped["action"] == run_cmd.UNEXPECTED_ACTION
     assert "Traceback (most recent call last)" in stopped["traceback"] and "KeyError" in stopped["traceback"]
 
@@ -186,12 +187,12 @@ def test_a_bug_writes_its_crash_file_and_the_event_and_the_notice_name_it(
     [path] = list(crash_directory.iterdir())
     assert re.fullmatch(r"\d{8}-\d{4}-run\.txt", path.name) and path.stat().st_mode & 0o777 == 0o640
     assert "KeyError: 'shardId-000000000007'" in path.read_text()
-    [stopped] = [e for e in logs if e["msg"] == "run stopped after a fatal error"]
+    [stopped] = [e for e in logs if e["msg"] == "the replicator stopped after a fatal error"]
     assert stopped["trace"] == str(path) and "traceback" not in stopped          # the traceback: DEBUG only
     assert stopped["action"] == run_cmd.UNEXPECTED_ACTION == (
         "a bug in dfr: attach the trace file the log names (trace) and what dfr --version --verbose prints to a GitHub issue")
     [(subject, message)] = sns.messages
-    assert subject == "dfr str-abc123: run stopped (fatal exit 1 of 3)"
+    assert subject == "dfr str-abc123: replication stopped (fatal exit 1 of 3)"
     told = message.split("\n\n")[1].splitlines()
     assert told[1:] == ["error: 'shardId-000000000007'", f"trace: {path}", f"action: {run_cmd.UNEXPECTED_ACTION}"]
     # main reports the same exception: the same file, no second one.
@@ -210,7 +211,7 @@ def test_an_error_run_explains_writes_no_crash_file(monkeypatch: pytest.MonkeyPa
     start_checks_pass(monkeypatch, cfg, error=DENIED)
     sns = Sns()
     _, logs = run(cfg, services(tmp_path, sns))
-    [stopped] = [e for e in logs if e["msg"] == "run stopped after a fatal error"]
+    [stopped] = [e for e in logs if e["msg"] == "the replicator stopped after a fatal error"]
     assert "trace" not in stopped and not crash_directory.exists()
     assert "trace:" not in sns.messages[0][1]
 
@@ -224,8 +225,8 @@ def test_fatal_exits_are_notified_with_their_count_and_the_last_as_suppressed(
     for _ in range(3):
         run(cfg, services(tmp_path, sns))
     subjects = [subject for subject, _ in sns.messages]
-    assert subjects == ["dfr str-abc123: run stopped (fatal exit 1 of 3)",
-                        "dfr str-abc123: run stopped (fatal exit 2 of 3)",
+    assert subjects == ["dfr str-abc123: replication stopped (fatal exit 1 of 3)",
+                        "dfr str-abc123: replication stopped (fatal exit 2 of 3)",
                         "dfr str-abc123: restarts suppressed"]
     first = sns.messages[0][1]
     assert "error: the target rejected a batch: mysql:1142" in first and "INSERT command denied" in first
@@ -234,7 +235,8 @@ def test_fatal_exits_are_notified_with_their_count_and_the_last_as_suppressed(
     assert "INSERT command denied" in last and "--since" in last
     # The commands of the notice each on a line of their own (D1), after next:.
     # next: always says where (the 2026-12-18 redesign): [host].
-    assert "\nnext: [host] the log has the error; fix it, then let systemd start run again:\n    dfr logs --since '" in last
+    assert ("\nnext: [host] the log has the error; fix it, then let systemd start the replicator again:\n"
+            "    dfr logs --since '") in last
     # dfr logs pages, so dfr start is a block of its own under then: (the asking-last rule).
     assert "'\nthen: start replication:\n    dfr start\n" in last and "--reset-crash-limit" not in last
     run(cfg, services(tmp_path, sns))                      # refused with exit 3: nothing more to say
@@ -265,7 +267,7 @@ def test_a_missing_or_older_state_store_is_a_configuration_error(monkeypatch: py
     for _ in range(4):
         raised, _ = run(cfg, services(tmp_path))
         assert isinstance(raised, ConfigError) and raised.exit_code == ExitCode.CONFIG_ERROR, raised
-        assert "systemd does not restart run" in (raised.action or "") and (raised.commands or version == 99)
+        assert "systemd does not restart the replicator" in (raised.action or "") and (raised.commands or version == 99)
     assert services(tmp_path).sentinel(cfg).consecutive_fatal == 0
     # Other commands keep their exit code 1.
     with pytest.raises(schema.StateStoreVersionError) as caught:
@@ -347,7 +349,7 @@ def test_a_fatal_exit_systemd_does_not_restart_does_not_promise_a_restart(
     sns = Sns()
     run(cfg, services(tmp_path, sns))
     [(subject, body)] = sns.messages
-    assert subject == "dfr str-abc123: run stopped"
+    assert subject == "dfr str-abc123: replication stopped"
     assert "exit code 2: systemd does not restart it" in body and "fatal exit 1 of" not in body
 
 
@@ -409,7 +411,7 @@ def replicating_services(tmp_path: Path, sns: Sns) -> Services:
 
 def test_a_fatal_error_of_running_replication_is_notified_once(monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
                                                                cfg: ReplicatorConfig) -> None:
-    """The count's notice replaces the plain "run stopped" of a running replication, not adds to it."""
+    """The count's notice replaces the plain "replication stopped" of a running replication, not adds to it."""
     replicating(monkeypatch, cfg, DENIED)
     sns = Sns()
     made: list[FakeReplication] = []
@@ -417,8 +419,8 @@ def test_a_fatal_error_of_running_replication_is_notified_once(monkeypatch: pyte
                         lambda cfg, **kwargs: made.append(FakeReplication(cfg, failure=DENIED, **kwargs)) or made[-1])
     raised, logs = run_replicating(cfg, replicating_services(tmp_path, sns))
     assert raised is DENIED and made[0].stop_event.is_set() and made[0].stopped
-    assert [subject for subject, _ in sns.messages] == ["dfr str-abc123: run stopped (fatal exit 1 of 3)"]
-    [stopped] = [e for e in logs if e["msg"] == "run stopped after a fatal error"]
+    assert [subject for subject, _ in sns.messages] == ["dfr str-abc123: replication stopped (fatal exit 1 of 3)"]
+    [stopped] = [e for e in logs if e["msg"] == "the replicator stopped after a fatal error"]
     assert stopped["consecutive_fatal"] == 1
 
 
@@ -430,7 +432,7 @@ def test_an_outage_of_running_replication_keeps_its_plain_notice(monkeypatch: py
     sns = Sns()
     run_replicating(cfg, replicating_services(tmp_path, sns))
     [(subject, body)] = sns.messages
-    assert subject == "dfr str-abc123: run stopped" and "stopped: the target cannot be reached" in body
+    assert subject == "dfr str-abc123: replication stopped" and "stopped: the target cannot be reached" in body
     assert services(tmp_path).sentinel(cfg).consecutive_fatal == 0
 
 
@@ -443,21 +445,22 @@ def test_a_start_check_systemd_does_not_restart_is_notified_and_logged_as_an_err
     raised, logs = run(cfg, services(tmp_path, sns))
     assert isinstance(raised, ConfigError)
     [(subject, body)] = sns.messages
-    assert subject == "dfr str-abc123: run stopped (not restarted)"
+    assert subject == "dfr str-abc123: replication stopped (not restarted)"
     assert "exit code 2, which systemd does not restart" in body
     # One way (batch C's review, C-2): the notice an upgraded build's restart sends says so too.
     # No GLUE (a control character) in a mailed notice; next: says where it runs.
     assert "\x1f" not in body
-    assert ("next: [host] init migrates the state store, one way: an older version cannot read it after; then start run "
-            "(systemd does not restart run after this):\n    dfr init\nthen: start replication:\n    dfr start") in body
-    [stopped] = [e for e in logs if e["msg"] == "run stopped; not counted as a crash"]
+    assert ("next: [host] init migrates the state store, one way: an older version cannot read it after; then start "
+            "replication (systemd does not restart the replicator after this):\n    dfr init\nthen: start replication:\n"
+            "    dfr start") in body
+    [stopped] = [e for e in logs if e["msg"] == "the replicator stopped; not counted as a crash"]
     assert stopped["level"] == "ERROR" and stopped["exit_code"] == 2
     # A start that systemd restarts (another instance holds the lease) stays a warning, unannounced.
     start_checks_pass(monkeypatch, cfg, error=lease.LeaseHeldError("the lease is held by i-0bbb:7:1"))
     sns.messages.clear()
     _, logs = run(cfg, services(tmp_path, sns))
     assert sns.messages == []
-    assert [e["level"] for e in logs if e["msg"] == "run stopped; not counted as a crash"] == ["WARNING"]
+    assert [e["level"] for e in logs if e["msg"] == "the replicator stopped; not counted as a crash"] == ["WARNING"]
 
 
 def test_the_exit_notice_does_not_hold_up_the_exit(monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
@@ -480,7 +483,7 @@ def test_the_exit_notice_does_not_hold_up_the_exit(monkeypatch: pytest.MonkeyPat
     raised, logs = run(cfg, hanging)
     release.set()
     assert raised is DENIED and time.monotonic() - started < 2
-    assert logs[-1]["msg"] == "SNS notification not sent in time; run exits without waiting"
+    assert logs[-1]["msg"] == "SNS notification not sent in time; the replicator exits without waiting"
 
 
 def test_a_watchdog_exit_at_the_limit_is_logged_and_notified_like_any_fatal_exit(
@@ -502,7 +505,7 @@ def test_a_watchdog_exit_at_the_limit_is_logged_and_notified_like_any_fatal_exit
                         Stall("dfr-worker-0", "apply batch", 301.4))
     logs = [json.loads(line) for line in stream.getvalue().splitlines()]
     assert exits == [ExitCode.RUNTIME_ERROR]
-    assert [e["msg"] for e in logs] == ["run stopped after a fatal error", "restart suppressed: sentinel written"]
+    assert [e["msg"] for e in logs] == ["the replicator stopped after a fatal error", "restart suppressed: sentinel written"]
     assert logs[0]["kind"] == "ProgressStalled" and logs[0]["consecutive_fatal"] == 3 and logs[0]["limit"] == 3
     assert [subject for subject, _ in sns.messages] == ["dfr str-abc123: restarts suppressed"]
     assert re.search(r"UTC: ProgressStalled: progress stalled in dfr-worker-0 \(apply batch\) for 301s — no progress "
@@ -523,4 +526,4 @@ def test_an_unreadable_sentinel_is_refused_as_such(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(Path, "read_text", denied)
     raised, logs = run(cfg, services(tmp_path))
     assert isinstance(raised, SentinelUnreadable) and raised.exit_code == ExitCode.SENTINEL
-    assert [e["msg"] for e in logs] == ["run refused: the sentinel cannot be read"]
+    assert [e["msg"] for e in logs] == ["the replicator refuses to start: the sentinel cannot be read"]

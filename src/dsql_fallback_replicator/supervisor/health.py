@@ -13,7 +13,7 @@ data come first (``DEGRADED_FIRST``): status shows five reasons, and a mismatch 
 dead letters fell under "… more" and left no trace on the screen.
 
 A frozen target is a mode, not one reason among others (D95): it is reported alone. Every
-other rule is about replication, and their actions (start run, snapshot, verify, a rollback dry
+other rule is about replication, and their actions (start replication, snapshot, verify, a rollback dry
 run, replay dead letters) are refused on a frozen target or would replay DSQL over the application's writes.
 The one thing still to do there is to finish a ``rollback --apply`` that stopped after the freeze
 (``status`` adds the newest apply as ``rollback``): that comes first, as its own reason.
@@ -118,25 +118,26 @@ ACTIONS: dict[str, str] = {
     "frozen": "only once the application is back on DSQL (runbook, Returning to DSQL after a rollback)",
     "cutback_unfinished": "finish it before the application writes: it shows what is left, then asks; completed "
                           "steps are skipped",
-    "process_down": "start it, then see what it logs",
-    # With the sentinel there, run exits 3 at once: the start clears it (S30), after showing the last
-    # error. commands_for puts in the time of the last fatal exit, from which the journal has the error.
-    "sentinel": "fix the error its log shows, then start run (the start clears the restart stop)",
+    "process_down": "start it, then see what the replicator logs",
+    # With the sentinel there, the replicator exits 3 at once: the start clears it (S30), after
+    # showing the last error. commands_for puts in the time of the last fatal exit, from which the
+    # journal has the error.
+    "sentinel": "fix the error the replicator's log shows, then start replication (the start clears the restart stop)",
     # The admin shell makes the new stream (the script passes over the failed one; dfr-run shows it,
     # then asks); then the host's commands, written as everywhere else they are printed. The tag
     # says where: not "in the admin shell" again (the 2026-12-07 output review, finding S3).
     "stream_failed": "create a new CDC stream, then take it on this host (runbook, CDC stream FAILED)",
     "incomplete_tx": "see which transactions miss records",
     "dlq_threshold": "see the dead letters",
-    "canary_stalled": "see what run logs, and check the Kinesis stream",
+    "canary_stalled": "see what the replicator logs, and check the Kinesis stream",
     "record_balance": "a replicator bug: keep the logs and report it",
     "infeasible": "see which tables and why",
-    # Which tables the expired records touched is not known: all of them. run stopped with exit 2,
-    # which systemd does not restart: started again before the resync.
-    # Which changes expired is not known (the runbook says it): every table.
-    "headroom_expired": "read from the oldest record, start run, then reload every table (runbook, Kinesis retention "
-                        "exceeded)",
-    "headroom_critical": "start run now, or fix what stops it",
+    # Which tables the expired records touched is not known: all of them. The replicator stopped
+    # with exit 2, which systemd does not restart: started again before the resync.
+    # Which changes expired is not known (the runbook says it): every table. Two lines at column 20.
+    "headroom_expired": "start replication from the oldest record, then reload every table (runbook, Kinesis "
+                        "retention exceeded)",
+    "headroom_critical": "start replication now, or fix what stops it",
     "canary_lag": "wait for the lag to drop before a rollback",
     # During a DSQL outage, the usual reason to roll back, this is expected and the role is fine:
     # the decision is then made on the shard lag. Otherwise source.database_role's DSQL access. The
@@ -145,15 +146,15 @@ ACTIONS: dict[str, str] = {
     "canary_writer": "expected while DSQL is down: decide on the shard lag (runbook, Canary writer)",
     "canary_unmeasured": "wait for the first canary; if it never comes, see the runbook (Changes not flowing)",
     "shard_behind": "wait for the shard to catch up before a rollback",
-    "columns_not_replicated": "add the columns to the target, then have run take the new mapping and reload the "
-                              "tables",
+    "columns_not_replicated": "add the columns to the target, then have the replicator take the new mapping and "
+                              "reload the tables",
     # Not "resolves when the other record arrives": a value DSQL accepted twice (it lacks the
     # target's UNIQUE, or the target's collation equates the values) is freed by no change on its
     # way and is dead-lettered after the timeout. The age usually tells them apart: --verbose's holds
     # say it (status_cmd._HOLD_GUIDANCE).
     "hold": "wait a few minutes; for one that stays, see the holds",
     "dlq_pending": "see the dead letters",
-    "unmapped_new": "create it on the target, then have run take the new mapping and load the table",
+    "unmapped_new": "create it on the target, then have the replicator take the new mapping and load the table",
     # The error code is in the reason; DSQL retries the record and resumes by itself once fixed.
     "stream_impaired": "fix what the error code names; DSQL resumes by itself (runbook, CDC stream IMPAIRED)",
     # Its command compares the tables again (verify asks nothing): "see the differences" named
@@ -165,9 +166,9 @@ ACTIONS: dict[str, str] = {
     "verify_failing": "run it for this table to see the whole error; fix that, then run it again",
     "verify_incomplete": "make its target key map back to DSQL keys, or look for extra rows by hand (runbook, "
                          "Verification)",
-    # dfr start restarts a running run only when its configuration changed (S8): after a fix outside
-    # the configuration, stop it first (a few seconds without replication either way).
-    "verify_down": "see why it stops; once fixed, restart run: stop it, then start it",
+    # dfr start restarts a running replicator only when its configuration changed (S8): after a fix
+    # outside the configuration, stop it first (a few seconds without replication either way).
+    "verify_down": "see why it stops; once fixed, restart replication: stop it, then start it",
     "dry_run_overdue": "rehearse the rollback: it asks nothing and records the dry run, changing nothing else",
     "table_warnings": "see them",
     # The runbook's guidance (LWW skip ratio), and the log that shows a reset or a replay on this
@@ -175,16 +176,16 @@ ACTIONS: dict[str, str] = {
     "lww_anomaly": "expected after a checkpoint reset or replay; else look for another replicator (runbook, LWW "
                    "skip ratio)",
     "inactive_slots": "they keep WAL on the target: drop each once the forward CDC is gone",
-    "headroom_low": "start run soon, or fix what stops it",
-    "status_stale": "see what run logs for failing jobs",
+    "headroom_low": "start replication soon, or fix what stops it",
+    "status_stale": "see what the replicator logs for failing jobs",
     # Lifted to next: by status (the 2026-12-07 output review, finding S18): a wait follows it, which
     # ends by itself at READY (batch B's review, B-C4; --watch holds the terminal until Ctrl-C).
     "starting": "it judges replication within a minute; wait until it is READY",
-    "baseline_not_loaded": "load them (run keeps running)",
+    "baseline_not_loaded": "load them (replication keeps running)",
     "resync_running": "wait until it ends and status says READY",
     "resync_unfinished": "run it again (it resumes when that is still correct)",
     "resync_required": "rebuild the target from DSQL (runbook, Returning to DSQL after a rollback)",
-    "config_not_applied": "run applies it when it restarts",
+    "config_not_applied": "the replicator applies it when it restarts",
     # rollback --apply refuses another cluster even with --force: the fix is target.host (D5).
     "target_changed": "rollback refuses it even with --force: see what target.host says and which file sets it",
     # The server cannot say which cluster it is: rollback --apply refuses it until a person accepts it.
@@ -261,7 +262,8 @@ def _tables(code: str, doc: Mapping[str, Any]) -> list[str]:
 # ACTIONS keeps the form of one where the code's message most often counts one.
 _COUNTED: dict[str, tuple[str, str]] = {
     "unmapped_new": (ACTIONS["unmapped_new"],
-                     "create them on the target, then have run take the new mapping and load the tables"),
+                     "create them on the target, then have the replicator take the new mapping and load the "
+                     "tables"),
     "inactive_slots": ("it keeps WAL on the target: drop it once the forward CDC is gone", ACTIONS["inactive_slots"]),
     "verify_failing": (ACTIONS["verify_failing"],
                        "run it for these tables to see each whole error; fix those, then run it again"),
@@ -287,8 +289,8 @@ def _columns_note(doc: Mapping[str, Any]) -> str:
     """columns_not_replicated's note, with its columns and tables counted as the message counts them."""
     dropped = _get(doc, "tables.columns_not_replicated") or {}
     columns = sum(len(names) for names in dropped.values())
-    return (f"add the {'column' if columns == 1 else 'columns'} to the target, then have run take the new mapping "
-            f"and reload the {'table' if len(dropped) == 1 else 'tables'}")
+    return (f"add the {'column' if columns == 1 else 'columns'} to the target, then have the replicator take the "
+            f"new mapping and reload the {'table' if len(dropped) == 1 else 'tables'}")
 
 
 def inactive_slots_note(number: int, existing: str) -> str:
@@ -310,7 +312,7 @@ def action_for(code: str, doc: Mapping[str, Any], *, existing: Optional[str] = N
     if code == "config_not_applied":
         return _config_change(doc)[0]
     if code in ("headroom_critical", "headroom_low") and _get(doc, "process.alive"):
-        return "run is behind: see what slows it"
+        return "replication is behind: see what slows it"
     if code in _COUNTED:
         one, many = _COUNTED[code]
         number = _counted(code, doc)
@@ -383,10 +385,15 @@ _WORDS = {dfr(*words).text: words for words in (("verify", "--tables", "<table>"
                                                 ("admin", "mapping", "refresh"))}
 
 
+# How process_down's note opens after a stop systemd does not restart (exit 2): status lifts the
+# stop and its cause from it into a row of its own (status_cmd), so both use this one text.
+STOPPED_WITH_EXIT = "the replicator stopped with exit "
+
+
 def _process_down(doc: Mapping[str, Any]) -> tuple[str, tuple[Command, ...]]:
-    """What to do when run is not running depends on how its unit stopped: the ``service`` block
-    status adds from systemd, and the ``last_run`` line of the activity log. Without systemd (a
-    workstation), start it and see its log."""
+    """What to do when replication is not running depends on how its unit stopped: the ``service``
+    block status adds from systemd, and the ``last_run`` line of the activity log. Without systemd
+    (a workstation), start it and see its log."""
     if _get(doc, "sentinel", False):
         return "start it: the start clears the restart stop, after showing the last error", start_commands()
     unit = _get(doc, "service")
@@ -398,23 +405,24 @@ def _process_down(doc: Mapping[str, Any]) -> tuple[str, tuple[Command, ...]]:
     if active in ("active", "activating", "reloading"):
         # Not "holds no lease": internal words an operator cannot act on (the 2026-12-07 output
         # review, finding S24).
-        return "the service is up, but run is not replicating yet: see what it logs", (logs_command(errors=True),)
+        return ("the service is up, but replication has not started yet: see what the replicator logs",
+                (logs_command(errors=True),))
     if unit.get("exit_code") == 2:
         when = _clock(_parse_time(unit.get("exited_at")))
         error = " ".join(str(_get(doc, "last_run.error") or "").split())
         why = f": {error[:120]}" if error else ""
-        return (f"run stopped with exit 2{f' at {when}' if when else ''}{why}; see what stops it, then start it",
+        return (f"{STOPPED_WITH_EXIT}2{f' at {when}' if when else ''}{why}; see what stops it, then start it",
                 (check_command(), dfr("start")))
     if unit.get("enabled") == "disabled":
-        return "run is disabled (it does not start at boot): start it only on purpose", (dfr("start"),)
+        return "replication is off and does not start at boot: start it only on purpose", (dfr("start"),)
     if unit.get("exited_at") is None and not _get(doc, "last_run"):
-        return "run was never started: start it (it checks first)", (dfr("start"),)
-    return "start it (it checks first); its log says why it stopped", (dfr("start"), logs_command(errors=True))
+        return "replication was never started: start it (it checks first)", (dfr("start"),)
+    return "start it (it checks first); the replicator's log says why it stopped", (dfr("start"), logs_command(errors=True))
 
 
 def _config_change(doc: Mapping[str, Any]) -> tuple[str, tuple[Command, ...]]:
-    """The note and commands when the files changed since run loaded them (``config.changed``): an
-    init first when the change is one init checks, then the restart."""
+    """The note and commands when the files changed since the replicator loaded them
+    (``config.changed``): an init first when the change is one init checks, then the restart."""
     changed = [str(s) for s in _get(doc, "config.changed") or []]
     note, commands = after_config_change(init_section=touches_init(changed), phase="active", started=True)
     if changed:
@@ -575,7 +583,7 @@ def evaluate(doc: Mapping[str, Any], *, now: datetime, thresholds: Thresholds = 
     if not _get(doc, "process.alive", False):
         age = _get(doc, "process.heartbeat_age_seconds")
         when = f", last heartbeat {_ago(age)} ago" if age is not None else ""
-        add(broken, "process_down", f"run is not running{when}")
+        add(broken, "process_down", f"replication is not running{when}")
     stream_status = _get(doc, "stream.status")
     if stream_status in TERMINAL_STREAM_STATES:
         add(broken, "stream_failed",
@@ -744,18 +752,18 @@ def evaluate(doc: Mapping[str, Any], *, now: datetime, thresholds: Thresholds = 
     cache_age = _get(doc, "cache.age_seconds")
     held = _get(doc, "process.lease_held_seconds")
     if alive and cache_age is not None and cache_age > STALE_CACHE_SECONDS:
-        add(degraded, "status_stale", f"run has not refreshed its status for {_ago(cache_age)}")
+        add(degraded, "status_stale", f"the replicator has not refreshed its status for {_ago(cache_age)}")
     elif (alive and _get(doc, "cache.present") is False and held is not None and held > STALE_CACHE_SECONDS):
-        add(degraded, "status_stale", f"run started {_ago(held)} ago and has not written its status yet")
+        add(degraded, "status_stale", f"the replicator started {_ago(held)} ago and has not written its status yet")
     elif alive and _get(doc, "cache.present") is False:
         # Right after the start nothing is judged yet: never READY then (H20). Only status sees
-        # it: run's own document has no cache block.
-        add(degraded, "starting", f"run started {_ago(held)} ago and has not judged replication yet"
-            if held is not None else "run started and has not judged replication yet")
+        # it: the replicator's own document has no cache block.
+        add(degraded, "starting", f"the replicator started {_ago(held)} ago and has not judged replication yet"
+            if held is not None else "the replicator started and has not judged replication yet")
     changed = [str(s) for s in _get(doc, "config.changed") or []]
     if alive and changed:
-        add(note, "config_not_applied", f"the configuration changed since run started ({', '.join(changed)}); "
-                                        "run still uses the old one")
+        add(note, "config_not_applied", f"the configuration changed since the replicator started "
+                                        f"({', '.join(changed)}); it still uses the old one")
 
     order = {Verdict.FROZEN: 0, Verdict.BROKEN: 1, Verdict.DEGRADED: 2, Verdict.READY: 3}
     first = {code: rank for rank, code in enumerate(DEGRADED_FIRST)}
@@ -824,11 +832,11 @@ def _sentinel_message(doc: Mapping[str, Any]) -> str:
                       for word in str(_get(doc, "sentinel_detail") or "").split())
     if not detail:
         # Another user's file (the service user owns it): the action's time is in it.
-        return ("run refuses to start after repeated fatal errors; dfr status, as the service user, shows when "
-                "and why")
+        return ("the replicator refuses to start after repeated fatal errors; dfr status, as the service user, "
+                "shows when and why")
     if len(detail) > 200:
         detail = detail[:199] + "…"
-    return f"run refuses to start: {detail}"
+    return f"the replicator refuses to start: {detail}"
 
 
 def _canary_writer_message(error: Any, canary: Optional[float], behind: Optional[float], alive: bool) -> str:
@@ -840,7 +848,7 @@ def _canary_writer_message(error: Any, canary: Optional[float], behind: Optional
                                                      f" ({error})" if error else "")
     text += ": lag not measured" + (f" (last {_lag(canary)})" if canary is not None else "")
     if not alive:
-        return text + "; run is not running, so no shard lag is current"
+        return text + "; replication is not running, so no shard lag is current"
     return text + (f"; the furthest shard is {_lag(behind / 1000)} behind" if behind is not None
                    else "; no shard lag is known")
 
@@ -854,7 +862,7 @@ def _frozen_message(doc: Mapping[str, Any]) -> str:
     by, why = _get(doc, "frozen_by"), _get(doc, "frozen_reason")
     who = "; ".join(part for part in (f"frozen by {readable_owner(by)}" if by else "", f"reason: {why}" if why else "")
                     if part)
-    text = "the target belongs to the application; do not start run" + (f" ({who})" if who else "")
+    text = "the target belongs to the application; do not start replication" + (f" ({who})" if who else "")
     left = [_count(number, noun) for number, noun in (
         (int(_get(doc, "counts.hold", 0) or 0), "hold"),
         (int(_get(doc, "counts.dlq_pending", 0) or 0), "dead letter"),

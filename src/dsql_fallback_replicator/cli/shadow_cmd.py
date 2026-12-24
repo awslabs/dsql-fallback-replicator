@@ -2,22 +2,22 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """``run --dry-run``: the read and conversion path on real CDC records, writing nothing
-(requirement 1-13), after run's start judgement.
+(requirement 1-13), after the replicator's start judgement.
 
-First the start judgement (``startup_plan``), as the run account, as ``dfr run --check`` makes it.
-Before the clone (S15) it opens nothing and says so as run --check does (``[no_clone]``, exit 1),
-as not yet (``dry run cannot run yet: no clone yet``; STYLE rule 1). Before the AWS preparation it
-says that instead, as dfr does (``host_state.before_clone``: ``[aws_missing]`` or
-``[cdc_not_active]`` with the preparation's step; the 2026-12-07 output review, finding NS1).
-When ``_dfr_meta`` is missing or at another version, replication is frozen, or Kinesis cannot be
-read (refused, missing or out of reach), it stops there: nothing is read. Otherwise every open shard
-is read from where ``run`` would start (its checkpoint, a reset position or ``baseline.start``,
-``retention.START_MARGIN`` before cutover_at: ``retention.initial_position``).
-Records are parsed, chunked records reassembled in memory, values decoded, mapped (the mapping run
-starts with: the plan's) and encoded (``build_batch``), and each row is compared with the target's
-watermark to tell whether ``run`` would apply it or skip it as older. Nothing is written: no target
-row, no checkpoint, no ``_dfr_meta`` row, no lease. It can run next to ``run``. UNIQUE conflicts and
-target constraint errors only show up when writing, so they are not predicted.
+First the start judgement (``startup_plan``), as the replicator's account, as ``dfr run --check``
+makes it. Before the clone (S15) it opens nothing and says so as run --check does (``[no_clone]``,
+exit 1), as not yet (``dry run cannot run yet: no clone yet``; STYLE rule 1). Before the AWS
+preparation it says that instead, as dfr does (``host_state.before_clone``: ``[aws_missing]`` or
+``[cdc_not_active]`` with the preparation's step; the 2026-12-07 output review, finding NS1). When
+``_dfr_meta`` is missing or at another version, replication is frozen, or Kinesis cannot be read
+(refused, missing or out of reach), it stops there: nothing is read. Otherwise every open shard is
+read from where the replicator would start (its checkpoint, a reset position or ``baseline.start``,
+``retention.START_MARGIN`` before cutover_at: ``retention.initial_position``). Records are parsed,
+chunked records reassembled in memory, values decoded, mapped (the mapping the replicator starts
+with: the plan's) and encoded (``build_batch``), and each row is compared with the target's
+watermark to tell whether the replicator would apply it or skip it as older. Nothing is written: no
+target row, no checkpoint, no ``_dfr_meta`` row, no lease. It can run while replication is on.
+UNIQUE conflicts and target constraint errors only show up when writing, so they are not predicted.
 
 Stops at ``--duration``, at ``--max-records``, or when every shard is caught up. Failure samples
 carry the record's position and a key hash, never values; quoted text and long numbers in
@@ -85,10 +85,10 @@ STOPS = frozenset({"state_store", "frozen", "kinesis_unreachable", "kinesis_deni
 AGAIN = dfr("run", "--dry-run", "--duration", "2m")
 CONVERSION_NOTE = ("fix the mapping or the policy (policy.lossy, policy.fractional_seconds, policy.zero_date) "
                    "and try again; --verbose shows each record's error")
-UNPARSEABLE_NOTE = ("run sets such records aside as dead letters (runbook, Dead letters); --verbose shows each "
-                    "record's error")
-UNMAPPED_NOTE = ("run reads the DSQL catalog again when it meets them; a table created in DSQL after the cut "
-                 "over is not replicated until it is added (runbook, Adding and excluding tables)")
+UNPARSEABLE_NOTE = ("the replicator sets such records aside as dead letters (runbook, Dead letters); --verbose "
+                    "shows each record's error")
+UNMAPPED_NOTE = ("the replicator reads the DSQL catalog again when it meets them; a table created in DSQL after "
+                 "the cut over is not replicated until it is added (runbook, Adding and excluding tables)")
 # The default screen's form of those three items (the 2026-12-18 redesign): a one-line row and one
 # next:, the help of the item's code; the notes above, which point to --verbose and cite the
 # guide, are the full rendering's (--verbose) and the record's. The next: of start's own sample
@@ -249,13 +249,14 @@ def _limits(clock: Callable[[], float], started: float, seconds: float, records:
 def _read(cfg: ReplicatorConfig, services: Services, db: TargetDb, mappings: MappingSet, result: Shadow,
           reading: Reading, *, should_stop: Callable[[], bool], records: int,
           sleep: Callable[[float], None]) -> None:
-    """Every open shard from where run would start, until ``should_stop`` or caught up."""
+    """Every open shard from where the replicator would start, until ``should_stop`` or caught
+    up."""
     reading.stopped = "caught up"
     progress = checkpoint.load_progress(db)
     db.rollback()
     policy = EncodePolicy.of(cfg.policy)
     kinesis = services.kinesis(cfg)
-    initial = initial_position(cfg.baseline.start, cfg.baseline.cutover_at)     # as run's (START_MARGIN before)
+    initial = initial_position(cfg.baseline.start, cfg.baseline.cutover_at)     # the replicator's (START_MARGIN before)
     readers: list[tuple[str, Iterator[KinesisRecord]]] = []
     for shard in kinesis.list_shards():
         state = progress.get(shard.shard_id)
@@ -443,7 +444,7 @@ def conversion_checks(doc: dict[str, Any]) -> list[Check]:
         samples = [_sample_line(s, table=False) for s in doc["failure_samples"] if s["table"] == "-"]
         unparseable = doc["unparseable"]
         what = "is not a CDC record" if unparseable == 1 else "are not CDC records"
-        first = f"{count(unparseable, 'record')} {what} run can read"
+        first = f"{count(unparseable, 'record')} {what} the replicator can read"
         checks.append(Check("fail", "records", "\n".join([first, *samples]), UNPARSEABLE_NOTE, (), "unparseable",
                             short=first, step=_help_step("unparseable")))
     if doc["unmapped"]:
@@ -543,8 +544,8 @@ def dry_run_report(plan: StartupPlan, doc: dict[str, Any], *, config_label: str,
 
 
 def _again(check: Check) -> Check:
-    """The plan's Kinesis outage, with the dry run's remedy: not run's state (``dfr status``), but the
-    dry run again in a minute."""
+    """The plan's Kinesis outage, with the dry run's remedy: not how replication is doing (``dfr
+    status``), but the dry run again in a minute."""
     if check.code != "kinesis_unreachable":
         return check
     return replace(check, action=UNREACHABLE_NOTES[False], commands=(AGAIN,))
@@ -561,8 +562,8 @@ def _unreachable(err: ReplicatorError, *, config_label: str, target: bool) -> Re
 
 
 def _login(cfg: ReplicatorConfig, err: ReplicatorError, *, config_label: str) -> Report:
-    """The target refused the run account (credentials, TLS, an unknown database): a "no", exit 1,
-    with ``dfr run --check``'s item and commands."""
+    """The target refused the replicator's account (credentials, TLS, an unknown database): a "no",
+    exit 1, with ``dfr run --check``'s item and commands."""
     checks = login_report(cfg, err, config_label=config_label).checks
     return Report(command=COMMAND, config=config_label, checks=checks,
                   verdict=f"{verdict_text(SUBJECT, checks)}; nothing was read or written", subject=SUBJECT,

@@ -298,7 +298,7 @@ def test_only_run_says_that_systemd_restarts_it(monkeypatch: pytest.MonkeyPatch,
     monkeypatch.setattr(commands, "cmd_run", throttled)
     assert main(["prod.yaml", *argv]) == ExitCode.RUNTIME_ERROR
     err = " ".join(capsys.readouterr().err.split())
-    assert ("under systemd run is restarted, and an outage is not counted as a crash" in err) is restarted
+    assert ("under systemd the replicator is restarted, and an outage is not counted as a crash" in err) is restarted
 
 
 def test_the_entry_point_does_not_load_boto3() -> None:

@@ -96,9 +96,11 @@ def run_replicator(
     try:
         sentinel.check()                     # exit code 3 before touching anything (8-11)
     except SentinelError as exc:
-        # Else the JSON log had no line on why run did not start, only the journal's stderr block.
-        refused = ("run refused: the sentinel cannot be read" if isinstance(exc, SentinelUnreadable)
-                   else "run refused: restarts are suppressed by the sentinel")
+        # Else the JSON log had no line on why the replicator did not start, only the journal's
+        # stderr block.
+        refused = ("the replicator refuses to start: the sentinel cannot be read"
+                   if isinstance(exc, SentinelUnreadable)
+                   else "the replicator refuses to start: restarts are suppressed by the sentinel")
         event(log, logging.ERROR, refused, error=exc.what, why=exc.why, action=exc.action,
               commands=joined(exc.commands) or None, path=str(sentinel.sentinel_path))
         raise
@@ -134,9 +136,11 @@ def foreground_question(cfg: ReplicatorConfig, plan: StartupPlan, gate: Gate) ->
     reads = (plan.reads_from or "the stream").split(" (baseline.start:", 1)[0]
     # With the start margin, as start, init and check say it (5m before cutover_at ...).
     reads = "its checkpoints" if reads == "the checkpoints" else with_margin(reads)
-    # CRIT-13 (the 2026-12-07 output review): the subject once, as "run would not start" has it.
+    # CRIT-13 (the 2026-12-07 output review): the subject once, as "replication would not start"
+    # has it; what reads and writes is the replicator (the run words of 2026-12-24, decision 9).
     report = Report(command="run", config="", checks=[item_check(item) for item in plan.items],
-                    verdict=f"run would start: it reads from {reads} and writes to {cfg.target.host}",
+                    verdict=f"replication would start: the replicator reads from {reads} and writes to "
+                            f"{cfg.target.host}",
                     verbose_option=False, json_option=False)
     from ..runnable import dfr
 
@@ -203,8 +207,8 @@ def reset_crash_limit(cfg: ReplicatorConfig, services: Services, *, gate: Gate, 
         _nothing_to_do(out, sentinel.sentinel_path, color=gate.color)
         return int(ExitCode.OK)
     detail = detail or "repeated fatal errors"
-    rows = prose_lines(f"remove {sentinel.sentinel_path}: systemd may start run again; dfr start starts it",
-                       indent=2, hang=4, width=76)
+    rows = prose_lines(f"remove {sentinel.sentinel_path}: systemd may start the replicator again; dfr start "
+                       "starts it", indent=2, hang=4, width=76)
     report = Report(command="run --reset-crash-limit", config="", checks=[],
                     verdict=f"run --reset-crash-limit: restarts are stopped ({detail})",
                     state=preview_header("clear the restart stop"), sections=[("", rows)],
@@ -325,22 +329,23 @@ def _stopped(cfg: ReplicatorConfig, services: Services, sentinel: Sentinel, log:
         # lease, or the configuration needs fixing: no restart loop to stop (8-1, 8-11, D44).
         code = int(getattr(exc, "exit_code", ExitCode.RUNTIME_ERROR))
         restarted = code not in NOT_RESTARTED
-        event(log, logging.WARNING if restarted else logging.ERROR, "run stopped; not counted as a crash",
+        event(log, logging.WARNING if restarted else logging.ERROR, "the replicator stopped; not counted as a crash",
               kind=type(exc).__name__, error=what, exit_code=code)
         if not restarted:
             # An upgrade without init (or a secret in the wrong format) leaves the fallback down
             # until someone starts it: before, nothing but dfr status said so.
             why = getattr(exc, "why", None)
-            _notify(cfg, services, log, "run stopped (not restarted)", "\n".join(part for part in [
-                f"run stopped with exit code {code}, which systemd does not restart; not counted as a crash.",
+            _notify(cfg, services, log, "replication stopped (not restarted)", "\n".join(part for part in [
+                f"the replicator stopped with exit code {code}, which systemd does not restart; not counted as a "
+                "crash.",
                 f"error: {what}", f"why: {why}" if why else "", *_remedy(exc)] if part))
             return
     if replication is not None:
         # A notice while it was running; a start that fails again after a restart sends none.
         # Not through replication's queue: a notice still pending there is sent again by its
         # flush in the cleanup, which runs after STOPPING=1 and is not bounded.
-        _notify(cfg, services, log, "run stopped", "\n".join(part for part in [
-            f"run on {owner} stopped: {what}", getattr(exc, "why", None) or "", *_remedy(exc)] if part))
+        _notify(cfg, services, log, "replication stopped", "\n".join(part for part in [
+            f"the replicator on {owner} stopped: {what}", getattr(exc, "why", None) or "", *_remedy(exc)] if part))
 
 
 def _fatal_exit(cfg: ReplicatorConfig, services: Services, sentinel: Sentinel, log: logging.Logger,
@@ -366,16 +371,16 @@ def _fatal_exit(cfg: ReplicatorConfig, services: Services, sentinel: Sentinel, l
                               **({"trace": trace} if trace else {})}
     if log.isEnabledFor(logging.DEBUG):
         fields["traceback"] = "".join(traceback.format_exception(exc))
-    event(log, logging.ERROR, "run stopped after a fatal error", **fields)
+    event(log, logging.ERROR, "the replicator stopped after a fatal error", **fields)
     if created:
         event(log, logging.ERROR, "restart suppressed: sentinel written", path=str(sentinel.sentinel_path),
               consecutive_fatal=count)
         recover = (logs_command(since=last_fatal_at(sentinel.detail() or "")), *start_commands())
         _notify(cfg, services, log, "restarts suppressed", "\n".join([
-            f"run stopped after {count} fatal exits in a row, and systemd does not restart it while the sentinel "
-            f"{sentinel.sentinel_path} is there.",
+            f"the replicator stopped after {count} fatal exits in a row, and systemd does not restart it while "
+            f"the sentinel {sentinel.sentinel_path} is there.",
             f"Sentinel: {sentinel.detail() or line}", *([f"trace: {trace}"] if trace else []),
-            *_command_lines("the log has the error; fix it, then let systemd start run again", recover)]))
+            *_command_lines("the log has the error; fix it, then let systemd start the replicator again", recover)]))
         return
     # A bug's note is UNEXPECTED_ACTION: it has no remedy of its own.
     remedy = _remedy(exc) or ([f"action: {action}"] if trace and action else [])
@@ -383,13 +388,14 @@ def _fatal_exit(cfg: ReplicatorConfig, services: Services, sentinel: Sentinel, l
     code = int(getattr(exc, "exit_code", ExitCode.RUNTIME_ERROR))
     if code != ExitCode.RUNTIME_ERROR:
         # A counted error with an exit code systemd does not restart: no count to give.
-        _notify(cfg, services, log, "run stopped", "\n".join(part for part in [
-            f"run stopped after a fatal error (exit code {code}: systemd does not restart it).", *details] if part))
+        _notify(cfg, services, log, "replication stopped", "\n".join(part for part in [
+            f"the replicator stopped after a fatal error (exit code {code}: systemd does not restart it).", *details]
+            if part))
         return
     of = f"fatal exit {count} of {sentinel.limit}" if count is not None else "fatal exit"
-    _notify(cfg, services, log, f"run stopped ({of})", "\n".join(part for part in [
-        f"run stopped after a fatal error ({of}; systemd restarts it, and after {sentinel.limit} in a row it "
-        "stops restarting).", *details] if part))
+    _notify(cfg, services, log, f"replication stopped ({of})", "\n".join(part for part in [
+        f"the replicator stopped after a fatal error ({of}; systemd restarts it, and after {sentinel.limit} in a "
+        "row it stops restarting).", *details] if part))
 
 
 def _stall_exit(cfg: ReplicatorConfig, services: Services, sentinel: Sentinel, log: logging.Logger,
@@ -400,8 +406,9 @@ def _stall_exit(cfg: ReplicatorConfig, services: Services, sentinel: Sentinel, l
     _fatal_exit(cfg, services, sentinel, log, ProgressStalled(
         f"progress stalled in {stall.thread} ({stall.operation}) for {stall.seconds:.0f}s",
         why=f"no progress and no known wait for longer than concurrency.watchdog_seconds "
-            f"({cfg.concurrency.watchdog_seconds}s); a stuck thread cannot be joined, so run exits at once",
-        # Not "systemd restarts run": this exit can be the one that writes the sentinel.
+            f"({cfg.concurrency.watchdog_seconds}s); a stuck thread cannot be joined, so the replicator exits at "
+            "once",
+        # Not "systemd restarts the replicator": this exit can be the one that writes the sentinel.
         action="the log before this shows what the stalled operation waited on (the target, Kinesis or DSQL)"))
     sd_notify("STOPPING=1")
     services.hard_exit(int(ExitCode.RUNTIME_ERROR))
@@ -439,8 +446,8 @@ def _bounded(log: logging.Logger, subject: str, publish: Callable[[], None]) -> 
     sender.start()
     sender.join(EXIT_NOTICE_SECONDS)
     if sender.is_alive():
-        event(log, logging.WARNING, "SNS notification not sent in time; run exits without waiting", subject=subject,
-              waited_seconds=EXIT_NOTICE_SECONDS)
+        event(log, logging.WARNING, "SNS notification not sent in time; the replicator exits without waiting",
+              subject=subject, waited_seconds=EXIT_NOTICE_SECONDS)
     elif failed:
         event(log, logging.WARNING, "SNS notification failed", subject=subject, error=str(failed[0])[:500])
 
@@ -516,7 +523,7 @@ def _run(cfg: ReplicatorConfig, services: Services, *, stop: threading.Event, lo
         try:
             _stopped(cfg, services, sentinel, log, exc, replication, owner)
         except Exception as error:  # noqa: BLE001 - the error that ends run is the one to report
-            event(log, logging.ERROR, "how run stopped could not be recorded", error=str(error)[:500])
+            event(log, logging.ERROR, "how the replicator stopped could not be recorded", error=str(error)[:500])
         raise
     finally:
         sd_notify("STOPPING=1")
@@ -609,8 +616,8 @@ def _keep_lease(
                     "lease heartbeats failed for longer than the lease TTL",
                     why=f"no successful heartbeat for {failing_for:.0f}s (ttl {ttl}s); "
                     "another replicator may have taken over",
-                    action="check that this host reaches the target: systemd restarts run, which checks the "
-                           "lease again",
+                    action="check that this host reaches the target: systemd restarts the replicator, which checks "
+                           "the lease again",
                 )
                 lost.counts_as_crash = not is_connection_loss(exc)   # an outage is not a crash (D44)
                 main.expired = True

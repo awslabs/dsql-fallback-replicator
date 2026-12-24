@@ -37,8 +37,8 @@ dsql-fallback-replicator, and taking it down at the end. New to the tool? Read
   - [using an existing database](#using-an-existing-database)
   - [more than one replicator](#more-than-one-replicator)
 - Recovery:
-  - [why run does not start](#why-run-does-not-start)
-  - [(d) run is not running (process_down)](#d-run-is-not-running-process_down)
+  - [why replication does not start](#why-replication-does-not-start)
+  - [(d) replication is not running (process_down)](#d-replication-is-not-running-process_down)
   - [replacing the host](#replacing-the-host)
   - [(e) long target outage](#e-long-target-outage)
   - [(f) CDC stream FAILED](#f-cdc-stream-failed)
@@ -78,7 +78,7 @@ dsql-fallback-replicator, and taking it down at the end. New to the tool? Read
 | READY | 0 | replication is current; it says `every table matches DSQL` once every table has matched DSQL since its last reload ([verification](#verification)) |
 | DEGRADED | 1 | replication runs, but something needs attention before a rollback |
 | BROKEN | 2 | replication cannot be trusted right now; act now: what its `next:` says |
-| UNAVAILABLE | 3 | no status: a configuration error, the target out of reach ([e](#e-long-target-outage)), or a planned `not yet: …` ([why run does not start](#why-run-does-not-start)) |
+| UNAVAILABLE | 3 | no status: a configuration error, the target out of reach ([e](#e-long-target-outage)), or a planned `not yet: …` ([why replication does not start](#why-replication-does-not-start)) |
 | FROZEN | 4 | `rollback --apply` has run: the target belongs to the application ([k](#k-rolling-back-to-aurora)) |
 
 Line 1 is the verdict and the first reason, each other reason a `✗` row under it, and `next:` the
@@ -96,8 +96,8 @@ next: [host] see the holds:
     dfr status --verbose
 ```
 
-Right after a start, the reason is `starting` (`DEGRADED  replication is starting`) until `run`
-judges replication, within a minute.
+Right after a start, the reason is `starting` (`DEGRADED  replication is starting`) until the
+replicator judges replication, within a minute.
 
 `dfr status --help` lists `--wait`, `--watch` and `--json`. `--wait` waits until every table has a
 verification result: READY (exit 0) when a rollback could go ahead, DEGRADED (1) when a table
@@ -105,7 +105,7 @@ differs, or FROZEN; at most 24 hours (`--timeout`). `--verbose` adds these rows:
 
 | Row | Meaning |
 |---|---|
-| Lag | what a rollback now could lose (RPO); `not measured` while the canary cannot be written to DSQL ([canary writer](#canary-writer)) or `run` is down |
+| Lag | what a rollback now could lose (RPO); `not measured` while the canary cannot be written to DSQL ([canary writer](#canary-writer)) or replication is down |
 | Not applied yet | held records, dead letters and partly arrived transactions: a rollback's checks fail on each that is not 0 |
 | Last verified | how many tables have matched DSQL row by row since their last reload, how many differ, and the oldest match |
 | Resync | a reload of tables that runs, or the last one ([reloading tables (admin resync)](#reloading-tables-admin-resync)) |
@@ -126,8 +126,8 @@ This table names the section that explains each reason code of `dfr status`, by 
 | `frozen` | FROZEN | [(k) rolling back to Aurora](#k-rolling-back-to-aurora), [returning to DSQL after a rollback](#returning-to-dsql-after-a-rollback) |
 | `infeasible` | BROKEN | [(c) adding and excluding tables](#c-adding-and-excluding-tables) |
 | `baseline_not_loaded` | BROKEN | [using it as a continuous replica](#using-it-as-a-continuous-replica), step 4 |
-| `target_changed` | BROKEN | [why run does not start](#why-run-does-not-start) |
-| `process_down` | BROKEN | [(d) run is not running](#d-run-is-not-running-process_down) |
+| `target_changed` | BROKEN | [why replication does not start](#why-replication-does-not-start) |
+| `process_down` | BROKEN | [(d) replication is not running](#d-replication-is-not-running-process_down) |
 | `headroom_critical` | BROKEN | [(e) long target outage](#e-long-target-outage) |
 | `stream_failed` | BROKEN | [(f) CDC stream FAILED](#f-cdc-stream-failed) |
 | `headroom_expired` | BROKEN | [(g) Kinesis retention exceeded](#g-kinesis-retention-exceeded) |
@@ -141,7 +141,7 @@ This table names the section that explains each reason code of `dfr status`, by 
 | `starting` | DEGRADED | [reading status](#reading-status) |
 | `unmapped_new` | DEGRADED | [(c) adding and excluding tables](#c-adding-and-excluding-tables) |
 | `columns_not_replicated` | DEGRADED | [(c) adding and excluding tables](#c-adding-and-excluding-tables) |
-| `target_unsure` | DEGRADED | [why run does not start](#why-run-does-not-start) |
+| `target_unsure` | DEGRADED | [why replication does not start](#why-replication-does-not-start) |
 | `headroom_low` | DEGRADED | [(e) long target outage](#e-long-target-outage) |
 | `resync_running` | DEGRADED | [reloading tables (admin resync)](#reloading-tables-admin-resync) |
 | `dlq_pending` | DEGRADED | [(h) dead letters](#h-dead-letters) |
@@ -315,9 +315,9 @@ session, `tmux attach`.
    rely on them. Do not enable it yet: `dfr start` does, on the cut over day
    ([b](#b-start-order-around-the-cut-over), step 6).
 
-5. Notices: optional. For `run`'s SNS notices, set a topic [host], then run the preparation again
-   [admin shell] (`cd ~/dfr-setup && ./dfr-run prepare`): the host's policy lets it publish only
-   to the topic the preparation saw.
+5. Notices: optional. For the replicator's SNS notices, set a topic [host], then run the
+   preparation again [admin shell] (`cd ~/dfr-setup && ./dfr-run prepare`): the host's policy
+   lets it publish only to the topic the preparation saw.
 
    ```bash
    dfr config set "observability.sns_topic_arn=<sns-topic-arn>"
@@ -327,7 +327,7 @@ session, `tmux attach`.
    `observability.cloudwatch_namespace` too: the policy names them. Several fallbacks can share a
    topic: each notice names its host, DSQL cluster and target.
 
-   **CloudWatch metrics.** `run` publishes them every minute, with nothing to set up, under
+   **CloudWatch metrics.** The replicator publishes them every minute, with nothing to set up, under
    `observability.cloudwatch_namespace` (default `DsqlFallbackReplicator`): `Alive`,
    `VerdictLevel`, `CanaryLagSeconds`, `EndToEndLagSeconds`, `MillisBehindLatest`,
    `RetentionHeadroomHours`, `CanaryStalled`, `DlqPending`, `HoldCount`, `HoldOldestAgeSeconds`,
@@ -360,8 +360,8 @@ directions would undo each other's changes, and nothing would tell you.
    script's first run pins the time it started, before it creates anything, in
    `~/dfr-setup/dfr-clone.<clone>.cutover_at`. Every later run in that admin shell keeps it. Once
    its `! cutover_at` row shows, the application may move on (step 5): any clone taken after step 3 holds
-   the same data. `run` reads from 5 minutes before `cutover_at`. To pin another time, give it on
-   the run line:
+   the same data. The replicator reads from 5 minutes before `cutover_at`. To pin another time, give
+   it on the run line:
 
    ```bash
    cd ~/dfr-setup && CUTOVER_AT=2026-12-03T04:59:00Z ./dfr-run clone
@@ -398,14 +398,14 @@ directions would undo each other's changes, and nothing would tell you.
    dfr start
    ```
 
-   Behind one question, it prepares the target (init), checks as `run` would, samples 30 seconds
-   of the conversion, then enables and starts the service. Its preview lists what init changes
-   (`would prepare the clone <clone> for replication (one way):`), and it asks
+   Behind one question, it prepares the target (init), checks as the replicator would, samples 30
+   seconds of the conversion, then enables and starts the service. Its preview lists what init
+   changes (`would prepare the clone <clone> for replication (one way):`), and it asks
    `Type yes to prepare it and replicate N tables`; the clone's question confirmed that the
    migration's replication has stopped. On a preparation day, answer no: nothing is written. It
    ends `done: replication is on`. `dfr check` shows the same checks without writing, and
    `dfr init` prepares the target alone. Until replication starts, `dfr status`, `dfr check`,
-   `dfr init` and a `dfr start` on a prepared target say by when `run` must start
+   `dfr init` and a `dfr start` on a prepared target say by when replication must start
    (`next: [host] start replication before <deadline> UTC:`): 5 minutes before `cutover_at`, plus
    the Kinesis retention, less a minute. Past it, records may have expired, and init gives the way to rebuild
    the target from DSQL.
@@ -416,7 +416,7 @@ directions would undo each other's changes, and nothing would tell you.
    | At the first start | Do |
    |---|---|
    | a few rows more in DSQL, from the writes since `cutover_at` | `dfr start --accept-row-count-mismatch`. A rollback refuses a table until verification matched it. Do not reload them before the start: nothing replicates meanwhile |
-   | the target has more rows, or far fewer | the clone is probably not from the cut over: make it again, or accept and reload those tables with `dfr admin resync --tables <table>` once `run` is going |
+   | the target has more rows, or far fewer | the clone is probably not from the cut over: make it again, or accept and reload those tables with `dfr admin resync --tables <table>` once replication is on |
    | you cannot trust the target at all | `dfr config set baseline.mode=snapshot`, then start; its `next:` gives `dfr admin resync --all`, which loads every table ([reloading tables](#reloading-tables-admin-resync)) |
 
 7. [host] Wait until every table is compared:
@@ -493,7 +493,7 @@ limits per shard (five `GetRecords` calls per second).
    `dfr --config rehearsal rollback --dry-run`. The mapping, the conversions, the throughput and
    the rollback plan are now checked on real data.
 7. Take the rehearsal down in its own two parts, as [m](#m-taking-the-fallback-down) takes the
-   service's. First stop its foreground run (Ctrl-C in its terminal).
+   service's. First stop its replication, which runs in the foreground (Ctrl-C in its terminal).
 
    **The host part** [host], as root with the program itself. `dfr --config rehearsal teardown`
    refuses: the wrapper runs a teardown as root for the service's file only.
@@ -532,7 +532,7 @@ target or left out on purpose. Until then a rollback refuses, since it would los
 
 1. [host] Create the table with the same columns and primary key, or add the column with the same
    name and a type the replicator converts: `dfr shell target --write`.
-2. [host] Have `run` take the new mapping: `dfr admin mapping refresh`.
+2. [host] Have the replicator take the new mapping: `dfr admin mapping refresh`.
 3. [host] Copy the table's rows, which also fills a new column's earlier values:
    `dfr admin resync --tables schema.table` ([reloading tables](#reloading-tables-admin-resync)).
 4. [host] Check it: `dfr verify --tables schema.table`.
@@ -554,7 +554,7 @@ then `dfr start`. Its changes while it was left out were not replicated: copy it
 **Tables excluded at init.** `dfr start --exclude-unsupported-tables` leaves out the tables that
 cannot be replicated and records them; a rollback loses their changes.
 `dfr status --tables --verbose` lists them as `excluded at init`. After fixing one, `dfr start`
-takes it off the record and restarts `run`; then copy it with
+takes it off the record and restarts replication; then copy it with
 `dfr admin resync --tables schema.table`.
 
 **To pin the mapping**, `dfr admin mapping export` prints a `mapping:` section that names every
@@ -564,7 +564,7 @@ should differ.
 
 ### Configuration files (config.d)
 
-`run` reads `config.yaml` and the drop-ins next to it, in `config.d/`; a rehearsal's
+The replicator reads `config.yaml` and the drop-ins next to it, in `config.d/`; a rehearsal's
 `rehearsal.yaml` reads `rehearsal.d/`. They merge in this order, and a later layer wins:
 
 | Layer | Written by | Note |
@@ -575,7 +575,7 @@ should differ.
 | `config.d/50-clone.yaml` | the clone's script | `target.host`, the clone's secret, `baseline.start` and `baseline.cutover_at`; each run replaces it whole |
 | `config.d/90-local.yaml` | `config set`, and `dfr configure` on a host with a configuration | configure then writes only the answers that differ |
 | `DFR__SECTION__KEY` | the environment file | sudo drops the caller's own `DFR__…` variables ([access and sudo](#access-and-sudo)) |
-| `--set KEY=VALUE` | the command line | for one read-only command (not `logs`, `config` or `setup`), `run` or `rollback --dry-run`; every other command refuses it |
+| `--set KEY=VALUE` | the command line | for one read-only command (not `logs`, `config` or `setup`), `dfr run` or `rollback --dry-run`; every other command refuses it |
 
 Any other name from `50` up is refused, so the tool's values win over your drop-ins. Mappings
 merge key by key; a list or a scalar of a later layer replaces the earlier one whole.
@@ -610,7 +610,7 @@ the next is `start replication to apply it`; before the first start, `dfr check`
 | `KEY+=ITEM`, `KEY-=ITEM` | adds or removes an item of a list, or of a map of lists such as `mapping.exclude_columns.app.orders` |
 | `KEY=` | takes the key out of `90-local.yaml`, so the value below it applies again |
 
-`dfr config` checks the configuration as `run` reads it and says what needs a look.
+`dfr config` checks the configuration as the replicator reads it and says what needs a look.
 `dfr config KEY` shows a value with the file and line that set it; `dfr config --help` lists the
 rest.
 
@@ -620,9 +620,9 @@ the seconds optional). It also takes ISO 8601 with `Z` or an offset, such as
 `dfr config set baseline.cutover_at='2026-12-03 04:59 UTC'`. Any other form is refused, wherever
 it is given.
 
-**When a change applies.** `run` reads the configuration when it starts, so a change applies at
-the next `dfr start`. Until then `status` notes `config_not_applied`, and `dfr check` reports
-`config_not_checked`.
+**When a change applies.** The replicator reads the configuration when it starts, so a change
+applies at the next `dfr start`. Until then `status` notes `config_not_applied`, and `dfr check`
+reports `config_not_checked`.
 
 **A new `config.yaml` over an old `config.d`.** Where an earlier fallback left drop-ins the tool
 wrote ([m](#m-taking-the-fallback-down)), `dfr configure` refuses before its first question and
@@ -653,7 +653,7 @@ The codes of `dfr config`'s items:
 
 | Code | Mark | What it means |
 |---|---|---|
-| `config_invalid` | ✗ | the configuration refuses a value: `run` would not start, and `config set` cannot write to it |
+| `config_invalid` | ✗ | the configuration refuses a value: replication would not start, and `config set` cannot write to it |
 | `config_warning` | ! | a value works but needs a look, such as a key given under both its old and its new name |
 | `config_replaced` | ! | a later layer replaces a value of `config.yaml`, so an edit there does nothing; keep both only on purpose |
 | `password_unused` | ! | `config set-password` wrote a variable the configuration does not read |
@@ -683,8 +683,8 @@ one-way replica. How the host reaches the target decides the setup:
    ([a](#a-infrastructure), step 3), not with `dfr setup clone`.
 3. [host] Start replication: `dfr start --confirm-migration-complete`. The option confirms that
    nothing replicates from the target back into DSQL.
-4. [host] Once the CDC stream is `ACTIVE`, load the current rows while `run` applies the changes:
-   `dfr admin resync --all` ([reloading tables](#reloading-tables-admin-resync)), then
+4. [host] Once the CDC stream is `ACTIVE`, load the current rows while the replicator applies the
+   changes: `dfr admin resync --all` ([reloading tables](#reloading-tables-admin-resync)), then
    `dfr verify`. Until the tables are loaded, `status` is BROKEN with `baseline_not_loaded`.
 
 **Before relying on it:**
@@ -733,8 +733,8 @@ and the other server settings it needs are the owner's to set: `dfr check` lists
 command.
 
 **The first init also checks** `existing_rows`, in snapshot mode, and `existing_fk_children`
-([why run does not start](#why-run-does-not-start)). Each fails until `--accept-target-rows`
-accepts it, as a warning.
+([why replication does not start](#why-replication-does-not-start)). Each fails until
+`--accept-target-rows` accepts it, as a warning.
 
 **The declared baseline** skips the first load. Use it if the database held what DSQL held at the
 cut over: the application wrote to it until then, and not after. Before the first start, set
@@ -799,12 +799,13 @@ per host:
 
 ## Recovery
 
-### Why run does not start
+### Why replication does not start
 
-`dfr check` says whether `run` would start, with init's checks, as the service user. It changes
-nothing. Line 1 says whether it would start, each check that blocks is a `✗` row, and `next:` the
-command that clears the first. `dfr start`, `dfr init` and `dfr run --dry-run` end with the same
-`✗` rows. A target not prepared yet blocks nothing: the start prepares it (exit 1 all the same):
+`dfr check` says whether replication would start, with init's checks, as the service user. It
+changes nothing. Line 1 says whether it would start, each check that blocks is a `✗` row, and
+`next:` the command that clears the first. `dfr start`, `dfr init` and `dfr run --dry-run` end with
+the same `✗` rows. A target not prepared yet blocks nothing: the start prepares it (exit 1 all the
+same):
 
 ```
 $ dfr check
@@ -830,15 +831,15 @@ check with its code, and what the first start's init would change.
 | `existing_rows` | ✗ | snapshot mode on `target.existing`: the first load overwrites or deletes the rows already there | `--accept-target-rows` if it is meant, else the declared baseline ([using an existing database](#using-an-existing-database)) |
 | `existing_fk_children` | ✗ | with `target.existing`: rows outside the replication reference rows the load may delete | `--accept-target-rows` if it is meant |
 | `target_unrecorded` | · | the target's cluster is recorded only once the first init passes | nothing |
-| `target_unreachable` | ✗ | the target does not answer; the item says why | before the first start, this host's path to the target's port; after it, `run` retries ([e](#e-long-target-outage)) |
-| `target_credentials` | ✗ | no IAM token or password variable for the run account | for a password variable, `dfr config set-password <NAME>` |
-| `target_login` | ✗ | the target refused the run account: credentials, TLS or database | with `password_env`, `dfr config set-password <NAME>` |
+| `target_unreachable` | ✗ | the target does not answer; the item says why | before the first start, this host's path to the target's port; after it, the replicator retries ([e](#e-long-target-outage)) |
+| `target_credentials` | ✗ | no IAM token or password variable for the replicator's account | for a password variable, `dfr config set-password <NAME>` |
+| `target_login` | ✗ | the target refused the replicator's account: credentials, TLS or database | with `password_env`, `dfr config set-password <NAME>` |
 | `target_secret` | ✗ | the host cannot read the target's secret; the item says why | a refused KMS key may need its owner or your AWS administrator |
 | `sentinel` | ✗ | restarts are stopped after repeated crashes | [i](#i-restart-stop-after-repeated-crashes-sentinel) |
 | `state_store` | ✗ | `_dfr_meta` is missing, or at another schema version | missing or older: `dfr start` prepares or migrates it, one way; newer: install the build that wrote it ([j](#j-upgrading-the-replicator), step 2) |
 | `frozen` | ✗ | a rollback froze replication | nothing to start ([returning to DSQL](#returning-to-dsql-after-a-rollback)) |
 | `return_to_dsql` | ✗ | unfrozen, and the tables were not loaded from DSQL again | [returning to DSQL](#returning-to-dsql-after-a-rollback) |
-| `resync_required` | ! | unfrozen and not loaded from DSQL again, in snapshot mode with an init since the unfreeze | `dfr admin resync --all` once `run` is going |
+| `resync_required` | ! | unfrozen and not loaded from DSQL again, in snapshot mode with an init since the unfreeze | `dfr admin resync --all` once replication is on |
 | `state_dropped` | ✗ | this target's replication state was dropped | [returning to DSQL](#returning-to-dsql-after-a-rollback) |
 | `drop_marker` | ✗ | the record of a state drop cannot be read | what the item says |
 | `init_not_passed` | ✗ | no init has passed since `_dfr_meta` was made or reset | `dfr start`: init runs first |
@@ -870,14 +871,14 @@ check with its code, and what the first start's init would change.
 | `out_of_retention` | ✗ | records after a checkpoint may have expired from Kinesis | [g](#g-kinesis-retention-exceeded) |
 | `never_read_expired` | ✗ | no shard was read yet, and records may have expired | if the target holds every change up to a known time, set `baseline.cutover_at` to it; else [g](#g-kinesis-retention-exceeded) |
 | `declared_trim_horizon` | ✗ | a clone's baseline would be read from the trim horizon | the clone's script again; for a clone made by hand, set `baseline.start` and `baseline.cutover_at` |
-| `cutover_ahead` | ! | `baseline.cutover_at` is over 5m ahead of this host's clock, so `run` would skip earlier writes; ✗ under `init --strict` | set the time the clone was made: `dfr config set baseline.cutover_at='<cut over time>'` |
-| `cutover_before_stream` | ! | `baseline.cutover_at` is before the Kinesis stream was created; ✗ under `init --strict` | a wrong time: set the clone's; a clone that old: `dfr admin resync --all` once `run` is going |
+| `cutover_ahead` | ! | `baseline.cutover_at` is over 5m ahead of this host's clock, so the replicator would skip earlier writes; ✗ under `init --strict` | set the time the clone was made: `dfr config set baseline.cutover_at='<cut over time>'` |
+| `cutover_before_stream` | ! | `baseline.cutover_at` is before the Kinesis stream was created; ✗ under `init --strict` | a wrong time: set the clone's; a clone that old: `dfr admin resync --all` once replication is on |
 | `start_soon` | ! | under 24 hours left before records a never-read shard needs can expire | `dfr start` now |
-| `running` | · | `run` holds the lease | nothing |
+| `running` | · | the replicator holds the lease | nothing |
 | `init_timeout` | ✗ | start's init did not finish in 30 minutes; it may still run | wait for it, then `dfr check` |
 | `check_failed` | ✗ | a check that `dfr start` runs printed no result | `dfr check` |
 | `conversion_failed` | ✗ | the 30-second sample found records that do not convert | fix the mapping or the policy; type `force` only to accept them as dead letters |
-| `unparseable` | ✗ | records `run` cannot read as CDC records | they would become dead letters ([h](#h-dead-letters)) |
+| `unparseable` | ✗ | records the replicator cannot read as CDC records | they would become dead letters ([h](#h-dead-letters)) |
 | `unmapped_tables` | ! | records of tables the cached DSQL catalog does not know | a table made in DSQL after the cut over waits until it is added ([c](#c-adding-and-excluding-tables)) |
 | `no_records` | · | no CDC record of a replicated table was read: the conversion was not tried | to try it, write a test row in DSQL, then `dfr run --dry-run --duration 2m` |
 
@@ -905,13 +906,13 @@ next: [host] start replication before 2026-12-25 02:47 UTC:
     dfr start
 ```
 
-### (d) Run is not running (process_down)
+### (d) Replication is not running (process_down)
 
 `process_down` (BROKEN): the lease heartbeat is older than `lease.ttl_seconds` (60 s by default).
-The lease is a row in `_dfr_meta` that the running `run` renews, so that only one replicator
+The lease is a row in `_dfr_meta` that the running replicator renews, so that only one replicator
 writes to the target.
 
-Nothing is lost while `run` is down for less than the Kinesis retention
+Nothing is lost while replication is down for less than the Kinesis retention
 ([retention](#downtime-tolerance-and-kinesis-retention)). Do what `status`'s `next:` says for how
 the unit stopped. If `sentinel` is listed too, read
 [i](#i-restart-stop-after-repeated-crashes-sentinel) first.
@@ -920,8 +921,8 @@ the unit stopped. If `sentinel` is listed too, read
 dfr start
 ```
 
-After an EC2 restart, systemd starts `run` again. The same instance takes the lease over at once;
-another instance waits until the lease has gone `lease.ttl_seconds` without a heartbeat
+After an EC2 restart, systemd starts the replicator again. The same instance takes the lease over at
+once; another instance waits until the lease has gone `lease.ttl_seconds` without a heartbeat
 ([replacing the host](#replacing-the-host)).
 
 ### Replacing the host
@@ -942,7 +943,7 @@ Move the replicator to a new EC2 instance, after a lost host or for another inst
    `dfr config --changed --json`, write each value again with `dfr config set KEY=VALUE`. With
    `password_env`, `dfr config set-password <NAME>` writes each password again.
 5. [host] Start it. It waits until the old host's lease expires
-   ([d](#d-run-is-not-running-process_down)):
+   ([d](#d-replication-is-not-running-process_down)):
 
    ```bash
    dfr start
@@ -965,22 +966,23 @@ Move the replicator to a new EC2 instance, after a lost host or for another inst
 
 `headroom_low` (DEGRADED) and `headroom_critical` (BROKEN): the Safety margin, the time before
 changes not yet applied expire from Kinesis, is below 50% or 10% of the retention. Nothing is lost
-while the outage is shorter than the retention: `run` retries the target without a limit, and
-Kinesis keeps the records.
+while the outage is shorter than the retention: the replicator retries the target without a limit,
+and Kinesis keeps the records.
 
-**You see:** `UNAVAILABLE  the target does not answer`, with what `run` last saw (exit 3).
+**You see:** `UNAVAILABLE  the target does not answer`, with what the replicator last saw (exit 3).
 
 1. Bring the target back, or fix what stops or slows its writes: storage full, read-only after a
-   failover, credentials, the target's load ([lag](#lag-canary_lag)). `run` catches up by itself.
+   failover, credentials, the target's load ([lag](#lag-canary_lag)). Replication catches up by
+   itself.
 2. [admin shell] If the margin will not last, raise the retention now
    ([retention](#downtime-tolerance-and-kinesis-retention)): it protects the records still in the
    stream.
 3. If it ran out, go to [g](#g-kinesis-retention-exceeded).
 
 **If it stops:** a screen that names Secrets Manager or the host's AWS credentials, not the
-target, has its own `next:`, and `run` retries those the same way. A refused login is no outage:
-`run` tries once more with the credentials read again, then stops, and systemd restarts it until
-the restart stop. Fix the secret, or with `password_env` the environment file
+target, has its own `next:`, and the replicator retries those the same way. A refused login is no
+outage: the replicator tries once more with the credentials read again, then stops, and systemd
+restarts it until the restart stop. Fix the secret, or with `password_env` the environment file
 ([database accounts](#database-accounts)). If `status` then shows `sentinel`, `dfr start` clears
 the stop ([i](#i-restart-stop-after-repeated-crashes-sentinel)).
 
@@ -1007,7 +1009,7 @@ never arrive, so every table is reloaded.
    `oldest` is always correct. To read less, give `--to` a time shortly before the old stream
    failed. Write it as `dfr admin checkpoint` shows a time (`--to '2026-12-03 04:59 UTC'`), or in
    ISO 8601 with `Z` or an offset.
-4. [host] Start `run`, reload every replicated table while it runs
+4. [host] Start replication, reload every replicated table while it runs
    ([reloading tables](#reloading-tables-admin-resync)), then verify:
 
    ```bash
@@ -1029,8 +1031,8 @@ never arrive, so every table is reloaded.
 ### (g) Kinesis retention exceeded
 
 `headroom_expired` (BROKEN), and in `dfr check` `out_of_retention`, or `never_read_expired` for a
-shard never read: records after a checkpoint may have expired from Kinesis. `run` stops rather
-than read on and skip them.
+shard never read: records after a checkpoint may have expired from Kinesis. The replicator stops
+rather than read on and skip them.
 
 1. [host] Read from what Kinesis still holds:
 
@@ -1062,7 +1064,7 @@ After the reset, the retention check counts from it, so the reason goes away.
 
 ### Reloading tables (admin resync)
 
-A resync makes tables equal to DSQL while `run` keeps replicating: last-writer-wins keeps any
+A resync makes tables equal to DSQL while replication keeps running: last-writer-wins keeps any
 change newer than the rows it reads. `--tables a.b,c.d` names tables by their DSQL names; `--all`
 takes every replicated one.
 
@@ -1078,7 +1080,7 @@ takes every replicated one.
    ```
    $ dfr admin resync --tables app.orders
    resync would replace app.orders with DSQL's rows (about 1,000,004 rows);
-   run keeps running
+   replication keeps running
      ! overwrites  every column takes DSQL's value, NULLs included, and the
                    target rows DSQL lacks are deleted: only when DSQL holds the
                    right data
@@ -1104,11 +1106,11 @@ preview says which tables resume. `--restart` starts over.
 
 **Held rows and dead letters.** A table equals DSQL only with no held row and no dead letter. A
 resync's dead letters are in `dfr admin dlq` ([h](#h-dead-letters)). They do not count toward
-`run`'s `policy.dlq_threshold`, but `status` and `rollback` count them.
+the replicator's `policy.dlq_threshold`, but `status` and `rollback` count them.
 
 | Code | Meaning |
 |---|---|
-| `resync_incomplete` | the end screen's item for a table with held rows or dead letters: it does not equal DSQL yet. Held rows: `run` writes them once the UNIQUE value is free. Dead letters: fix the cause, then replay them |
+| `resync_incomplete` | the end screen's item for a table with held rows or dead letters: it does not equal DSQL yet. Held rows: the replicator writes them once the UNIQUE value is free. Dead letters: fix the cause, then replay them |
 
 **The watermark table.** A full resync leaves one watermark row per replicated row, kept for the
 Kinesis retention plus 8 days. The space is then reused, not returned: `VACUUM FULL` or
@@ -1121,7 +1123,7 @@ DSQL ([returning to DSQL](#returning-to-dsql-after-a-rollback)).
 
 A record that cannot be applied goes to the dead-letter queue (`_dfr_meta.dlq`) with its whole
 original JSON, and the batch goes on. `dlq_pending` is DEGRADED. At `policy.dlq_threshold` (by
-default 10 pending, or 0.1% of the last hour's records) `run` stops: `dlq_threshold`, BROKEN.
+default 10 pending, or 0.1% of the last hour's records) replication stops: `dlq_threshold`, BROKEN.
 
 1. [host] List them:
 
@@ -1139,7 +1141,7 @@ default 10 pending, or 0.1% of the last hour's records) `run` stops: `dlq_thresh
    dfr admin dlq replay --id 17
    ```
 
-4. [host] If `run` stopped on the threshold, start it again:
+4. [host] If replication stopped on the threshold, start it again:
 
    ```bash
    dfr start
@@ -1183,10 +1185,10 @@ default 10 pending, or 0.1% of the last hour's records) `run` stops: `dlq_thresh
 
 ### (i) Restart stop after repeated crashes (sentinel)
 
-After `policy.crash_loop_limit` (5) fatal exits in a row, `run` refuses to start (exit code 3).
-`status` says `BROKEN  replication is not running: it stopped after repeated errors`, with the
-last fatal error as its `✗` row (`sentinel`). A `run` that keeps replicating for 10 minutes sets
-the count back to 0.
+After `policy.crash_loop_limit` (5) fatal exits in a row, the replicator refuses to start
+(exit code 3). `status` says `BROKEN  replication is not running: it stopped after repeated
+errors`, with the last fatal error as its `✗` row (`sentinel`). A replicator that keeps running
+for 10 minutes sets the count back to 0.
 
 1. [host] Find the error: `status`'s `next:` gives a `dfr logs` command with the time of the last
    fatal exit filled in.
@@ -1208,8 +1210,8 @@ the count back to 0.
        dfr status --wait
    ```
 
-   Its record (`dfr logs --activity -n 1 --output`) keeps the error that stopped `run` and that the
-   restart stop is cleared.
+   Its record (`dfr logs --activity -n 1 --output`) keeps the error that stopped replication and
+   that the restart stop is cleared.
 
    then:
 
@@ -1217,20 +1219,20 @@ the count back to 0.
    dfr status
    ```
 
-Each counted exit logs an ERROR event, `run stopped after a fatal error`, and, with an SNS topic,
-sends a notice; the last one is titled `restarts suppressed`. The exits that never count, outages
-among them, are in [exit codes](#exit-codes).
+Each counted exit logs an ERROR event, `the replicator stopped after a fatal error`, and, with an
+SNS topic, sends a notice; the last one is titled `restarts suppressed`. The exits that never count,
+outages among them, are in [exit codes](#exit-codes).
 
 ### Other status reasons
 
 #### Changes not flowing (`canary_stalled`)
 
-`canary_stalled` (BROKEN): a canary that `run` wrote to DSQL (`<canary_schema>._dfr_canary`) has not
-reached the target for `evidence.canary_stall_seconds` (300 s), and no backlog explains it.
-Something between DSQL and the target stopped: the target misses every change since. Check, in
-order:
+`canary_stalled` (BROKEN): a canary that the replicator wrote to DSQL
+(`<canary_schema>._dfr_canary`) has not reached the target for `evidence.canary_stall_seconds`
+(300 s), and no backlog explains it. Something between DSQL and the target stopped: the target
+misses every change since. Check, in order:
 
-1. [host] What `run` logs, and the shards and their lag: `dfr logs --errors`, then
+1. [host] What the replicator logs, and the shards and their lag: `dfr logs --errors`, then
    `dfr status --verbose`.
 2. Whether DSQL still delivers into the Kinesis stream: the CDC stream's metrics in CloudWatch,
    `AWS/AuroraDSQL` `IsImpaired` and `BehindSourceLag`, by `ClusterId` and `StreamId`. A CDC stream
@@ -1240,7 +1242,7 @@ order:
 #### Lag (`canary_lag`)
 
 `canary_lag` (DEGRADED): the replication lag is at least `rollback.lag_threshold_seconds` (5 s). It
-is usually a write burst, and it clears when `run` catches up. If it lasts, look at the
+is usually a write burst, and it clears when replication catches up. If it lasts, look at the
 `CommitSecondsMax` metric and the target's load. Also set `concurrency.workers` to the shard count
 you expect at peak: an on-demand stream starts with 4 shards and splits under load. The pool opens
 up to `concurrency.workers` + 2 target connections.
@@ -1270,9 +1272,9 @@ for its parent.
 | `waiting for parent` | read after its parent |
 | `behind <lag>` | its lag now |
 | `open` | not measured yet, so not known to be current |
-| `not measured (run down)` | `run` is down: its last figure is not the lag now |
+| `not measured (replication down)` | replication is down: its last figure is not the lag now |
 
-`canary_unmeasured` (DEGRADED): `run` is running, but no canary has reached the target yet, so the
+`canary_unmeasured` (DEGRADED): replication is on, but no canary has reached the target yet, so the
 lag is unknown. Right after the first start it clears within a minute. If it stays, the canary is
 written but not delivered: treat it like `canary_stalled`
 ([changes not flowing](#changes-not-flowing-canary_stalled)).
@@ -1331,8 +1333,9 @@ reason's error code names:
 
 #### Verification
 
-`run` compares every replicated table with DSQL once per `verify.interval_seconds` (1 h). `rollback`
-trusts a table only once it is verified, by the rules under **How a match is recorded** below.
+The replicator compares every replicated table with DSQL once per `verify.interval_seconds` (1 h).
+`rollback` trusts a table only once it is verified, by the rules under **How a match is recorded**
+below.
 
 **`verify_incomplete`** (DEGRADED): a target key does not map back to one DSQL key, so verify cannot
 search that table for target rows DSQL lacks. The key's type can cause it: a DSQL `text` key stored
@@ -1351,9 +1354,9 @@ no new match, but it is not a mismatch. `rollback`'s `verified` check fails it.
 
 `verify` prints `cannot tell: 1 table cannot be searched for target rows DSQL lacks` (exit 3), with
 the reason in that table's `✗` row; its record (`dfr logs --activity --grep verify -n 1 --output`)
-has `target rows DSQL lacks cannot be searched for: <reason>; no match is recorded`. After `run`
-restarts, it finds such a table again only when the round reaches it. Until then `rollback` can
-pass `verified` for one that matched before: `dfr verify --tables schema.table` or
+has `target rows DSQL lacks cannot be searched for: <reason>; no match is recorded`. After the
+replicator restarts, it finds such a table again only when the round reaches it. Until then
+`rollback` can pass `verified` for one that matched before: `dfr verify --tables schema.table` or
 `rollback --verify` gives the reason at once.
 
 **`verify_mismatch`** (DEGRADED): tables differed from DSQL at their last verification; the reason
@@ -1383,8 +1386,8 @@ while DSQL is up.
 target answered, so the round went on without it. Run `dfr verify --tables schema.table` to see
 the whole error; fix that, then run it again. The reason clears once the table is verified.
 
-**`verify_down`** (DEGRADED): the verification process, a child of `run`, is not running after 3
-restarts or for 10 minutes. No table is verified again until it runs, but replication is not
+**`verify_down`** (DEGRADED): the verification process, a child of the replicator, is not running
+after 3 restarts or for 10 minutes. No table is verified again until it runs, but replication is not
 affected. Fix what `dfr logs --errors` shows, then run `dfr stop` and `dfr start`.
 
 **How a match is recorded.**
@@ -1415,9 +1418,9 @@ affected. Fix what `dfr logs --errors` shows, then run `dfr stop` and `dfr start
 
 - A round compares one table after another, row by row, so on a large database it can take hours,
   longer than `verify.interval_seconds`. The next round starts that long after a round ends. To
-  verify one table sooner, run `dfr verify --tables schema.table` next to `run`.
-- The comparison runs in a child process of `run` (`verify.isolation: process`). On a host with a
-  single vCPU, `verify.isolation: thread` keeps it inside `run`.
+  verify one table sooner, run `dfr verify --tables schema.table` while replication is on.
+- The comparison runs in a child process of the replicator (`verify.isolation: process`). On a host
+  with a single vCPU, `verify.isolation: thread` keeps it inside the replicator.
 - `verify.enabled: false` turns continuous verification off. Then only `dfr verify` or
   `rollback --verify` verifies the tables, and both need DSQL; a day later status is DEGRADED with
   `verify_stale`. Leave it on unless DSQL cannot take the reads.
@@ -1444,10 +1447,10 @@ the logs and the output of `dfr status --json`, and report it in a GitHub issue 
 
 #### Stale status
 
-`status_stale` (DEGRADED): `run` holds the lease but has not refreshed its status document for 3
-minutes, or has written none 3 minutes after it started. Its supervisor jobs are failing or stuck:
-read the logs. The watchdog stops a stuck `run` after `concurrency.watchdog_seconds` (5 min), and
-systemd restarts it.
+`status_stale` (DEGRADED): the replicator holds the lease but has not refreshed its status document
+for 3 minutes, or has written none 3 minutes after it started. Its supervisor jobs are failing or
+stuck: read the logs. The watchdog stops a stuck replicator after `concurrency.watchdog_seconds`
+(5 min), and systemd restarts it.
 
 ### (j) Upgrading the replicator
 
@@ -1573,7 +1576,7 @@ not make (`target.existing`), dfr changed none of its settings: check them with 
    once every table is verified. To verify with `dfr rollback --verify`, first wait until DSQL is
    quiet ([verification](#verification)). If DSQL is down, `Lag` shows `not measured` and
    READY never comes. Watch `dfr status --watch --verbose` instead, until every open shard shows
-   `behind 0.0s` with `run` running ([canary writer](#canary-writer)). The rollback then needs
+   `behind 0.0s` with replication on ([canary writer](#canary-writer)). The rollback then needs
    `force`.
 4. [host] Roll back, in a terminal:
 
@@ -1622,8 +1625,8 @@ not make (`target.existing`), dfr changed none of its settings: check them with 
    `force`: check `dfr config target.host` first.
 
    After the word, in this order, it:
-   - freezes replication: `run` stops with exit code 4 and is not restarted, and the final holds,
-     dead letters and incomplete transactions are recorded;
+   - freezes replication: the replicator stops with exit code 4 and is not restarted, and the final
+     holds, dead letters and incomplete transactions are recorded;
    - advances sequences and AUTO_INCREMENT past the replicated keys;
    - creates again the MySQL triggers init saved: on a clone as the rollback account, so their
      DEFINER changes ([database accounts](#database-accounts)); on `target.existing` each as its
@@ -1642,8 +1645,8 @@ not make (`target.existing`), dfr changed none of its settings: check them with 
    `status`) means a step after the freeze failed. Sequences or triggers may not be ready, so the
    application's first writes could collide on keys. Fix the cause and run `dfr rollback` again
    before you move the application: it shows what is left, asks, and skips the completed steps.
-5. [host] Once `dfr status` shows `FROZEN  rollback completed at <time>`, keep `run` off at boot
-   (`dfr` alone gives this step too):
+5. [host] Once `dfr status` shows `FROZEN  rollback completed at <time>`, keep replication off at
+   boot (`dfr` alone gives this step too):
 
    ```bash
    dfr stop --disable
@@ -1653,9 +1656,9 @@ not make (`target.existing`), dfr changed none of its settings: check them with 
    the one under the rollback's `next:` (`target.host`). systemd shows the unit `inactive (dead)` with `status=4`, or
    `status=4/NOPERMISSION`: exit code 4 is a clean stop, not a failure.
 
-**After the rollback.** Keep `_dfr_meta`: its freeze stops a `run` started by mistake from writing
-DSQL's changes over the application's data. Never unfreeze the target to drop `_dfr_meta`: an
-unfrozen target with its checkpoints and a passed init replicates again on the next `dfr start`.
+**After the rollback.** Keep `_dfr_meta`: its freeze stops a replicator started by mistake from
+writing DSQL's changes over the application's data. Never unfreeze the target to drop `_dfr_meta`:
+an unfrozen target with its checkpoints and a passed init replicates again on the next `dfr start`.
 To go back to DSQL later: [returning to DSQL](#returning-to-dsql-after-a-rollback). Once the
 fallback is no longer needed: [m](#m-taking-the-fallback-down).
 
@@ -1714,7 +1717,7 @@ application's writes to Aurora, and move the application back to DSQL.
    the unfreeze's record holds them all (`dfr logs --activity -n 1 --output`). After a
    `dfr admin state drop`, `dfr start` refuses with the first of the same steps
    (`refused: the replication state of this target was dropped`). The resync loads every table
-   from DSQL while `run` replicates ([reloading tables](#reloading-tables-admin-resync)). Until an
+   from DSQL while replication is on ([reloading tables](#reloading-tables-admin-resync)). Until an
    `--all` resync has finished with nothing held and no dead letter left, `status` shows
    `resync_required` (BROKEN) whenever no resync runs.
 3. [host] Once `dfr verify` has matched, wait for READY ([reading status](#reading-status)) before
@@ -1912,9 +1915,9 @@ clone, the same two parts undo the preparation.
    again.
 
    A new fallback on this host: the guide's Taking the fallback down, 4.
-3. [admin shell] The SNS topic of `run`'s notices, `~/dfr-setup` and a deleted clone's final
-   snapshot `<clone>-dfr-final-<yyyymmdd>` are yours to delete: the guide's Taking the fallback
-   down, 3.
+3. [admin shell] The SNS topic of the replicator's notices, `~/dfr-setup` and a deleted clone's
+   final snapshot `<clone>-dfr-final-<yyyymmdd>` are yours to delete: the guide's Taking the
+   fallback down, 3.
 4. Database roles and accounts, only if you made them (`dfr setup sql`). In DSQL as admin, revoke
    what `dfr setup sql` granted the dedicated `source.database_role`, then `DROP ROLE`; there is
    none when it is `admin`. On the target, drop `dfr_run` and `dfr_admin`, on the clone you keep
@@ -1968,9 +1971,9 @@ ask for a word, and scripts give `--yes`.
 |---|---|
 | read-only | `dfr` alone; `status`, `check`, `logs`, `config`, `setup` (it only prints), `configure --example`, `verify --pk`, `run --check`, `run --dry-run`; the admin listings `admin dlq`, `admin transactions`, `admin checkpoint`, `admin mapping export` |
 | reads by default, not enforced | `dfr shell target` and `dfr shell dsql` without `--write`: a guard against mistakes, not a security boundary ([SQL shells](#sql-shells)) |
-| write: shows, then asks | `configure`, `config set`, `config set-password`, `init`, the first `start` (and one whose init changes `_dfr_meta` one way), `stop`, `rollback`, `teardown`, `run` in a terminal, `run --reset-crash-limit`, every other admin command, and `./dfr-run` in the admin shell |
+| write: shows, then asks | `configure`, `config set`, `config set-password`, `init`, the first `start` (and one whose init changes `_dfr_meta` one way), `stop`, `rollback`, `teardown`, `dfr run` in a terminal, `run --reset-crash-limit`, every other admin command, and `./dfr-run` in the admin shell |
 | write: asks nothing | `verify` (it compares and records each table's result), a later `start` (`dfr stop` undoes it), `rollback --dry-run`, `rollback --verify`'s comparison, and `shell --write`, whose one line says where it writes |
-| machine | `run` under systemd, the clone script's `config set --by setup-clone`, a background resync's unit |
+| machine | `dfr run` under systemd, the clone script's `config set --by setup-clone`, a background resync's unit |
 
 **The guard.** A read-only command's connections to the target and DSQL are read-only, so the
 servers refuse a write. A file write or a process start outside a short allow list is refused,
@@ -2041,9 +2044,9 @@ rule needs `NOPASSWD`.
 | `sudo_refused` | sudo would not run the command as `dfr` or as root for this account, or wanted a password with no terminal to ask in: the account needs full sudo with `SETENV` |
 
 **Who runs what.** `dfr` runs each command through sudo with the service's files named, so every
-command reads them as `run` gets them from systemd. Most commands run as the service user `dfr`,
-so `dfr status`, `dfr config` and `dfr check` see what `run` sees. Those that write root's files
-or drive systemd run as root. Help runs as you
+command reads them as the replicator gets them from systemd. Most commands run as the service user
+`dfr`, so `dfr status`, `dfr config` and `dfr check` see what the replicator sees. Those that write
+root's files or drive systemd run as root. Help runs as you
 ([read-only and write commands](#read-only-and-write-commands)). No account can be limited to
 reading: every account that runs dfr may run all of it.
 
@@ -2085,7 +2088,7 @@ shell, the `sh` a Session Manager session starts in included.
 Every command run on the host leaves one record in `/var/log/dsql-fallback-replicator/activity.log`
 when it ends. Its line gives the time in UTC, who ran it (the account behind `dfr`'s sudo, or
 `systemd`), the command, its exit code, how long it took, the screen's first line (`said:`) and,
-for a failure, the error. `run` also writes a line when it starts. A rollback, a resync and the
+for a failure, the error. `dfr run` also writes a line when it starts. A rollback, a resync and the
 teardown write one once they hold their lock (`→ started`). Secrets are masked, as in every
 message.
 
@@ -2101,8 +2104,9 @@ Every command but the views (`status`, with `--wait` and `--watch` too, `logs`, 
 `--version` and `help`) keeps its full rendering under its line, what `--verbose` prints, each line
 after `    | `. The word typed at a question is kept too. With
 `observability.activity_log_verbose: false` the log keeps the lines only (examples/config.yaml).
-`run`'s output (the journal has it), `config set-password`'s, a script `dfr setup` prints for the
-admin shell and the row values of `verify --pk --show-values` and `admin dlq --raw` are never kept.
+`dfr run`'s output (the journal has it), `config set-password`'s, a script `dfr setup` prints for
+the admin shell and the row values of `verify --pk --show-values` and `admin dlq --raw` are never
+kept.
 
 `dfr logs --activity` shows them: a date line a day, then a row a command with the time, who ran it,
 the command and how it ended: `done`, `not yet`, `cancelled`, `refused`, `stopped`, `error`, `cannot
@@ -2175,7 +2179,7 @@ A line never holds a call's parameters, its body, SQL, a user name or a password
 connect says one word, such as `timed out`, `refused`, `does not resolve`, `login refused` or
 `TLS`. The activity log does not keep these lines.
 
-For `run`, the service:
+For `dfr run`, the service:
 
 1. [host] Open a drop-in for the unit. In the editor, write `[Service]` and, under it,
    `Environment=DFR_DEBUG=1`.
@@ -2188,8 +2192,8 @@ For `run`, the service:
    alone says nothing changed, since a unit's drop-in is no configuration file.
 3. [host] When done, remove the two lines the same way, then stop and start it again.
 
-`run` then logs only the calls that fail, each as a journal warning `call failed` with its fields.
-`dfr logs --grep 'call failed'` finds them; `dfr logs --errors` leaves them out.
+The replicator then logs only the calls that fail, each as a journal warning `call failed` with its
+fields. `dfr logs --grep 'call failed'` finds them; `dfr logs --errors` leaves them out.
 
 ## Commands in progress
 
@@ -2227,8 +2231,8 @@ session.
    sudo kill 4242
    ```
 
-Never stop a holder past its question (`rolling back`, `stopping run`, `dropping _dfr_meta`): let
-it finish, and read what it left.
+Never stop a holder past its question (`rolling back`, `stopping replication`,
+`dropping _dfr_meta`): let it finish, and read what it left.
 
 **Left over.** A row whose lock is gone is left over: its process ended without finishing, killed
 or with its host lost. It blocks nothing, shows for a day, and says whether it changed anything.
@@ -2301,21 +2305,22 @@ literal masked; sudo's own log has the whole line.
 The `--help` of `status`, `check`, `verify`, `rollback` and `start` ends with its exit codes; for
 `status` they are its verdict. This table holds every command's:
 
-| Code | Meaning | systemd shows (`run`) |
+| Code | Meaning | systemd shows (`dfr run`) |
 |---|---|---|
 | 0 | success; a word not typed at the question (`cancelled: nothing changed (got an empty line, not yes)`) | - |
-| 1 | runtime error, or a check says no; an admin shell script's need list (`N items need you`): the rest was done; for `run`, a fatal error | `activating (auto-restart)`: restarted |
-| 2 | configuration or usage error; the preview of a write that asks, without a terminal and without `--yes` (never `verify`, which asks nothing); `--set` on a command that does not take it; for `run`, a stop every start would meet again | `failed`, `status=2`: not restarted |
-| 3 | `run`: the restart stop, or a sentinel it cannot read. The others: cannot tell (`check: run cannot tell: …`): the target, Kinesis or DSQL out of reach; `status` unavailable or a usage error | `failed`, `status=3`: not restarted |
+| 1 | runtime error, or a check says no; an admin shell script's need list (`N items need you`): the rest was done; for `dfr run`, a fatal error | `activating (auto-restart)`: restarted |
+| 2 | configuration or usage error; the preview of a write that asks, without a terminal or `--yes` (never `verify`, which asks nothing); `--set` on a command that does not take it; for `dfr run`, a stop every start would meet again | `failed`, `status=2`: not restarted |
+| 3 | `dfr run`: the restart stop, or a sentinel it cannot read. The others: cannot tell (`check: cannot tell: …`): the target, Kinesis or DSQL out of reach; `status` unavailable or a usage error | `failed`, `status=3`: not restarted |
 | 4 | replication frozen by `rollback --apply` ([k](#k-rolling-back-to-aurora)) | `inactive (dead)`, `status=4`: not restarted |
 | 129 | hung up (SIGHUP): the terminal went away, such as a closed Session Manager tab; `hung up (terminal gone)` when no SIGHUP came | - |
 | 130 | interrupted (Ctrl-C): the screen says whether anything changed | - |
 | 143 | terminated (SIGTERM, a `kill`): the screen says so | - |
 
 Code 2 also covers `not yet: no clone until the cut over day` from a command that needs the target
-before the clone ([why run does not start](#why-run-does-not-start)). The writes that preview are
-the `write: shows, then asks` row of [read-only and write commands](#read-only-and-write-commands);
-`verify` asks nothing and runs without a terminal too.
+before the clone ([why replication does not start](#why-replication-does-not-start)). The writes
+that preview are the `write: shows, then asks` row of
+[read-only and write commands](#read-only-and-write-commands); `verify` asks nothing and runs
+without a terminal too.
 
 Code 3 also means:
 
@@ -2329,25 +2334,25 @@ Code 3 also means:
 - a bug in dfr where 1 is an answer, in `verify`, `rollback --dry-run`, `status` and `dfr` alone
   ([crash files](#crash-files)); the other commands exit 1 for a bug.
 
-**Not counted toward the restart stop.** After `policy.crash_loop_limit` fatal exits of `run` in a
-row, it writes the sentinel ([i](#i-restart-stop-after-repeated-crashes-sentinel)). These exits are
-not counted:
+**Not counted toward the restart stop.** After `policy.crash_loop_limit` fatal exits of the
+replicator in a row, it writes the sentinel ([i](#i-restart-stop-after-repeated-crashes-sentinel)).
+These exits are not counted:
 
-- the target, Kinesis or the AWS API out of reach or limiting the calls, in `run`'s start checks
-  too. That covers an endpoint, a VPC endpoint and the instance credentials. systemd restarts
-  `run` until they answer.
-- another instance holding the lease ([d](#d-run-is-not-running-process_down)).
+- the target, Kinesis or the AWS API out of reach or limiting the calls, in the replicator's start
+  checks too. That covers an endpoint, a VPC endpoint and the instance credentials. systemd restarts
+  the replicator until they answer.
+- another instance holding the lease ([d](#d-replication-is-not-running-process_down)).
 - a stop every start would meet again (exit 2), each in
-  [why run does not start](#why-run-does-not-start). systemd does not restart it: fix the cause,
-  then `dfr start`.
+  [why replication does not start](#why-replication-does-not-start). systemd does not restart it:
+  fix the cause, then `dfr start`.
 
 What `--help` does not say:
 
 - `config set` exits 1, and changes nothing, when a later layer would override a value it writes.
 - `dfr shell target` and `dfr shell dsql` exit with the client's code, or 2 when they refused
   before the client started.
-- `run`'s errors carry journal priority 3: `dfr logs --errors` lists only them.
-- `run`'s heartbeat, `alive` once a minute, is one line in `dfr logs`: the verdict and the
+- The replicator's errors carry journal priority 3: `dfr logs --errors` lists only them.
+- The replicator's heartbeat, `alive` once a minute, is one line in `dfr logs`: the verdict and the
   canary's lag first, `…` for the fields that do not fit. `dfr logs -o cat` shows every field.
 - `--verbose` shows AWS's whole answer to an AWS error (`detail:`); `--json` keeps it in
   `error.detail` ([JSON documents](#json-documents)).
@@ -2424,8 +2429,8 @@ it. A script reads the document's keys, never the screen's words.
   `refused`, `runtime` or `internal`), and two optional keys. `detail` is AWS's whole answer, or a
   bug's `trace: <path>` first. `code` is the error's stable word when a table of this runbook
   explains it: `kinesis_unreachable`, `kinesis_missing` or `no_clone`
-  ([why run does not start](#why-run-does-not-start), [status reasons](#status-reasons)). A
-  script tells errors apart by `error.code` and `exit_code`.
+  ([why replication does not start](#why-replication-does-not-start),
+  [status reasons](#status-reasons)). A script tells errors apart by `error.code` and `exit_code`.
 - **`dfr status --watch --json`** writes one document a refresh, each on one line (NDJSON), until
   Ctrl-C.
 - **Commands for a script.** Each command in `next.commands` and `error.commands` has `text` and
@@ -2458,7 +2463,7 @@ days as long-term retention; see
 [Kinesis Data Streams pricing](https://aws.amazon.com/kinesis/data-streams/pricing/).
 
 Watch what is left with `dfr status`'s `Safety margin` ([e](#e-long-target-outage)), or with the
-`RetentionHeadroomHours` metric that `run` publishes ([a](#a-infrastructure), step 5).
+`RetentionHeadroomHours` metric that the replicator publishes ([a](#a-infrastructure), step 5).
 
 ---
 
@@ -2545,15 +2550,15 @@ privilege: the long-running process can change the schema.
 - On the cut over day, `dfr setup clone` puts the clone's own RDS-managed secret in place of the
   original's ([b](#b-start-order-around-the-cut-over), step 4). A secret of your own stays.
 - A target that keeps the original's RDS-managed secret works only for a few days. RDS rotates it
-  every 7 days by default and changes only the original's password: then `run` can no longer
-  connect.
+  every 7 days by default and changes only the original's password: then the replicator can no
+  longer connect.
 
-**Where each password comes from.** `target.credentials` (the run account) and
+**Where each password comes from.** `target.credentials` (the replicator's account) and
 `target.admin_credentials` each take exactly one of:
 
 | Option | The password | After a password change |
 |---|---|---|
-| `secret_arn` (recommended) | in Secrets Manager; nothing on the host | nothing: after an authentication failure `run` reads the secret again |
+| `secret_arn` (recommended) | in Secrets Manager; nothing on the host | nothing: after an authentication failure the replicator reads the secret again |
 | `iam_auth: true` and `username` | none: a token from the instance role (`rds-db:connect`); not verified on Aurora MySQL, so use a secret there | nothing to change |
 | `password_env` and `username` | the simplest without Secrets Manager: in a root:dfr 0640 file on the host | the three steps [below](#passwords-in-an-environment-file-password_env) |
 
@@ -2565,17 +2570,17 @@ DML, and a DSQL role of its own limits what it reads.
 
 | Account | Setting | Needs | Used by |
 |---|---|---|---|
-| run account | `target.credentials` | SELECT, INSERT, UPDATE, DELETE on the replicated tables and `_dfr_meta`; on Aurora PostgreSQL 15 or later also `SET ON PARAMETER session_replication_role` | `run` and the other commands |
+| replicator's account | `target.credentials` | SELECT, INSERT, UPDATE, DELETE on the replicated tables and `_dfr_meta`; on Aurora PostgreSQL 15 or later also `SET ON PARAMETER session_replication_role` | the replicator and the other commands |
 | admin account | `target.admin_credentials` | create and migrate `_dfr_meta`; at a rollback, advance sequences or AUTO_INCREMENT and, on Aurora MySQL, create the triggers again | `init`, `rollback --apply`, `admin state`, `admin dlq purge` |
 | DSQL role | `source.database_role`, other than `admin` | SELECT on the replicated tables, USAGE and CREATE on the canary schema, and an `AWS IAM GRANT` to the instance role | the commands that read DSQL |
 
 The DSQL role sees, and replicates, only the tables it can read. Without `target.admin_credentials`
-the run account does both jobs, as the admin user does by default. On a clone, Aurora MySQL has
-no SUPER, so a trigger that `rollback --apply` creates again gets the admin account as its
+the replicator's account does both jobs, as the admin user does by default. On a clone, Aurora MySQL
+has no SUPER, so a trigger that `rollback --apply` creates again gets the admin account as its
 DEFINER. Grant that account what the trigger bodies read and write.
 
 **Switching to dedicated accounts.** On a database others use (`target.existing`) they are the
-better default: init warns when the run account is the master user.
+better default: init warns when the replicator's account is the master user.
 
 1. [host] Print the statements for the database's owner:
 
@@ -2618,13 +2623,14 @@ its AWS credentials.
 dfr config set-password DFR_TARGET_PASSWORD
 ```
 
-**To change a password**, keep this order, because `run` reads the file only when it starts:
+**To change a password**, keep this order, because the replicator reads the file only when it
+starts:
 
 1. [host] Write the new one into the file: `dfr config set-password NAME`.
 2. Change it in the database, where no history or log keeps it: `\password dfr_run` in psql, or
    `ALTER USER 'dfr_run'@'%' IDENTIFIED BY '...'` in the mysql client.
-3. [host] Apply it right away: `dfr start`. Until then a new connection of `run` fails and stops
-   it.
+3. [host] Apply it right away: `dfr start`. Until then a new connection of the replicator fails
+   and stops it.
 
 **Without the tool**, before it is installed for example, create the file empty with its owner
 and mode first. A file created by `sudoedit` would usually be readable by every user on the host.
@@ -2641,10 +2647,10 @@ Write one `NAME='value'` line per variable, such as `DFR_TARGET_PASSWORD='...'`,
 front of `sudoedit` keeps the passwords out of a swap file and `~/.viminfo`. Then run
 `dfr status`, or `dfr check` before the first run: it names a bad line before the service does.
 
-**What stays exposed.** The passwords are in the environment of `run` and its verification
+**What stays exposed.** The passwords are in the environment of the replicator and its verification
 process, which root and `dfr` can read (`/proc/<pid>/environ`). If one of them crashes with a
 core dump, systemd-coredump may write that environment into the journal. Secrets Manager avoids
-both. `run` never uses the admin account. To keep its password out of the service, add a
+both. The replicator never uses the admin account. To keep its password out of the service, add a
 drop-in with `sudo systemctl edit dsql-fallback-replicator` that holds `[Service]` and
 `UnsetEnvironment=DFR_ADMIN_PASSWORD`. The commands still read it from the file.
 
@@ -2668,10 +2674,11 @@ What dfr cannot do. The first list decides whether it fits; the rest is what to 
 
 **Before you adopt it:**
 
-- Nothing tells you when `run` or the host stops: dfr sets up no monitoring outside `run`. Check
-  `dfr status` regularly, or watch the systemd unit `dsql-fallback-replicator` or the EC2
-  status checks with your own monitoring. `run`'s SNS notices come only while `run` is alive.
-- If `run` or the target stays down longer than the Kinesis retention (168h by default), the
+- Nothing tells you when the replicator or the host stops: dfr sets up no monitoring outside the
+  replicator. Check `dfr status` regularly, or watch the systemd unit `dsql-fallback-replicator`
+  or the EC2 status checks with your own monitoring. The replicator's SNS notices come only while
+  it is alive.
+- If replication or the target stays down longer than the Kinesis retention (168h by default), the
   changes in between are lost. The clone is then no longer a way back until you reload it
   ([g](#g-kinesis-retention-exceeded)).
 - Running while the migration's forward CDC still runs creates a loop, which dfr cannot detect.

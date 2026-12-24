@@ -178,7 +178,7 @@ def test_the_preview_without_a_terminal_writes_nothing_and_names_the_confirmed_c
     assert target_writes(target) == [] and target.outcomes == [] and written.log == [] and target.dropped == []
     # The 2026-12-18 redesign: line 1 says why nothing changed; the verdict follows it.
     assert text.splitlines()[:2] == ["dry run: nothing changed (no terminal to ask in)",
-                                     "init would pass; dfr start would start run"]
+                                     "init would pass; dfr start would start replication"]
     assert "init would change:" in text and "      app.orders_audit" in text.splitlines()
     assert "Has the migration from Aurora to DSQL finished? The target is" in text
     # F18 (the 2026-12-07 output review): the changes are the ones shown above; no More: line.
@@ -333,7 +333,7 @@ def test_the_apply_order_and_what_a_stop_says(init: Any, written: Written,
     at = screen.index("written before it stopped:")
     assert screen[at + 1:at + 4] == ["  created the canary table dfr._dfr_canary in DSQL",
                                      "  cached the catalogs", "  recorded the row counts"]
-    assert f"the pass of {when(PASSED.passed_at, NOW, ago=False)} is withdrawn: run does not start until" in \
+    assert f"the pass of {when(PASSED.passed_at, NOW, ago=False)} is withdrawn: replication does not start until" in \
         " ".join(screen)
     assert [o["passed"] for o in target.outcomes] == [False]
     assert written.log == [("canary", "dfr"), ("catalog", "dsql"), ("catalog", "target"), ("status", BASELINE_KEY)]

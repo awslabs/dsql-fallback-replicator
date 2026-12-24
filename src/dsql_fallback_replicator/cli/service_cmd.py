@@ -15,12 +15,13 @@ file.
 The command keeps to one activity line: what it adds (``stopped``) goes in with
 ``activity.note``, and the children write none (``DFR_ACTIVITY=off``).
 
-The result lines say what run does in plain words, not systemd's (the 2026-12-07 output review,
-finding F15): ``started: run is running (pid 41234, since 05:12 UTC)``, ``not started: run exited
-with code 1; systemd restarts it (2 restarts so far)``; a stop or a disable systemd refused ends
-with the systemctl command that says why. ``systemd.describe`` stays the words of status, of the
-activity note and of the runbook's exit-code table. A child that does not finish is ``cannot
-tell`` (X3), in a duration's words (``the check did not finish within 2m``, F11).
+The result lines say what the replicator does in plain words, not systemd's (the 2026-12-07
+output review, finding F15): ``started: replication is on (pid 41234, since 05:12 UTC)``, ``not
+started: the replicator exited with code 1; systemd restarts it (2 restarts so far)``; a stop or a
+disable systemd refused ends with the systemctl command that says why. ``systemd.describe`` stays
+the words of status, of the activity note and of the runbook's exit-code table. A child that does
+not finish is ``cannot tell`` (X3), in a duration's words (``the check did not finish within 2m``,
+F11).
 """
 
 from __future__ import annotations
@@ -49,7 +50,7 @@ from .report import Report, command_lines, from_json, told_why
 UNIT = systemd.UNIT
 SERVICE_USER = "dfr"
 CHECK_SECONDS = 120.0               # run --check opens the target and reads Kinesis: an outage can hang it
-SYSTEMCTL_SECONDS = 120.0           # start waits for run's READY (Type=notify), stop up to TimeoutStopSec
+SYSTEMCTL_SECONDS = 120.0           # start waits for the replicator's READY (Type=notify), stop up to TimeoutStopSec
 _WIDTH = 76
 # The variables the wrapper gives (deploy/dfr) that the children, run as dfr, must see too.
 _PASSED_ON = ("DFR_STATE_DIR", "DFR_ENV_FILE")
@@ -102,7 +103,7 @@ def child_argv(config_path: str, words: Sequence[str], environ: Optional[Mapping
 
 
 def check_argv(config_path: str, environ: Optional[Mapping[str, str]] = None) -> list[str]:
-    """The ``run --check --json`` child: the check as run judges it."""
+    """The ``run --check --json`` child: the check as the replicator judges it."""
     return child_argv(config_path, ("run", "--check", "--json"), environ)
 
 
@@ -171,7 +172,8 @@ def run_check(config_path: str, *, runner: Callable[..., Any], environ: Optional
 
 
 def could_not_check(result: CheckResult) -> str:
-    """``cannot tell (the target does not answer); starting anyway: run waits for the target``.
+    """``cannot tell (the target does not answer); starting anyway: the replicator waits for the
+    target``.
     The verdict's why follows ``cannot tell: `` (X3; ``report.told_why``), or, from a child of an
     earlier version, ``could not check: ``."""
     what = result.detail
@@ -179,7 +181,7 @@ def could_not_check(result: CheckResult) -> str:
         verdict = result.report.verdict_line
         what = told_why(verdict) or verdict.split("could not check: ", 1)[-1]
     what = what or "the check could not reach the target"
-    waits = "run waits for the target" if "target" in what else "run retries until it answers"
+    waits = "the replicator waits for the target" if "target" in what else "the replicator retries until it answers"
     return f"cannot tell ({what}); starting anyway: {waits}"
 
 
@@ -193,10 +195,12 @@ def refuse_other_config(verb: str, config_path: str) -> None:
     if path == HOST_CONFIG:
         return
     if verb == "stop":
-        # A rehearsal's run is in the foreground: Ctrl-C stops it, and it never starts at boot
-        # (the review of batch D, D-UX-1: its next: was to run it, to someone who asked to stop).
+        # A rehearsal's replicator runs in the foreground: Ctrl-C stops it, and it never starts at
+        # boot (the review of batch D, D-UX-1: its next: was to run it, to someone who asked to
+        # stop).
         raise ReplicatorError(f"dfr {verb} drives the service, which runs only {HOST_CONFIG}",
-                              why=f"this configuration is {path}: its run is in the foreground, never at boot",
+                              why=f"this configuration is {path}: its replication runs in the foreground, never "
+                                  "at boot",
                               action=FOREGROUND_STOP, exit_code=ExitCode.CONFIG_ERROR)
     raise ReplicatorError(f"dfr {verb} drives the service, which runs only {HOST_CONFIG}",
                           why=f"this configuration is {path}",
@@ -244,33 +248,35 @@ def running_text(state: UnitState, now: datetime, *, age: bool = True) -> str:
 
 
 def run_state(state: UnitState, now: datetime) -> str:
-    """The unit in the result lines' words (F15): ``run is running (pid 41234, since 05:12 UTC)``,
-    ``run exited with code 1; systemd restarts it (2 restarts so far)``, ``run is stopped``."""
+    """The unit in the result lines' words (F15): the state is replication's (``replication is on
+    (pid 41234, since 05:12 UTC)``, ``replication is off``), an exit the replicator's (``the
+    replicator exited with code 1; systemd restarts it (2 restarts so far)``)."""
     if state.active == "active":
-        return f"run is running ({running_text(state, now, age=False)})"
+        return f"replication is on ({running_text(state, now, age=False)})"
     if state.active == "activating" and state.sub.startswith("auto-restart"):
         if state.exit_code is not None:
-            ended = f"run exited with code {state.exit_code}"
+            ended = f"the replicator exited with code {state.exit_code}"
         elif state.result and state.result != "success":
-            ended = f"run ended ({systemd._RESULTS.get(state.result, state.result)})"
+            ended = f"the replicator ended ({systemd._RESULTS.get(state.result, state.result)})"
         else:
-            ended = "run ended"
+            ended = "the replicator ended"
         return f"{ended}; systemd restarts it ({count(state.restarts, 'restart')} so far)"
     if state.active in ("failed", "inactive") and state.exited_at is not None:
         if state.exit_code is not None and state.result == "start-limit-hit":
-            return f"run exited with code {state.exit_code}, and systemd stopped restarting it (start limit)"
+            return (f"the replicator exited with code {state.exit_code}, and systemd stopped restarting it "
+                    "(start limit)")
         if state.exit_code is not None:
             meaning = systemd.EXIT_MEANINGS.get(state.exit_code)
-            return f"run exited with code {state.exit_code}" + (f" ({meaning})" if meaning else "")
-        return f"run is stopped ({systemd._RESULTS.get(state.result, state.result or 'stopped')})"
+            return f"the replicator exited with code {state.exit_code}" + (f" ({meaning})" if meaning else "")
+        return f"replication is off ({systemd._RESULTS.get(state.result, state.result or 'stopped')})"
     if state.active in ("failed", "inactive"):
-        return "run is stopped" if state.active == "inactive" or not state.result else \
-            f"run is stopped ({systemd._RESULTS.get(state.result, state.result)})"
+        return "replication is off" if state.active == "inactive" or not state.result else \
+            f"replication is off ({systemd._RESULTS.get(state.result, state.result)})"
     if state.active == "activating":
-        return "run is starting"
+        return "replication is starting"
     if state.active == "deactivating":
-        return "run is stopping"
-    return f"run is {state.active}"
+        return "replication is stopping"
+    return f"the service is {state.active}"
 
 
 def _settled(verb: str, state: UnitState) -> bool:
@@ -296,8 +302,8 @@ def _success(verb: str, state: UnitState) -> bool:
 
 
 def _reason(since: datetime) -> Optional[str]:
-    """Why run ended, from its activity line (``systemd run → exit 2 · 1.2s · error: …``), when that
-    line was written after this verb began."""
+    """Why the replicator ended, from its activity line when that line was written after this verb
+    began (``systemd run → exit 2 · 1.2s · error: …``)."""
     try:
         entry = activity.last("run")
     except Exception:  # noqa: BLE001 - a record, never what decides
@@ -387,7 +393,8 @@ def act(verb: str, *, out: TextIO, runner: Callable[..., Any], read_unit: Callab
         at = "starting replication" if verb == "start" else "restarting replication"
         forms = _stop_forms(state, shown, reason)
         if message == _TIMED_OUT:
-            # systemctl gave up waiting (run may still come up): say that, not only the unit's state.
+            # systemctl gave up waiting (replication may still come up): say that, not only the
+            # unit's state.
             forms = [f"{_TIMED_OUT}; {shown}", _TIMED_OUT]
         line = state_line(f"stopped at {at}", forms, color=color, took=took)
         out.write(line + "\n")
@@ -405,12 +412,12 @@ def act(verb: str, *, out: TextIO, runner: Callable[..., Any], read_unit: Callab
         ending()
     else:
         if verb == "disable" and not running(state) and enabled(state):
-            say(out, f"{word}: run is stopped but still starts at boot", color=color, role="fail")
+            say(out, f"{word}: replication is off but still starts at boot", color=color, role="fail")
         elif running(state):
             # A systemctl that timed out refused nothing (review R1-START-C): systemd did not stop it in time.
             said = "systemd refused the stop" if refused and message != _TIMED_OUT else "it did not stop in time"
-            say(out, f"{word}: run is still running ({running_text(state, now, age=False)}): {said}", color=color,
-                role="fail")
+            say(out, f"{word}: replication is still on ({running_text(state, now, age=False)}): {said}",
+                color=color, role="fail")
         else:
             say(out, f"{word}: {shown}", color=color, role="fail")
         if refused and message != _REFUSED:
@@ -422,16 +429,18 @@ def act(verb: str, *, out: TextIO, runner: Callable[..., Any], read_unit: Callab
 
 
 def _stop_forms(state: UnitState, shown: str, reason: Optional[str]) -> list[str]:
-    """Line 1's reason when systemd did not complete a start, longest first: ``run exited with
-    code 2 (an operator must act: not restarted): <why>`` down to ``run exited with code 2
-    (config error)`` (G06-start-after-stop), so that it fits on one line."""
+    """Line 1's reason when systemd did not complete a start, longest first: ``the replicator
+    exited with code 2 (an operator must act: not restarted): <why>`` down to ``exit code 2
+    (config error)`` (G06-start-after-stop), so that it fits on one line: the line already says
+    where it stopped (``stopped at starting replication: exit code 2 (config error)``), and the
+    replicator's name with the meaning passes 76 columns there."""
     forms = ([f"{shown}: {reason}"] if reason else []) + [shown]
     if state.exit_code is not None:
         try:
             name = ExitCode(state.exit_code).name.lower().replace("_", " ")
         except ValueError:
             name = ""
-        exited = f"run exited with code {state.exit_code}"
+        exited = f"exit code {state.exit_code}"
         forms += [f"{exited} ({name})", exited] if name else [exited]
     return forms
 
@@ -450,13 +459,13 @@ def _succeeded(verb: str, state: UnitState, now: datetime, *, out: TextIO, snaps
         activity.note(f"running, pid {state.main_pid}" if state.main_pid else "running")
     elif verb == "stop":
         boot = "; it starts again at the next boot" if enabled(state) else ""
-        say(out, f"stopped: run is not running{boot}", color=color, role="ok")
+        say(out, f"stopped: replication is off{boot}", color=color, role="ok")
         activity.note("stopped")
     elif verb == "enable":
         out.write(state_line("done", "replication now starts at boot too", color=color) + "\n")
         activity.note("enabled at boot")
     else:
-        say(out, "disabled: run is stopped and does not start at boot", color=color, role="ok")
+        say(out, "disabled: replication is off and does not start at boot", color=color, role="ok")
         activity.note("disabled")
     return ExitCode.OK
 
@@ -513,7 +522,7 @@ def run_stop(*, config_path: str, disable: bool, gate: Gate, out: TextIO, err: T
 def _stop_preview(before: UnitState, now: datetime, *, disable: bool) -> tuple[Report, str]:
     lines: list[str] = []
     if running(before):
-        state = f"run is running ({running_text(before, now)})"
+        state = f"replication is on ({running_text(before, now)})"
     else:
         state = run_state(before, now)
     # F18: how to decline, in the words of what stays.

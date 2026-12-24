@@ -233,8 +233,9 @@ REWRITES: list[tuple[list[str], list[str], str | None]] = [
     (["config", "unset", "baseline.mode", "a.b"], ["config", "set", surface.IF_SET, "baseline.mode=", "a.b="],
      "note: dfr config unset KEY is now dfr config set KEY="),
     (["disable"], ["stop", "--disable"], "note: dfr disable is now dfr stop --disable"),
-    (["restart"], ["start"], "note: dfr restart is now dfr start (it restarts a running run)"),
-    (["restart", "--yes"], ["start", "--yes"], "note: dfr restart is now dfr start (it restarts a running run)"),
+    (["restart"], ["start"], "note: dfr restart is now dfr start (it restarts replication if it is on)"),
+    (["restart", "--yes"], ["start", "--yes"],
+     "note: dfr restart is now dfr start (it restarts replication if it is on)"),
     (["admin", "dlq", "list", "--status", "all"], ["admin", "dlq", "list", "--status", "all"],
      "note: dfr admin dlq list is now dfr admin dlq"),
     (["admin", "checkpoint", "show", "--json"], ["admin", "checkpoint", "show", "--json"],
@@ -268,7 +269,7 @@ def test_the_notices_fit_76_columns() -> None:
             continue
         assert alias.notice.startswith("note: dfr ") and len(alias.notice) <= 76, alias.notice
         assert "\n" not in alias.notice
-    assert max(len(alias.notice) for alias in ALIASES) == 64
+    assert max(len(alias.notice) for alias in ALIASES) == 72
     # run --check's notice (S40) is printed by run itself, not by a rewrite.
     assert surface.RUN_CHECK_NOTICE == "note: dfr check runs this and init's checks"
     assert rewrite(["run", "--check"]) == (["run", "--check"], None)

@@ -104,9 +104,9 @@ def test_a15_too_many_dead_letters_stop_run(scenario: Any) -> None:
     assert isinstance(outcome.error, DlqThresholdExceeded), outcome
     assert s.orders() == {3: 3, 4: 4, 5: 5, 6: 6, 7: 7} and s.count("dlq") == 3
     # A fatal exit, notified once with its count toward policy.crash_loop_limit (5), not also
-    # with the plain "run stopped" of a running replication.
-    stopped = [subject for subject, _ in sns.messages if "run stopped" in subject]
-    assert len(stopped) == 1 and stopped[0].endswith(": run stopped (fatal exit 1 of 5)"), sns.messages
+    # with the plain "replication stopped" of a running replication.
+    stopped = [subject for subject, _ in sns.messages if "replication stopped" in subject]
+    assert len(stopped) == 1 and stopped[0].endswith(": replication stopped (fatal exit 1 of 5)"), sns.messages
 
     again = s.run(kinesis, timeout=5)
     assert isinstance(again.error, ReplicatorError) and "dead-letter records are pending" in again.error.what
@@ -205,7 +205,7 @@ def test_a26_a_snapshot_next_to_run_keeps_a_newer_insert(scenario: Any) -> None:
 
     outcome = s.run(kinesis, done)
     assert outcome.ok, outcome.logs[-3000:]
-    assert result["code"] == ExitCode.OK and "0 deleted · 1 kept (run changed them later)" in result["text"], result
+    assert result["code"] == ExitCode.OK and "0 deleted · 1 kept (the replicator changed them later)" in result["text"], result
     assert s.orders() == {1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 99: 7}
 
 

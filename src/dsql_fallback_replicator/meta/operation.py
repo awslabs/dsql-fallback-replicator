@@ -54,8 +54,11 @@ LEFT_OVER = timedelta(hours=24)                 # a stale row shows on dfr and s
 COMMANDS: Mapping[str, str] = {"rollback": "dfr rollback", "resync": "dfr admin resync", "teardown": "dfr teardown"}
 # The phases the screens name (STYLE rule 31); a command writes them with Holder.phase.
 PHASES = ("at its checks", "at its questions", "waiting for the checks", "rolling back", "finishing",
-          "at its question", "reloading", "stopping the resync", "saving the final reports", "stopping run",
-          "dropping _dfr_meta")
+          "at its question", "reloading", "stopping the resync", "saving the final reports",
+          "stopping replication", "dropping _dfr_meta")
+# The words an earlier version wrote for a phase (the run words of 2026-12-24): a row it left, or
+# wrote while this one was installed, reads in today's (``_from_row``). The rows stay as written.
+_OLD_PHASES: Mapping[str, str] = {"stopping run": "stopping replication"}
 # The phases before a command changes anything (batch B's review, B-UX-9 and B-R1): a row left
 # over in one of them changed nothing; one that waits for a person's answer is ended there.
 UNCHANGED = ("at its checks", "at its questions", "waiting for the checks", "at its question")
@@ -188,9 +191,10 @@ def _from_row(kind: str, value: Mapping[str, Any], *, stale: bool) -> InProgress
         found = value.get(name)
         return str(found) if found not in (None, "") else None
 
+    phase = text("phase")
     return InProgress(kind, command=text("command"), by=text("by"), pid=_int(value.get("pid")), host=text("host"),
-                      session=_int(value.get("session")), phase=text("phase"), since=_time(value.get("since")),
-                      stale=stale)
+                      session=_int(value.get("session")), phase=_OLD_PHASES.get(phase, phase) if phase else None,
+                      since=_time(value.get("since")), stale=stale)
 
 
 # --------------------------------------------------------------------------- the statements

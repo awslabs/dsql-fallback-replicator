@@ -106,13 +106,13 @@ LEAVES: tuple[Leaf, ...] = (
     _read(("status",), "Is it safe to roll back now? --watch follows it.",
           "_dfr_meta, the unit; --tables: the cached DSQL catalog and the live target catalog"),
     _read(("check",), "Would replication start now? init's checks too.",
-          "everything init reads, and run's start judgement on the stored state"),
+          "everything init reads, and the replicator's start judgement on the stored state"),
     # The journal is the service's, and dfr config shows the files as the service reads them: no
     # --set for either (the wrapper's journal view takes none).
     _read(("logs",), "The service's log (-f, --errors); --activity: who ran what.",
           "the journal of both units (the wrapper runs journalctl); --activity: the activity log",
           takes_set=False),
-    _read(("config",), "The configuration as run reads it, checked.",
+    _read(("config",), "The configuration as the replicator reads it, checked.",
           "config.yaml, config.d/*.yaml, the env file's DFR__ variables; --file: a candidate on stdin",
           takes_set=False),
     # Reads by default, not enforced (other16 of the 2026-12-09 CLI benchmark): a SET or \! can
@@ -414,7 +414,8 @@ ALIASES: tuple[Alias, ...] = (
     Alias(("config", "unset"), ("config", "set"), "note: dfr config unset KEY is now dfr config set KEY=",
           _unset),
     Alias(("disable",), ("stop",), "note: dfr disable is now dfr stop --disable", lambda w: ["--disable", *w]),
-    Alias(("restart",), ("start",), "note: dfr restart is now dfr start (it restarts a running run)", _same),
+    Alias(("restart",), ("start",), "note: dfr restart is now dfr start (it restarts replication if it is on)",
+          _same),
     Alias(("admin", "dlq", "list"), ("admin", "dlq"), "note: dfr admin dlq list is now dfr admin dlq", _same),
     Alias(("admin", "checkpoint", "show"), ("admin", "checkpoint"),
           "note: dfr admin checkpoint show is now dfr admin checkpoint", _same),

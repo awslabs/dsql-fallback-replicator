@@ -176,7 +176,8 @@ def test_access_step_fires_for_each_failure_the_access_script_fixes(service: Pat
     assert why[0] == host_state.NO_ACCESS_WHY
     assert why[1] == "no access record of reporting-db on this host (50-access.yaml)"
     assert why[2].startswith("opening it said: ")
-    assert missing.would_not("run", "start") == "run would not start yet: no access to the target yet"
+    assert missing.would_not("replication", "start") == (
+        "replication would not start yet: no access to the target yet")
     assert missing.cannot_run("init") == "init cannot run yet: no access to the target yet"
 
 
@@ -265,7 +266,7 @@ def test_run_check_check_and_init_say_no_access_yet(tmp_path: Path, service: Pat
                                out=out) == 1
     text = out.getvalue()
     flat = " ".join(text.split())
-    assert "run would not start yet: no access to the target yet" in flat
+    assert "replication would not start yet: no access to the target yet" in flat
     assert "✗ prepared not done yet: the access script grants the host's access to reporting-db" in flat
     assert "[no_access]" not in flat and RUN_ACCESS in flat and "clone" not in flat   # its code: --verbose's
     assert f"next: [admin shell] {host_state.NO_ACCESS_ACTION}: {RUN_ACCESS}" in flat, text
@@ -282,7 +283,7 @@ def test_run_check_check_and_init_say_no_access_yet(tmp_path: Path, service: Pat
     assert [item["code"] for item in document["items"]] == ["no_access"]
     assert document["data"]["no_access"] is True and "no_clone" not in document["data"]
     report = check_cmd.full_check_report(cfg, Refused(tmp_path / "state", _iam_refused()), config_label=str(service))
-    assert report.verdict == "check: run would not start yet: no access to the target yet"
+    assert report.verdict == "check: replication would not start yet: no access to the target yet"
     out = io.StringIO()
     assert init_cmd.run_init(cfg, Refused(tmp_path / "state", _denied_ours()), config_label=str(service),
                              out=out) == 1

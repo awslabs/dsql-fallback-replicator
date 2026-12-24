@@ -2,18 +2,18 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """``init``: validate, prepare ``_dfr_meta``, record the stream identity, cache the DSQL catalog,
-derive the mapping and check the baseline, then judge as run would whether it starts. Safe to re-run
-(1-10). ``run`` starts only after an init without failed items; once replication has started a later
-init cannot take that away (design D47).
+derive the mapping and check the baseline, then judge as the replicator would whether it starts.
+Safe to re-run (1-10). Replication starts only after an init without failed items; once it has
+started a later init cannot take that away (design D47).
 
 Independent checks all run so the operator sees every problem at once (2-2). Each target check runs
 on its own: one check's SQL error becomes its labeled item and the others go on. Checks that need an
 earlier step (the state store needs a target connection) are skipped when that step failed.
 
-The end of init is run's own start judgement (``startup_plan``), made as the run account and as if
-this init's record were already written: when init passes, ``dfr start`` starts run. Its failures are
-init's failures. The items init reports itself (the state store, the stream identity, the mapping,
-the triggers) are not repeated from it.
+The end of init is the replicator's own start judgement (``startup_plan``), made as its account and
+as if this init's record were already written: when init passes, ``dfr start`` starts replication.
+Its failures are init's failures. The items init reports itself (the state store, the stream
+identity, the mapping, the triggers) are not repeated from it.
 
 First init (no shard consumed yet) only:
 - ``--confirm-migration-complete`` is required (2-4-3); in a terminal init asks instead, right after
@@ -25,10 +25,10 @@ First init (no shard consumed yet) only:
 
 Tables that cannot be replicated fail the mapping item, unless ``--exclude-unsupported-tables``:
 init then records them in ``status_cache`` (``EXCLUDED_AT_INIT_KEY``), as it records accepted row
-count differences, and run, rollback, ``dfr tables``, status and verify leave them out. A later
-init keeps the record without the option: a recorded table that still cannot be replicated stays
-excluded, one that can leaves the record (init says so; a running run needs a restart). The
-option adds the tables that newly cannot be replicated.
+count differences, and the replicator, rollback, ``dfr tables``, status and verify leave them out. A
+later init keeps the record without the option: a recorded table that still cannot be replicated
+stays excluded, one that can leaves the record (init says so; replication that is on needs a
+restart). The option adds the tables that newly cannot be replicated.
 
 What a rollback would lose is an item that needs a look: a DSQL column the target does not have,
 a new DSQL table the target does not have. A DSQL column whose target column is generated is
@@ -36,10 +36,10 @@ computed there and is only a note (D39).
 
 A later init while DSQL is unreachable keeps the cached DSQL catalog and only warns: an upgrade
 that migrates ``_dfr_meta`` must not depend on DSQL being up. After the start, an init whose only
-failures are DSQL's exits 3 and keeps the record: run does not need DSQL to start (D28).
+failures are DSQL's exits 3 and keeps the record: replication does not need DSQL (D28).
 
-On PostgreSQL, ``init`` (as the admin account that creates ``_dfr_meta``) also grants the run
-account DML on ``_dfr_meta`` whenever some of it is missing (D99).
+On PostgreSQL, ``init`` (as the admin account that creates ``_dfr_meta``) also grants the
+replicator's account DML on ``_dfr_meta`` whenever some of it is missing (D99).
 
 The one change ``init`` makes outside ``_dfr_meta``: with ``policy.triggers: drop-and-restore``
 it saves and drops the MySQL triggers of replicated tables. It does that last, and only when
@@ -48,13 +48,13 @@ triggers are the application's again. The freeze is read again right before the 
 rollback that froze the target while init ran is seen too.
 
 The screen (D34): the verdict, the items that need a look with their commands, and one ``next:``
-block that follows the state init found (frozen, failed items, run running, replication not started
-yet, or started and stopped since). The passed checks, the notes and the facts need ``--verbose``;
-``--json`` has everything. The notices note comes last, and a failing screen leaves it to
-``--verbose`` (the 2026-12-07 output review, findings X5 and NS12). A target that does not open
-leaves its own checks unrun: ``next:`` and the More line say so (F7). In a terminal the progress
-is one live line on stderr, taken away before the screen; after the word only ``applying the
-changes`` shows (F8, CRIT-09).
+block that follows the state init found (frozen, failed items, replication on, replication not
+started yet, or started and stopped since). The passed checks, the notes and the facts need
+``--verbose``; ``--json`` has everything. The notices note comes last, and a failing screen leaves
+it to ``--verbose`` (the 2026-12-07 output review, findings X5 and NS12). A target that does not
+open leaves its own checks unrun: ``next:`` and the More line say so (F7). In a terminal the
+progress is one live line on stderr, taken away before the screen; after the word only ``applying
+the changes`` shows (F8, CRIT-09).
 
 **Two phases (design S14, S33).** The check phase runs every check, the row counts included, and
 writes nothing: each write becomes a ``Change`` of the would-change list (``init would change:``),
@@ -62,7 +62,7 @@ whose digest (``changes_digest``) names exactly what the apply phase may do. ``d
 init's preview are the check phase (``phase="check"``). The apply phase runs only when no check
 blocks, after the question (``run_init``'s gate), in this order: the DSQL canary, ``_dfr_meta``
 (create or migrate, under its lock), the GRANTs on it, the records (the stream identity, the
-exclusions, the catalogs, the baseline), the checks that need them (the run account on
+exclusions, the catalogs, the baseline), the checks that need them (the replicator's account on
 ``_dfr_meta``, the start judgement as if recorded), the trigger drop last, then the outcome
 (INIT_KEY, the target's identity). Given ``expect`` (the digest shown), it first checks again and
 refuses when the list differs (``changed_since_shown``, exit 2, nothing written). An apply phase
@@ -136,7 +136,7 @@ RESYNC_ALL = dfr("admin", "resync", "--all")
 # The remedies of a cut over time that is likely wrong (retention.cutover_doubt).
 CUTOVER_SET = "set the time the clone was made, then check again"
 CUTOVER_WRONG = "if the time is wrong, set the time the clone was made, then check again"
-CUTOVER_OLDER = "or, for a clone that old, load every table again once run is going"
+CUTOVER_OLDER = "or, for a clone that old, load every table again once replication is on"
 CLONE_DROP_IN = "50-clone.yaml"     # config/layers.CLONE_DROP_IN: dfr setup clone's drop-in
 
 
@@ -148,9 +148,9 @@ def cutover_remedies(cfg: ReplicatorConfig) -> tuple[str, str, str]:
         return CUTOVER_SET, CUTOVER_WRONG, CUTOVER_OLDER
     if cfg.baseline.mode == "snapshot":
         fine = "set a time that is not in the future (now is fine: the first load copies every row), then check again"
-        return fine, fine, "or load every table again once run is going"
+        return fine, fine, "or load every table again once replication is on"
     held = f"set the time {existing} last held what DSQL held, then check again"
-    return held, f"if the time is wrong, {held}", "or load every table again once run is going"
+    return held, f"if the time is wrong, {held}", "or load every table again once replication is on"
 
 # The plan's items that init reports itself: not repeated from the plan.
 PLAN_SKIP = frozenset({
@@ -159,7 +159,7 @@ PLAN_SKIP = frozenset({
     "stream_identity", "stream_replaced", "other_setup", "other_setup_existing", "stream_identity_ok",
     "config_not_checked", "config_unrecorded", "config_checked", "target_same", "target_unrecorded",
     "catalog_empty", "catalog_other_cluster", "infeasible", "mapping", "mapping_ok", "triggers", "running"})
-# Items about DSQL (and its CDC API): after the start run does not need them to start (D28).
+# Items about DSQL (and its CDC API): after the start replication does not need them (D28).
 DSQL_LABELS = frozenset({"DSQL", "canary", "DSQL catalog", "CDC stream"})
 # What still matters on a frozen target: the state store (an upgrade migrates it) and the binlog
 # setting rollback needs to re-create saved triggers the target lacks. The rest is about
@@ -168,13 +168,13 @@ _FROZEN_ITEMS = ("_dfr_meta", "binlog")
 _RETURNING = "(runbook, Returning to DSQL after a rollback)"
 # A frozen target's verdict, in check's words for the state (V2-01): ``init:`` and its outcome
 # clause, painted as check's is (``output.lead``).
-_FROZEN_VERDICT = "init: run would not start: replication is frozen by rollback"
+_FROZEN_VERDICT = "init: replication would not start: it is frozen by rollback"
 # F7: a target that did not open leaves its own checks unrun; one fix may show the next items.
 NOT_RUN = "target checks not run"         # the More line's: 74 columns with 1 note, 12 checks
 ONCE_IT_CONNECTS = "the target's own checks run once it connects"
-# After the first start (F9): run's own retrying, then what to check.
-RETRIES = ("run retries without a limit while Kinesis holds the changes; check that the target is up and reachable "
-           "from this host (security groups, DNS, the writer endpoint), then run init again")
+# After the first start (F9): the replicator's own retrying, then what to check.
+RETRIES = ("the replicator retries without a limit while Kinesis holds the changes; check that the target is up "
+           "and reachable from this host (security groups, DNS, the writer endpoint), then run init again")
 
 T = TypeVar("T")
 
@@ -439,7 +439,7 @@ class _Phases:
     writes: list[_Write] = field(default_factory=list)
     meta_version: int = 0                       # _dfr_meta's schema version as found (0: none)
     meta_ready: bool = False                    # _dfr_meta at this build's version: readable whole
-    meta_later: bool = False                    # the run account on _dfr_meta: checked by the apply phase
+    meta_later: bool = False                    # the account on _dfr_meta: checked by the apply phase
     plan_later: bool = False                    # the start judgement: made by the apply phase
     blocked: bool = False                       # a check blocks the apply phase
     applied: list[str] = field(default_factory=list)
@@ -508,7 +508,7 @@ class _Found:
     counts: Optional[dict[str, int]] = None
     baseline: dict[str, Any] = field(default_factory=dict)
     plan: Optional[StartupPlan] = None
-    reads_from: Optional[str] = None            # before _dfr_meta: where a fresh run reads (re-test Q-42)
+    reads_from: Optional[str] = None            # before _dfr_meta: where a fresh start reads (re-test Q-42)
     loaded: Any = None                          # config.layers.LoadedConfig of this configuration
     catalog_read: bool = False                  # the DSQL catalog was read (once)
     phases: Optional[_Phases] = None            # None: each write at once (a helper called on its own)
@@ -887,8 +887,8 @@ def init_report(cfg: ReplicatorConfig, services: Services, *, config_label: str,
 
 
 def _unreachable_item(cfg: ReplicatorConfig, err: TargetUnavailable, checks: Checklist, options: Any) -> None:
-    """The target item of a target that cannot be reached. F9: before run's first start there is no
-    run to retry; the network is what to check."""
+    """The target item of a target that cannot be reached. F9: before the replicator's first start
+    there is no replicator to retry; the network is what to check."""
     again = dfr(*options.rerun())
     detail = redact(unreachable_text(err) + (f"\n{err.why}" if err.why else ""))
     if getattr(err, "origin", None) is not None and err.action:
@@ -978,7 +978,7 @@ def _on_target(cfg: ReplicatorConfig, configured: ReplicatorConfig, services: Se
         return
     seen.state = stored[1]
     exists = phases.meta_version > 0
-    steps.run("run account", _grant_meta, db, run_user, checks, provisional, phases=phases, host=host)
+    steps.run("account", _grant_meta, db, run_user, checks, provisional, phases=phases, host=host)
     started = False
     reset: Optional[datetime] = None
     record: Optional[init_record.InitRecord] = None
@@ -1015,10 +1015,10 @@ def _on_target(cfg: ReplicatorConfig, configured: ReplicatorConfig, services: Se
         if phases.meta_ready and not phases.meta_later:
             _start_judgement(cfg, configured, services, db, checks, seen, found)
         else:
-            # _dfr_meta is created, migrated or granted first: run's judgement reads it as run does
-            # (the apply phase). Before it exists no checkpoint or reset can, so where a fresh run
-            # reads is the configuration's (re-test Q-42). Not with an older or ungranted _dfr_meta:
-            # replication may have started there, and the fact would be false.
+            # _dfr_meta is created, migrated or granted first: the start judgement reads it as the
+            # replicator does (the apply phase). Before it exists no checkpoint or reset can, so
+            # where a fresh start reads is the configuration's (re-test Q-42). Not with an older or
+            # ungranted _dfr_meta: replication may have started there, and the fact would be false.
             phases.plan_later = True
             if not exists:
                 found.reads_from = first_reads_from(cfg)
@@ -1139,12 +1139,12 @@ def _triggers_later(db: TargetDb, pending: _Pending, checks: Checklist, opts: in
 
 def _end_plan(cfg: ReplicatorConfig, configured: ReplicatorConfig, services: Services,
               kinesis: Optional[KinesisStreamInfo], checks: Checklist) -> Optional[StartupPlan]:
-    """run's start judgement, as the run account and as if this init's record were written (FE1):
-    its items join init's, without the ones init reported itself."""
+    """The replicator's start judgement, as its account and as if this init's record were written
+    (FE1): its items join init's, without the ones init reported itself."""
     try:
         run_db = services.open_target(cfg)
     except ReplicatorError:
-        return None                                 # the run account item says why
+        return None                                 # the account item says why
     try:
         plan = startup_plan(cfg, services, run_db, kinesis=kinesis,
                             as_if_init=init_record.pending(configured, build=version.build_id()))
@@ -1196,8 +1196,8 @@ def _report(config_label: str, checks: Checklist, seen: _Seen, found: _Found, op
         note, commands = f"fix {_these(len(failures))} above, then run init again", (again,)
         written = [f"  {line}" for line in phases.applied] or ["  nothing"]
         if phases.withdrawn and seen.record is not None:
-            written += prose_lines(f"the pass of {_utc(seen.record.passed_at)} is withdrawn: run does not start "
-                                   "until init passes", indent=0, hang=0, width=76)
+            written += prose_lines(f"the pass of {_utc(seen.record.passed_at)} is withdrawn: replication does not "
+                                   "start until init passes", indent=0, hang=0, width=76)
         sections.append(("written before it stopped:", written))
         exit_code = ExitCode.RUNTIME_ERROR
     elif seen.frozen:
@@ -1219,12 +1219,13 @@ def _report(config_label: str, checks: Checklist, seen: _Seen, found: _Found, op
                 closing = f"the target belongs to the application now {_RETURNING}"
         exit_code = ExitCode.RUNTIME_ERROR if failures else ExitCode.OK
     elif dsql_down:
-        verdict = "init: DSQL could not be checked; run does not need it to start"     # X3: 76 columns
+        verdict = "init: DSQL could not be checked; replication does not need it"     # X3: 61 columns
         if running:
-            # Nothing to do: a closing sentence, not a next: without a command (V2-10 a).
-            note = closing = "run is running; it reads Kinesis, not DSQL"
+            # Nothing to do: a closing sentence, not a next: without a command (V2-10 a). What reads
+            # is the replicator (the run words of 2026-12-24, decision 9).
+            note = closing = "replication is on; the replicator reads Kinesis, not DSQL"
         else:
-            note, commands = "start run: it reads Kinesis, not DSQL", (dfr("start"),)
+            note, commands = "start replication: the replicator reads Kinesis, not DSQL", (dfr("start"),)
         exit_code = 3
     elif failures:
         verdict = verdict_text("init", checks.items, passed="would pass" if checking else "passed",
@@ -1242,7 +1243,7 @@ def _report(config_label: str, checks: Checklist, seen: _Seen, found: _Found, op
     items = [_stream_failed(item, seen) if item.code == "cdc_stream_failed" else item
              for item in checks.items]
     if failures and not dsql_down:
-        # The plan's "dfr start would start run" is as if this init passed: it did not.
+        # The plan's "dfr start would start replication" is as if this init passed: it did not.
         items = [item for item in items if not (item.label == "start" and item.state == "ok" and item.code is None
                                                 and item.detail == START_WOULD)]
     return Report(command="init", config=config_label, checks=items, facts=_facts(found, seen),
@@ -1301,23 +1302,25 @@ def _these(n: int) -> str:
 
 
 def _passed_verdict(items: Sequence[Check], running: bool, *, would: bool = False) -> str:
-    """``init passed; dfr start would start run`` (and how many items need a look); the check
-    phase's ``init would pass; …``."""
+    """``init passed; dfr start would start replication`` (and how many items need a look); the
+    check phase's ``init would pass; …``."""
     from .. import runnable
 
     looks = sum(1 for item in items if item.state == "warn")
-    # A rehearsal's (dfr --config NAME): its foreground run, never dfr start (D-UX-1 of batch D's review).
-    starts = f"{runnable.shown('dfr run')} would start" if runnable.CONTEXT else "dfr start would start run"
-    verdict = ("init would pass; " if would else "init passed; ") + ("run is running" if running else starts)
+    # A rehearsal's (dfr --config NAME): its foreground dfr run, never dfr start (D-UX-1 of batch
+    # D's review).
+    starts = f"{runnable.shown('dfr run')} would start" if runnable.CONTEXT else "dfr start would start replication"
+    verdict = ("init would pass; " if would else "init passed; ") + ("replication is on" if running else starts)
     if looks:
         verdict += f"; {looks} item{'s need' if looks != 1 else ' needs'} a look"
     return verdict
 
 
 def _next_after_pass(seen: _Seen, found: _Found, running: bool) -> tuple[str, tuple[Command, ...]]:
-    """One command (S29): ``dfr start`` starts run, checking first, and before the first start
-    tries the conversion (S13); on a running run it restarts it with a configuration init checked
-    now (S8). The deadline before the first start; snapshot mode then loads the tables."""
+    """One command (S29): ``dfr start`` starts replication, checking first, and before the first
+    start tries the conversion (S13); while replication is on it restarts it with a configuration
+    init checked now (S8). The deadline before the first start; snapshot mode then loads the
+    tables."""
     plan = found.plan
     cfg = found.cfg
     if running:
@@ -1325,11 +1328,11 @@ def _next_after_pass(seen: _Seen, found: _Found, running: bool) -> tuple[str, tu
         configured = found.configured or cfg
         if record is not None and record.digests and record.digests != init_record.pending(
                 configured, build=None).digests:
-            return ("run is running with the configuration it started with; dfr start restarts it with this one "
-                    "(it shows what changes, then asks)", (dfr("start"),))
+            return ("replication runs with the configuration it started with; dfr start restarts it with this "
+                    "one (it shows what changes, then asks)", (dfr("start"),))
         return "see how it is doing", (dfr("status"),)
     if seen.started:
-        return "start run", (dfr("start"),)
+        return "start replication", (dfr("start"),)
     start_before = plan.start_before if plan is not None else None
     when = (deadline_note(start_before, datetime.now(timezone.utc)) if start_before is not None
             else "start replication")
@@ -1345,7 +1348,7 @@ def _utc(moment: datetime) -> str:
 
 def _facts(found: _Found, seen: _Seen) -> list[Fact]:
     """What init found, shown with --verbose: the target, the files, DSQL, the streams, the tables,
-    the baseline, and where and until when run reads."""
+    the baseline, and where and until when the replicator reads."""
     cfg = found.cfg
     facts: list[Fact] = []
     target: list[str] = []
@@ -1382,7 +1385,8 @@ def _facts(found: _Found, seen: _Seen) -> list[Fact]:
     if baseline:
         facts.append(Fact("baseline", baseline))
     plan = found.plan
-    # The plan's when there is one (the apply phase's wins), else a fresh run's (before _dfr_meta).
+    # The plan's when there is one (the apply phase's wins), else a fresh start's (before
+    # _dfr_meta).
     reads = plan.reads_from if plan is not None else found.reads_from
     if reads:
         facts.append(Fact("reads from", with_margin(reads)))       # 5m before cutover_at
@@ -1407,7 +1411,7 @@ def _baseline_fact(cfg: ReplicatorConfig, baseline: Mapping[str, Any], seen: _Se
     if seen.started:
         return "checked by the first init"
     if cfg.baseline.mode == "snapshot":
-        return "snapshot: the tables are loaded from DSQL once run is going"
+        return "snapshot: the tables are loaded from DSQL once replication is on"
     parts = []
     if baseline.get("tables") is not None:
         differ = baseline.get("differ") or []
@@ -1446,15 +1450,15 @@ def _origin_drop_in(loaded: Any, dotted: str) -> Optional[str]:
 
 
 def _admin_user(cfg: ReplicatorConfig, loaded: Any) -> bool:
-    """The run account is the cluster's admin user (RDS MasterUsername): its secret is RDS-managed, or
-    was written by dfr setup clone (D26)."""
+    """The replicator's account is the cluster's admin user (RDS MasterUsername): its secret is
+    RDS-managed, or was written by dfr setup clone (D26)."""
     secret = cfg.target.credentials.secret_arn or ""
     return ":secret:rds!" in secret or _origin_drop_in(loaded, "target.credentials.secret_arn") == CLONE_DROP_IN
 
 
 def _notices(cfg: ReplicatorConfig, checks: Checklist) -> None:
-    """Who is told when the verdict changes: run's SNS notices. Without a topic nobody is (D48): a note
-    with the command, never a look."""
+    """Who is told when the verdict changes: the replicator's SNS notices. Without a topic nobody is
+    (D48): a note with the command, never a look."""
     arn = cfg.observability.sns_topic_arn
     if arn:
         checks.add("ok", "notices", f"verdict changes go to {arn.rsplit(':', 1)[-1]} ({cfg.observability.sns_region})")
@@ -1660,14 +1664,14 @@ def _collect_dsql(cfg: ReplicatorConfig, dsql: TargetDb, checks: Checklist,
 
 def _check_run_account(cfg: ReplicatorConfig, services: Services, checks: Checklist,
                        options: init_checks.CheckOptions, *, admin_user: bool = False) -> tuple[Optional[str], bool]:
-    """The run account can connect and apply the replication session settings (20-3, 15-4).
+    """The replicator's account can connect and apply the replication session settings (20-3, 15-4).
     Returns its user name as the server reports it (None when it cannot connect), and whether it
     connected."""
     try:
         run_db = services.open_target(cfg)
     except ReplicatorError as err:
-        checks.add_error("run account", err)
-        _iam_hint(cfg, cfg.target.credentials, "run account", checks)
+        checks.add_error("account", err)
+        _iam_hint(cfg, cfg.target.credentials, "account", checks)
         return None, False
     try:
         account = read_account(run_db)
@@ -1675,12 +1679,12 @@ def _check_run_account(cfg: ReplicatorConfig, services: Services, checks: Checkl
             apply_session(run_db, settings_for(cfg.target.engine, cfg.policy.zero_date))
         except SessionSetupError as err:
             grant = init_checks.grant_for_session(cfg.target.engine, account.user)
-            checks.add("fail", "run account", f"{account.user} cannot apply the replication session settings: "
+            checks.add("fail", "account", f"{account.user} cannot apply the replication session settings: "
                        f"{err.why or err.what}",
                        (f"as an administrator run {grant} then check again" if grant else err.action),
                        commands=(options.again(),) if grant else err.commands)
             return account.user, True
-        checks.add("ok", "run account", f"{account.user} applies the replication session settings")
+        checks.add("ok", "account", f"{account.user} applies the replication session settings")
         init_checks.account(account, checks, admin_user=admin_user, existing=cfg.target.existing,
                             engine=cfg.target.engine)
         return account.user, True
@@ -1689,8 +1693,8 @@ def _check_run_account(cfg: ReplicatorConfig, services: Services, checks: Checkl
 
 
 def meta_grants(user: str) -> list[str]:
-    """What the PostgreSQL run account needs on ``_dfr_meta`` (15-4): DML on its tables, USAGE on
-    its sequences (dlq ids), and the same on the tables a later migration creates."""
+    """What the replicator's PostgreSQL account needs on ``_dfr_meta`` (15-4): DML on its tables,
+    USAGE on its sequences (dlq ids), and the same on the tables a later migration creates."""
     role = init_checks.pg_role(user)
     return [f"GRANT USAGE ON SCHEMA {META_SCHEMA} TO {role}",
             f"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {META_SCHEMA} TO {role}",
@@ -1703,18 +1707,19 @@ def meta_grants(user: str) -> list[str]:
 def _grant_meta(db: TargetDb, run_user: Optional[str], checks: Checklist,
                 options: Optional[init_checks.CheckOptions] = None, *, phases: Optional[_Phases] = None,
                 host: str = "") -> bool:
-    """PostgreSQL: grant the run account DML on ``_dfr_meta``, as the admin account that created it.
+    """PostgreSQL: grant the replicator's account DML on ``_dfr_meta``, as the admin account that
+    created it.
 
     ``_dfr_meta`` does not exist before the first init, so no setup step run earlier can grant on
     it, and a separate step after the first init made that init fail by design: a failure the
     operator is told to expect teaches them to ignore failures. Every init checks, after its
     migration, and grants only what is missing: the tables a migration adds are covered, an init
-    whose run account already has it all neither fails on an admin that cannot grant nor rewrites
-    the catalog rows of hot tables, and run itself stays at DML (15-4). On MySQL the setup grants
-    on the ``_dfr_meta`` database before it exists. Returns False when the GRANTs failed; their
-    statements are then in the failed item's note. With ``phases`` (the check phase) the GRANTs
-    wait for the apply phase, right after ``_dfr_meta`` (a store not created yet lacks them all),
-    and the run account's privileges on it are checked then."""
+    whose replicator's account already has it all neither fails on an admin that cannot grant nor
+    rewrites the catalog rows of hot tables, and the replicator itself stays at DML (15-4). On MySQL
+    the setup grants on the ``_dfr_meta`` database before it exists. Returns False when the GRANTs
+    failed; their statements are then in the failed item's note. With ``phases`` (the check phase)
+    the GRANTs wait for the apply phase, right after ``_dfr_meta`` (a store not created yet lacks
+    them all), and the replicator's privileges on it are checked then."""
     options = options or init_checks.CheckOptions()
     if db.dialect.is_mysql or run_user is None:
         return True
@@ -1737,19 +1742,20 @@ def _grant_meta(db: TargetDb, run_user: Optional[str], checks: Checklist,
             db.rollback()
             why = str(exc).strip()[:200]
         # GRANT by an account that does not own _dfr_meta but holds privileges on it only warns and
-        # grants nothing: success is what the run account holds afterwards, not the GRANT's result.
+        # grants nothing: success is what the replicator's account holds afterwards, not the GRANT's
+        # result.
         if why is None and _meta_privileges_missing(db, run_user):
             why = f"{admin} does not own {META_SCHEMA}, so its GRANTs did not grant it all"
         if why is not None:
-            checks.add("fail", "run account", f"cannot grant {run_user} DML on {META_SCHEMA}: {why}",
+            checks.add("fail", "account", f"cannot grant {run_user} DML on {META_SCHEMA}: {why}",
                        _as_owner(db, admin, statements) + "; then check again", commands=(options.again(),))
             granted[0] = False
             return
-        checks.add("ok", "run account", f"{run_user} granted DML on {META_SCHEMA}")
+        checks.add("ok", "account", f"{run_user} granted DML on {META_SCHEMA}")
 
     if phases is not None:
         phases.meta_later = True
-    _later(phases, checks, _GRANTS, "run account", grant,
+    _later(phases, checks, _GRANTS, "account", grant,
            changes=(Change(host, f"grant {run_user} DML on {META_SCHEMA}"),),
            written=f"granted {run_user} DML on {META_SCHEMA}")
     return granted[0]
@@ -1758,7 +1764,8 @@ def _grant_meta(db: TargetDb, run_user: Optional[str], checks: Checklist,
 def _meta_privileges_missing(db: TargetDb, user: str) -> bool:
     """Whether ``user`` lacks any of what meta_grants gives on the existing ``_dfr_meta``: schema
     USAGE, the four DML privileges on every table, USAGE on every sequence. Read through the
-    admin connection (has_*_privilege takes the role), so the run account needs no connection.
+    admin connection (has_*_privilege takes the role), so the replicator's account needs no
+    connection.
     The multi-privilege form of has_table_privilege is true when any one is held: each is asked."""
     row = db.fetchone(
         "WITH u AS (SELECT %s::text AS name) "
@@ -1805,11 +1812,11 @@ def _check_run_privileges(cfg: ReplicatorConfig, services: Services, db: TargetD
                           checks: Checklist, pending: _Pending,
                           options: Optional[init_checks.CheckOptions] = None, *,
                           part: Literal["all", "tables", "meta"] = "all") -> None:
-    """The run account has DML on _dfr_meta and on every replicated table (15-4). On PostgreSQL a
-    missing ``_dfr_meta`` privilege after init's own GRANTs (an admin account that does not own
-    ``_dfr_meta`` gets a warning, not an error, from GRANT) comes with the statements. ``part``:
-    the check phase probes the replicated ``tables`` alone while ``_dfr_meta`` is not created,
-    migrated or granted yet; the apply phase then probes ``meta`` after those steps."""
+    """The replicator's account has DML on _dfr_meta and on every replicated table (15-4). On
+    PostgreSQL a missing ``_dfr_meta`` privilege after init's own GRANTs (an admin account that does
+    not own ``_dfr_meta`` gets a warning, not an error, from GRANT) comes with the statements.
+    ``part``: the check phase probes the replicated ``tables`` alone while ``_dfr_meta`` is not
+    created, migrated or granted yet; the apply phase then probes ``meta`` after those steps."""
     options = options or init_checks.CheckOptions()
     replicated_tables = [(m.target_schema, m.target_table, m.pk[0]) for m in mappings.tables.values()
                          if m.replicable and m.pk] if part != "meta" else []
@@ -1817,7 +1824,7 @@ def _check_run_privileges(cfg: ReplicatorConfig, services: Services, db: TargetD
     try:
         run_db = services.open_target(cfg)
     except ReplicatorError:
-        return                                      # reported by the run account check
+        return                                      # reported by the account check
     try:
         missing = missing_privileges(run_db, tables)
         user = read_account(run_db).user
@@ -1827,7 +1834,7 @@ def _check_run_privileges(cfg: ReplicatorConfig, services: Services, db: TargetD
         missing = [m for m in missing if m.schema != META_SCHEMA]
     if missing:
         lines = describe_missing(missing, tables)
-        detail = f"{user} lacks privileges that run needs:\n" + "\n".join(lines[:10]) \
+        detail = f"{user} lacks privileges that the replicator needs:\n" + "\n".join(lines[:10]) \
             + (f"\nand {len(lines) - 10} more" if len(lines) > 10 else "")
         note = "grant them (these are the statements), then check again"
         commands: tuple[Command, ...] = (dfr("setup", "sql"), options.again())
@@ -1839,16 +1846,16 @@ def _check_run_privileges(cfg: ReplicatorConfig, services: Services, db: TargetD
                 note, commands = f"{meta}; then check again", (options.again(),)
             else:
                 note = f"{meta}; grant the rest (these are the statements), then check again"
-        checks.add("fail", "run account", detail, note, commands=commands)
+        checks.add("fail", "account", detail, note, commands=commands)
         return
     replicated = sum(1 for schema_name, _, _ in tables if schema_name != META_SCHEMA)
     if part == "tables":
         # _dfr_meta's own line is the apply phase's (part "meta"; re-test Q-50).
-        checks.add("ok", "run account", f"{user} can read and write {count(replicated, 'replicated table')}")
+        checks.add("ok", "account", f"{user} can read and write {count(replicated, 'replicated table')}")
     elif part == "meta":
-        checks.add("ok", "run account", f"{user} can read and write _dfr_meta")
+        checks.add("ok", "account", f"{user} can read and write _dfr_meta")
     else:
-        checks.add("ok", "run account", f"{user} can read and write _dfr_meta and "
+        checks.add("ok", "account", f"{user} can read and write _dfr_meta and "
                    f"{count(replicated, 'replicated table')}")
 
 
@@ -1969,9 +1976,10 @@ def _check_mapping(cfg: ReplicatorConfig, services: Services, db: TargetDb, dsql
                    pending: _Pending, *, first: bool, frozen: bool = False, running: bool = False,
                    progress: Optional[TextIO] = None, found: Optional[_Found] = None,
                    steps: Optional[_Steps] = None) -> Optional[MappingSet]:
-    """Cache both catalogs, derive and report the mapping, check the baseline (17-1~5, 12-7, 12-8, 2-4-3).
-    ``first``: replication has not started. ``running``: run holds the lease; it reads the tables
-    excluded at init only when it starts. Returns the mapping, or None when it could not be derived."""
+    """Cache both catalogs, derive and report the mapping, check the baseline (17-1~5, 12-7, 12-8,
+    2-4-3). ``first``: replication has not started. ``running``: the replicator holds the lease; it
+    reads the tables excluded at init only when it starts. Returns the mapping, or None when it
+    could not be derived."""
     found = found or _Found(cfg)
     exists = found.phases is None or found.phases.meta_version > 0
     cached = load_catalog(db, "dsql") if exists else None
@@ -2041,7 +2049,7 @@ def _check_mapping(cfg: ReplicatorConfig, services: Services, db: TargetDb, dsql
     others = [m for m in infeasible if m not in kept]
     by_policy = cfg.mapping.on_infeasible == "exclude-table"
     # Not one DSQL table on the target is a wrong target.database or host, never something to
-    # exclude: allowed, init would pass and run replicate nothing.
+    # exclude: allowed, init would pass and the replicator replicate nothing.
     nothing = bool(infeasible) and _no_table_on_target(mappings)
     if nothing or (others and not by_policy):
         blocking = infeasible if nothing else others
@@ -2055,7 +2063,7 @@ def _check_mapping(cfg: ReplicatorConfig, services: Services, db: TargetDb, dsql
             return None
         # F39: the other tables are still checked (the infeasible ones cannot be replicated, so every
         # check below leaves them out), and they are reported once, here. Neither the exclusions nor
-        # the catalogs are kept: run keeps the catalogs the last init cached.
+        # the catalogs are kept: the replicator keeps the catalogs the last init cached.
         _check_the_rest(cfg, services, db, dsql, cdc, dsql_catalog, target, mappings, checks, options, opts,
                         facts, pending, first=first, frozen=frozen, progress=progress, found=found, steps=steps)
         return None
@@ -2067,9 +2075,10 @@ def _check_mapping(cfg: ReplicatorConfig, services: Services, db: TargetDb, dsql
     if kept:
         lines = [f"{m.source_key}: {'; '.join(m.reasons)}" for m in kept]
         them, they = ("it", "it") if len(kept) == 1 else ("them", "they")
-        checks.add("warn", "mapping", f"{_n(len(kept), 'table')} excluded at init (--exclude-unsupported-tables): run "
-                   f"leaves {them} out and a rollback loses {'its' if len(kept) == 1 else 'their'} changes; later "
-                   f"inits keep {them} out while {they} cannot be replicated\n" + listed_lines(lines, 10, "tables"))
+        checks.add("warn", "mapping", f"{_n(len(kept), 'table')} excluded at init (--exclude-unsupported-tables): the "
+                   f"replicator leaves {them} out and a rollback loses {'its' if len(kept) == 1 else 'their'} "
+                   f"changes; later inits keep {them} out while {they} cannot be replicated\n"
+                   + listed_lines(lines, 10, "tables"))
     back = sorted(k for k in recorded if k in mappings.tables and mappings.tables[k].replicable)
     if back:
         if first:
@@ -2080,13 +2089,13 @@ def _check_mapping(cfg: ReplicatorConfig, services: Services, db: TargetDb, dsql
             checks.add("info", "mapping", f"{_n(len(back), 'table')} excluded at init can be replicated now and "
                        f"{_be(len(back), 'is', 'are')} no "
                        f"longer excluded: {listed(back, 10)}",
-                       f"they missed the changes since run started: {'restart' if running else 'start'} run, then "
-                       "copy them",
+                       f"they missed the changes since replication started: {'restart' if running else 'start'} "
+                       "replication, then copy them",
                        commands=(dfr("start"), dfr("admin", "resync", "--tables", ",".join(back))))
     added = sorted(m.source_key for m in kept if m.source_key not in recorded)
     if added and running:
-        checks.add("info", "mapping", f"{_n(len(added), 'table')} newly excluded at init; the running run reads that "
-                   f"record only when it starts: {listed(added, 10)}", "restart it",
+        checks.add("info", "mapping", f"{_n(len(added), 'table')} newly excluded at init; the running replicator "
+                   f"reads that record only when it starts: {listed(added, 10)}", "restart it",
                    commands=(dfr("start"),))
 
     def persist() -> None:
@@ -2122,7 +2131,7 @@ def _check_the_rest(cfg: ReplicatorConfig, services: Services, db: TargetDb, dsq
                     pending: _Pending, *, first: bool, frozen: bool, progress: Optional[TextIO], found: _Found,
                     steps: Optional[_Steps], persist: Optional[Callable[[], None]] = None) -> None:
     """The checks of the tables that can be replicated: what a rollback loses, the notes, the timestamps,
-    the shape, the run account's privileges, the triggers and the baseline. ``persist``: records the
+    the shape, the replicator's privileges, the triggers and the baseline. ``persist``: records the
     exclusions and caches the catalogs, before the checks that connect again (None: nothing is kept;
     in the check phase it puts them in the apply phase)."""
     phases = found.phases
@@ -2155,13 +2164,14 @@ def _check_the_rest(cfg: ReplicatorConfig, services: Services, db: TargetDb, dsq
         db.rollback()
     run_step = steps.run if steps is not None else _plain
     if phases is not None and (not phases.meta_ready or phases.meta_later):
-        # _dfr_meta is created, migrated or granted first: the run account's part on it after that.
-        run_step("run account", _check_run_privileges, cfg, services, db, mappings, checks, pending, opts,
+        # _dfr_meta is created, migrated or granted first: the replicator's account's part on it
+        # after that.
+        run_step("account", _check_run_privileges, cfg, services, db, mappings, checks, pending, opts,
                  part="tables")
-        _later(phases, checks, _CHECKS, "run account",
+        _later(phases, checks, _CHECKS, "account",
                lambda: _check_run_privileges(cfg, services, db, mappings, checks, pending, opts, part="meta"))
     else:
-        run_step("run account", _check_run_privileges, cfg, services, db, mappings, checks, pending, opts)
+        run_step("account", _check_run_privileges, cfg, services, db, mappings, checks, pending, opts)
     run_step("triggers", _check_triggers, cfg, db, mappings, target, checks, pending, facts, frozen=frozen,
              dsql_catalog=dsql_catalog if phases is not None else None,
              exists=phases is None or phases.meta_version > 0)
@@ -2180,8 +2190,8 @@ def _check_the_rest(cfg: ReplicatorConfig, services: Services, db: TargetDb, dsq
                               c.label == "migration" and c.state == "ok" for c in checks.items))
     _check_cutover(cfg, cdc, checks, options, found.kinesis)
     if cfg.baseline.mode == "snapshot":
-        checks.add("info", "baseline", "snapshot mode: the tables are loaded from DSQL once run is going "
-                   "(the resync runs next to run)")
+        checks.add("info", "baseline", "snapshot mode: the tables are loaded from DSQL once replication is on "
+                   "(the resync runs while replication is on)")
         return
     if phases is not None and not phases.counts:
         _counts_not_counted(cfg, db, checks, options, opts, found.baseline, phases)
@@ -2296,8 +2306,8 @@ def _summary(found: Any) -> str:
 
 
 def _record_exclusions(db: TargetDb, recorded: tuple[str, ...], kept: list[Any]) -> None:
-    """Store the tables excluded at init (``EXCLUDED_AT_INIT_KEY``) when they changed: run reads
-    them when it starts. Committed with the catalogs that follow."""
+    """Store the tables excluded at init (``EXCLUDED_AT_INIT_KEY``) when they changed: the
+    replicator reads them when it starts. Committed with the catalogs that follow."""
     if sorted(m.source_key for m in kept) == sorted(recorded):
         return
     put_status(db, EXCLUDED_AT_INIT_KEY, json.dumps({
@@ -2430,7 +2440,8 @@ def _check_cutover(cfg: ReplicatorConfig, cdc: Optional[CdcStreamInfo], checks: 
         checks.add("fail" if options.strict else "warn", "baseline",
                    f"the CDC stream was created at {_utc(cdc.created_at)}, after the cut over "
                    f"({_utc(cutover)}): changes in between are not captured",
-                   "which tables those changes touched is not known; once run is going, load every table again",
+                   "which tables those changes touched is not known; once replication is on, load every table "
+                   "again",
                    commands=(RESYNC_ALL,))
 
 
@@ -2490,10 +2501,10 @@ def _judge_counts(cfg: ReplicatorConfig, db: TargetDb, counted: int, differ: lis
                    "the trust report lists them as baseline not verified\n" + listing)
         return
     # Not "reload them" first: on the cut over day the application already writes to DSQL, so a
-    # reloaded table differs again by the next init, while nothing replicates. run reads those
-    # writes from cutover_at, and verification and rollback check every table row by row anyway;
-    # counts say nothing about updated rows, so the line does not promise more. The sign tells
-    # the two cases apart, mostly: writes since the cut over add rows to DSQL (a small "+"), a
+    # reloaded table differs again by the next init, while nothing replicates. The replicator reads
+    # those writes from cutover_at, and verification and rollback check every table row by row
+    # anyway; counts say nothing about updated rows, so the line does not promise more. The sign
+    # tells the two cases apart, mostly: writes since the cut over add rows to DSQL (a small "+"), a
     # clone from another moment leaves the target with more rows or far fewer (C13).
     tables = [key for key, _, _ in differ]
     accept = opts.again("--accept-row-count-mismatch")
@@ -2521,7 +2532,7 @@ def _judge_counts(cfg: ReplicatorConfig, db: TargetDb, counted: int, differ: lis
                ", and not only by a few rows more in "
                "DSQL: the clone is probably not from the cut over\n" + listing,
                "make the clone again from the cut over, then check again; if DSQL holds the right data instead, "
-               "accept the counts, then load those tables once run is going",
+               "accept the counts, then load those tables once replication is on",
                commands=(accept, _resync(tables)), code="baseline_mismatch")
 
 

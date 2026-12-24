@@ -8,9 +8,9 @@ error), which journald takes off and records, so ``journalctl -p err`` (``dfr lo
 lists the errors only. Elsewhere (a pipe, a terminal, a test's buffer) the lines are plain JSON.
 
 The journal keeps the JSON, which programs read; ``dfr logs`` shows a person each record as one
-line (``render_journal``): ``01:49:39 UTC  ERROR  run stopped after a fatal error · code=2``,
-the message first, then the fields as ``key=value``, without the logger and the second time
-stamp, and a traceback indented under its line (the 2026-12-07 output review, finding S15). The
+line (``render_journal``): ``01:49:39 UTC  ERROR  the replicator stopped after a fatal error ·
+code=2``, the message first, then the fields as ``key=value``, without the logger and the second
+time stamp, and a traceback indented under its line (the 2026-12-07 output review, finding S15). The
 heartbeat (``alive``, once a minute: most of the journal) is one line, the verdict and the lag
 first, then `` …`` after the last whole field that fits (G09 of the 2026-12-18 redesign). The
 wrapper reads ``journalctl -o json`` as root and pipes it through ``dfr logs --render``, as dfr;

@@ -485,8 +485,8 @@ def require_current(db: TargetDb, migrations: Sequence[Migration] = MIGRATIONS) 
     raise StateStoreVersionError(
         f"_dfr_meta is at schema version {current}; this replicator needs {newest}",
         why="the replicator was upgraded and the state store has not been migrated",
-        action="stop run, then init migrates the state store, one way: an older version cannot read it after; then "
-               "start run",
+        action="stop replication, then init migrates the state store, one way: an older version cannot read it "
+               "after; then start replication",
         commands=(dfr("stop"), dfr("init"), dfr("start")),
     )
 

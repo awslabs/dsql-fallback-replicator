@@ -10,8 +10,9 @@
 # dfr start and dfr stop (they check as dfr first, then drive systemctl), dfr configure (it
 # installs the configuration; --example only prints, as dfr), dfr config set and set-password,
 # dfr teardown, and dfr admin resync (in a terminal it starts a background unit; the resync itself
-# runs as dfr). dfr config shows and checks the configuration as dfr, as run reads it. Being a
-# file, it works in any shell (sh, bash, zsh) and cannot break the way a pasted alias line can.
+# runs as dfr). dfr config shows and checks the configuration as dfr, as the replicator reads it.
+# Being a file, it works in any shell (sh, bash, zsh) and cannot break the way a pasted alias
+# line can.
 #
 # It routes on the command's first two words: --debug, --no-color and --set KEY=VALUE (or
 # --set=KEY=VALUE) may come before them and between them, so dfr --debug start runs as root as
@@ -22,25 +23,24 @@
 # (dfr logs --help) and refuses any other. --debug changes nothing there; --no-color prints the
 # lines without color. --errors: the errors only. --service: the service's lines only; --resync: a
 # background resync's only (one of them; a resync's lines read resync · after the level). A
-# person reads each of run's
-# JSON records as one line (time, level, message, fields): journalctl -o json, read as root, goes
-# through the program's dfr logs --render, as dfr, and the exit is journalctl's; --output (-o cat,
-# -o json) and --catalog give journalctl's own lines. dfr logs --activity lists the commands run on
-# this host (as dfr).
+# person reads each of the replicator's JSON records as one line (time, level, message, fields):
+# journalctl -o json, read as root, goes through the program's dfr logs --render, as dfr, and the
+# exit is journalctl's; --output (-o cat, -o json) and --catalog give journalctl's own lines.
+# dfr logs --activity lists the commands run on this host (as dfr).
 #
 # --config NAME, the first word only: a rehearsal's configuration next to the service's,
 # /etc/dsql-fallback-replicator/NAME.yaml (a file, not a link), which dfr configure --rehearsal
 # NAME writes (NAME: letters, digits, _ and -, 64 at most, not config). Every command then runs
 # with that file as it runs with the service's, except start, stop, restart, disable, service and
 # teardown: they drive the service, so with --config they run as dfr, which refuses them and names
-# the rehearsal's own way (its foreground run, its teardown as root); and admin resync runs as dfr,
-# in the foreground (in the background it would take the service's resync unit). The program
-# prints its commands as dfr --config NAME ... (DFR_CONTEXT=NAME). Nothing is kept: each command
-# names it.
+# the rehearsal's own way (its replicator in the foreground, its teardown as root); and admin
+# resync runs as dfr, in the foreground (in the background it would take the service's resync
+# unit). The program prints its commands as dfr --config NAME ... (DFR_CONTEXT=NAME). Nothing is
+# kept: each command names it.
 #
 # The old names keep working for a while and print the new one: dfr restart is dfr start (it
-# restarts a running run), dfr disable is dfr stop --disable, dfr activity is dfr logs --activity.
-# dfr --help lists the commands of a normal day, dfr admin --help the others.
+# restarts replication if it is on), dfr disable is dfr stop --disable, dfr activity is
+# dfr logs --activity. dfr --help lists the commands of a normal day, dfr admin --help the others.
 #
 # Help and the version run as the person who typed them, without sudo: -h or
 # --help anywhere (dfr logs's too), dfr help, and dfr --version or dfr version without --verbose

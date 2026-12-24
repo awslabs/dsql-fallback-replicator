@@ -8,7 +8,7 @@ end of ``init`` (as if its record were written), the end of the dry run and the 
 One judgement, so that when init passes, ``dfr start`` works.
 
 It is read-only: no lease, no checkpoint row, every read ended with a rollback. ``db`` is a
-connection as the run account (run's own; ``run --check`` and init open one).
+connection as the replicator's account (its own; ``run --check`` and init open one).
 
 The checks, in run's order (a check that cannot be made after an earlier fail is skipped; a
 missing ``_dfr_meta`` and a freeze end the plan):
@@ -33,7 +33,7 @@ missing ``_dfr_meta`` and a freeze end the plan):
 24. ``start_soon``: under 24 h left before a shard never read can lose records;
 25. ``running``: run holds the lease.
 
-The runbook's "Why run does not start" is keyed by these codes.
+The runbook's "Why replication does not start" is keyed by these codes.
 """
 
 from __future__ import annotations
@@ -82,7 +82,7 @@ from .target.db import TargetDb
 
 Mark = Literal["ok", "warn", "fail", "info"]
 
-# Under this much time left a shard never read gets a look: start run soon (start_soon).
+# Under this much time left a shard never read gets a look: start replication soon (start_soon).
 START_SOON = timedelta(hours=24)
 # The shard id of a ShardStart that stands for every shard: before the first start no shard is
 # recorded yet, and every one is bounded by the stream's floor.
@@ -94,7 +94,8 @@ _STATUS_KEY = "run"
 @dataclass(frozen=True)
 class StartupItem:
     mark: Mark
-    code: str                              # stable: the module docstring; the runbook's "Why run does not start"
+    code: str                              # stable: the module docstring; the runbook's "Why replication does
+                                           # not start"
     label: str
     text: str
     why: Optional[str] = None
@@ -384,7 +385,7 @@ def startup_plan(cfg: ReplicatorConfig, services: Services, db: TargetDb, *,
     """Whether run would start, item by item, in run's order (the module docstring).
 
     Read-only: no lease, no checkpoint rows inserted, every read ended with a rollback. ``db``: a
-    connection as the run account. ``kinesis``: the stream's summary when the caller has it (init
+    connection as the replicator's account. ``kinesis``: the stream's summary when the caller has it (init
     read it already); otherwise DescribeStreamSummary is called here. ``check_sentinel``: run checks
     the sentinel itself first. ``as_if_init``: the record the calling init is about to write (FE1):
     the plan judges as if it were in ``_dfr_meta``, so ``init_not_passed``, ``config_not_checked`` and
@@ -411,8 +412,8 @@ def startup_plan(cfg: ReplicatorConfig, services: Services, db: TargetDb, *,
         # F13: the when, who and why on the default screen, under a verdict that already says
         # "frozen by rollback"; start's verdict reads them back (start_cmd._FROZEN).
         plan.add("fail", "frozen", "replication", f"{lease.frozen_detail(stored.lease)}; {APPLICATION_WRITES}",
-                 note="do not start run; to return to DSQL, follow its steps (runbook, Returning to DSQL after a "
-                      "rollback)",
+                 note="do not start replication; to return to DSQL, follow its steps (runbook, Returning to DSQL "
+                      "after a rollback)",
                  exit_code=int(ExitCode.FROZEN), error=error)
         return plan.plan()
     plan.ok("replication", "not frozen by rollback", "not_frozen")
@@ -422,10 +423,10 @@ def startup_plan(cfg: ReplicatorConfig, services: Services, db: TargetDb, *,
     if as_if_init is None:
         if stored.init is None:
             plan.add("fail", "init_not_passed", "init", "init has not passed on this target",
-                     why="no init has finished without failed items since _dfr_meta was created or reset; run "
-                         "does not replicate onto a setup that was not checked (the migration confirmed complete, "
-                         "the baseline, the mapping)",
-                     note="run the first init and fix every failed item it lists, then start run",
+                     why="no init has finished without failed items since _dfr_meta was created or reset; "
+                         "replication does not start on a setup that was not checked (the migration confirmed "
+                         "complete, the baseline, the mapping)",
+                     note="run the first init and fix every failed item it lists, then start replication",
                      commands=(init_command(), dfr("start")))
         else:
             when = _utc(stored.init.passed_at, seconds=False) if stored.init.passed_at.year > 1970 else "earlier"
@@ -444,11 +445,11 @@ def startup_plan(cfg: ReplicatorConfig, services: Services, db: TargetDb, *,
     _start(plan, cfg, stored, info, now, path)
     if stored.lease.held:
         plan.running = readable_owner(stored.lease.owner_id)
-        plan.add("info", "running", "run", f"run is running: {plan.running}")
+        plan.add("info", "running", "replication", f"running as {plan.running}")
     return plan.plan()
 
 
-START_WOULD = "dfr start would start run"
+START_WOULD = "dfr start would start replication"
 APPLICATION_WRITES = "the application writes to the target now"
 
 
@@ -464,7 +465,7 @@ def _sentinel(plan: _Plan, cfg: ReplicatorConfig, services: Services) -> None:
         since = last_fatal_at(exc.why or "")
         plan.add("fail", "sentinel", "restarts", exc.what, why=exc.why,
                  note="the log has the error" + ("" if since else " (from the time above on)")
-                      + "; fix it, then let systemd start run again",
+                      + "; fix it, then let systemd start the replicator again",
                  commands=(logs_command(since=since), *start_commands()),
                  exit_code=int(ExitCode.SENTINEL), error=exc)
         return
@@ -480,17 +481,18 @@ def _state_store(plan: _Plan, db: TargetDb) -> bool:
         missing = exc.what == "_dfr_meta does not exist on the target"
         newer = "newer than this replicator" in exc.what
         if missing:
-            note = "init creates it; then start run (systemd does not restart run after this)"
+            note = "init creates it; then start replication (systemd does not restart the replicator after this)"
             commands: tuple[Command, ...] = (init_command(), dfr("start"))
         elif newer:
-            note = ("run the newer replicator version (systemd does not restart run after this); downgrading the "
-                    "state store is not supported")
+            note = ("run the newer replicator version (systemd does not restart the replicator after this); "
+                    "downgrading the state store is not supported")
             commands = ()
         else:
             # One way (rank 14 (1) of the 2026-12-09 CLI benchmark; batch C's review, C-2): this is
-            # what dfr run --check and run's own "not restarted" notice say after an upgrade.
-            note = ("init migrates the state store, one way: an older version cannot read it after; then start run "
-                    "(systemd does not restart run after this)")
+            # what dfr run --check and the replicator's own "not restarted" notice say after an
+            # upgrade.
+            note = ("init migrates the state store, one way: an older version cannot read it after; then start "
+                    "replication (systemd does not restart the replicator after this)")
             commands = (init_command(), dfr("start"))
         plan.add("fail", "state_store", "_dfr_meta", exc.what, why=exc.why, note=note, commands=commands)
         return False
@@ -509,14 +511,14 @@ def _return_to_dsql(plan: _Plan, cfg: ReplicatorConfig, stored: Stored, record: 
     if cfg.baseline.mode == "snapshot" and init_after:
         plan.add("warn", "resync_required", "return to DSQL",
                  f"unfrozen at {since}: every table has to be loaded from DSQL again",
-                 note="once run is going, load every table from DSQL",
+                 note="once replication is on, load every table from DSQL",
                  commands=(dfr("admin", "resync", "--all"),))
         return
     plan.add("fail", "return_to_dsql", "return to DSQL",
              f"replication was unfrozen at {since} after a rollback, and the tables were not loaded from DSQL again",
              why="the target holds the application's writes since the rollback; the DSQL changes still in Kinesis "
                  "would be applied over them",
-             note="read DSQL from the unfreeze, start run, load every table again and verify them "
+             note="read DSQL from the unfreeze, start replication, load every table again and verify them "
                   "(runbook, Returning to DSQL after a rollback)",
              commands=return_to_dsql_steps(unfrozen_at=_zulu(marker.unfrozen_at)))
 
@@ -551,7 +553,7 @@ def _dropped_frozen(plan: _Plan, cfg: ReplicatorConfig, stored: Stored, record: 
     if cfg.baseline.mode == "snapshot" and init_after:
         plan.add("warn", "resync_required", "return to DSQL",
                  f"the state was dropped at {since} while frozen: every table has to be loaded from DSQL again",
-                 note="once run is going, load every table from DSQL",
+                 note="once replication is on, load every table from DSQL",
                  commands=(dfr("admin", "resync", "--all"),))
         return
     plan.add("fail", "return_to_dsql", "return to DSQL",
@@ -559,7 +561,7 @@ def _dropped_frozen(plan: _Plan, cfg: ReplicatorConfig, stored: Stored, record: 
              "tables were not loaded from DSQL again",
              why="the target holds the application's writes since the rollback; the DSQL changes still in Kinesis "
                  "would be applied over them",
-             note="read DSQL from the drop, start run, load every table again and verify them "
+             note="read DSQL from the drop, start replication, load every table again and verify them "
                   "(runbook, Returning to DSQL after a rollback)",
              commands=return_to_dsql_steps(unfrozen_at=_zulu(marker.dropped_at)))
 
@@ -574,7 +576,8 @@ def _kinesis(plan: _Plan, cfg: ReplicatorConfig, services: Services,
     except ReplicatorError as exc:
         if not exc.counts_as_crash:
             plan.failed("kinesis_unreachable", "Kinesis stream", exc, unchecked=True, commands=(dfr("status"),),
-                        note="out of reach, or it limits the calls: try again in a minute; to see run's state")
+                        note="out of reach, or it limits the calls: try again in a minute; to see how replication "
+                             "is doing")
         elif exc.code == DENIED:
             # By the code, not the wording (the 2026-12-07 output review, E4). A denial the
             # preparation cannot fix (an explicit deny) keeps the error's own note, no command.
@@ -602,13 +605,13 @@ def _stream_identity(plan: _Plan, cfg: ReplicatorConfig, stored: Stored,
     recorded = stored.identity
     if recorded is None:
         plan.add("fail", "stream_identity", "stream identity", "init has not recorded the stream identity",
-                 why="run reads only the Kinesis stream init recorded for this _dfr_meta",
-                 note="init records it; then start run",
+                 why="the replicator reads only the Kinesis stream init recorded for this _dfr_meta",
+                 note="init records it; then start replication",
                  commands=(init_command(), dfr("start")))
         return cfg
     if cfg.source.cdc_stream_id is None:
         # The file leaves it out: the stream init found and recorded. Not looked up again here:
-        # ListStreams is DSQL's API, and run must start while DSQL is down.
+        # ListStreams is DSQL's API, and replication must start while DSQL is down.
         cfg = cfg.with_cdc_stream(recorded.cdc_stream_id)
     if info is None:
         return cfg
@@ -646,7 +649,7 @@ def _digests(plan: _Plan, configured: ReplicatorConfig, record: InitRecord, star
         note, commands = after_config_change(init_section=True, phase="active" if running else "stopped",
                                              started=True)
         plan.add("warn", "config_not_checked", "configuration", text,
-                 why="init has not checked this configuration; run uses it from its next start",
+                 why="init has not checked this configuration; the replicator uses it from its next start",
                  note=note, commands=commands)
         return
     plan.add("fail", "config_not_checked", "configuration", text,
@@ -696,7 +699,7 @@ def _catalogs(plan: _Plan, cfg: ReplicatorConfig, db: TargetDb, stored: Stored) 
                 note = "the target was unfrozen after a rollback: return to DSQL first"
             else:
                 commands = (init_command(), dfr("start"))
-                note = "init saves and drops them (a rollback creates them again); then start run"
+                note = "init saves and drops them (a rollback creates them again); then start replication"
             plan.failed("triggers", "triggers",
                         triggers.TriggerGuardError(problem.what, why=problem.why, action=note, commands=commands))
         else:
@@ -750,7 +753,7 @@ def _start(plan: _Plan, cfg: ReplicatorConfig, stored: Stored, info: Optional[Ki
         # target.existing: NC-05 refuses this configuration, so only its words are its own.
         declared = (f"{cfg.target.existing} held DSQL's data at cutover_at" if cfg.target.existing else "a clone")
         plan.add("fail", "declared_trim_horizon", "start",
-                 f"the baseline is declared ({declared}) but run would read from the trim horizon "
+                 f"the baseline is declared ({declared}) but the replicator would read from the trim horizon "
                  f"(baseline.start: {base.start}, cutover_at {'not set' if base.cutover_at is None else 'set'})",
                  why="it would apply every record from before the cut over again", note=note, commands=commands)
         return
@@ -799,7 +802,7 @@ def _start(plan: _Plan, cfg: ReplicatorConfig, stored: Stored, info: Optional[Ki
         return
     if never and (not stored.started or reset):
         soonest = min(start.expires_at for start in never)
-        text = f"run reads from {plan.reads_from}; start it before {_utc(soonest)} ({retention})"
+        text = f"the replicator reads from {plan.reads_from}; start it before {_utc(soonest)} ({retention})"
         if soonest - now < START_SOON:
             plan.add("warn", "start_soon", "start", text,
                      why=f"in {_left(soonest - now)} the records it has to read can expire from Kinesis",
@@ -815,7 +818,7 @@ def _start_ok(plan: _Plan, retention: str) -> str:
     once; when nothing blocks, what the item means. ``START_WOULD`` is the text the callers find it by."""
     if not any(item.mark == "fail" for item in plan.items):
         return START_WOULD
-    return f"the records run reads first are still in Kinesis ({retention.removeprefix('Kinesis ')})"
+    return f"the records the replicator reads first are still in Kinesis ({retention.removeprefix('Kinesis ')})"
 
 
 __all__ = ["APPLICATION_WRITES", "EVERY_SHARD", "START_SOON", "START_WOULD", "ShardStart", "StartupItem",

@@ -181,9 +181,9 @@ Type teardown to take the host part down (Enter cancels): """
 # The full plan, in the record before the question (G11-01's verbose_text).
 PLAN = """\
 teardown would take the fallback down
-  on this host now:  save the final status and trust report, stop and
-                     disable run, drop _dfr_meta (with the freeze record)
-                     and the DSQL canary
+  on this host now:  save the final status and trust report, stop
+                     replication, and keep it off at boot, drop _dfr_meta
+                     (with the freeze record) and the DSQL canary
   in AWS, after:     the CDC and Kinesis streams, the CDC role, the host's
                      policies, the clone's parameter group (and its security
                      group, if the clone script made one)
@@ -207,11 +207,11 @@ next: [admin shell] delete the AWS resources:
 STEPS = """\
   ✓ final status and trust report saved in {dir} (final-status.json,
     final-trust-report.json)
-  ✓ run disabled: stopped, and not started at boot
+  ✓ replication stopped, and kept off at boot
   ✓ _dfr_meta dropped (with the freeze record)
   ✓ the DSQL canary dropped (table dfr._dfr_canary and schema dfr)
-host part done: run is off, _dfr_meta and the DSQL canary are dropped; the
-final reports are in {dir}
+host part done: replication is off, _dfr_meta and the DSQL canary are
+dropped; the final reports are in {dir}
 """
 
 
@@ -507,7 +507,7 @@ def test_a_refused_drop_stops_with_no_record_and_the_next_run_keeps_the_facts(tm
     assert out.count("next:") == 1 and "--yes" not in out
     # The steps, the names and the host part again after the drop: the record's.
     record_text = kept()
-    assert ("  ✓ run disabled: stopped, and not started at boot\n"
+    assert ("  ✓ replication stopped, and kept off at boot\n"
             "  ✗ _dfr_meta not dropped: 2 saved trigger definitions were never restored\n"
             "    (app.t1, app.t2)\n") in record_text
     assert "then: take the host part down again:\n    dfr teardown\n" in record_text, record_text
@@ -590,8 +590,8 @@ def test_a_delete_drops_the_unrestored_trigger_definitions_with_meta(tmp_path: P
                 "  delete  the clone app-fallback, in the AWS part\n"
                 "  stays   the original app, the DSQL cluster\n") in out, out
         assert rendered_problems(asked(out), strict_width=True, tolerate=()) == []
-        assert ("on this host now: save the final status and trust report, stop and disable run, drop _dfr_meta "
-                "(with 2 saved trigger definitions) and the DSQL canary in AWS, after:") in " ".join(kept().split())
+        assert ("on this host now: save the final status and trust report, stop replication, and keep it off at "
+                "boot, drop _dfr_meta (with 2 saved trigger definitions) and the DSQL canary in AWS, after:") in " ".join(kept().split())
     # Without a saved definition the row is as before.
     code, out, _ = teardown(tmp_path / "none", pending(0), delete_clone=True, monkeypatch=monkeypatch)
     assert "  drop    _dfr_meta on the clone\n" in out and "trigger" not in out
@@ -703,8 +703,8 @@ def test_a_second_run_prints_the_aws_part_again(tmp_path: Path, monkeypatch: pyt
                    "    cd ~/dfr-setup && ./dfr-run teardown\n")
     assert rendered_problems(out, strict_width=True, tolerate=()) == []
     # When and by whom, and what it did: the record's.
-    assert kept() == ("host part done at 09:12 UTC by ssm-user: run is off, _dfr_meta and the DSQL\n"
-                      "canary are dropped\n")
+    assert kept() == ("host part done at 09:12 UTC by ssm-user: replication is off, _dfr_meta and\n"
+                      "the DSQL canary are dropped\n")
 
 
 LEFT = {"canary": "left", "names": "table dfr._dfr_canary and schema dfr", "role": "dfr_replicator",
@@ -718,20 +718,20 @@ LEFT = {"canary": "left", "names": "table dfr._dfr_canary and schema dfr", "role
      "    → as admin in DSQL, run each statement on its own:\n"
      "    DROP TABLE dfr._dfr_canary;\n"
      "    DROP SCHEMA dfr;\n",
-     "host part done: run is off and _dfr_meta is dropped; the DSQL canary is left\n"
-     "to the DSQL admin role (above); the final reports are in state\n",
+     "host part done: replication is off and _dfr_meta is dropped; the DSQL canary\n"
+     "is left to the DSQL admin role (above); the final reports are in state\n",
      "  ! the DSQL canary is left to the DSQL admin role\n"),
     ({"canary": "kept", "shared_age": 2.0},
      "  ! the DSQL canary is kept: another replicator on this DSQL cluster writes\n"
      "    dfr._dfr_canary (it changed 2s ago, while this replicator is stopped)\n",
-     "host part done: run is off and _dfr_meta is dropped; the DSQL canary is kept\n"
-     "for another replicator (above); the final reports are in state\n",
+     "host part done: replication is off and _dfr_meta is dropped; the DSQL canary\n"
+     "is kept for another replicator (above); the final reports are in state\n",
      "  ! the DSQL canary is kept for another replicator\n"),
     ({"canary": "gone"},
      "  ✓ the DSQL canary went with the deleted DSQL cluster\n"
      "    abcdefghijklmnopqrstuvwxyz\n",
-     "host part done: run is off and _dfr_meta is dropped; the DSQL canary went\n"
-     "with the deleted DSQL cluster; the final reports are in state\n",
+     "host part done: replication is off and _dfr_meta is dropped; the DSQL canary\n"
+     "went with the deleted DSQL cluster; the final reports are in state\n",
      ""),
 ])
 def test_the_end_says_what_the_drop_did_with_the_canary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -756,7 +756,7 @@ def test_the_end_says_what_the_drop_did_with_the_canary(tmp_path: Path, monkeypa
             "replicator", "gone": "the DSQL canary went with the deleted DSQL cluster"}[canary["canary"]]
     assert code == 0 and again.startswith("nothing to do: the host part is already taken down\n" + row)
     record_text = kept()
-    assert f"run is off and _dfr_meta is dropped; {said}" in " ".join(record_text.split())
+    assert f"replication is off and _dfr_meta is dropped; {said}" in " ".join(record_text.split())
     assert "(above)" not in record_text
 
 
@@ -823,8 +823,8 @@ def test_a_dsql_that_does_not_answer_finishes_the_host_part_and_says_to_drop_the
     assert "dfr-run" not in out and rendered_problems(out, strict_width=True, tolerate=()) == []
     assert ("  ! the DSQL canary was not checked: DSQL did not answer (cannot connect to\n"
             "    Aurora DSQL abc.dsql.ap-northeast-2.on.aws as admin)\n"
-            "host part done: run is off and _dfr_meta is dropped; the DSQL canary was not\n"
-            "checked (above); the final reports are in state\n") in kept()
+            "host part done: replication is off and _dfr_meta is dropped; the DSQL canary\n"
+            "was not checked (above); the final reports are in state\n") in kept()
     record = teardown_cmd.read_record(state)
     assert record is not None and record.canary == "unchecked"
     # DSQL still does not answer: the second run checks the canary again, and still says to drop it.
@@ -857,8 +857,8 @@ def test_a_second_teardown_checks_a_canary_not_checked_again_and_keeps_what_it_f
     assert code == 0, again
     assert again == DONE, again
     assert kept() == ("  ✓ the DSQL canary dropped (table dfr._dfr_canary and schema dfr)\n"
-                      "host part done at 09:12 UTC by ssm-user: run is off, _dfr_meta and the DSQL\n"
-                      "canary are dropped\n")
+                      "host part done at 09:12 UTC by ssm-user: replication is off, _dfr_meta and\n"
+                      "the DSQL canary are dropped\n")
     [drop] = [words for words in host.words() if teardown_cmd.MODULE in words]
     assert drop[-3:] == ["drop", CONFIG, "--canary"] and "--drop-freeze" not in drop
     assert teardown_cmd.read_record(state).canary == "dropped"
@@ -885,7 +885,7 @@ def test_a_canary_that_cannot_be_checked_again_says_why_and_keeps_the_record(
                      "    dfr teardown\n"), again
     assert kept().startswith("  ! the DSQL canary was not checked again: cannot read the config\n"
                              "    no such file\n"
-                             "host part done at 09:12 UTC by ssm-user: run is off and _dfr_meta is\n"
+                             "host part done at 09:12 UTC by ssm-user: replication is off and _dfr_meta is\n"
                              "dropped; the DSQL canary was not checked (above)\n")
     assert teardown_cmd.read_record(state).canary == "unchecked"
 
@@ -1046,8 +1046,8 @@ def test_the_preview_says_who_drops_the_canary(tmp_path: Path, monkeypatch: pyte
     assert code == 2
     assert ("  drop    _dfr_meta on the clone, with the freeze record\n"
             "  print   the DSQL canary's statements, for the DSQL admin role\n") in out, out
-    assert ("on this host now: save the final status and trust report, stop and disable run, drop _dfr_meta (with "
-            "the freeze record), print the DSQL canary's statements for the DSQL admin role") in " ".join(kept().split())
+    assert ("on this host now: save the final status and trust report, stop replication, and keep it off at boot, "
+            "drop _dfr_meta (with the freeze record), print the DSQL canary's statements for the DSQL admin role") in " ".join(kept().split())
 
 
 def test_a_live_line_shows_each_child_on_a_terminal_and_nothing_without_one(tmp_path: Path,
@@ -1093,9 +1093,9 @@ def test_a_live_line_shows_each_child_on_a_terminal_and_nothing_without_one(tmp_
     assert terminal_out == plain_out == DONE.replace("taken down\n", "taken down (1m 51s)\n"), plain_out
     assert ("  ✓ final status and trust report saved in state (final-status.json,\n"
             "    final-trust-report.json) (1m 45s)\n"
-            "  ✓ run disabled: stopped, and not started at boot\n") in kept()
+            "  ✓ replication stopped, and kept off at boot\n") in kept()
     # One count and one clock for the host part's steps after the word (decision A of 2026-12-20):
-    # n fixed at the start (the two reports, run's disable, the drop), the time the run's.
+    # n fixed at the start (the two reports, replication's stop, the drop), the time the run's.
     assert f"\r\033[K  ◌ {teardown_cmd.TRUST_REPORT_LIVE} (1 of 4 done), 3s\r" in live
     assert "\r\033[K  ◌ stopping replication (2 of 4 done), 1m 45s\r" in live
     assert "\r\033[K  ◌ dropping _dfr_meta and the DSQL canary (3 of 4 done), 1m 48s\r" in live
@@ -1157,9 +1157,9 @@ def test_the_live_line_shows_from_the_start_while_the_lock_s_holder_starts(
     assert live.endswith("\r\033[K")
 
 
-def test_a_record_of_an_earlier_fallback_is_replaced_once_run_is_enabled_again(tmp_path: Path,
-                                                                             monkeypatch: pytest.MonkeyPatch) -> None:
-    """Set up again on this host after a teardown: run is enabled again, so the record is the
+def test_a_record_of_an_earlier_fallback_is_replaced_once_replication_is_on_again(tmp_path: Path,
+                                                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    """Set up again on this host after a teardown: replication is on again, so the record is the
     earlier fallback's. This teardown goes on, says so, and the AWS part cannot be fetched from the
     old record meanwhile."""
     teardown(tmp_path, Host(), yes=True, monkeypatch=monkeypatch)
@@ -1171,10 +1171,10 @@ def test_a_record_of_an_earlier_fallback_is_replaced_once_run_is_enabled_again(t
     assert code == 0 and out.startswith("nothing to do: the host part is already taken down\n")
     assert kept().startswith("host part done at 09:12 UTC by ssm-user")
     assert teardown_cmd.read_record(tmp_path) == earlier
-    code, out, _ = teardown(tmp_path, Host(), monkeypatch=monkeypatch)            # run enabled and active
+    code, out, _ = teardown(tmp_path, Host(), monkeypatch=monkeypatch)            # replication on, at boot too
     assert code == 2 and out.startswith("dry run: nothing changed (no terminal to ask in)\n")
-    assert ("! record the record of an earlier teardown (host part done 09:12 UTC) is replaced: run "
-            "is enabled again since") in " ".join(kept().split())
+    assert ("! record the record of an earlier teardown (host part done 09:12 UTC) is replaced: the fallback "
+            "was set up again since") in " ".join(kept().split())
     assert rendered_problems(out) == []
     assert teardown_cmd.read_record(tmp_path) == earlier                         # nothing changed yet
     later = datetime(2027, 1, 5, 8, 0, tzinfo=timezone.utc)
@@ -1383,8 +1383,8 @@ def test_a_disable_that_fails_stops_before_the_drop(tmp_path: Path, monkeypatch:
                                      stdin=io.StringIO(), runner=runner, read_unit=host.unit, euid=lambda: 0,
                                      environ={"DFR_STATE_DIR": str(tmp_path)}, clock=lambda: NOW,
                                      instance_id=lambda: None, role=lambda: None, interactive=False)
-    assert code == 1 and "  ✗ run was not disabled: Failed to disable unit: Access denied\n" in kept()
-    assert out.getvalue() == ("stopped at the disable: systemctl could not disable run\n"
+    assert code == 1 and "  ✗ replication is not kept off: Failed to disable unit: Access denied\n" in kept()
+    assert out.getvalue() == ("stopped at the disable: systemctl could not keep replication off\n"
                               "  done   the final reports are saved\n"
                               "  to do  stop replication, drop _dfr_meta and the DSQL canary\n"
                               "\n"
@@ -1486,9 +1486,10 @@ def test_before_the_clone_the_host_part_only_disables_run_and_records(tmp_path: 
     assert rendered_problems(asked(out), strict_width=True, tolerate=()) == []
     record_text = kept()
     assert record_text.startswith("no clone was made: teardown undoes the preparation\n"
-                                  "  on this host now:  stop and disable run\n"), record_text
-    assert record_text.endswith("  ✓ run disabled: stopped, and not started at boot\n"
-                                "host part done: run is off (no clone was made: nothing else to do here)\n")
+                                  "  on this host now:  stop replication, and keep it off at boot\n"), record_text
+    assert record_text.endswith("  ✓ replication stopped, and kept off at boot\n"
+                                "host part done: replication is off (no clone was made: nothing else to\n"
+                                "do here)\n")
     assert host.words() == [["systemctl", "disable", "--now", systemd.UNIT]]
     record = teardown_cmd.read_record(state)
     assert record == TeardownRecord(host_done_at=NOW, by="ssm-user", rolled_back=False, delete_clone=False,
@@ -1511,8 +1512,8 @@ def test_before_the_clone_the_host_part_only_disables_run_and_records(tmp_path: 
                    "\n"
                    "next: [admin shell] delete the AWS resources:\n"
                    "    cd ~/dfr-setup && ./dfr-run teardown\n"), out
-    assert kept() == ("host part done at 09:12 UTC by ssm-user: run is off (no clone was made:\n"
-                      "nothing else to do here)\n")
+    assert kept() == ("host part done at 09:12 UTC by ssm-user: replication is off (no clone was\n"
+                      "made: nothing else to do here)\n")
     assert rendered_problems(out, strict_width=True, tolerate=()) == []
 
 
@@ -1870,7 +1871,7 @@ def test_a_teardown_that_may_change_something_holds_its_lock_and_says_each_phase
                                   hold=holding)
         assert code == 0, out + err
         assert holding.started == [(CONFIG, "ssm-user")] and holding.ended == 1
-        assert holding.phases == ["saving the final reports", "stopping run", "dropping _dfr_meta"]
+        assert holding.phases == ["saving the final reports", "stopping replication", "dropping _dfr_meta"]
         assert set(holding.phases) <= set(operation.PHASES)
 
 
@@ -1905,12 +1906,12 @@ def test_a_rollback_in_progress_refuses_the_teardown_before_its_question(
     assert err.what == ("teardown refused: dfr rollback by alice is in progress (since 09:09 UTC, at its "
                         "questions); nothing changed")
     # Another teardown holds the lock: one at a time; a later phase is let finish.
-    other = operation.InProgress("teardown", by="bob", pid=9, host="h", phase="stopping run", since=NOW)
+    other = operation.InProgress("teardown", by="bob", pid=9, host="h", phase="stopping replication", since=NOW)
     with pytest.raises(ReplicatorError) as caught:
         teardown(tmp_path, Host(), yes=True, monkeypatch=monkeypatch, hold=Holding(refused=other))
     shown = " ".join(format_error(caught.value, verbose=True).split())
     assert shown.startswith("refused: dfr teardown by bob is in progress (since 09:12 UTC, "
-                            "stopping run)"), shown
+                            "stopping replication)"), shown
     assert "one teardown at a time: bob's holds the teardown lock (pid 9 on h)" in shown
     assert "next: [host] let it finish; see when it ends (it changes nothing): dfr status" in shown
     assert started == []
@@ -1967,8 +1968,10 @@ def test_the_holder_child_holds_the_lock_and_its_row_until_its_input_ends(monkey
     seen: list[Any] = []
 
     def lines() -> Iterator[str]:
-        # Between two lines the child holds the lock, its row written and committed.
-        for line in ("stopping run\n", "not a phase\n", "dropping _dfr_meta\n"):
+        # Between two lines the child holds the lock, its row written and committed. An earlier
+        # version's word ("stopping run") is no phase it writes, as any other (the run words of
+        # 2026-12-24: the host part and its child are one installed program).
+        for line in ("stopping replication\n", "not a phase\n", "stopping run\n", "dropping _dfr_meta\n"):
             seen.append((dict(server.locks), json.loads(server.rows["in_progress:teardown"])["phase"]))
             yield line
 
@@ -1977,9 +1980,9 @@ def test_the_holder_child_holds_the_lock_and_its_row_until_its_input_ends(monkey
                                    inp=lines())   # type: ignore[arg-type]
     assert code == 0
     [db] = opened
-    assert answers(out) == [{"held": True, "session": db.id}] + [{"ok": True}] * 3
-    assert seen == [({"teardown": db.id}, "at its question"), ({"teardown": db.id}, "stopping run"),
-                    ({"teardown": db.id}, "stopping run")]
+    assert answers(out) == [{"held": True, "session": db.id}] + [{"ok": True}] * 4
+    assert seen == [({"teardown": db.id}, "at its question"), ({"teardown": db.id}, "stopping replication"),
+                    ({"teardown": db.id}, "stopping replication"), ({"teardown": db.id}, "stopping replication")]
     # At the end of its input: the row taken away, the lock given back, the connection closed.
     assert server.rows == {} and server.locks == {} and db.closed
 
@@ -1991,7 +1994,7 @@ def test_the_holder_child_names_what_refuses_the_teardown(monkeypatch: pytest.Mo
                            pid=4242, host="ip-10-0-1-5", now=NOW) is not None
     child(monkeypatch, server)
     out = io.StringIO()
-    assert teardown_cmd._hold_main(["hold", CONFIG], out=out, inp=io.StringIO("stopping run\n")) == 1
+    assert teardown_cmd._hold_main(["hold", CONFIG], out=out, inp=io.StringIO("stopping replication\n")) == 1
     [answer] = answers(out)
     assert answer["refused"]["kind"] == "rollback" and answer["refused"]["by"] == "alice"
     assert operation.entries([answer["refused"]])[0].who() == "dfr rollback by alice"
@@ -2000,7 +2003,7 @@ def test_the_holder_child_names_what_refuses_the_teardown(monkeypatch: pytest.Mo
     # Another teardown holding the lock: refused, by it.
     server = Server()
     first = server.session()
-    assert operation.begin(first, "teardown", command="teardown", by="bob", phase="stopping run") is not None
+    assert operation.begin(first, "teardown", command="teardown", by="bob", phase="stopping replication") is not None
     child(monkeypatch, server)
     out = io.StringIO()
     assert teardown_cmd._hold_main(["hold", CONFIG], out=out, inp=io.StringIO()) == 1
@@ -2113,15 +2116,15 @@ def test_start_hold_drives_the_holder_child_on_its_pipes(tmp_path: Path, monkeyp
     holding = teardown_cmd.start_hold(CONFIG, {}, "ssm-user")
     assert holding.refused is None
     holding.phase("saving the final reports")
-    holding.phase("stopping run")
+    holding.phase("stopping replication")
     holding.end()
     holding.end()                                       # once
-    assert said.read_text() == "saving the final reports\nstopping run\nend\n"
+    assert said.read_text() == "saving the final reports\nstopping replication\nend\n"
     # A refusal: what refuses it, nothing held.
     fake_child(monkeypatch, tmp_path, {"refused": ROLLBACK.as_json()})
     holding = teardown_cmd.start_hold(CONFIG, {}, "ssm-user")
     assert holding.refused is not None and holding.refused.who() == "dfr rollback by alice"
-    holding.phase("stopping run")                       # holds nothing: tells no one
+    holding.phase("stopping replication")               # holds nothing: tells no one
     holding.end()
     # The target out of reach: on without the lock, which a ! step names; no store a rollback could
     # run on: on without a word.

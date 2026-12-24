@@ -1,7 +1,7 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""``run --dry-run`` against real databases (task 13; requirement 1-13): run's start judgement
+"""``run --dry-run`` against real databases (task 13; requirement 1-13): the start judgement
 first (a freeze stops it before reading), then the read and the conversion, writing nothing; the
 exit codes, no record read, and the JSON with its earlier keys."""
 
@@ -123,7 +123,7 @@ def test_shadow_converts_and_judges_without_writing(target: DbTarget) -> None:
         lines = out.getvalue().splitlines()
         rows = [line for line in lines if line.startswith(("  ✗ ", "  ! "))]
         assert rows[0].startswith(f"  ✗ 1 record did not convert in {schema}.orders ("), lines   # its code's count
-        assert rows[1:] == ["  ✗ 1 record is not a CDC record run can read",
+        assert rows[1:] == ["  ✗ 1 record is not a CDC record the replicator can read",
                             "  ! records of 1 table the DSQL catalog cache does not know (other.table 1)"], lines
         assert lines[-2:] == ["next: [host] read what to do:", "    dfr help conversion_failed"]
         assert "runbook" not in out.getvalue() and "--verbose" not in out.getvalue()
@@ -151,7 +151,7 @@ def test_nothing_new_to_read_passes_with_a_look_and_says_to_start(target: DbTarg
         # No [code] on the default screen (the 2026-12-18 redesign); the next: tagged.
         assert "[no_records]" not in text and "  ! CDC records  no CDC record was read" in text
         assert "    dfr run --dry-run --duration 2m" in text
-        assert text.endswith("\nnext: [host] start run:\n    dfr start\n"), text
+        assert text.endswith("\nnext: [host] start replication:\n    dfr start\n"), text
     finally:
         drop(target, schema)
 

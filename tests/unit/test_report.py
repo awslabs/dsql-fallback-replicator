@@ -18,12 +18,14 @@ from dsql_fallback_replicator.cli.report import (
     SCHEMA_VERSION,
     Fact,
     Report,
+    cannot_tell,
     error_json,
     from_json,
     json_header,
     question_lines,
     render_json,
     render_text,
+    told_why,
     verdict_text,
 )
 from dsql_fallback_replicator.errors import ConfigError, ReplicatorError, TargetUnavailable
@@ -451,11 +453,26 @@ def test_the_verdict_counts_what_blocks_and_what_needs_a_look() -> None:
     assert verdict_text("init", [Check("warn", "a", "b")]) == "init passed: 1 item needs a look"
     assert verdict_text("init", [Check("warn", "a", "b")] * 2) == "init passed: 2 items need a look"
     assert verdict_text("init", [Check("fail", "a", "b"), Check("warn", "a", "b")]) == "init failed: 1 item blocks it"
-    assert verdict_text("run", [Check("fail", "a", "b")] * 2, failed="would not start") == \
-        "run would not start: 2 items block it"
-    assert _report(subject="run").verdict_line == "run failed: 1 item blocks it"
-    assert _report(verdict="init passed; dfr start would start run").verdict_line == \
-        "init passed; dfr start would start run"
+    assert verdict_text("replication", [Check("fail", "a", "b")] * 2, failed="would not start") == \
+        "replication would not start: 2 items block it"
+    assert _report(subject="verify").verdict_line == "verify failed: 1 item blocks it"
+    assert _report(verdict="init passed; dfr start would start replication").verdict_line == \
+        "init passed; dfr start would start replication"
+
+
+def test_exit_3_names_the_command_that_judges_and_no_subject_for_replication() -> None:
+    """X3, STYLE rule 5: ``verify cannot tell: …`` after a command; replication tells nothing
+    itself, so where it is judged the words stand alone (the run words of 2026-12-24, decision 2):
+    ``check: cannot tell: …``. ``told_why`` finds the reason after them either way."""
+    assert cannot_tell("verify", "DSQL does not answer") == "verify cannot tell: DSQL does not answer"
+    assert cannot_tell("dry run", "Kinesis does not answer") == "dry run cannot tell: Kinesis does not answer"
+    assert cannot_tell(None, "the target does not answer") == "cannot tell: the target does not answer"
+    assert cannot_tell("replication", "the target does not answer") == "cannot tell: the target does not answer"
+    assert "check: " + cannot_tell("replication", "the target does not answer") == \
+        "check: cannot tell: the target does not answer"
+    for verdict in ("check: cannot tell: the target does not answer", "cannot tell: the target does not answer",
+                    "run cannot tell: the target does not answer"):        # an earlier version's child too
+        assert told_why(verdict) == "the target does not answer"
 
 
 def test_without_next_the_screen_stops_at_the_items() -> None:
@@ -516,21 +533,28 @@ def test_an_error_document_reads_back_as_one_failed_item() -> None:
                                  "why": "server closed the connection", "note": "run it again in a minute",
                                  "commands": [{"text": "dfr status", "where": "host"}], "kind": "unavailable"}
     report = from_json(json.loads(json.dumps(document)))
-    assert report.verdict_line == "run cannot tell: the connection to the target was lost (pg:08006)"   # X3
+    # X3: run --check judges replication, which tells nothing itself (report.cannot_tell).
+    assert report.verdict_line == "cannot tell: the connection to the target was lost (pg:08006)"
     assert report.exit_code == 1 and not report.ok
     # E14: an error's kind is no item code (no runbook row names it); --json keeps it as kind.
     assert render_text(report).splitlines() == [
-        "run cannot tell: the connection to the target was lost (pg:08006)",
+        "cannot tell: the connection to the target was lost (pg:08006)",
         "  ✗ target  server closed the connection",
         "            → run it again in a minute:",
         "    dfr status",
     ]
     config = from_json(error_json(ConfigError("target.host is missing"), command="run --check", config=None))
-    assert config.verdict_line == "run would not start: target.host is missing"
+    assert config.verdict_line == "replication would not start: target.host is missing"
     assert (config.checks[0].label, config.checks[0].code, config.checks[0].kind, config.exit_code) == \
         ("configuration", None, "config", 2)
+    # start's 30s sample (run --dry-run) judges replication too: "refused: the 30s sample: replication
+    # would not start: …" (decision 2).
+    sample = from_json(error_json(ConfigError("target.host is missing"), command="run --dry-run", config=None))
+    assert sample.verdict_line == "replication would not start: target.host is missing"
     other = from_json(error_json(ReplicatorError("boom"), command="init", config=None))
     assert (other.checks[0].label, other.verdict_line) == ("error", "init would not start: boom")
+    verify = from_json(error_json(TargetUnavailable("the target does not answer"), command="verify", config=None))
+    assert verify.verdict_line == "verify cannot tell: the target does not answer"
 
 
 def test_a_child_s_crash_file_shows_without_verbose() -> None:
@@ -551,7 +575,7 @@ def test_a_child_s_crash_file_shows_without_verbose() -> None:
     screen = render_text(report).splitlines()
     # The path too long for the line: alone on the next at indent 4 (a one-word line, as
     # format_error's; G06-F10).
-    assert screen[:4] == ["run would not start: unexpected internal error: a bug in dfr",
+    assert screen[:4] == ["replication would not start: unexpected internal error: a bug in dfr",
                           "  ✗ error  KeyError: 'shard_id'",
                           "           trace:",
                           f"    {path}"]
@@ -600,7 +624,7 @@ def test_a_more_line_past_76_columns_folds_its_parenthesis() -> None:
     checks = [Check("fail", "target", "cannot read secret x", None, (), "target_secret"),
               *(Check("ok", f"c{n}", "fine") for n in range(12)),
               Check("info", "notices", "no SNS topic", "set one", (dfr("config", "set", "a=b"),))]
-    report = Report(command="check", config=HOST_CONFIG, checks=checks, verdict="check: run would not start",
+    report = Report(command="check", config=HOST_CONFIG, checks=checks, verdict="check: replication would not start",
                     exit_code=1, more_note="target checks not run")
     assert more_lines(report) == ["More: dfr check --verbose (1 note, 12 checks passed; target checks not run)"]
     report.more_note = "the target's own checks, the row counts and the triggers did not run"

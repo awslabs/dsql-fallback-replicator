@@ -156,11 +156,11 @@ def test_a_replaced_stream_at_start_does_not_write_the_sentinel(monkeypatch: pyt
         raised, logs = run(cfg, services(tmp_path, sns))
         assert isinstance(raised, ConfigError) and raised.exit_code == ExitCode.CONFIG_ERROR, raised
         assert "was re-created" in (raised.why or "")
-        [stopped] = [e for e in logs if e["msg"] == "run stopped; not counted as a crash"]
+        [stopped] = [e for e in logs if e["msg"] == "the replicator stopped; not counted as a crash"]
         assert stopped["level"] == "ERROR" and stopped["exit_code"] == 2
     sentinel = services(tmp_path).sentinel(cfg)
     assert sentinel.consecutive_fatal == 0 and not sentinel.sentinel_path.exists()
-    assert {subject for subject, _ in sns.messages} == {"dfr str-abc123: run stopped (not restarted)"}
+    assert {subject for subject, _ in sns.messages} == {"dfr str-abc123: replication stopped (not restarted)"}
     # Each command on lines of its own, wrapped with " \\" past 76 columns (R5): a mail is pasted from too.
     # The reset asks, so dfr start is a block of its own under then: (the asking-last rule).
     assert all("\n    dfr admin checkpoint reset --all --to oldest --accept-stream-replaced\n"
@@ -178,12 +178,12 @@ def test_a_stop_of_running_replication_a_restart_would_meet_again_is_not_counted
     sns = Sns()
     raised, logs = run_replicating(cfg, replicating_services(tmp_path, sns))
     assert raised is error
-    [stopped] = [e for e in logs if e["msg"] == "run stopped; not counted as a crash"]
+    [stopped] = [e for e in logs if e["msg"] == "the replicator stopped; not counted as a crash"]
     assert stopped["level"] == "ERROR" and stopped["exit_code"] == 2
-    assert not [e for e in logs if e["msg"] == "run stopped after a fatal error"]
+    assert not [e for e in logs if e["msg"] == "the replicator stopped after a fatal error"]
     assert services(tmp_path).sentinel(cfg).consecutive_fatal == 0
     [(subject, body)] = sns.messages
-    assert subject == "dfr str-abc123: run stopped (not restarted)" and (error.action or "") in body
+    assert subject == "dfr str-abc123: replication stopped (not restarted)" and (error.action or "") in body
     assert all("\n" + "\n".join(wrap_command(command.text)) + "\n" in body + "\n" for command in error.commands)
     assert all(len(line) <= 76 for line in body.splitlines() if line.startswith("    "))
 

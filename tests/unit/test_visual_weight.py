@@ -89,22 +89,34 @@ def test_the_roles_have_one_paint_each_and_ok_and_look_are_never_bold() -> None:
 @pytest.mark.parametrize(("line", "shown"), [
     ("init passed", "init <green>passed</green>"),
     ("init failed: 2 items block it", "init <bold-red>failed</bold-red>: 2 items block it"),
-    ("init would pass; dfr start would start run", "init <bold>would pass</bold>; dfr start would start run"),
+    ("init would pass; dfr start would start replication",
+     "init <bold>would pass</bold>; dfr start would start replication"),
     ("init cannot run yet: no clone yet", "init <bold>cannot run yet</bold>: no clone yet"),
-    ("check: run would not start yet: no clone yet", "check: <bold>run would not start yet</bold>: no clone yet"),
-    ("check: run would not start: replication is frozen by rollback",
-     "check: <bold-red>run would not start</bold-red>: replication is frozen by rollback"),
+    ("check: replication would not start yet: no clone yet",
+     "check: <bold>replication would not start yet</bold>: no clone yet"),
+    ("check: replication would not start: it is frozen by rollback",
+     "check: <bold-red>replication would not start</bold-red>: it is frozen by rollback"),
+    ("check: replication would start; init's checks pass",
+     "check: <green>replication would start</green>; init's checks pass"),
+    # Exit 3 where replication is judged has no subject (report.cannot_tell): still a failure.
+    ("check: cannot tell: the target does not answer",
+     "check: <bold-red>cannot tell</bold-red>: the target does not answer"),
+    ("cannot tell: the target does not answer", "<bold-red>cannot tell:</bold-red> the target does not answer"),
+    # run --check's own verdicts, and a rehearsal's foreground start (run_cmd.foreground_question).
+    ("replication would not start: 1 item blocks it",
+     "replication <bold-red>would not start</bold-red>: 1 item blocks it"),
+    ("replication would start: the replicator reads from its checkpoints and writes to app-fallback",
+     "replication <green>would start</green>: the replicator reads from its checkpoints and writes to app-fallback"),
+    # An earlier version's verdict, in its records and its child's document: run stays a subject.
     ("check: run would start; init's checks pass", "check: <green>run would start</green>; init's checks pass"),
-    ("check: run cannot tell: the target does not answer",
-     "check: <bold-red>run cannot tell</bold-red>: the target does not answer"),
     ("error: it broke", "<bold-red>error:</bold-red> it broke"),
     ("not yet: no clone (it is made on the cut over day)",
      "<bold>not yet:</bold> no clone (it is made on the cut over day)"),
     ("taken down: both parts are done", "<bold>taken down:</bold> both parts are done"),
     # The no-clone refusal (host_state.NO_TARGET) is a not-yet state: its lead is a plan's.
     ("no clone yet: no target to connect to", "<bold>no clone yet:</bold> no target to connect to"),
-    ("started: run is running (pid 41234, since 05:12 UTC)",
-     "<green>started:</green> run is running (pid 41234, since 05:12 UTC)"),
+    ("started: replication is on (pid 41234, since 05:12 UTC)",
+     "<green>started:</green> replication is on (pid 41234, since 05:12 UTC)"),
     ("not started: 1 item blocks it (nothing changed)",
      "<bold-red>not started:</bold-red> 1 item blocks it (nothing changed)"),
     ("not started yet: no clone yet (nothing changed)", "<bold>not started yet:</bold> no clone yet (nothing changed)"),
@@ -118,8 +130,8 @@ def test_the_roles_have_one_paint_each_and_ok_and_look_are_never_bold() -> None:
     ("host part stopped at the drop: nothing else changed",
      "host part <bold-red>stopped</bold-red> at the drop: nothing else changed"),
     # A frozen init in check's words for the state (V2-01; the review of the visual style v2, F3).
-    ("init: run would not start: replication is frozen by rollback",
-     "init: <bold-red>run would not start</bold-red>: replication is frozen by rollback"),
+    ("init: replication would not start: it is frozen by rollback",
+     "init: <bold-red>replication would not start</bold-red>: it is frozen by rollback"),
     # The refresh's preview is a plan (V2-13; the review's F4).
     ("mapping refresh would cache the catalogs: nothing changed since they were cached",
      "mapping refresh <bold>would cache</bold> the catalogs: nothing changed since they were cached"),
@@ -144,19 +156,24 @@ def test_only_the_lead_or_the_outcome_phrase_is_painted(line: str, shown: str) -
 
 @pytest.mark.parametrize("line", [
     "replication started earlier and is stopped now",             # a sentence, no verdict's subject
+    # A state's outcome that is no plan (output._PLAN_SUBJECTS): teardown's step words, a sentence.
+    "replication stopped, and kept off at boot",
+    "replication stopped (not restarted)",
     "what init would change changed since it was shown; nothing was written",
     "start: the target is not prepared yet: init prepares it first",
     "replication is running (pid 41234, since 05:12 UTC)",
-    "init: DSQL could not be checked; run does not need it to start",   # init: and no outcome phrase
-    "mapping refresh: 1 table changed; run reads it when it starts",     # a result without an outcome word
+    "init: DSQL could not be checked; replication does not need it",    # init: and no outcome phrase
+    "mapping refresh: 1 table changed; the replicator reads it when it starts",     # no outcome word
 ])
 def test_a_line_without_a_lead_stays_plain(line: str) -> None:
     assert lead(line, color=True) == line
 
 
 def test_an_ok_word_takes_the_look_hue_beside_a_mark_and_a_preview_is_a_plan() -> None:
-    assert tags(lead("started: run is running", color=True, look=True)) == "<yellow>started:</yellow> run is running"
-    assert tags(lead("start: run would start", color=True, preview=True)) == "start: <bold>run would start</bold>"
+    assert tags(lead("started: replication is on", color=True, look=True)) == \
+        "<yellow>started:</yellow> replication is on"
+    assert tags(lead("start: replication would start", color=True, preview=True)) == \
+        "start: <bold>replication would start</bold>"
     # A preview is never green, and a failure stays a failure.
     assert tags(lead("init failed: 1 item blocks it", color=True, preview=True, look=True)) == \
         "init <bold-red>failed</bold-red>: 1 item blocks it"
@@ -344,22 +361,24 @@ class _Terminal(io.StringIO):
 
 
 def test_a_preview_before_the_question_is_never_green_and_a_decline_is_bold() -> None:
-    preview = Report(command="init", config=HOST_CONFIG, checks=[], verdict="init would pass; dfr start would start run",
+    preview = Report(command="init", config=HOST_CONFIG, checks=[], verdict="init would pass; dfr start would start "
+                     "replication",
                      verbose_option=False, json_option=False)
     out = _Terminal()
     outcome = preview_then_ask(preview, Ask("yes", "Type yes to make the changes above, or press Enter to stop", ()),
                                yes=False, out=out, stdin=io.StringIO("\n"), color=True, interactive=True)
     assert outcome == "declined"
     assert tags(out.getvalue()).splitlines() == [
-        "init <bold>would pass</bold>; dfr start would start run",
+        "init <bold>would pass</bold>; dfr start would start replication",
         "",                                                   # one blank line before the question (V2-04)
         "Type <bold>yes</bold> to make the changes above, or press Enter to stop: <bold>cancelled:</bold> "
         "nothing changed (got an empty line, not yes)"]                # the lead bold (2026-12-18)
     assert "\x1b[32m" not in out.getvalue()
-    check = Report(command="check", config=HOST_CONFIG, checks=[], verdict="check: run would start",
+    check = Report(command="check", config=HOST_CONFIG, checks=[], verdict="check: replication would start",
                    verbose_option=False, json_option=False)
-    assert tags(render_text(check, color=True)).splitlines()[0] == "check: <green>run would start</green>"
-    assert tags(render_text(check, color=True, preview=True)).splitlines()[0] == "check: <bold>run would start</bold>"
+    assert tags(render_text(check, color=True)).splitlines()[0] == "check: <green>replication would start</green>"
+    assert tags(render_text(check, color=True, preview=True)).splitlines()[0] == \
+        "check: <bold>replication would start</bold>"
 
 
 def test_the_mapping_refresh_preview_is_a_plan() -> None:
@@ -383,17 +402,17 @@ def test_the_mapping_refresh_preview_is_a_plan() -> None:
 
 def test_the_result_word_is_painted_by_its_outcome() -> None:
     out = io.StringIO()
-    service_cmd.say(out, "started: run is running (pid 41234, since 05:12 UTC)", color=True)
-    service_cmd.say(out, "started: run is running (pid 41234, since 05:12 UTC)", color=True, look=True)
-    service_cmd.say(out, "not started: run exited with code 1", color=True)
-    service_cmd.say(out, "stopped: run is not running", color=True, role="ok")
-    service_cmd.say(out, "stopped: run is not running")
+    service_cmd.say(out, "started: replication is on (pid 41234, since 05:12 UTC)", color=True)
+    service_cmd.say(out, "started: replication is on (pid 41234, since 05:12 UTC)", color=True, look=True)
+    service_cmd.say(out, "not started: the replicator exited with code 1", color=True)
+    service_cmd.say(out, "stopped: replication is off", color=True, role="ok")
+    service_cmd.say(out, "stopped: replication is off")
     assert tags(out.getvalue()).splitlines() == [
-        "<green>started:</green> run is running (pid 41234, since 05:12 UTC)",
-        "<yellow>started:</yellow> run is running (pid 41234, since 05:12 UTC)",
-        "<bold-red>not started:</bold-red> run exited with code 1",
-        "<green>stopped:</green> run is not running",
-        "stopped: run is not running"]
+        "<green>started:</green> replication is on (pid 41234, since 05:12 UTC)",
+        "<yellow>started:</yellow> replication is on (pid 41234, since 05:12 UTC)",
+        "<bold-red>not started:</bold-red> the replicator exited with code 1",
+        "<green>stopped:</green> replication is off",
+        "stopped: replication is off"]
 
 
 # --------------------------------------------------------------------------- dim pointers (V2-09)

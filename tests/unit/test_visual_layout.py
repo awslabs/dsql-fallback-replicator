@@ -130,9 +130,9 @@ def test_a_headline_of_two_lines_breaks_at_its_last_clause_that_fits() -> None:
     assert prose_lines("dry run passed; 2 records from 1 shard in 0s (stopped: caught up), nothing was written",
                        indent=0, hang=0, width=76, clauses=True) == \
         ["dry run passed;", "2 records from 1 shard in 0s (stopped: caught up), nothing was written"]
-    two = prose_lines("check: run would not start: a reason that is long enough to need a second line of "
+    two = prose_lines("check: replication would not start: a reason that is long enough to need a second line of "
                       "text to end", indent=0, hang=0, width=76, clauses=True)
-    assert two == ["check: run would not start:",
+    assert two == ["check: replication would not start:",
                    "a reason that is long enough to need a second line of text to end"]
 
 
@@ -163,8 +163,8 @@ def test_a_command_not_between_markers_gets_a_blank_line_before_more_and_a_secti
     # Inside the section the next item follows the command directly; More: after a blank line.
     assert lines[3:5] == ["    dfr status --verbose", "  ! dead letters  1 is pending [dlq_pending]"]
     assert lines[-3:] == ["    dfr admin dlq", "", "More: dfr status --verbose"]
-    marked = apart(["check: run would not start", *command_lines("fix it", (dfr("check"), dfr("start")), here="host",
-                                                                  label="next:", label_indent=0),
+    marked = apart(["check: replication would not start",
+                    *command_lines("fix it", (dfr("check"), dfr("start")), here="host", label="next:", label_indent=0),
                     "More: dfr check --verbose"])
     assert marked[-2].startswith("  -- to here ") and marked[-1] == "More: dfr check --verbose"
     then = apart(["error: x", *command_lines("do it", (Command("./dfr-run clone", "admin shell"),), here="host",
@@ -277,7 +277,7 @@ def test_the_sentinel_s_quoted_error_goes_on_lines_of_its_own() -> None:
     result = status_cmd.assemble(CFG, dc_replace(inputs(alive=False, sentinel=True), sentinel_detail=detail),
                                  config_label=LABEL, now=NOW)
     lines = status_cmd.render(result).splitlines()
-    assert lines[1:5] == ["  ✗ run refuses to start: 5 consecutive fatal exits, the last at",
+    assert lines[1:5] == ["  ✗ the replicator refuses to start: 5 consecutive fatal exits, the last at",
                           "    2026-11-01 14:02:11 UTC: FatalApplyError: the target rejected a batch:",
                           "    mysql:1142 — INSERT command denied to user 'dfr_run'@'10.0.1.5'",
                           ""]
@@ -326,7 +326,7 @@ def test_a_hangul_name_in_a_check_item_and_as_a_label_keeps_76_cells() -> None:
                    (dfr("shell", "target", "--write"),), code="infeasible"),
              Check("warn", "tables", f"{HANGUL}, {HANGUL}2 and {HANGUL}3 keep a column DSQL does not have")]
     text = render_text(Report(command="check", config=HOST_CONFIG, checks=items,
-                              verdict="check: run would not start: 1 item blocks it"), more=False)
+                              verdict="check: replication would not start: 1 item blocks it"), more=False)
     assert _wide(text) == [] and rendered_problems(text, strict_width=True, tolerate=()) == [], text
     lines = text.splitlines()
     # The labels padded in cells: both texts start at the same cell column (19: 13 cells of label).
