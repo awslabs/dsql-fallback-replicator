@@ -276,8 +276,8 @@ class Inputs:
     # freeze can have failed, and then the target is not ready for the application yet.
     last_apply: Optional[tuple[datetime, Optional[datetime]]] = None
     sentinel_detail: Optional[str] = None       # the sentinel's line, when it could be read
-    # The reload records read now (``jobs.reloads``): fresher than the replicator's document, and
-    # there while it is down. None: not read (its document has the last ones).
+    # The reload records and the tables that differ, read now (``jobs.reloads``): fresher than the
+    # replicator's document, there while it is down. None: not read (its document has the last ones).
     reloads: Optional[dict[str, Any]] = None
     unit: Optional[systemd.UnitState] = None    # the service's unit; None without systemd
     last_run: Optional[activity.Entry] = None   # the replicator's newest line in the activity log
@@ -431,7 +431,9 @@ def assemble(cfg: ReplicatorConfig, inputs: Inputs, *, config_label: str, now: d
     found = inputs.reloads
     if found is not None:
         if found.get("trust") is not None:
-            # Its unverified counts a match only after the last reload and reset (D44).
+            # Its unverified counts a match only after the last reload and reset (D44), and its
+            # tables that differ are those of the records now: the verdict (verify_mismatch) and
+            # --wait's end (``_left``) judge the same ones, not the document's, up to a minute old.
             doc["verify"] = {**(doc.get("verify") or {}), **found["trust"]}
         doc["resync"] = found.get("resync")
         doc["return_to_dsql"] = found.get("return_to_dsql")

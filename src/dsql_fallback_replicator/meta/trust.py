@@ -111,7 +111,8 @@ def _judge(entry: Optional[verify_log.Entry], done_at: Optional[datetime],
 
 def table_states(db: TargetDb, tables: Sequence[str], *, reset_at: Optional[datetime],
                  resync: Optional[ResyncState] = None,
-                 purges: Optional[Mapping[str, Purge]] = None) -> dict[str, TableTrust]:
+                 purges: Optional[Mapping[str, Purge]] = None,
+                 entries: Optional[Mapping[str, verify_log.Entry]] = None) -> dict[str, TableTrust]:
     """Each of ``tables`` (DSQL keys) with its state, from ``verify_log``, ``snapshot_progress``
     and the dead-letter purge record.
 
@@ -119,11 +120,13 @@ def table_states(db: TargetDb, tables: Sequence[str], *, reset_at: Optional[date
     (``resync_run.state``); a table whose progress row is not done is ``reloading`` when that
     resync runs for it, and ``reload_unfinished`` otherwise (also without ``resync``).
     ``purges``: ``dlq_purge.read``'s entries, read here when not given; a table's purge is the
-    newer of its own entry and ``"*"``'s."""
+    newer of its own entry and ``"*"``'s. ``entries``: ``verify_log.entries``' of ``tables``, read
+    here when not given (``jobs.reloads`` reads them once for these and the tables that differ)."""
     wanted = list(dict.fromkeys(tables))
     if purges is None:
         purges = dlq_purge.read(db)
-    entries = verify_log.entries(db, wanted)
+    if entries is None:
+        entries = verify_log.entries(db, wanted)
     keys = set(wanted)
     rows = {p.table_key: p for p in snapshot_progress.all_progress(db) if p.table_key in keys}
     reloading = resync.reloading if resync is not None else frozenset()

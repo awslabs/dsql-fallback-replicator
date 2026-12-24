@@ -55,6 +55,7 @@ from ..meta import (
     run_mapping,
     snapshot_progress,
     trust,
+    verify_log,
 )
 from ..cli.output import command_lines, unglued, when
 from ..runnable import rebuild_after_stream_replaced, run_command
@@ -632,10 +633,11 @@ class RunJobs:
 def reloads(db: TargetDb, tables: Optional[Sequence[str]], *,
             read_unit: Optional[Callable[[str], Optional[systemd.UnitState]]] = None) -> dict[str, Any]:
     """The reload records as the status document carries them (D44): the trust summary of
-    ``tables``, the replicated ones (merged into ``verify``; left out when ``tables`` is None),
-    the newest resync with the rows it copied (``resync``) and the return to DSQL a rollback's
-    unfreeze left (``return_to_dsql``). ``status`` reads the same at its own time. ``read_unit``:
-    how a background resync's unit is read (systemd.read_unit)."""
+    ``tables``, the replicated ones, with the tables that differ (``verify.mismatches``; merged
+    into ``verify``; left out when ``tables`` is None), the newest resync with the rows it copied
+    (``resync``) and the return to DSQL a rollback's unfreeze left (``return_to_dsql``).
+    ``status`` reads the same at its own time. ``read_unit``: how a background resync's unit is
+    read (systemd.read_unit)."""
     now = _now()
     newest = resync_run.current(db)
     state = resync_run.state(db, now=now, unit_active=_unit_active(newest, read_unit or systemd.read_unit))
@@ -654,8 +656,11 @@ def reloads(db: TargetDb, tables: Optional[Sequence[str]], *,
         if back is not None else None}
     if tables is not None:
         reset = init_record.reset_at(db)
-        states = trust.table_states(db, list(tables), reset_at=reset, resync=state)
-        found["trust"] = {"tables": len(states), **trust.summary(states),
+        # One read of the records for the states and the tables that differ: they agree, and the
+        # verdict (verify_mismatch) judges what status --wait's end judges (verify.mismatches).
+        entries = verify_log.entries(db, list(tables))
+        states = trust.table_states(db, list(tables), reset_at=reset, resync=state, entries=entries)
+        found["trust"] = {"tables": len(states), **trust.summary(states), **verify_mod.mismatches(entries),
                           "reset_at": reset.isoformat() if reset is not None else None}
     return found
 
