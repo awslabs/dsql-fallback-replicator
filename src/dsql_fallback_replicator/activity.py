@@ -751,7 +751,7 @@ CLEAN_WORDS = frozenset({"done", "nothing to do", "dry run"})
 
 def outcome(entry: Entry) -> str:
     """How a command ended, as the views say it in one word (G09 of the 2026-12-18 redesign): the
-    lead of its line 1 (``said_outcome``: done, not yet, cancelled, stopped, refused, error, cannot
+    lead of its line 1 (``said_outcome``: done, differs, not yet, cancelled, stopped, refused, error, cannot
     tell, dry run …, or a status word); ``started`` for a start line; ``fetched`` for a script
     ``dfr setup … --packed`` gave the admin shell (exit 0: the host cannot tell how it ran
     there). An older record by its notes (``declined at the prompt`` cancelled, ``previewed`` dry
@@ -760,7 +760,7 @@ def outcome(entry: Entry) -> str:
     line by its result: with an exit, ``installed …`` done, ``stopped …`` (a Ctrl-C's too) stopped
     and ``refused…`` refused; its older line with no exit done unless it says refused or stopped.
     Otherwise ``exit N``. A word that reads as a clean end (``CLEAN_WORDS``) with an exit other
-    than 0 is ``exit N`` too: a verify that found a difference, a dry run that would be refused
+    than 0 is ``exit N`` too: an older verify that found a difference, a dry run that would be refused
     (G09's ``rollback --dry-run  exit 1``); --output shows the line 1 it said."""
     word = _outcome(entry)
     return f"exit {entry.exit_code}" if entry.exit_code and word in CLEAN_WORDS else word

@@ -312,7 +312,7 @@ def _above_line(taken_down: datetime, *, color: bool) -> str:
 
 
 def _paint(entry: activity.Entry) -> Optional[str]:
-    """The outcome's paint (G09): done green; refused, stopped, error and cannot tell bold red; a
+    """The outcome's paint (G09): done green; differs, refused, stopped, error and cannot tell bold red; a
     status word as status paints it (UNAVAILABLE bold before the clone: ``not yet``); the rest
     plain."""
     from .output import ROLE_COLORS
@@ -320,7 +320,7 @@ def _paint(entry: activity.Entry) -> Optional[str]:
     word = entry.outcome
     if word in ("done", "READY"):
         return ROLE_COLORS["ok"]
-    if word in ("refused", "stopped", "error", "cannot tell", "BROKEN", "FROZEN"):
+    if word in ("differs", "refused", "stopped", "error", "cannot tell", "BROKEN", "FROZEN"):
         return ROLE_COLORS["fail"]
     if word == "DEGRADED":
         return ROLE_COLORS["look"]

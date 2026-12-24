@@ -176,7 +176,7 @@ def _fresh() -> Any:
     prompt.reset()
 
 
-NEVER_WROTE = ["done: 1 table differs from DSQL, only in rows replication never wrote",
+NEVER_WROTE = ["differs: 1 table, only in rows replication never wrote",
                "  ✗ ecommerce.orders  572 of 573 rows differ in shipping_address",
                "",
                "next: [host] decide which side is right; read how:",
@@ -245,7 +245,7 @@ def test_verbose_has_no_title(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.parametrize(("context", "fields", "screen"), [
     (verify_cmd.OriginContext(), {"written_checked": 2, "written_differ": 1},
-     ["done: 1 table differs from DSQL, including 1 row replication wrote",
+     ["differs: 1 table, including 1 row replication wrote",
       "  ✗ ecommerce.orders  572 of 573 rows differ in shipping_address",
       "",
       "next: [host] once DSQL has had no writes for 5 minutes, compare it again:",
@@ -253,7 +253,7 @@ def test_verbose_has_no_title(monkeypatch: pytest.MonkeyPatch) -> None:
       "",
       "details: dfr logs --activity --grep verify -n 1 --output"]),
     (verify_cmd.OriginContext(False), {},
-     ["done: 1 table differs from DSQL, in rows replication may have written",
+     ["differs: 1 table, in rows replication may have written",
       "  ✗ ecommerce.orders  572 of 573 rows differ in shipping_address",
       "",
       "next: [host] once DSQL has had no writes for 5 minutes, compare it again:",
@@ -261,7 +261,7 @@ def test_verbose_has_no_title(monkeypatch: pytest.MonkeyPatch) -> None:
       "",
       "details: dfr logs --activity --grep verify -n 1 --output"]),
     (verify_cmd.OriginContext(True, {ORDERS: (2, 0)}), {},
-     ["done: 1 table differs from DSQL, and 2 of its changes are not applied yet",
+     ["differs: 1 table, and 2 of its changes are not applied yet",
       "  ✗ ecommerce.orders  572 of 573 rows differ in shipping_address",
       "",
       "next: [host] see the changes not applied yet:",
@@ -284,7 +284,7 @@ def test_where_the_difference_is_decides_line_1_and_the_next(monkeypatch: pytest
     ({"written_checked": 0, "waited": True},
      NEVER_WROTE),
     ({"written_checked": 2, "written_differ": 1, "waited": True},
-     ["done: 1 table still differs from DSQL, including 1 row replication wrote",
+     ["differs: still 1 table, including 1 row replication wrote",
       "  ✗ ecommerce.orders  572 of 573 rows differ in shipping_address",
       "",
       "next: [host] read what to do:",
@@ -292,7 +292,7 @@ def test_where_the_difference_is_decides_line_1_and_the_next(monkeypatch: pytest
       "",
       "details: dfr logs --activity --grep verify -n 1 --output"]),
     ({"written_checked": 2, "written_differ": 1, "lag_unknown": True},
-     ["done: 1 table differs from DSQL, including 1 row replication wrote",
+     ["differs: 1 table, including 1 row replication wrote",
       "  ✗ ecommerce.orders  572 of 573 rows differ in shipping_address",
       "  ! it could not wait for replication (no recent canary)",
       "",
@@ -331,7 +331,7 @@ def test_several_tables_that_differ_are_a_row_each_in_one_column(monkeypatch: py
     code, text = World(monkeypatch, dict(ECOMMERCE_SCRIPT), ECOMMERCE).verify()
     assert code == 1
     assert text.splitlines() == [
-        "done: 5 of 7 tables differ from DSQL, only in rows replication never wrote",
+        "differs: 5 of 7 tables, only in rows replication never wrote",
         "  ✗ ecommerce.inventory      200 of 200 rows differ in warehouse_location",
         "  ✗ ecommerce.order_items    1,500 of 1,500 rows differ in discount",
         "  ✗ ecommerce.orders         572 of 573 rows differ in shipping_address",
@@ -347,7 +347,7 @@ def test_more_than_ten_tables_that_differ_end_with_how_many_more(monkeypatch: py
     world = World(monkeypatch, {k: (lambda key: lambda v: differs(key))(k) for k in keys}, keys)
     _, text = world.verify()
     lines = text.splitlines()
-    assert lines[0] == "done: 13 tables differ from DSQL, only in rows replication never wrote"
+    assert lines[0] == "differs: 13 tables, only in rows replication never wrote"
     assert lines[1] == "  ✗ app.t00  1 row differs in status, 3 rows missing on the target"
     assert lines[10:12] == ["  ✗ app.t09  1 row differs in status, 3 rows missing on the target",
                             "  ✗ and 3 more tables"]
@@ -391,10 +391,11 @@ def test_without_the_extra_row_search_no_match_is_recorded(monkeypatch: pytest.M
     assert code == 0 and text == "done: 7 tables have no missing or different rows; no match is recorded\n"
 
 
-def test_a_difference_is_bold_a_match_green_and_cannot_tell_red(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The paint decision: a difference is an answer (exit 1), not all good: ``done:`` bold."""
+def test_a_difference_and_cannot_tell_are_red_and_a_match_green(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A difference is not all good (exit 1): ``differs:`` is painted as cannot tell is; one row's
+    (``--pk``) too."""
     code, text = one_table(monkeypatch, orders).verify(tables=ORDERS, gate=Gate("go", color=True))
-    assert code == 1 and text.startswith(paint("done:", "bold", enabled=True) + " 1 table differs")
+    assert code == 1 and text.startswith(paint("differs:", role_color("fail"), enabled=True) + " 1 table, ")
     assert plain(text).splitlines() == NEVER_WROTE
     code, text = matching(monkeypatch).verify(gate=Gate("go", color=True))
     assert code == 0 and text == paint("done:", role_color("ok"), enabled=True) + " 3 tables match DSQL\n"
@@ -402,6 +403,24 @@ def test_a_difference_is_bold_a_match_green_and_cannot_tell_red(monkeypatch: pyt
                                 "app.refunds": lambda v: match("app.refunds")})
     code, text = world.verify(gate=Gate("go", color=True))
     assert code == 3 and text.startswith(paint("cannot tell:", role_color("fail"), enabled=True))
+    report = RowReport(ORDERS, "1", True, True, ["status"], None, False, 0, [])
+    code, text = _row(monkeypatch, report, color=True)
+    assert code == 1 and text.startswith(paint("differs:", role_color("fail"), enabled=True) + " ecommerce.orders key 1;")
+
+
+def test_tables_that_differ_and_one_that_cannot_be_searched_read_differs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A difference was found (exit 1): line 1 counts the tables that differ, and the one whose
+    target rows DSQL lacks cannot be searched for is a row under them."""
+    unsearched = TableReport("app.refunds", "app.refunds", dsql_rows=5, rows_checked=5, complete=True, as_of_ts_ns=TS,
+                             extra_searched=False, reverse_skipped="a key does not map back")
+    world = World(monkeypatch, {"app.categories": lambda v: match("app.categories"),
+                                "app.orders": lambda v: differs("app.orders"), "app.refunds": lambda v: unsearched})
+    code, text = world.verify()
+    assert code == 1
+    assert text.splitlines()[:3] == [
+        "differs: 1 of 3 tables, only in rows replication never wrote",
+        "  ✗ app.orders   1 row differs in status, 3 rows missing on the target",
+        "  ✗ app.refunds  extra rows not checked: a key does not map back"]
 
 
 # --------------------------------------------------------------------------- the live line
@@ -979,26 +998,26 @@ NOW_NS = time.time_ns()
 
 @pytest.mark.parametrize(("report", "code", "screen"), [
     (RowReport(ORDERS, "1", True, True, ["shipping_address"], None, False, 0, []), 1,
-     ["done: ecommerce.orders key 1 differs; replication never wrote this row",
+     ["differs: ecommerce.orders key 1; replication never wrote this row",
       "  ✗ column shipping_address differs",
       "",
       "next: [host] decide which side is right; read how:",
       "    dfr help verify_mismatch"]),
     (RowReport(ORDERS, "7", True, True, ["status"], (NOW_NS, False), False, 1, []), 1,
-     [f"done: ecommerce.orders key 7 differs; replication wrote it at {verify_cmd._when(NOW_NS)}",
+     [f"differs: ecommerce.orders key 7; replication wrote it at {verify_cmd._when(NOW_NS)}",
       "  ✗ column status differs",
       "  ! 1 later change of this row waits as a dead letter",
       "",
       "next: [host] see the changes not applied yet:",
       "    dfr admin dlq"]),
     (RowReport(ORDERS, "8", True, True, ["status", "total"], (NOW_NS, False), False, 0, []), 1,
-     [f"done: ecommerce.orders key 8 differs; replication wrote it at {verify_cmd._when(NOW_NS)}",
+     [f"differs: ecommerce.orders key 8; replication wrote it at {verify_cmd._when(NOW_NS)}",
       "  ✗ columns status, total differ",
       "",
       "next: [host] read what to do:",
       "    dfr help verify_mismatch"]),
     (RowReport(ORDERS, "5", True, False, [], None, True, 0, []), 1,
-     ["done: ecommerce.orders key 5 differs; replication never wrote this row",
+     ["differs: ecommerce.orders key 5; replication never wrote this row",
       "  ✗ the target lacks this row",
       "  ! a later change of this row is held, not applied yet",
       "",

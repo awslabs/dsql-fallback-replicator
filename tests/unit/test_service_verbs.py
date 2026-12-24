@@ -4,7 +4,7 @@
 """dfr stop (design §5.7) and what dfr start shares with it (service_cmd): the children as dfr, the
 unit read from systemd, systemctl and the one result line (D27, D32).
 
-dfr stop shows what it stops and asks ``Type yes to stop replication``; ``--yes`` goes; without a
+dfr stop shows what it stops and asks ``Type yes to stop it (Enter cancels)``; ``--yes`` goes; without a
 terminal it previews (exit 2). The old verbs are aliases: ``dfr restart`` runs dfr start, ``dfr
 disable`` runs dfr stop --disable, and the machine's ``dfr service VERB`` maps to them. Each keeps
 to one activity line. dfr start's screens are in test_start_flow.py.
@@ -144,24 +144,29 @@ def test_stop_shows_what_it_stops_and_asks() -> None:
     runner = Runner()
     code, screen = stop(runner, Units(RUNNING, STOPPED), gate="ask")
     assert code == 0
-    assert screen == ("stop: replication is on (pid 41234, since 2026-11-29 03:12 UTC, 3d 2h);\n"
-                      "it starts again at the next boot (dfr stop --disable keeps it off)\n"
-                      "while it is stopped, changes wait in Kinesis (dfr status shows how long\n"
-                      "they keep)\n"
+    assert screen == ("would stop replication (on since 2026-11-29 03:12 UTC):\n"
+                      "  meanwhile  changes wait in Kinesis; dfr status says how long\n"
+                      "  at boot    it starts again (dfr stop --disable keeps it off)\n"
                       "\n"
-                      "Type yes to stop replication, or press Enter to keep it running: yes\n"
+                      "Type yes to stop it (Enter cancels): yes\n"
                       "stopped: replication is off; it starts again at the next boot\n")
     assert runner.systemctl_calls == [["systemctl", "stop", UNIT]]
     assert activity._notes == ["stopped"]
+    assert rendered_problems(screen, strict_width=True) == []
+    # The pid is detail: the record's.
+    assert "41234" in activity.kept_text()
 
 
 def test_stop_declined_at_the_prompt_changes_nothing() -> None:
     runner = Runner()
     code, screen = stop(runner, Units(RUNNING), gate="ask", typed="\n")
     assert code == 0 and runner.calls == []
-    # F18 (the 2026-12-07 output review): the question says what Enter does.
-    assert screen.endswith("Type yes to stop replication, or press Enter to keep it running: \n"
-                           "cancelled: nothing changed (got an empty line, not yes)\n")
+    # The cancel's screen is every command's: what came, then how to go ahead after all.
+    assert screen.endswith("Type yes to stop it (Enter cancels): \n"
+                           "cancelled: nothing changed (got an empty line, not yes)\n"
+                           "\n"
+                           "next: [host] to go ahead after all, run it again:\n"
+                           "    dfr stop\n")
     assert activity._notes == ["declined at the prompt"]
 
 
@@ -169,10 +174,12 @@ def test_stop_without_a_terminal_previews_and_exits_2() -> None:
     runner = Runner()
     code, screen = stop(runner, Units(RUNNING), gate="preview")
     assert code == ExitCode.CONFIG_ERROR and runner.calls == []
-    # "since <day> HH:MM UTC" stays on one line (batch B's review, B-UX-12).
-    assert screen.startswith("dry run: nothing changed (no terminal to ask in)\n"
-                             "stop: replication is on (pid 41234, since 2026-11-29 03:12 UTC, 3d 2h);\n")
-    assert screen.endswith("next: [host] stop replication:\n    dfr stop --yes\n")
+    assert screen == ("dry run: nothing changed (no terminal to ask in)\n"
+                      "  meanwhile  changes wait in Kinesis; dfr status says how long\n"
+                      "  at boot    it starts again (dfr stop --disable keeps it off)\n"
+                      "\n"
+                      "next: [host] stop it:\n"
+                      "    dfr stop --yes\n")
     assert rendered_problems(screen, strict_width=True) == []
     assert activity._notes == ["previewed (no terminal)"]
 
@@ -196,7 +203,11 @@ def test_disable_on_a_stopped_enabled_unit_asks_to_keep_it_off_at_boot() -> None
     runner = Runner()
     code, screen = stop(runner, Units(STOPPED, replace(STOPPED, enabled="disabled")), disable=True, gate="ask")
     assert code == 0
-    assert "Type yes to keep it off at boot, or press Enter to leave it as it is: " in screen
+    assert screen.startswith("would keep replication off at boot:\n"
+                             "  now      replication is off\n"
+                             "  at boot  it stays off (dfr start starts it again)\n"
+                             "\n"
+                             "Type yes to keep it off at boot (Enter cancels): yes\n")
     assert screen.endswith("disabled: replication is off and does not start at boot\n")
     assert runner.calls == [["systemctl", "disable", "--now", UNIT]]
     assert activity._notes == ["disabled"]
@@ -214,9 +225,29 @@ def test_disable_on_a_unit_off_at_boot_has_nothing_to_do() -> None:
 
 def test_disable_of_a_running_unit_says_both() -> None:
     _, screen = stop(Runner(), Units(RUNNING), disable=True, gate="ask", typed="\n")
-    assert "it does not start at boot either after this" in " ".join(screen.split())
-    assert ("Type yes to stop replication and keep it off at boot, or press Enter to keep it running: "
-            in " ".join(screen.split()) + " ")
+    assert screen == ("would stop replication (on since 2026-11-29 03:12 UTC):\n"
+                      "  meanwhile  changes wait in Kinesis; dfr status says how long\n"
+                      "  at boot    it stays off (dfr start starts it again)\n"
+                      "\n"
+                      "Type yes to stop it and keep it off at boot (Enter cancels): \n"
+                      "cancelled: nothing changed (got an empty line, not yes)\n"
+                      "\n"
+                      "next: [host] to go ahead after all, run it again:\n"
+                      "    dfr stop --disable\n")
+
+
+def test_stop_of_a_unit_not_enabled_at_boot_or_restarting_says_so() -> None:
+    _, screen = stop(Runner(), Units(replace(RUNNING, enabled="disabled")), gate="ask", typed="\n")
+    assert "  at boot    it stays off (dfr start starts it again)\n" in screen
+    assert "Type yes to stop it (Enter cancels): \n" in screen
+    # A replicator systemd restarts is not "on since": its state is a row.
+    restarting = unit("activating", "auto-restart", exit_code=1, restarts=2, since=SINCE)
+    _, screen = stop(Runner(), Units(restarting), gate="ask", typed="\n")
+    assert screen.startswith("would stop replication:\n"
+                             "  now        the replicator exited with code 1; systemd restarts it (2\n"
+                             "             restarts so far)\n"
+                             "  meanwhile  changes wait in Kinesis; dfr status says how long\n")
+    assert rendered_problems(screen, strict_width=True) == []
 
 
 def test_disable_that_leaves_it_enabled_says_so() -> None:

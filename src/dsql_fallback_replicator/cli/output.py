@@ -276,13 +276,13 @@ def role_color(role: Role, *, look: bool = False, preview: bool = False) -> str:
 
 # The leads that open a line (V2-01): painted with their colon, in their role. The closed list of
 # the 2026-12-18 redesign (``LEADS``, conventions §1) is among them: done green; not yet, waiting,
-# running, nothing to do, cancelled, dry run and a bare or Ctrl-C stop bold; refused, cannot tell
-# and error bold red; ``stopped at <step>:`` (a stop by an error) bold red and ``stopped (Ctrl-C)
+# running, nothing to do, cancelled, dry run and a bare or Ctrl-C stop bold; differs, refused,
+# cannot tell and error bold red; ``stopped at <step>:`` (a stop by an error) bold red and ``stopped (Ctrl-C)
 # at <step>`` bold (``_STEP_LEADS``). A bare ``stopped:`` is a state the user chose (bold); a
 # command whose ``stopped:`` means more paints its own first (``own_lead``). The older leads stay
 # for the screens that still print them.
 _LEADS: dict[str, Role] = {
-    "error:": "fail", "cannot tell:": "fail", "refused:": "fail",
+    "error:": "fail", "cannot tell:": "fail", "refused:": "fail", "differs:": "fail",
     "done:": "ok",
     "not yet:": "planned", "waiting:": "planned", "running:": "planned", "nothing to do:": "planned",
     "cancelled:": "planned", "cancelled (Ctrl-C):": "planned", "stopped (Ctrl-C):": "planned",
@@ -1449,13 +1449,14 @@ def format_error(err: ReplicatorError, *, color: bool = False, here: Optional[Wh
 # ``skeleton`` puts the parts together with one blank line between them.
 
 # The closed list of line 1's leads (conventions §1). ``stopped`` is followed by `` at <step>`` (an
-# error stopped it) or `` (Ctrl-C)`` (`` at <step>`` after it when something changed).
-LEADS: tuple[str, ...] = ("not yet", "waiting", "running", "done", "nothing to do", "refused", "cancelled",
-                          "stopped", "cannot tell", "dry run", "error")
-# The paint of each lead (conventions §1): done green; refused, cannot tell, error and a stop at a
+# error stopped it) or `` (Ctrl-C)`` (`` at <step>`` after it when something changed). ``differs`` is
+# verify's: it did its work, and what it found is not all good (exit 1).
+LEADS: tuple[str, ...] = ("not yet", "waiting", "running", "done", "differs", "nothing to do", "refused",
+                          "cancelled", "stopped", "cannot tell", "dry run", "error")
+# The paint of each lead (conventions §1): done green; differs, refused, cannot tell, error and a stop at a
 # step (by an error) red; the others bold (a planned state, no hue).
 LEAD_ROLES: dict[str, Role] = {"not yet": "planned", "waiting": "planned", "running": "planned", "done": "ok",
-                               "nothing to do": "planned", "refused": "fail", "cancelled": "planned",
+                               "differs": "fail", "nothing to do": "planned", "refused": "fail", "cancelled": "planned",
                                "stopped": "planned", "cannot tell": "fail", "dry run": "planned", "error": "fail"}
 
 # The phrases every screen shares (conventions' phrases).

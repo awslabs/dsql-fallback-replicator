@@ -136,9 +136,16 @@ def run_again(commands: Sequence[Command]) -> None:
     again = tuple(commands)
 
 
+def asking() -> None:
+    """A question ``_ask`` does not put is on the screen (a password, which getpass reads): a Ctrl-C
+    or a hangup there says nothing changed, as at any question not answered."""
+    global asked
+    asked = True
+
+
 def going() -> None:
     """The word that goes on was given (or ``--yes``): a Ctrl-C from here may have changed
-    something. A command with a gate of its own (configure's yes/no) calls it too."""
+    something. A command with a gate of its own (configure's, a password typed twice) calls it too."""
     global went_on
     went_on = True
 
@@ -260,13 +267,19 @@ def ask_word(question: str, words: Sequence[str], *, stdin: TextIO, out: TextIO,
 def ask_line(question: str, *, stdin: TextIO, out: TextIO, attempts: int = 3) -> Optional[str]:
     """A non-empty line (a reason), asked again after an empty one; None after ``attempts`` empty
     answers or at end of input. The kept output (``activity.typed``) gets the line's end, never the
-    answer (the rollback records its reason): the next question stood on the reason's line there."""
+    answer (the rollback records its reason): the next question stood on the reason's line there.
+
+    A command asks it after its word and before it changes anything (unfreeze's reason): until the
+    line is given, a Ctrl-C or a hangup still says nothing changed (``went_on`` waits for it)."""
+    global went_on
+    went_on = False
     for _ in range(attempts):
         answer = _ask(question, stdin=stdin, out=out)
         if answer is None:
             return None
         activity.typed(out, None)
         if answer:
+            going()
             return answer
     return None
 

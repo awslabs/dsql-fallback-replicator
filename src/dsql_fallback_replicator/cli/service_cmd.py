@@ -4,9 +4,10 @@
 """``dfr stop`` and what ``dfr start`` shares with it: the children as the service user, the unit
 read from systemd, ``systemctl`` and the one result line (design §5.6, §5.7, D27).
 
-``dfr stop`` shows what it stops and asks ``Type yes to stop replication`` (``--disable``: also at
-boot); ``--yes`` skips the question; without a terminal it only previews (exit 2). On a stopped unit
-it has nothing to stop, except with ``--disable`` on a unit still enabled at boot (it asks).
+``dfr stop`` shows ``would stop replication (on since 21:57 UTC):`` with what happens meanwhile and
+at boot, and asks ``Type yes to stop it (Enter cancels)`` (``--disable``: also at boot); ``--yes``
+skips the question; without a terminal it only previews (exit 2). On a stopped unit it has nothing
+to stop, except with ``--disable`` on a unit still enabled at boot (it asks).
 
 Both refuse a configuration other than the service's (S32): the unit runs only
 ``/etc/dsql-fallback-replicator/config.yaml``; the refusal prints the foreground ``run`` for that
@@ -43,9 +44,10 @@ from ..exit_codes import ExitCode
 from ..runnable import FOREGROUND_STOP, HOST_CONFIG, Command, check_command, dfr, logs_command, program_command
 from ..systemd import UnitState
 from . import prompt
-from .output import Check, Role, cited, count, format_duration, is_copy_marker, lead, own_lead, prose_lines, when
+from .output import (Check, Role, cited, count, format_duration, is_copy_marker, lead, own_lead, preview_header,
+                     preview_rows, prose_lines, when)
 from .prompt import Gate
-from .report import Report, command_lines, from_json, told_why
+from .report import Fact, Report, command_lines, from_json, told_why
 
 UNIT = systemd.UNIT
 SERVICE_USER = "dfr"
@@ -511,8 +513,8 @@ def run_stop(*, config_path: str, disable: bool, gate: Gate, out: TextIO, err: T
         activity.note("not running")
         return ExitCode.OK
     report, question = _stop_preview(before, now, disable=disable)
-    flagged = dfr("stop", *(["--disable"] if disable else []), "--yes")
-    refused = ask(gate, report, prompt.Ask("yes", question, (flagged,)))
+    words = ["stop", *(["--disable"] if disable else [])]
+    refused = ask(gate, report, prompt.Ask("yes", question, (dfr(*words, "--yes"),), again=(dfr(*words),)))
     if refused is not None:
         return refused
     return act(verb, out=out, runner=runner, read_unit=read_unit, wait_seconds=wait_seconds, sleep=sleep,
@@ -520,27 +522,27 @@ def run_stop(*, config_path: str, disable: bool, gate: Gate, out: TextIO, err: T
 
 
 def _stop_preview(before: UnitState, now: datetime, *, disable: bool) -> tuple[Report, str]:
-    lines: list[str] = []
-    if running(before):
-        state = f"replication is on ({running_text(before, now)})"
-    else:
-        state = run_state(before, now)
-    # F18: how to decline, in the words of what stays.
-    if disable:
-        verdict = f"stop: {state}; it does not start at boot either after this (dfr start starts it again)"
-        question = "Type yes to stop replication and keep it off at boot, or press Enter to keep it running" \
-            if running(before) else "Type yes to keep it off at boot, or press Enter to leave it as it is"
-    elif enabled(before):
-        verdict = f"stop: {state}; it starts again at the next boot (dfr stop --disable keeps it off)"
-        question = "Type yes to stop replication, or press Enter to keep it running"
-    else:
-        verdict = f"stop: {state}"
-        question = "Type yes to stop replication, or press Enter to keep it running"
-    if running(before):
-        lines += prose_lines("while it is stopped, changes wait in Kinesis (dfr status shows how long they keep)",
-                             indent=0, hang=0, width=_WIDTH)
-    return Report(command="stop", config="", checks=[], verdict=verdict, sections=[("", lines)] if lines else [],
-                  verbose_option=False, json_option=False), question
+    """The preview and its question: ``would stop replication (on since 21:57 UTC):`` (``would keep
+    replication off at boot:`` for ``--disable`` on a stopped unit), then its rows: ``now``, the
+    unit's state when it is not simply on; ``meanwhile``, where the changes wait (no hours: dfr
+    status reads the retention, dfr stop asks nothing of AWS or the target); ``at boot``. The pid
+    is the record's (``unit``)."""
+    on = running(before)
+    note = None
+    if before.active == "active" and before.since is not None:
+        note = f"on since {when(before.since, now, ago=False)}"
+    header = preview_header("stop replication" if on else "keep replication off at boot", note=note)
+    again = not disable and enabled(before)
+    rows = [] if before.active == "active" else [("now", run_state(before, now))]
+    if on:
+        rows.append(("meanwhile", "changes wait in Kinesis; dfr status says how long"))
+    rows.append(("at boot", "it starts again (dfr stop --disable keeps it off)" if again else
+                 "it stays off (dfr start starts it again)"))
+    verb = "keep it off at boot" if not on else "stop it and keep it off at boot" if disable else "stop it"
+    facts = [Fact("unit", running_text(before, now))] if before.active == "active" else []
+    return Report(command="stop", config="", checks=[], verdict=header.removesuffix(":"), state=header,
+                  sections=[("", preview_rows(rows))], facts=facts, verbose_option=False,
+                  json_option=False), prompt.confirm_question("yes", verb)
 
 
 __all__ = ["CHECK_SECONDS", "CheckResult", "act", "check_argv", "child_argv", "run_check", "run_child", "run_state",

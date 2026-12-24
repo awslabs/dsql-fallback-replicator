@@ -12,8 +12,8 @@ table's result in ``_dfr_meta.verify_log``, which needs no undoing), in a termin
 one; ``--yes`` is still taken and changes nothing. While it compares, one live line on stderr
 says which table, where it is among them and the run's time (``  ◌ comparing app.orders (2 of 3),
 1m 5s of about 11m · safe to Ctrl-C``), erased before the result. The result is a short screen
-(``_ending``): line 1 says the outcome (``done: 1 table differs from DSQL, only in rows
-replication never wrote``), one ``✗`` row a table, and the one ``next:``; the full rendering
+(``_ending``): line 1 says the outcome (``done: 7 tables match DSQL``, ``differs: 1 table, only
+in rows replication never wrote``), one ``✗`` row a table, and the one ``next:``; the full rendering
 (each table's line, its columns, sample keys and origin, and the facts) is what ``--verbose``
 prints and what the command's activity record keeps (``dfr logs --activity --grep verify -n 1
 --output``). A table that could not be compared is a row and the others go on; Ctrl-C after a
@@ -56,7 +56,7 @@ from .admin_tables import _table_list, open_session
 from .live_line import SAFE, LiveLine, fitted, widest
 from .live_line import terminal as live_terminal
 from .output import (Check, WIDTH, after_ctrl_c, blocker_row, cells, count, format_duration, labelled_rows,
-                     listed, look_row, marked_lines, next_block, padded, paint, prose_lines, say_details, state_line,
+                     listed, look_row, marked_lines, next_block, padded, prose_lines, say_details, state_line,
                      stop_rows, total)
 from .prompt import GO, Gate
 from .report import Fact, Report, cannot_tell, render_json
@@ -761,7 +761,6 @@ class _Ending:
     label: Optional[str] = None
     command: Optional[Command] = None
     details: bool = False
-    bold: bool = False              # done: painted bold, not green: a difference (exit 1)
     done_rows: list[str] = field(default_factory=list)              # a stop's done and to do rows
 
 
@@ -891,11 +890,8 @@ def _ending(result: Result, options: Options, context: OriginContext, *, took: f
             qualifier = "in rows replication may have written"
         else:
             qualifier = NEVER_WROTE
-        verb = _verb(n, "differs", "differ")
-        verb = f"still {verb}" if still else verb
-        subject = _subject(n, m)
-        forms = [f"{subject} {verb} from DSQL, {qualifier}{end}", f"{subject} {verb}, {qualifier}{end}",
-                 f"{subject} {verb}, {qualifier}"]
+        found = f"{'still ' if still else ''}{_subject(n, m)}, {qualifier}"
+        forms = [found + end, found]
         rows = _named_rows(difference_rows + unsearched_rows, width=width)
         again = [r.table for r in ordered if kinds[r.table] != "pending"]
         if first == "pending":
@@ -914,7 +910,7 @@ def _ending(result: Result, options: Options, context: OriginContext, *, took: f
             written = [r.table for r in ordered if kinds[r.table] in ("written", "may")]
             label = f"once DSQL has had no writes for 5 minutes, compare {'it' if len(written) == 1 else 'them'} again"
             command, details = options.command(written, wait=True), True
-        return _Ending("done", forms, rows, label=label, command=command, details=details, bold=True)
+        return _Ending("differs", forms, rows, label=label, command=command, details=details)
     if unsearched:
         reason = f"{_subject(len(unsearched), m)} cannot be searched for target rows DSQL lacks"
         return _Ending("cannot tell", [reason + end, reason], _named_rows(unsearched_rows, width=width),
@@ -929,12 +925,7 @@ def _ending(result: Result, options: Options, context: OriginContext, *, took: f
 
 
 def _first_line(ending: _Ending, *, color: bool, record: bool) -> str:
-    line = state_line(ending.lead, ending.forms, color=color and not ending.bold, record=record)
-    if ending.bold and color:
-        # A difference is an answer (exit 1), not all good: bold, not green (G08's paint).
-        cut = len(ending.lead) + 1
-        return paint(line[:cut], "bold", enabled=True) + line[cut:]
-    return line
+    return state_line(ending.lead, ending.forms, color=color, record=record)
 
 
 def _row_lines(ending: _Ending, *, color: bool) -> list[str]:
@@ -1232,7 +1223,7 @@ def _row_ending(table: str, report: verify.RowReport, *, now: Optional[datetime]
     else:
         ts, deleted = report.watermark
         clause = f"replication {'deleted' if deleted else 'wrote'} it at {_when(ts, now)}"
-    forms = [f"{name} {key} differs; {clause}", f"{key} differs; {clause}"]
+    forms = [f"{name} {key}; {clause}", f"{key}; {clause}"]
     rows: list[tuple[str, str]] = []
     if report.in_dsql and not report.in_target:
         rows.append(("✗", "the target lacks this row"))
@@ -1279,8 +1270,9 @@ def _row_table(table: str, report: verify.RowReport) -> list[str]:
 
 def run_verify_row(cfg: ReplicatorConfig, services: Services, *, table: str, pk: list[str], show_values: bool,
                    out: TextIO, as_json: bool = False, verbose: bool = False, color: bool = False) -> int:
-    """One row, read only (G08-verify-pk): line 1 is the answer (``done: app.orders key 1
-    differs; replication never wrote this row``), a ``✗`` row says what differs, ``!`` rows what
+    """One row, read only (G08-verify-pk): line 1 is the answer (``differs: app.orders key
+    1; replication never wrote this row``; ``done: app.orders key 1 matches DSQL``), a ``✗`` row
+    says what differs, ``!`` rows what
     of the row is still pending, then the one next: (none for a match). ``verbose``: the row's
     table under the rows, which the record keeps too; ``show_values``: the table with each
     column's values, on the screen only (never in the log)."""
@@ -1311,9 +1303,7 @@ def run_verify_row(cfg: ReplicatorConfig, services: Services, *, table: str, pk:
         forms, rows, step = _row_ending(table, report)
 
         def screen(*, paint_it: bool, record: bool, table_lines: Sequence[str]) -> str:
-            first = state_line("done", forms, color=paint_it and ok, record=record)
-            if paint_it and not ok:
-                first = paint("done:", "bold", enabled=True) + first[len("done:"):]
+            first = state_line("done" if ok else "differs", forms, color=paint_it, record=record)
             marks = [line for mark, text in rows
                      for line in (blocker_row if mark == "✗" else look_row)(text, color=paint_it).split("\n")]
             parts = [[first, *marks], list(table_lines)]

@@ -419,8 +419,8 @@ def test_next_lines_prints_a_block_or_the_commands_then_the_then_step() -> None:
 def test_line_1_s_leads_are_a_closed_list_painted_by_role() -> None:
     from dsql_fallback_replicator.cli.output import LEAD_ROLES, LEADS, lead, lead_role, state_line
 
-    assert LEADS == ("not yet", "waiting", "running", "done", "nothing to do", "refused", "cancelled", "stopped",
-                     "cannot tell", "dry run", "error")
+    assert LEADS == ("not yet", "waiting", "running", "done", "differs", "nothing to do", "refused", "cancelled",
+                     "stopped", "cannot tell", "dry run", "error")
     assert set(LEAD_ROLES) == set(LEADS)
     assert lead_role("done") == "ok" and lead_role("stopped at the clone") == "fail"
     assert lead_role("stopped (Ctrl-C) at the clone") == "planned" and lead_role("cancelled (Ctrl-C)") == "planned"
@@ -438,6 +438,7 @@ def test_line_1_s_leads_are_a_closed_list_painted_by_role() -> None:
         "waiting: x": "\x1b[1mwaiting:\x1b[0m x", "running: x": "\x1b[1mrunning:\x1b[0m x",
         "nothing to do: x": "\x1b[1mnothing to do:\x1b[0m x", "cancelled: x": "\x1b[1mcancelled:\x1b[0m x",
         "dry run: x": "\x1b[1mdry run:\x1b[0m x", "refused: x": "\x1b[1;31mrefused:\x1b[0m x",
+        "differs: x": "\x1b[1;31mdiffers:\x1b[0m x",
         "cannot tell: x": "\x1b[1;31mcannot tell:\x1b[0m x", "error: x": "\x1b[1;31merror:\x1b[0m x",
         "stopped at the clone: x": "\x1b[1;31mstopped at the clone:\x1b[0m x",
         "stopped (Ctrl-C) at the clone": "\x1b[1mstopped (Ctrl-C) at the clone\x1b[0m",

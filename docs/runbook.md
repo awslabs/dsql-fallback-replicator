@@ -1401,8 +1401,8 @@ Until a table matches, a rollback refuses it, and on a rollback day `force` acce
 with the rollback. When the screen says `including N rows replication wrote` or
 `in rows replication may have written`, the difference may still be on its way: once DSQL has had
 no writes for five minutes and `dfr status --verbose` shows every open shard `behind 0.0s`, compare
-it again with `dfr verify --tables schema.table --wait-for-replication`; one that `still differs`
-is real, and the same decision follows.
+it again with `dfr verify --tables schema.table --wait-for-replication`; one that
+`differs: still …` names is real, and the same decision follows.
 
 **`not_verified`** (DEGRADED): tables have no verification result yet, in the first round or after a
 reload, so a rollback refuses them. Nothing is wrong: `dfr status --wait` waits until every table is
@@ -2150,16 +2150,17 @@ the admin shell and the row values of `verify --pk --show-values` and `admin dlq
 kept.
 
 `dfr logs --activity` shows them: a date line a day, then a row a command with the time, who ran it,
-the command and how it ended: `done`, `not yet`, `cancelled`, `refused`, `stopped`, `error`, `cannot
-tell`, `dry run`, a status word (`READY`), `started`, `fetched` (the admin shell got its script: how
-it ran there is in `~/dfr-setup/<form>.log`), or `exit N` for a shell, an older record, or a `done`,
-`nothing to do` or `dry run` that exited other than 0 (a verify that found a difference, a refused
-dry run). Without `-n`, `--since` and `--until` the list starts at this fallback's `configure` (the
-one after a teardown) and holds at most the last 20. `-n N` reaches further: the dim line `above:
-the fallback taken down <YYYY-MM-DD HH:MM> UTC` marks where the earlier fallback's commands end.
-`--grep RE` matches who ran it, the command or how it ended, never the kept output (`--grep
-'^teardown'` is the command teardown, not `setup teardown --packed`). `--output` shows the last
-command (`-n N`: the last N) in full: its row, then the screen it kept.
+the command and how it ended: `done`, `differs` (a verify that found a difference), `not yet`,
+`cancelled`, `refused`, `stopped`, `error`, `cannot tell`, `dry run`, a status word (`READY`),
+`started`, `fetched` (the admin shell got its script: how it ran there is in
+`~/dfr-setup/<form>.log`), or `exit N` for a shell, an older record, or a `done`, `nothing to do` or
+`dry run` that exited other than 0 (a refused dry run). Without `-n`, `--since` and `--until` the
+list starts at this fallback's `configure` (the one after a teardown) and holds at most the last 20.
+`-n N` reaches further: the dim line `above: the fallback taken down <YYYY-MM-DD HH:MM> UTC` marks
+where the earlier fallback's commands end. `--grep RE` matches who ran it, the command or how it
+ended, never the kept output (`--grep '^teardown'` is the command teardown, not `setup teardown
+--packed`). `--output` shows the last command (`-n N`: the last N) in full: its row, then the screen
+it kept.
 
 After a failure, a stop or cannot tell, the screen ends with a dim `details:` line that leads
 here, such as `dfr logs --activity --grep verify -n 1 --output`: the record of that command.
@@ -2415,9 +2416,9 @@ none came). A second SIGTERM ends a stopping command at once.
 
 ### How to read a screen
 
-- Line 1 is the state: a lead such as `done:`, `not yet:`, `refused:`, `cancelled:`, `stopped at …`,
-  `cannot tell:` or `dry run:` with a short reason, or for `status` its verdict word
-  (`READY  replication is current; every table matches DSQL`).
+- Line 1 is the state: a lead such as `done:`, `differs:` (`verify` found a difference), `not yet:`,
+  `refused:`, `cancelled:`, `stopped at …`, `cannot tell:` or `dry run:` with a short reason, or for
+  `status` its verdict word (`READY  replication is current; every table matches DSQL`).
 - Under it, only what blocks now or needs a look: `✗` blocks, `!` needs a look (change it, or accept
   it on purpose). A run that stopped has `done` and `to do` rows; a finished one may have `left`
   rows, what is now yours. `--verbose` adds the passed checks (`✓`), the notes (`·`), the facts and

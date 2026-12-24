@@ -172,7 +172,7 @@ def test_a_hangup_at_a_question_is_on_a_line_of_its_own_in_the_record(
     """The retest of 2026-12-24: dfr stop's question, a SIGHUP: the record had ``…keep it running:
     hung up (SIGHUP): nothing changed`` on one line."""
     def stop(args: Any) -> int:
-        sys.stdout.write("Type yes to stop replication: ")
+        sys.stdout.write("Type yes to stop it (Enter cancels): ")
         prompt.asked = True
         os.kill(os.getpid(), signal.SIGHUP)
         time.sleep(5)
@@ -183,7 +183,7 @@ def test_a_hangup_at_a_question_is_on_a_line_of_its_own_in_the_record(
     monkeypatch.setattr(activity.Capture, "stop", lambda self: (kept.append(ended(self)), kept[-1])[1])
     monkeypatch.setattr(commands, "cmd_teardown", stop)
     assert main([CONFIG, "teardown"]) == 129
-    assert kept[0].splitlines()[-2:] == ["Type yes to stop replication: ", "hung up (SIGHUP): nothing changed"]
+    assert kept[0].splitlines()[-2:] == ["Type yes to stop it (Enter cancels): ", "hung up (SIGHUP): nothing changed"]
 
 
 def test_a_signal_the_command_took_as_its_ctrl_c_still_exits_128_plus_its_number(
@@ -733,7 +733,79 @@ def test_a_password_or_a_typed_file_left_when_the_session_closed_ends_as_a_hangu
     assert gone_terminal.main([CONFIG, "teardown"]) == 129
     [entry] = gone_terminal.records()
     assert (entry.exit_code, entry.error) == (129, "hung up (terminal gone)")
+    if reads == "a password":
+        assert entry.said == "hung up (terminal gone): nothing changed"
     assert _no_crash(crash_directory)
+
+
+@pytest.mark.parametrize("typed", [0, 1], ids=["the password", "again"])
+@pytest.mark.parametrize("ends", ["SIGHUP", "Ctrl-C"])
+def test_set_password_stopped_at_its_question_changed_nothing_and_at_its_write_may_have(
+        ends: str, typed: int, in_a_terminal: Path, journal: list[tuple[Any, ...]], monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+    """A stop at either password question, before anything is written, said ``it may have changed
+    something``; once the write has begun it still does."""
+    from dsql_fallback_replicator.cli import password_cmd
+
+    def end() -> None:
+        if ends == "Ctrl-C":
+            raise KeyboardInterrupt
+        os.kill(os.getpid(), signal.SIGHUP)
+        time.sleep(5)
+
+    answers = ["s3cret"] * typed
+
+    def getpass(question: str) -> str:
+        if not answers:
+            end()
+        return answers.pop()
+
+    words = ["config", "set-password", "DFR_TARGET_PASSWORD"]
+    monkeypatch.setattr(commands, "cmd_config", lambda args: password_cmd.run_password_set(
+        args.name, config_path=CONFIG, env_path=str(tmp_path / "env"), out=sys.stdout, err=sys.stderr,
+        stdin=sys.stdin, getpass=getpass, read_unit=lambda: None))
+    code, said = (130, "cancelled (Ctrl-C)") if ends == "Ctrl-C" else (129, "hung up (SIGHUP)")
+    assert main([CONFIG, *words]) == code
+    err = capsys.readouterr().err
+    assert f"{said}: nothing changed\n" in err and "may have changed" not in err
+    assert ("run it again:" in err) is (ends == "Ctrl-C")
+    assert not (tmp_path / "env").exists()
+
+    answers = ["s3cret"] * 2
+    monkeypatch.setattr(password_cmd.envfile, "set_value", lambda *args: end())
+    assert main([CONFIG, *words]) == code
+    assert "it may have changed something" in capsys.readouterr().err
+
+
+def test_unfreeze_stopped_at_its_reason_changed_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The word comes before the reason there, and nothing is lifted before both: a Ctrl-C at the
+    reason said ``it may have changed something``."""
+    args = parse_args([CONFIG, "admin", "state", "unfreeze"])
+    monkeypatch.setattr(activity, "words", ["admin", "state", "unfreeze"])
+
+    class Interrupted(_Terminal):
+        def readline(self, *a: Any) -> str:
+            raise KeyboardInterrupt
+
+    prompt.reset()
+    assert prompt.ask_word("Type yes to lift the freeze (Enter cancels)", ["yes"], stdin=_Terminal("yes\n"),
+                           out=io.StringIO()) == "yes"
+    with pytest.raises(KeyboardInterrupt):
+        prompt.ask_line("Why do you unfreeze?", stdin=Interrupted(), out=io.StringIO())
+    assert interrupted_text(args, "write", terminal=False).startswith("cancelled (Ctrl-C): nothing changed\n")
+    assert interrupted_text(args, "write", terminal=False, stop="hung up (SIGHUP)") == "hung up (SIGHUP): nothing changed"
+    # The reason given, the freeze is being lifted.
+    assert prompt.ask_line("Why do you unfreeze?", stdin=_Terminal("it is over\n"), out=io.StringIO()) == "it is over"
+    assert "it may have changed something" in interrupted_text(args, "write", terminal=False)
+    prompt.reset()
+
+
+def test_a_configuration_typed_at_the_terminal_and_stopped_changed_nothing() -> None:
+    """dfr config --file - only reads."""
+    prompt.reset()
+    args = parse_args([CONFIG, "config", "--file", "-"])
+    assert interrupted_text(args, main_module._class(args), terminal=False, stop="hung up (SIGHUP)") == \
+        "hung up (SIGHUP): nothing changed (it only reads)"
 
 
 def test_configure_s_question_left_when_the_session_closed_ends_as_a_hangup_with_nothing_changed(

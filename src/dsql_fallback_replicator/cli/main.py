@@ -2425,8 +2425,9 @@ def interrupted_text(args: argparse.Namespace, cls: Optional[str], *, terminal: 
       a wait says its verdict only when it ends, so a stopped one reads ``stopped``.
     - verify before its first table: ``stopped (Ctrl-C): nothing compared yet`` and the next: to
       run it again (``again_commands``).
-    - At a question not answered with its word (configure's questions too): ``cancelled (Ctrl-C):
-      nothing changed``, one blank line and ``next: [host] to go ahead after all, run it again:``.
+    - At a question not answered with its word (configure's questions and a password's too):
+      ``cancelled (Ctrl-C): nothing changed``, one blank line and ``next: [host] to go ahead
+      after all, run it again:``.
     - Otherwise (a word typed, ``--yes``, a flag that confirms, or a command that asks nothing)
       ``<stop>: it may have changed something``, and ``dfr`` says where it stands, after one
       blank line (R-D). The command is not named (the user's decision of 2026-12-24): the record's

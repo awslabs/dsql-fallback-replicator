@@ -36,6 +36,7 @@ from ..errors import ConfigError, ReplicatorError
 from ..exit_codes import ExitCode
 from ..runnable import HOST_CONFIG, Command, config_set, dfr, set_password_command
 from ..systemd import UnitState
+from . import prompt
 from .output import Check, prose_lines
 from .report import Report, render_text
 
@@ -56,7 +57,9 @@ def _isatty(stream: object) -> bool:
 def ask_password(name: str, *, getpass: Callable[..., str], err: TextIO, attempts: int = ATTEMPTS,
                  empty: str = "change nothing") -> Optional[str]:
     """The password, typed twice and not shown; asked again after two that differ, ``attempts``
-    times at most. None when the first answer is empty (``empty`` says what Enter does)."""
+    times at most. None when the first answer is empty (``empty`` says what Enter does). A question
+    like the others (``prompt.asking``): a Ctrl-C or a hangup here says nothing changed."""
+    prompt.asking()
     for _ in range(attempts):
         try:
             first = getpass(f"Password for {name} (not shown; Enter: {empty}): ")
@@ -249,6 +252,7 @@ def run_password_set(name: str, *, config_path: str, env_path: str, out: TextIO,
     if password is None:
         out.write(NOTHING_TYPED + "\n")
         return ExitCode.OK
+    prompt.going()                      # from here a Ctrl-C may have changed something
     written = envfile.set_value(path, name, password)
     activity.note(f"set {name} in {written}")
     checks: list[Check] = []

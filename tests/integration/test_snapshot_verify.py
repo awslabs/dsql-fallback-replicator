@@ -188,7 +188,7 @@ def test_verify_prints_a_line_per_table_then_what_to_do(target: DbTarget) -> Non
                           as_of_replicated=False, extra=True, out=out)
         lines = out.getvalue().splitlines()
         assert code == ExitCode.RUNTIME_ERROR, lines
-        assert lines[0].startswith("done: 1 table differs from DSQL, "), lines
+        assert lines[0].startswith("differs: 1 table, "), lines
         assert lines[1] == f"  ✗ {schema}.orders  1 row missing on the target", lines
         assert lines[2] == "" and lines[3].startswith("next: [host] ") and "More:" not in out.getvalue()
         assert "dfr admin resync" not in out.getvalue()                  # canonical 4: decide first

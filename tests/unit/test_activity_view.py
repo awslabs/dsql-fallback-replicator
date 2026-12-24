@@ -211,7 +211,9 @@ def test_a_command_as_the_view_shows_it() -> None:
     ("teardown  → exit 1 · 47m 40s · said: stopped (Ctrl-C) at the final snapshot · error: interrupted", "stopped"),
     ("init  → exit 1 · 0.4s · said: refused: the target has rows · error: the target has rows", "refused"),
     ("setup clone --packed  → exit 0 · 0.2s · tools 5 · said: fetched", "fetched"),
-    # A clean word with an exit other than 0 reads by its exit: a verify that found a difference,
+    ("verify --tables app.t  → exit 1 · 1.2s · said: differs: 1 table, only in rows replication never wrote",
+     "differs"),
+    # A clean word with an exit other than 0 reads by its exit: an older verify that found a difference,
     # a dry run that would be refused, one without a terminal (G09: ``rollback --dry-run  exit 1``).
     ("verify --tables app.t  → exit 1 · 1.2s · said: done: 1 table differs from DSQL, only in rows replication "
      "never wrote", "exit 1"),
@@ -395,8 +397,8 @@ def test_output_shows_what_a_record_without_a_kept_screen_said(tmp_path: Path, c
 
 
 def test_a_command_that_exited_non_zero_never_reads_as_a_clean_end(tmp_path: Path, capsys: Any) -> None:
-    """A verify that found a difference says ``done: …`` and exits 1, a refused dry run says ``dry
-    run: …`` and exits 1: each is listed by its exit (G09's ``rollback --dry-run  exit 1``), so
+    """A verify that found a difference reads ``differs``; one of an earlier version said ``done: …``
+    and exited 1, a refused dry run says ``dry run: …`` and exits 1: each is listed by its exit (G09's ``rollback --dry-run  exit 1``), so
     that the list alone never reads like a match or a go-ahead; a dry run that would go ahead
     stays ``dry run``. --output's header has the exit and the time, the line 1 it said under it."""
     config = _config(tmp_path, [
@@ -428,6 +430,28 @@ def test_a_command_that_exited_non_zero_never_reads_as_a_clean_end(tmp_path: Pat
         "",
         "dry run: a rollback now would go ahead"]
     assert _shown(config, capsys, "--grep", "^exit")[0] == 'the 2 commands matching "^exit"'
+
+
+def test_a_verify_that_found_a_difference_reads_differs_in_red(tmp_path: Path, capsys: Any) -> None:
+    config = _config(tmp_path, [
+        "2026-12-18T03:10:50Z  ssm-user  verify --tables ecommerce.orders  → exit 1 · 8.0s · said: differs: 1 table, "
+        "only in rows replication never wrote",
+        f"{activity.OUTPUT_PREFIX}differs: 1 table, only in rows replication never wrote"])
+    assert _shown(config, capsys)[2:] == [
+        "2026-12-18 UTC", "  03:10:50  ssm-user  verify --tables ecommerce.orders  differs"]
+    assert _shown(config, capsys, "-n", "1", "--output")[2:] == [
+        "2026-12-18 UTC",
+        "  03:10:50  ssm-user  verify --tables ecommerce.orders",
+        "                      differs (exit 1, 8.0s)",
+        "",
+        "differs: 1 table, only in rows replication never wrote"]
+    line = activity.view_line(
+        "2026-12-18T03:10:50Z  ssm-user  verify  → exit 1 · 8.0s · said: differs: 1 table, only in rows replication "
+        "never wrote")
+    assert line is not None
+    from dsql_fallback_replicator.cli.output import ROLE_COLORS
+
+    assert logs_cmd._paint(line) == ROLE_COLORS["fail"]
 
 
 @pytest.mark.parametrize(("words", "said", "command"), [
