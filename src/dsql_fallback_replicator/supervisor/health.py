@@ -777,9 +777,10 @@ def evaluate(doc: Mapping[str, Any], *, now: datetime, thresholds: Thresholds = 
     # The grace for tables not verified yet counts from the first round's start, which run keeps
     # across its restarts and those of its verify process (the status document carries it over),
     # or, while no round has started (verification off, or held back by lag), from the first
-    # init, which _dfr_meta keeps: those tables stayed READY although rollback refuses them. Not
-    # from the init when a round is known: init can pass days before the first run. Not DEGRADED
-    # from the start either: a first round takes hours on a large database (D39 for the dry run).
+    # init, which _dfr_meta keeps. Not from the init when a round is known: init can pass days
+    # before the first run. Not verify_stale from the start either: a first round takes hours on a
+    # large database (D39 for the dry run); until then the tables are not_verified (below), which is
+    # DEGRADED too but sends no notice.
     since = first_round or first_run_at
     start = "verification started" if first_round is not None else "first init"
     # A reload or a checkpoint reset makes tables unverified again (D44): their grace counts from it.

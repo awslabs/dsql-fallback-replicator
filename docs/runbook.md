@@ -117,9 +117,10 @@ rows:
 | Resync | a reload of tables that runs, or the last one ([reloading tables (admin resync)](#reloading-tables-admin-resync)) |
 | Safety margin | how long the replicator can stay stopped before unapplied changes expire from Kinesis ([retention](#downtime-tolerance-and-kinesis-retention)) |
 
-**Time left.** The first round of verification and a running resync say how long they have left
-(`about 40m left`, in the live line of `--wait` and in `--verbose`), only after a minute and 10,000
-rows of that work. `dfr verify`'s live line gives the whole run's from its start
+**Time left.** `--verbose` says how long the first round of verification and a running resync have
+left (`about 40m left`), and so does line 1 where it has room. While tables are compared, the live
+line of `--wait` gives the estimate of the whole wait (`1m 5s of about 40m`). They appear only after
+a minute and 10,000 rows of that work. `dfr verify`'s live line gives its estimate from the start
 (`1m 5s of about 11m`). Each is an estimate: a table with wide rows takes longer than its count says.
 
 ## Status reasons
@@ -1443,8 +1444,9 @@ affected. Fix what `dfr logs --errors` shows, then run `dfr stop` and `dfr start
 - The comparison runs in a child process of the replicator (`verify.isolation: process`). On a host
   with a single vCPU, `verify.isolation: thread` keeps it inside the replicator.
 - `verify.enabled: false` turns continuous verification off. Then only `dfr verify` or
-  `rollback --verify` verifies the tables, and both need DSQL; a day later status is DEGRADED with
-  `verify_stale`. Leave it on unless DSQL cannot take the reads.
+  `rollback --verify` verifies the tables, and both need DSQL. Until one has, status is DEGRADED with
+  `not_verified`; with `verify_stale` once 24 hours have passed, or once a match is older than that.
+  Leave it on unless DSQL cannot take the reads.
 
 #### LWW skip ratio
 
