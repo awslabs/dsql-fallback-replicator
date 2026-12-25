@@ -181,9 +181,9 @@ policy:
   zero_date: fail
   # aurora-mysql: triggers on mapped tables are saved and dropped by init and created again
   # by rollback --apply (the target is the replicator's alone until then). The only choice:
-  # DSQL has no triggers, so their effects already arrive as CDC records, and a trigger
-  # firing for them would apply them twice. aurora-postgresql skips triggers per session
-  # instead.
+  # what DSQL's own triggers or the application change there already arrives as CDC records,
+  # and a trigger firing for them would apply its effect twice. aurora-postgresql skips
+  # triggers per session instead.
   # one of: drop-and-restore
   triggers: drop-and-restore
   # When dead-letter volume stops replication.

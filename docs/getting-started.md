@@ -42,7 +42,7 @@ one replicator: for more DSQL clusters or targets, set up one host each
    changes committed after it is `ACTIVE`. Stop the migration's own replication into DSQL (its
    "forward CDC") in step 4, before `dfr start`. Never stop the DSQL CDC stream.
 2. **The Kinesis retention (168 hours by default) is your downtime budget:** a longer stop of the
-   replicator or the target loses the changes in between. If a stop may last longer, raise the
+   replicator or the target loses the changes that expire. If a stop may last longer, raise the
    retention
    ([runbook, Downtime tolerance and Kinesis retention](runbook.md#downtime-tolerance-and-kinesis-retention)).
 3. **A rollback can lose what the replication lag holds** (the RPO): stop the application's
@@ -53,7 +53,7 @@ one replicator: for more DSQL clusters or targets, set up one host each
 | Item | Requirement |
 |---|---|
 | Original Aurora | Aurora PostgreSQL 15+ or Aurora MySQL 3.x+ (or RDS for PostgreSQL 15+ / MySQL 8.0.23+); a primary key on every replicated table; on PostgreSQL, all of them in one database |
-| Aurora DSQL | admin access; fewer than 5 CDC streams on the cluster; the same account and Region as everything below |
+| Aurora DSQL | admin access; fewer than 5 CDC streams on the cluster; the same account and Region as everything else here (only the target of a [continuous replica](runbook.md#using-it-as-a-continuous-replica) may be elsewhere) |
 | Replicator host | EC2, Amazon Linux 2023, 2 vCPUs or more (c7g.large), with an instance role and no access keys; a **Session Manager managed node** in a VPC that reaches the target; outbound HTTPS to Kinesis, Secrets Manager, CloudWatch, Systems Manager and the DSQL API, port 5432 to the DSQL endpoint, and HTTPS to github.com and PyPI (or your mirror) |
 | Admin shell | AWS CloudShell or your workstation, with an AWS CLI v2 where `aws dsql create-stream help` works, `base64 --decode` and `gunzip` (Windows: WSL or CloudShell), and the IAM policy below. Long commands: [Idle sessions](#idle-sessions) |
 
@@ -730,15 +730,17 @@ It asks as in step 2 and ends with the block of step 3: go on from there.
 
 ## Limitations worth knowing
 
-- Nothing alerts you when the replicator or the host stops: the tool sets up no monitoring outside
-  the replicator. Check `dfr status` regularly, or watch the host with your own monitoring (for
-  example the systemd unit `dsql-fallback-replicator`, or the EC2 instance's status checks). The
-  replicator's SNS notices (`observability.sns_topic_arn`) cover verdict changes while it is
-  alive. If replication or the target stays down longer than the Kinesis retention (7 days by
-  default), the changes in between are lost and the clone is no longer a way back.
+- Nothing alerts you when the replicator or the host stops suddenly (a killed process, a lost
+  host): the tool sets up no monitoring outside the replicator. Check `dfr status` regularly, or
+  watch the host with your own monitoring (for example the systemd unit
+  `dsql-fallback-replicator`, or the EC2 instance's status checks). The replicator's SNS notices
+  (`observability.sns_topic_arn`) cover verdict changes and a stop on an error, while it can still
+  send them. If replication or the target stays down longer than the Kinesis retention (7 days by
+  default), the changes that expire are lost, and the clone is no longer a way back until you
+  reload it.
 - The target is not transactionally consistent: per row, the latest change wins
   (last-writer-wins). A transaction in flight at the rollback may be partly applied; the trust
-  report names it.
+  report names those it knows of.
 - DDL is not replicated. Make each DSQL schema change on the target too (`dfr shell target --write`),
   then run `dfr admin mapping refresh`.
 

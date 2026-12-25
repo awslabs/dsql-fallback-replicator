@@ -82,8 +82,9 @@ day, before the clone is made
 - **Nothing may replicate the target back into DSQL.** A migration's own replication from Aurora
   to DSQL must be finished and stopped first, or the two directions undo each other's changes.
 - **The Kinesis retention is the downtime budget.** While the target or the replicator is down,
-  changes wait in Kinesis (168 hours by default); a longer stop loses them, and nothing alerts you
-  when the replicator stops ([known limitations](docs/runbook.md#known-limitations)).
+  changes wait in Kinesis (168 hours by default); a longer stop loses those that expire, and nothing
+  alerts you when the host is lost or the process is killed
+  ([known limitations](docs/runbook.md#known-limitations)).
 - **A replicator writes into one PostgreSQL database, and a DSQL cluster takes at most 5** (one CDC
   stream each, DSQL's limit per cluster).
 - **The target is the replicator's.** Other clients may read it but not write the replicated
@@ -99,7 +100,7 @@ day, before the clone is made
 | Item | Requirement |
 |---|---|
 | Source | an Aurora DSQL cluster and admin access to it |
-| Target | Aurora MySQL 3.x+ or Aurora PostgreSQL 15+, or RDS for MySQL 8.0.23+ / PostgreSQL 15+, in the same account and Region |
+| Target | Aurora MySQL 3.x+ or Aurora PostgreSQL 15+, or RDS for MySQL 8.0.23+ / PostgreSQL 15+, in the same account and Region (a [continuous replica](docs/runbook.md#using-it-as-a-continuous-replica) may be elsewhere) |
 | Host | an EC2 instance (Amazon Linux 2023, 2 vCPUs or more) with an instance role, managed by Session Manager, reaching the target, the AWS APIs, and github.com and PyPI (or your mirror) for the installation |
 | Admin shell | AWS CloudShell or a workstation with the AWS CLI v2, `base64 --decode` and `gunzip`, for the AWS resources the host may not create: it gets each script from the host through Session Manager. Its IAM policy: `dfr setup admin-policy` on the host prints it, every resource named ([runbook](docs/runbook.md#the-admin-shells-policy)) |
 | Database accounts | none to create for a clone: the DSQL `admin` role and the original's admin user secret (dedicated least-privilege accounts are an option). A database that exists now (`target.existing`) needs a dedicated account (`dfr setup sql` prints its grants) |

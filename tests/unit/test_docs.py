@@ -889,17 +889,17 @@ def test_the_docs_name_no_alarm(path: Path) -> None:
 
 
 LIMITATION = (
-    "Nothing alerts you when the replicator or the host stops: the tool sets up no monitoring outside the replicator. "
-    "Check `dfr status` regularly, or watch the host with your own monitoring (for example the systemd unit "
-    "`dsql-fallback-replicator`, or the EC2 instance's status checks). The replicator's SNS notices "
-    "(`observability.sns_topic_arn`) cover verdict changes while it is alive. If replication or the target stays down "
-    "longer than the Kinesis retention (7 days by default), the changes in between are lost and the clone is no longer "
-    "a way back.")
+    "Nothing alerts you when the replicator or the host stops suddenly (a killed process, a lost host): the tool "
+    "sets up no monitoring outside the replicator. Check `dfr status` regularly, or watch the host with your own "
+    "monitoring (for example the systemd unit `dsql-fallback-replicator`, or the EC2 instance's status checks). The "
+    "replicator's SNS notices (`observability.sns_topic_arn`) cover verdict changes and a stop on an error, while "
+    "it can still send them. If replication or the target stays down longer than the Kinesis retention (7 days by "
+    "default), the changes that expire are lost, and the clone is no longer a way back until you reload it.")
 LIMITATION_KO = (
-    "복제기나 호스트가 멈춰도 알려 주는 것이 없다. 도구는 복제기 밖의 감시를 만들지 않는다. `dfr status`를 정기적으로 보거나, "
+    "복제기나 호스트가 갑자기 멈추면(프로세스 강제 종료, 호스트 손실) 알려 주는 것이 없다. 도구는 복제기 밖의 감시를 만들지 않는다. `dfr status`를 정기적으로 보거나, "
     "자체 모니터링(예: systemd 유닛 `dsql-fallback-replicator`, EC2 인스턴스의 상태 검사)으로 호스트를 지켜본다. 복제기의 SNS "
-    "알림(`observability.sns_topic_arn`)은 복제기가 살아 있는 동안의 판정 변화를 알린다. 복제나 타깃이 Kinesis 보관 기간(기본 7일)보다 "
-    "오래 멈춰 있으면 그 사이의 변경을 잃고, 클론은 더 이상 돌아갈 곳이 아니다.")
+    "알림(`observability.sns_topic_arn`)은 복제기가 아직 보낼 수 있는 동안 판정 변화와 오류로 멈춘 것을 알린다. 복제나 타깃이 Kinesis 보관 기간(기본 "
+    "7일)보다 오래 멈춰 있으면 보관 기간이 지난 변경을 잃고, 클론은 다시 적재하기 전까지 돌아갈 곳이 아니다.")
 # The sentences the runbook's Known limitations words as the guide does (the run words of
 # 2026-12-24: the process is the replicator, its state replication).
 LIMITATION_SHARED = ("when the replicator or the host stops", "no monitoring outside the replicator",
@@ -914,7 +914,7 @@ def test_both_guides_state_the_accepted_risk() -> None:
     assert LIMITATION in flat(section(read(GUIDE), "## Limitations worth knowing"))
     assert LIMITATION_KO in flat(section(read(KOREAN), "## 알아 둘 한계"))
     assert flat(read(GUIDE)).count("Nothing alerts you when the replicator or the host stops") == 1
-    assert flat(read(KOREAN)).count("복제기나 호스트가 멈춰도 알려 주는 것이 없다") == 1
+    assert flat(read(KOREAN)).count("복제기나 호스트가 갑자기 멈추면") == 1
     known = flat(section(read(RUNBOOK), "## Known limitations"))
     for said in LIMITATION_SHARED:
         assert said in LIMITATION and known.count(said) == 1, said

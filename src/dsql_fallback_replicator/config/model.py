@@ -831,9 +831,9 @@ class PolicyConfig(_Section):
     triggers: Literal["drop-and-restore"] = Field(
         default="drop-and-restore",
         description="aurora-mysql: triggers on mapped tables are saved and dropped by init and created again by "
-        "rollback --apply (the target is the replicator's alone until then). The only choice: DSQL has no "
-        "triggers, so their effects already arrive as CDC records, and a trigger firing for them would apply "
-        "them twice. aurora-postgresql skips triggers per session instead.",
+        "rollback --apply (the target is the replicator's alone until then). The only choice: what "
+        "DSQL's own triggers or the application change there already arrives as CDC records, and a trigger "
+        "firing for them would apply its effect twice. aurora-postgresql skips triggers per session instead.",
     )
 
     @field_validator("triggers", mode="before")

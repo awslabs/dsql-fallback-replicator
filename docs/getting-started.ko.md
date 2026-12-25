@@ -28,7 +28,7 @@ application ──writes──▶ Aurora DSQL ──CDC stream──▶ Kinesis 
 ### 꼭 알아 둘 세 가지
 
 1. **순서가 중요하다.** CDC 스트림은 cut over 며칠 전에 만든다(3단계). 스트림은 `ACTIVE`가 된 뒤에 커밋된 변경만 담기 때문이다. 마이그레이션이 DSQL로 하는 복제(정방향 CDC)를 4단계에서 `dfr start` 전에 멈춘다. DSQL CDC 스트림은 절대 멈추면 안 된다.
-2. **Kinesis 보관 기간(기본 168시간)이 곧 다운타임 허용치다.** 복제기나 타깃이 그보다 오래 멈추면 그 사이의 변경을 잃는다. 그보다 오래 멈출 수도 있으면 보관 기간을 늘린다([runbook, Downtime tolerance and Kinesis retention](runbook.md#downtime-tolerance-and-kinesis-retention)).
+2. **Kinesis 보관 기간(기본 168시간)이 곧 다운타임 허용치다.** 복제기나 타깃이 그보다 오래 멈추면 보관 기간이 지난 변경을 잃는다. 그보다 오래 멈출 수도 있으면 보관 기간을 늘린다([runbook, Downtime tolerance and Kinesis retention](runbook.md#downtime-tolerance-and-kinesis-retention)).
 3. **롤백하면 복제 지연만큼의 변경을 잃을 수 있다**(RPO). 롤백 전에 애플리케이션의 DSQL 쓰기를 멈추고 지연이 줄어들기를 기다린다.
 
 ### 준비물
@@ -36,7 +36,7 @@ application ──writes──▶ Aurora DSQL ──CDC stream──▶ Kinesis 
 | 항목 | 조건 |
 |---|---|
 | 원래 Aurora | Aurora PostgreSQL 15 이상 또는 Aurora MySQL 3.x 이상(또는 RDS for PostgreSQL 15 이상 / MySQL 8.0.23 이상). 복제할 테이블마다 기본 키가 있어야 한다. PostgreSQL에서는 그 테이블이 모두 한 database에 있어야 한다 |
-| Aurora DSQL | admin 접속. 클러스터의 CDC 스트림이 5개 미만이어야 한다. 아래의 모든 것과 같은 계정, 같은 리전에 둔다 |
+| Aurora DSQL | admin 접속. 클러스터의 CDC 스트림이 5개 미만이어야 한다. 여기 나오는 다른 모든 것과 같은 계정, 같은 리전에 둔다([지속 복제본](runbook.md#using-it-as-a-continuous-replica)의 타깃만 다른 곳에 있을 수 있다) |
 | 복제기 호스트 | EC2, Amazon Linux 2023, vCPU 2개 이상(c7g.large). 인스턴스 역할이 있고 액세스 키는 두지 않는다. 타깃에 닿는 VPC의 **Session Manager 관리형 노드**여야 한다. Kinesis, Secrets Manager, CloudWatch, Systems Manager, DSQL API로 나가는 HTTPS, DSQL 엔드포인트로 가는 5432 포트, github.com과 PyPI(또는 사용하는 미러)로 가는 HTTPS가 필요하다 |
 | 관리용 셸 | AWS CloudShell 또는 작업 PC. `aws dsql create-stream help`가 동작하는 AWS CLI v2, `base64 --decode`와 `gunzip`(Windows에서는 WSL이나 CloudShell), 아래의 IAM 정책이 있어야 한다. 오래 걸리는 명령: [유휴 세션](#유휴-세션) |
 
@@ -591,8 +591,8 @@ next: [host] for a new fallback, move its files away and configure again:
 
 ## 알아 둘 한계
 
-- 복제기나 호스트가 멈춰도 알려 주는 것이 없다. 도구는 복제기 밖의 감시를 만들지 않는다. `dfr status`를 정기적으로 보거나, 자체 모니터링(예: systemd 유닛 `dsql-fallback-replicator`, EC2 인스턴스의 상태 검사)으로 호스트를 지켜본다. 복제기의 SNS 알림(`observability.sns_topic_arn`)은 복제기가 살아 있는 동안의 판정 변화를 알린다. 복제나 타깃이 Kinesis 보관 기간(기본 7일)보다 오래 멈춰 있으면 그 사이의 변경을 잃고, 클론은 더 이상 돌아갈 곳이 아니다.
-- 타깃은 트랜잭션 단위로 일관되지 않다. 행마다 가장 늦은 변경이 이긴다(last-writer-wins). 롤백 순간 진행 중이던 트랜잭션은 일부만 적용되었을 수 있고, 신뢰 리포트가 그 트랜잭션을 알려 준다.
+- 복제기나 호스트가 갑자기 멈추면(프로세스 강제 종료, 호스트 손실) 알려 주는 것이 없다. 도구는 복제기 밖의 감시를 만들지 않는다. `dfr status`를 정기적으로 보거나, 자체 모니터링(예: systemd 유닛 `dsql-fallback-replicator`, EC2 인스턴스의 상태 검사)으로 호스트를 지켜본다. 복제기의 SNS 알림(`observability.sns_topic_arn`)은 복제기가 아직 보낼 수 있는 동안 판정 변화와 오류로 멈춘 것을 알린다. 복제나 타깃이 Kinesis 보관 기간(기본 7일)보다 오래 멈춰 있으면 보관 기간이 지난 변경을 잃고, 클론은 다시 적재하기 전까지 돌아갈 곳이 아니다.
+- 타깃은 트랜잭션 단위로 일관되지 않다. 행마다 가장 늦은 변경이 이긴다(last-writer-wins). 롤백 순간 진행 중이던 트랜잭션은 일부만 적용되었을 수 있고, 신뢰 리포트가 알고 있는 트랜잭션을 알려 준다.
 - DDL은 복제하지 않는다. DSQL의 스키마를 바꿀 때마다 타깃에서도 같게 바꾸고(`dfr shell target --write`), 그다음 `dfr admin mapping refresh`를 실행한다.
 
 전체 목록은 [runbook, Known limitations](runbook.md#known-limitations)에 있다.

@@ -245,7 +245,7 @@ def test_an_empty_trigger_policy_of_an_earlier_configuration_means_the_default(m
 
 @pytest.mark.parametrize("removed", ["keep", "guard-variable"])
 def test_removed_trigger_policies_are_refused(minimal: dict[str, Any], tmp_path: Path, removed: str) -> None:
-    """Triggers firing for replicated changes would apply DSQL's effects twice (DSQL has no triggers)."""
+    """Triggers firing for replicated changes would apply an effect twice: DSQL's CDC records already carry it."""
     minimal["policy"] = {"triggers": removed}
     error = config_error(minimal, tmp_path)
     assert "no longer supported" in (error.why or "") and "policy.triggers" in (error.why or "")

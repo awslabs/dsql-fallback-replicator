@@ -68,6 +68,9 @@ dsql-fallback-replicator, and taking it down at the end. New to the tool? Read
 - [Downtime tolerance and Kinesis retention](#downtime-tolerance-and-kinesis-retention)
 - [Security: IAM, database accounts and TLS](#security-iam-database-accounts-and-tls)
 - [Known limitations](#known-limitations)
+  - [Before you adopt it](#before-you-adopt-it)
+  - [Values that do not arrive exactly](#values-that-do-not-arrive-exactly)
+  - [What it costs to run](#what-it-costs-to-run)
 
 ## Reading status
 
@@ -668,11 +671,13 @@ Keep copies of the configuration off the host ([replacing the host](#replacing-t
 dfr can also replicate into a target that is not a clone, such as a reporting copy, as a standing
 one-way replica. How the host reaches the target decides the setup:
 
-- The database's own RDS endpoint, a cluster's writer endpoint or an instance's: set
+- The database's own RDS endpoint (a cluster's writer endpoint or an instance's), in the same
+  Region and account: set
   `target.existing` and follow [using an existing database](#using-an-existing-database). The
   teardown then never deletes it, and the access script grants the host's access.
-- A CNAME or another host: leave `target.existing` out. Granting the host's access to the target
-  and its secret is yours.
+- A CNAME, another host, or a database in another Region or account: leave `target.existing` out.
+  Granting the host's access to the target and its secret is yours. Never give a proxy, a reader or
+  a custom endpoint.
 
 1. Create the target tables yourself, with the same schema and table names (or
    `mapping.table_overrides`) and the same primary keys. DDL is not replicated: apply a later
@@ -709,8 +714,8 @@ teardown never deletes the database. Without it, dfr makes a clone on the cut ov
 **How to set it.** `dfr configure` asks: answer 2 at `Where does the replicator write?`, or give
 `dfr configure --target-host <writer endpoint>`. It then asks whether the database holds what DSQL
 held at the cut over (the declared baseline, below). `target.host` must be the database's own RDS
-endpoint (the table below). For a proxy, a custom endpoint, a CNAME, an address, or a database in
-another Region or account, leave `target.existing` out and follow
+endpoint (the table below); a proxy, a reader or a custom endpoint is refused. For a CNAME, an
+address, or a database in another Region or account, leave `target.existing` out and follow
 [using it as a continuous replica](#using-it-as-a-continuous-replica).
 
 Choose the database before the access script runs. Once the host's access is recorded, or init has
@@ -1627,7 +1632,8 @@ not make (`target.existing`), dfr changed none of its settings: check them with 
    After the word, in this order, it:
    - freezes replication: the replicator stops with exit code 4 and is not restarted, and the final
      holds, dead letters and incomplete transactions are recorded;
-   - advances sequences and AUTO_INCREMENT past the replicated keys;
+   - advances AUTO_INCREMENT, and the sequences the replicated columns own, past the replicated
+     keys ([others are yours](#before-you-adopt-it));
    - creates again the MySQL triggers init saved: on a clone as the rollback account, so their
      DEFINER changes ([database accounts](#database-accounts)); on `target.existing` each as its
      own definer; with `rollback.restore_triggers: false` it prints them for a DBA instead;
@@ -1664,9 +1670,9 @@ fallback is no longer needed: [m](#m-taking-the-fallback-down).
 
 #### Orphans in the rollback checks
 
-The target's foreign keys are not enforced while replicating, and DSQL enforces none. So
-`rollback` scans every foreign key of the replicated tables for child rows without a parent, and
-asks DSQL about each sample:
+The target's foreign keys are not enforced while replicating, and DSQL enforces only those created
+there too. So `rollback` scans every foreign key of the replicated tables for child rows without a
+parent. For a key DSQL does not enforce, it asks DSQL about each sample:
 
 | Finding | What it means |
 |---|---|
@@ -2672,64 +2678,119 @@ target and receive the password. `disable` is accepted only for a loopback host,
 
 What dfr cannot do. The first list decides whether it fits; the rest is what to plan for.
 
-**Before you adopt it:**
+### Before you adopt it
 
-- Nothing tells you when the replicator or the host stops: dfr sets up no monitoring outside the
-  replicator. Check `dfr status` regularly, or watch the systemd unit `dsql-fallback-replicator`
-  or the EC2 status checks with your own monitoring. The replicator's SNS notices come only while
-  it is alive.
-- If replication or the target stays down longer than the Kinesis retention (168h by default), the
-  changes in between are lost. The clone is then no longer a way back until you reload it
+**Losing changes**
+
+- It is not a backup: a wrong DELETE in DSQL reaches the target too. Restoring DSQL makes a new
+  cluster, which needs a new fallback.
+- Changes within the replication lag can be lost (the RPO). `Lag` in `dfr status` is measured with
+  a canary row on one shard: a slower shard, a hold or a dead letter can add to it.
+- If replication or the target stays down longer than the Kinesis retention (168h unless you change
+  it), the changes that expire are lost. The clone is then no longer a way back until you reload it
   ([g](#g-kinesis-retention-exceeded)).
-- Running while the migration's forward CDC still runs creates a loop, which dfr cannot detect.
-  It relies on your answer that the migration has finished: the question of `dfr start` and
-  `dfr init`, or `--confirm-migration-complete` in a script.
-- Each replicated table needs a primary key: exclude the others. A key that became a UUID in the
-  migration (`CONVERT_TO_UUID`) needs the same change on the target.
-- The target is not transactionally consistent: rows converge by last-writer-wins per key. A
-  rollback may apply a transaction in flight in part: `dfr admin transactions --status open` lists
-  it. Changes within the replication lag can be lost (RPO = end-to-end lag = canary lag).
-- DDL is not replicated: after a schema change in DSQL, change the target and refresh the
-  mapping by hand. A table created in DSQL after the cut over is replicated only once you create
-  it on the target and add it ([c](#c-adding-and-excluding-tables)).
-- At most 5 replicators per DSQL cluster, since DSQL allows 5 CDC streams and each replicator has
-  one. Give them all the same `source.canary_schema`. One replicator per PostgreSQL database: a
-  transaction cannot span databases.
-- The target does not enforce foreign keys during replication: an application that reads it then
-  must allow for orphans.
-- After a rollback, returning to DSQL needs a full reload
-  ([returning to DSQL](#returning-to-dsql-after-a-rollback)). Columns the migration left out keep
-  their old values in existing rows, and get NULL or their default in new rows.
-- No RDS Proxy and no AWS Advanced Python Wrapper. A target failover takes the DNS update plus the
-  reconnect backoff, tens of seconds; Kinesis keeps the records meanwhile.
-- With `target.existing`, the database must be in the same Region and account, behind its own RDS
-  endpoint ([using an existing database](#using-an-existing-database)). Otherwise follow
-  [using it as a continuous replica](#using-it-as-a-continuous-replica).
+- DSQL keeps changes it cannot write to Kinesis (role, KMS key, capacity) for one week at most,
+  whatever the Kinesis retention. A CDC stream that lags too long becomes FAILED for good: create a
+  new one and reload every table ([f](#f-cdc-stream-failed)).
+- Replication stops itself once 10 changes that cannot be applied are pending, or more than 0.1% of
+  the last hour's records (`policy.dlq_threshold`). A value too long for the target column, or one
+  that breaks a CHECK or NOT NULL DSQL lacks, is such a change ([h](#h-dead-letters)).
+- dfr sets up no monitoring outside the replicator: nothing tells you when the replicator or the
+  host stops suddenly (a killed process, a lost host). Check `dfr status` regularly, or watch the
+  systemd unit `dsql-fallback-replicator` or the EC2 status checks with your own monitoring. The
+  replicator's SNS notices, if you set a topic, come only while it can still send them.
 
-**Values that do not arrive exactly.** `init` lists each such column as a mapping warning. For
-`interval` and `timetz`, rows copied before the cut over keep their exact values, and verify does
-not report the difference.
+**The data in the target**
+
+- Each replicated table needs a primary key, and a conversion for each column. `init` names the
+  tables that cannot be replicated: change or exclude them, best found in a
+  [rehearsal](#rehearsal-before-the-cut-over). A key that became a UUID in the migration
+  (`CONVERT_TO_UUID`) needs the same change on the target.
+- On a MySQL target, text keys that its collation treats as equal become one row, and the last
+  change applied wins. MySQL 8's default `utf8mb4_0900_ai_ci` ignores case and accents: if DSQL can
+  hold such keys, give the key column `utf8mb4_0900_bin`.
+- DDL is not replicated: make each schema change on the target too. A table or column created in
+  DSQL after the cut over also needs its earlier rows copied
+  ([c](#c-adding-and-excluding-tables)).
+- The target is not transactionally consistent: rows converge by last-writer-wins per key, and
+  foreign keys are not enforced meanwhile. An application that reads it must allow for transactions
+  applied in part and for orphans.
+- Columns the migration left out keep their values in existing rows, and get NULL or their default
+  in new ones. One with ON UPDATE CURRENT_TIMESTAMP gets the replication time.
+- Verification does not compare a column whose DSQL text the target parses into another type (an
+  array, `inet` or `xml` on PostgreSQL), or one that `mapping.column_expressions` writes. A table
+  can match while such a column differs: the record of `dfr verify` lists it under `not compared`.
+
+**Where it runs**
+
+- One host in the DSQL cluster's Region, with no standby: you replace a lost host by hand
+  ([replacing the host](#replacing-the-host)). The CDC stream and the Kinesis stream are in that
+  Region too, so the fallback does not cover its loss.
+- RDS targets and `target.existing` are not yet validated end to end on AWS, only Aurora clones
+  are: test them fully first.
+- The target is reached at the database's own writer endpoint: no RDS Proxy (dfr does not detect
+  every one), no reader or custom endpoint, and no AWS Advanced Python Wrapper. With
+  `target.existing` it is in the same Region and account; one elsewhere, or behind a CNAME, is
+  [a continuous replica](#using-it-as-a-continuous-replica).
+- At most 5 replicators per DSQL cluster, since DSQL allows 5 CDC streams and each replicator has
+  one. Give them all the same `source.canary_schema`. Each writes into one PostgreSQL database.
+- After a target failover, replication resumes once the endpoint answers, plus up to about 90
+  seconds of reconnect backoff. The clone has one instance: until you add a reader, its recovery
+  can take about 10 minutes. Kinesis keeps the records meanwhile.
+
+**Starting and going back**
+
+- Stop the migration's forward CDC before replication starts: dfr cannot detect that it still runs,
+  and relies on your answer (in a script, `--confirm-migration-complete`). If it reads the database
+  dfr writes to, the two form a loop. With a clone there is no loop, but a late change can still
+  overwrite the application's writes in DSQL.
+- A rollback may leave a transaction in flight applied in part.
+  `dfr admin transactions --status open --status incomplete` lists those it knows of; a CDC stream
+  created before October 1, 2026 sends no transaction data, so the list stays empty.
+- On PostgreSQL, a rollback advances only the sequences a replicated column owns (`serial`,
+  identity or `OWNED BY`), and no descending one. Advance any other by hand before the application
+  writes, or its new keys can collide.
+- After a rollback, returning to DSQL needs a new migration of the target's data into DSQL, which
+  dfr does not do, then a full reload. The reload overwrites the target with DSQL's rows and deletes
+  those DSQL lacks ([returning to DSQL](#returning-to-dsql-after-a-rollback)).
+
+### Values that do not arrive exactly
+
+`init` warns about most of these, but shows only the first warning of the first five tables: after
+it, `dfr status --tables --verbose` lists them all. Nothing warns about `bpchar`, NaN in a `numeric`
+column, or zero dates. Each dead letter counts toward `policy.dlq_threshold`.
 
 | Value | What arrives | What decides |
 |---|---|---|
 | `interval` | an approximation: a month is 30.4375 days, and '2 years' becomes '730 days 12:00:00' on PostgreSQL | nothing |
 | `timetz` | the time in UTC; the original offset is lost | nothing |
-| NaN, Infinity, out-of-range dates and ±infinity timestamps, on a MySQL target | not as they are: MySQL cannot hold them | `policy.lossy`; a key column's value is always rejected |
-| `numeric` over 65 digits, on a MySQL target | DSQL allows 1000 digits, MySQL `DECIMAL` 65 | `policy.lossy` |
-| MySQL `DATETIME`, `TIMESTAMP` or `TIME` without (n) | whole seconds, while DSQL `now()` fills 6 digits | `policy.fractional_seconds: round`; declare key columns with (6); `policy.lossy: null` does not apply |
-| a NOT NULL date whose zero dates became NULL in the migration | NULL | `policy.zero_date` |
+| NaN, Infinity, ±infinity dates and timestamps, and dates outside the column's range (`TIMESTAMP` ends in 2038), on a MySQL target | a dead letter by default; `null` writes NULL into a nullable column, `clamp` the nearest value (NaN still fails) | `policy.lossy`, but never for a key column, or a year outside 1 to 9999 (a dead letter on either engine) |
+| `numeric` that does not fit the column, on a MySQL target: DSQL allows 1000 digits, MySQL `DECIMAL` 65, 30 of them decimals | a dead letter by default; `null` and `clamp` as above | `policy.lossy` |
+| MySQL `DATETIME`, `TIMESTAMP` or `TIME` without (n) | whole seconds, rounded, while DSQL `now()` fills 6 digits | `policy.fractional_seconds`: `dfr configure` sets `round`; with `fail`, the default otherwise, a dead letter. Declare key columns with (6): a key never rounds |
+| NULL for a NOT NULL MySQL `DATE`, `DATETIME` or `TIMESTAMP`: a zero date became NULL in the migration | a dead letter by default; `zero-date` writes 0000-00-00, `default` the column's default | `policy.zero_date` |
 | `bpchar` | no trailing spaces | nothing: `char(n)` columns compare equal on either engine |
+| an `inet`, `cidr`, `macaddr` or `macaddr8` column in DSQL | nothing: the table is infeasible | make the DSQL column `text`, or exclude the table |
 | a MySQL `FLOAT` primary key column | nothing: the table is infeasible | make the column `DOUBLE` |
 | a schema, table or column name with `%` | nothing: the table is infeasible | rename it, or exclude the table |
 
-**What it costs to run:**
+For `interval` and `timetz`, a row copied before the cut over keeps its exact value until the row
+changes in DSQL (any column) or the table is reloaded. Verify does not report the difference.
 
-- One watermark write per row write: Aurora I/O is about twice the replicated data. The
-  watermark table holds one row per key changed in the last retention + 8 days. After a full
-  resync it holds one per replicated row ([reloading tables](#reloading-tables-admin-resync)).
-- With the binlog on, Aurora MySQL logs every replicated change, and a session cannot turn that
-  off without SUPER. Turn the binlog off if nothing reads it.
-- On MySQL, init saves and drops the triggers of the replicated tables, and `rollback --apply`
-  creates them again.
-- Continuous verification needs DSQL. After a DSQL failure, changes are reported as not verified
-  since the last match.
+### What it costs to run
+
+- Continuous verification reads every replicated table in full from DSQL, again an hour after each
+  round ends. DSQL bills it as Read DPU (about 2,000 per GiB and round) and Compute DPU: for a large
+  database, raise `verify.interval_seconds`. The CDC stream (Stream DPU), the Kinesis stream and the
+  EC2 host cost extra.
+- After a DSQL failure nothing can be verified. Each table keeps its last match, and
+  `dfr rollback --dry-run --verbose` counts the rows changed since.
+- One small watermark row is written per row write: about twice the row writes on the target. The
+  watermark table holds one row per key changed in the last retention + 8 days, and after a full
+  resync one per replicated row ([reloading tables](#reloading-tables-admin-resync)).
+- One replicator writes to a target, and its host limits the rate
+  ([measurements](../bench/README.md)). An application that writes faster for long builds up lag.
+- If a MySQL target's binlog is on, it logs every replicated change too. The Aurora clone has it
+  off. On RDS for MySQL leave it on: automated backups need it.
+- On MySQL, init saves and drops the triggers of the replicated tables, and a rollback creates them
+  again. On a clone their DEFINER becomes the rollback account, and a clone you keep without a
+  rollback stays without them.

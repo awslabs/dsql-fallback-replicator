@@ -114,8 +114,8 @@ def qty_after_insert(setup: Setup, db: TargetDb, pk: int, qty: int) -> int:
 
 
 def test_mysql_triggers_are_saved_and_dropped_without_any_setting(mysql_setup: Setup) -> None:
-    """drop-and-restore is the only policy and the default: DSQL has no triggers, so a trigger firing
-    for replicated changes would apply their effects twice."""
+    """drop-and-restore is the only policy and the default: DSQL's CDC records already carry every
+    effect, so a trigger firing for replicated changes would apply it twice."""
     mysql_setup.target_sql("CREATE TRIGGER {s}.orders_bi BEFORE INSERT ON {s}.orders FOR EACH ROW "
                            "SET NEW.qty = NEW.qty + 1000")
     code, text = mysql_setup.init()
