@@ -56,9 +56,9 @@ day, before the clone is made
   `_dfr_meta` schema in the target and commits in the same transaction as the data, so after any
   stop it resumes where the target is. Each row keeps the DSQL commit time of its last change
   (last-writer-wins), so records that arrive out of order or twice do no harm. A record that
-  cannot be applied goes to a dead-letter queue and replication goes on, until 10 are pending or
-  more than 0.1% of the last hour's records went there (`policy.dlq_threshold`): then replication
-  stops.
+  cannot be applied goes to a dead-letter queue and replication goes on, until 10 are pending or,
+  with 1,000 or more records in the last hour, more than 0.1% of them went there
+  (`policy.dlq_threshold`): then replication stops.
 - **It proves the copy.** While DSQL is healthy, every table is compared with DSQL row by row
   (hourly by default). Differences are listed, with where they come from.
 - **It measures what you could lose.** A canary row written to DSQL every 10 seconds measures the

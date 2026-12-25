@@ -591,8 +591,8 @@ next: [host] for a new fallback, move its files away and configure again:
 
 ## 알아 둘 한계
 
-- 복제기나 호스트가 갑자기 멈추면(프로세스 강제 종료, 호스트 손실) 알려 주는 것이 없다. 도구는 복제기 밖의 감시를 만들지 않는다. `dfr status`를 정기적으로 보거나, 자체 모니터링(예: systemd 유닛 `dsql-fallback-replicator`, EC2 인스턴스의 상태 검사)으로 호스트를 지켜본다. 복제기의 SNS 알림(`observability.sns_topic_arn`)은 복제기가 아직 보낼 수 있는 동안 판정 변화와 오류로 멈춘 것을 알린다. 복제나 타깃이 Kinesis 보관 기간(기본 7일)보다 오래 멈춰 있으면 보관 기간이 지난 변경을 잃고, 클론은 다시 적재하기 전까지 돌아갈 곳이 아니다.
-- 타깃은 트랜잭션 단위로 일관되지 않다. 행마다 가장 늦은 변경이 이긴다(last-writer-wins). 롤백 순간 진행 중이던 트랜잭션은 일부만 적용되었을 수 있고, 신뢰 리포트가 알고 있는 트랜잭션을 알려 준다.
+- 복제기나 호스트가 갑자기 멈추면(프로세스 강제 종료, 호스트 손실) 알려 주는 것이 없다. 도구는 복제기 밖의 감시를 만들지 않는다. `dfr status`를 정기적으로 보거나, 자체 모니터링(예: systemd 유닛 `dsql-fallback-replicator`, EC2 인스턴스의 상태 검사)으로 호스트를 지켜본다. 복제기의 SNS 알림(`observability.sns_topic_arn`)은 판정이 바뀔 때와 복제기가 오류로 멈출 때 온다. 단, 복제기가 아직 알림을 보낼 수 있을 때만이다. 복제나 타깃이 Kinesis 보관 기간(기본 7일)보다 오래 멈춰 있으면 보관 기간이 지난 변경을 잃고, 클론은 다시 적재하기 전까지 돌아갈 곳이 아니다.
+- 타깃은 트랜잭션 단위로 일관되지 않다. 행마다 가장 늦은 변경이 이긴다(last-writer-wins). 롤백 순간 진행 중이던 트랜잭션은 일부만 적용되었을 수 있고, 신뢰 리포트에는 그중 도구가 파악한 트랜잭션만 나온다.
 - DDL은 복제하지 않는다. DSQL의 스키마를 바꿀 때마다 타깃에서도 같게 바꾸고(`dfr shell target --write`), 그다음 `dfr admin mapping refresh`를 실행한다.
 
 전체 목록은 [runbook, Known limitations](runbook.md#known-limitations)에 있다.

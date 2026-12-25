@@ -1128,7 +1128,8 @@ DSQL ([returning to DSQL](#returning-to-dsql-after-a-rollback)).
 
 A record that cannot be applied goes to the dead-letter queue (`_dfr_meta.dlq`) with its whole
 original JSON, and the batch goes on. `dlq_pending` is DEGRADED. At `policy.dlq_threshold` (by
-default 10 pending, or 0.1% of the last hour's records) replication stops: `dlq_threshold`, BROKEN.
+default 10 pending, or, with 1,000 or more records in the last hour, more than 0.1% of them)
+replication stops: `dlq_threshold`, BROKEN.
 
 1. [host] List them:
 
@@ -1688,8 +1689,12 @@ run.
 ### Returning to DSQL after a rollback
 
 A frozen target stays frozen until you return to DSQL on purpose, in a new migration: the
-application's writes leave no watermark, so DSQL's changes would overwrite them. First stop the
-application's writes to Aurora, and move the application back to DSQL.
+application's writes leave no watermark, so DSQL's changes would overwrite them.
+
+First stop the application's writes to Aurora. Then migrate the target's data into DSQL with your
+migration tool: dfr does not do this. Only then move the application back to DSQL. The resync in
+step 2 overwrites the target with DSQL's rows and deletes those DSQL lacks: what the application
+wrote to Aurora after the rollback is lost unless it is in DSQL by then.
 
 1. [host] Forget the old replication state, then lift the freeze. Each previews and asks, so run
    one block at a time. The reset ends `done: the replication state is empty`, with
@@ -2685,16 +2690,18 @@ What dfr cannot do. The first list decides whether it fits; the rest is what to 
 - It is not a backup: a wrong DELETE in DSQL reaches the target too. Restoring DSQL makes a new
   cluster, which needs a new fallback.
 - Changes within the replication lag can be lost (the RPO). `Lag` in `dfr status` is measured with
-  a canary row on one shard: a slower shard, a hold or a dead letter can add to it.
+  a canary row on one shard: a slower shard, or a change held back ([holds](#holds)) or set
+  aside (a dead letter, below), can add to it.
 - If replication or the target stays down longer than the Kinesis retention (168h unless you change
   it), the changes that expire are lost. The clone is then no longer a way back until you reload it
   ([g](#g-kinesis-retention-exceeded)).
 - DSQL keeps changes it cannot write to Kinesis (role, KMS key, capacity) for one week at most,
   whatever the Kinesis retention. A CDC stream that lags too long becomes FAILED for good: create a
   new one and reload every table ([f](#f-cdc-stream-failed)).
-- Replication stops itself once 10 changes that cannot be applied are pending, or more than 0.1% of
-  the last hour's records (`policy.dlq_threshold`). A value too long for the target column, or one
-  that breaks a CHECK or NOT NULL DSQL lacks, is such a change ([h](#h-dead-letters)).
+- A change that cannot be applied, such as a value too long for the target column or one that breaks
+  a CHECK or NOT NULL DSQL lacks, is set aside as a dead letter and does not reach the target
+  ([h](#h-dead-letters)). Replication stops itself once 10 are pending, or, with 1,000 or more
+  records in the last hour, more than 0.1% of them (`policy.dlq_threshold`).
 - dfr sets up no monitoring outside the replicator: nothing tells you when the replicator or the
   host stops suddenly (a killed process, a lost host). Check `dfr status` regularly, or watch the
   systemd unit `dsql-fallback-replicator` or the EC2 status checks with your own monitoring. The
@@ -2716,10 +2723,13 @@ What dfr cannot do. The first list decides whether it fits; the rest is what to 
   foreign keys are not enforced meanwhile. An application that reads it must allow for transactions
   applied in part and for orphans.
 - Columns the migration left out keep their values in existing rows, and get NULL or their default
-  in new ones. One with ON UPDATE CURRENT_TIMESTAMP gets the replication time.
+  in new ones. One with ON UPDATE CURRENT_TIMESTAMP gets the replication time. `init`
+  refuses a table whose left-out column is NOT NULL without a default.
 - Verification does not compare a column whose DSQL text the target parses into another type (an
   array, `inet` or `xml` on PostgreSQL), or one that `mapping.column_expressions` writes. A table
   can match while such a column differs: the record of `dfr verify` lists it under `not compared`.
+- After a DSQL failure nothing can be verified. Each table keeps its last match, and
+  `dfr rollback --dry-run --verbose` counts the rows changed since.
 
 **Where it runs**
 
@@ -2751,8 +2761,7 @@ What dfr cannot do. The first list decides whether it fits; the rest is what to 
   identity or `OWNED BY`), and no descending one. Advance any other by hand before the application
   writes, or its new keys can collide.
 - After a rollback, returning to DSQL needs a new migration of the target's data into DSQL, which
-  dfr does not do, then a full reload. The reload overwrites the target with DSQL's rows and deletes
-  those DSQL lacks ([returning to DSQL](#returning-to-dsql-after-a-rollback)).
+  dfr does not do, then a full reload ([returning to DSQL](#returning-to-dsql-after-a-rollback)).
 
 ### Values that do not arrive exactly
 
@@ -2764,10 +2773,10 @@ column, or zero dates. Each dead letter counts toward `policy.dlq_threshold`.
 |---|---|---|
 | `interval` | an approximation: a month is 30.4375 days, and '2 years' becomes '730 days 12:00:00' on PostgreSQL | nothing |
 | `timetz` | the time in UTC; the original offset is lost | nothing |
-| NaN, Infinity, ±infinity dates and timestamps, and dates outside the column's range (`TIMESTAMP` ends in 2038), on a MySQL target | a dead letter by default; `null` writes NULL into a nullable column, `clamp` the nearest value (NaN still fails) | `policy.lossy`, but never for a key column, or a year outside 1 to 9999 (a dead letter on either engine) |
-| `numeric` that does not fit the column, on a MySQL target: DSQL allows 1000 digits, MySQL `DECIMAL` 65, 30 of them decimals | a dead letter by default; `null` and `clamp` as above | `policy.lossy` |
-| MySQL `DATETIME`, `TIMESTAMP` or `TIME` without (n) | whole seconds, rounded, while DSQL `now()` fills 6 digits | `policy.fractional_seconds`: `dfr configure` sets `round`; with `fail`, the default otherwise, a dead letter. Declare key columns with (6): a key never rounds |
-| NULL for a NOT NULL MySQL `DATE`, `DATETIME` or `TIMESTAMP`: a zero date became NULL in the migration | a dead letter by default; `zero-date` writes 0000-00-00, `default` the column's default | `policy.zero_date` |
+| NaN, Infinity, ±infinity dates and timestamps, and dates outside the column's range (`TIMESTAMP` ends in 2038), on a MySQL target | nothing by default (a dead letter); `null` writes NULL into a nullable column, `clamp` the nearest value (NaN still fails) | `policy.lossy`, but never for a key column, or a year outside 1 to 9999 (a dead letter on either engine) |
+| `numeric` that does not fit the column, on a MySQL target: DSQL allows 1000 digits, MySQL `DECIMAL` 65, 30 of them decimals | nothing by default (a dead letter); `null` and `clamp` as above | `policy.lossy` |
+| MySQL `DATETIME`, `TIMESTAMP` or `TIME` without (n) | whole seconds, rounded, while DSQL `now()` fills 6 digits | `policy.fractional_seconds`: `dfr configure` sets `round`; with `fail`, the default otherwise, a dead letter, also with `policy.lossy: null` (`clamp` rounds). Declare key columns with (6): a key never rounds |
+| NULL for a NOT NULL MySQL `DATE`, `DATETIME` or `TIMESTAMP`: a zero date became NULL in the migration | nothing by default (a dead letter); `zero-date` writes 0000-00-00, `default` the column's default | `policy.zero_date` |
 | `bpchar` | no trailing spaces | nothing: `char(n)` columns compare equal on either engine |
 | an `inet`, `cidr`, `macaddr` or `macaddr8` column in DSQL | nothing: the table is infeasible | make the DSQL column `text`, or exclude the table |
 | a MySQL `FLOAT` primary key column | nothing: the table is infeasible | make the column `DOUBLE` |
@@ -2778,12 +2787,11 @@ changes in DSQL (any column) or the table is reloaded. Verify does not report th
 
 ### What it costs to run
 
-- Continuous verification reads every replicated table in full from DSQL, again an hour after each
-  round ends. DSQL bills it as Read DPU (about 2,000 per GiB and round) and Compute DPU: for a large
-  database, raise `verify.interval_seconds`. The CDC stream (Stream DPU), the Kinesis stream and the
-  EC2 host cost extra.
-- After a DSQL failure nothing can be verified. Each table keeps its last match, and
-  `dfr rollback --dry-run --verbose` counts the rows changed since.
+- Continuous verification reads every replicated table in full from DSQL and looks up every target
+  key there, again an hour after each round ends. DSQL bills it as Read DPU (at least 2,000 per GiB
+  and round, plus the key lookups) and Compute DPU: for a large database, raise
+  `verify.interval_seconds`. The CDC stream (Stream DPU), the Kinesis stream and the EC2 host
+  cost extra.
 - One small watermark row is written per row write: about twice the row writes on the target. The
   watermark table holds one row per key changed in the last retention + 8 days, and after a full
   resync one per replicated row ([reloading tables](#reloading-tables-admin-resync)).
