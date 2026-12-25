@@ -824,14 +824,15 @@ def full_check_report(cfg: ReplicatorConfig, services: Services, *, config_label
         return _frozen_report(plan, config_label, now)
     marker, unreadable = _standing_drop(cfg, services, config_label, plan)
     ready = plan is not None and prepared(plan)
-    if marker is not None and not ready:
-        return _dropped_report(marker, config_label, plan, now)
     if plan is not None and not ready and not for_start:
-        # No _dfr_meta because a teardown dropped it: no first start. dfr start's own check child
-        # (for_start) reads on: start judges the record itself (start_cmd.taken_down).
+        # No _dfr_meta because a teardown dropped it: no first start, and no rebuild either (the host
+        # part leaves a drop marker too, so its record is asked first, as dfr alone does). dfr start's
+        # own check child (for_start) reads on: start judges the record itself (start_cmd.taken_down).
         down = _taken_down(cfg, config_label, services, None)
         if down is not None:
             return _no_clone_report(cfg, config_label, down)
+    if marker is not None and not ready:
+        return _dropped_report(marker, config_label, plan, now)
 
     counts = not (ready or for_start)
     seen: dict[str, Any] = {}

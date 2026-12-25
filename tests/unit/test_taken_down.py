@@ -283,10 +283,12 @@ def test_the_commands_that_print_an_error_say_it(host: Service, tmp_path: Path, 
     assert ("./dfr-run teardown" in text) is left and ("next:" in text) is left, text
 
 
+@pytest.mark.parametrize("marked", [False, True])
 def test_dfr_check_after_the_host_part_is_no_first_start(host: Service, tmp_path: Path,
-                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+                                                         monkeypatch: pytest.MonkeyPatch, marked: bool) -> None:
     """The clone still answers, without the _dfr_meta the host part dropped: dfr check gives the AWS
-    part, not a first start; dfr start's own child (``for_start``) reads on, as start judges it."""
+    part, not a first start, nor a rebuild from DSQL for the drop marker the host part leaves (the
+    live run of 2026-12-25); dfr start's own child (``for_start``) reads on, as start judges it."""
     cfg, path = host
 
     class Opens(Closed):
@@ -296,7 +298,8 @@ def test_dfr_check_after_the_host_part_is_no_first_start(host: Service, tmp_path
     services = Opens(tmp_path / "state", _denied, Aws())
     monkeypatch.setattr(check_cmd, "startup_plan", lambda *args, **kwargs: SimpleNamespace(frozen=False))
     monkeypatch.setattr(check_cmd, "prepared", lambda plan: False)
-    monkeypatch.setattr(check_cmd, "_standing_drop", lambda *args: (None, None))
+    marker = SimpleNamespace(dropped_at=DONE, by="jdoe", frozen=False) if marked else None
+    monkeypatch.setattr(check_cmd, "_standing_drop", lambda *args: (marker, None))
     out = io.StringIO()
     assert _check(cfg, path, services, out) == 1
     assert out.getvalue() == AWS_LEFT[0].removeprefix("UNAVAILABLE  ") + "\n" + "\n".join(AWS_LEFT[1:]) + "\n"
@@ -305,6 +308,8 @@ def test_dfr_check_after_the_host_part_is_no_first_start(host: Service, tmp_path
         raise AssertionError("init's checks were asked")
 
     monkeypatch.setattr(init_cmd, "init_report", judged)
+    if marked:                              # start refuses the teardown before it asks this child
+        return
     with pytest.raises(AssertionError, match="init's checks were asked"):
         check_cmd.full_check_report(cfg, services, config_label=str(path), for_start=True, again="start")
 
