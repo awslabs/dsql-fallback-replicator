@@ -2196,6 +2196,7 @@ def run_status(cfg: ReplicatorConfig, services: Services, *, config_label: str, 
         return _wait_ready(cfg, services, config_label=config_label, out=out, verbose=verbose, as_json=as_json,
                            color=color, timeout=wait, sleep=sleep, now=now, err=sys.stderr if err is None else err,
                            ticks=ticks)
+    said_to = err                       # the "except ... as err" below unbind err (Python deletes the name)
     code = int(StatusExitCode.UNAVAILABLE)
     count = 0
     framed = watch is not None and not as_json and (clear_screen or appended)
@@ -2315,7 +2316,7 @@ def run_status(cfg: ReplicatorConfig, services: Services, *, config_label: str, 
         except KeyboardInterrupt:
             # The newline first (R-03: the ^C is on the footer's line), then what Ctrl-C left as it
             # was; the verdict's code, as before. One during a read reaches main(), which says the same.
-            prompt.say_watch_stopped(sys.stderr if err is None else err, color=color)
+            prompt.say_watch_stopped(sys.stderr if said_to is None else said_to, color=color)
             return code
 
 

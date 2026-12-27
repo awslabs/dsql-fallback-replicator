@@ -584,3 +584,37 @@ def test_before_the_first_start_status_closes_the_label_with_the_one_deadline(
         created + timedelta(days=1), created, 168)
     # No answer, no deadline: the label is the plain step.
     assert status_cmd.start_deadline(cfg, None) is None
+
+
+@pytest.mark.parametrize("given", [True, False], ids=["err given", "sys.stderr"])
+@pytest.mark.parametrize("error, line_1", [
+    (ERROR, "UNAVAILABLE  the target does not answer"),
+    (ReplicatorError("the target refused the login"), "error: the target refused the login"),
+    (host_state.NotYet("not yet"), f"UNAVAILABLE  {host_state.NOT_YET}"),
+], ids=["unreachable", "error", "not yet"])
+@pytest.mark.parametrize("recovers", [False, True], ids=["still failing", "after it recovered"])
+def test_a_watch_ends_on_ctrl_c_after_a_frame_that_shows_an_error(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+        error: ReplicatorError, line_1: str, given: bool, recovers: bool) -> None:
+    """The fault tests on Aurora, 2026-12-28: each such frame unbound run_status's ``err``, and the
+    Ctrl-C that ends the watch was an UnboundLocalError ("a bug in dfr"), also once it recovered."""
+    from .test_status_wait import degraded
+
+    frames: list[Any] = [error, degraded()] if recovers else [error]
+
+    def once(*args: Any, **kwargs: Any) -> Any:
+        frame = frames.pop(0)
+        if isinstance(frame, Exception):
+            raise frame
+        return frame
+
+    def sleep(seconds: float) -> None:
+        if not frames:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(status_cmd, "_once", once)
+    err = io.StringIO()
+    code, text = status(Unreachable(tmp_path), watch=2.0, sleep=sleep, err=err if given else None)
+    assert code == (StatusExitCode.DEGRADED if recovers else StatusExitCode.UNAVAILABLE)
+    assert text.splitlines()[0] == line_1
+    assert "stopped (Ctrl-C)" in (err.getvalue() if given else capsys.readouterr().err)
