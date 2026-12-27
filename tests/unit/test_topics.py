@@ -8,6 +8,7 @@ from local files only, and a topic that names nothing says what is close."""
 
 from __future__ import annotations
 
+import dataclasses
 import io
 import os
 import re
@@ -23,6 +24,7 @@ from dsql_fallback_replicator.errors import ConfigError
 from dsql_fallback_replicator.supervisor.health import ACTIONS
 
 DOCS = Path(__file__).resolve().parents[2] / "docs"
+INSTALLED = Path(topics.DOCS)           # where a host has them, read before the fixture changes it
 
 
 @pytest.fixture
@@ -415,6 +417,8 @@ def test_every_topic_is_a_76_column_screen_without_markdown(docs: dict[str, topi
     retest of 2026-12-20, 19)."""
     from dsql_fallback_replicator.cli.output import cells
 
+    # The path each topic shows is the installed one: this checkout's can be any length.
+    docs = {file: dataclasses.replace(document, path=INSTALLED / file) for file, document in docs.items()}
     texts: list[tuple[topics.Document, str]] = []
     for document in docs.values():
         texts += [(document, topics.section_text(document, section)) for section in document.sections]
